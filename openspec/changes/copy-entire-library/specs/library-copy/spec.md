@@ -55,7 +55,7 @@ The system SHALL treat source files as read-only during setup, inventory, copyin
 
 ### Requirement: Read-only selection and preview
 
-The system SHALL offer unlimited documents or a positive document limit and full history or current version only. It SHALL preserve a deterministic selection across preview, confirmation and recovery. The preview SHALL identify the selected libraries, document count and volume of selected revisions. Incomplete inventories SHALL block confirmation.
+The system SHALL offer unlimited documents or a positive document limit and full history or current version only. It SHALL preserve a deterministic selection across preview, confirmation and recovery. The preview SHALL identify the selected libraries, document count and volume of selected revisions. Incomplete enumeration of selected contents SHALL block confirmation. An unreadable folder attribute alone SHALL allow confirmation with a warning.
 
 #### Scenario: A trial is limited to ten documents
 
@@ -73,7 +73,7 @@ The system SHALL preserve relative paths and verify selected source content, UTC
 
 ### Requirement: Folder attribute fidelity
 
-For each selected folder, the system SHALL inventory its source attributes read-only, reproduce all transferable metadata values including folder color, and verify them by destination readback. This applies to both revision modes. Any required value that cannot be read, represented, written or verified SHALL prevent a fully verified result. The UI SHALL summarize affected folder counts and keep attribute-level evidence private.
+For each selected folder, the system SHALL inventory its source attributes read-only, reproduce all transferable metadata values including folder color, and verify them by destination readback. This applies to both revision modes. An attribute that cannot be read, represented, written or verified SHALL generate a private job-log warning. The job SHALL continue with the remaining attributes and contents.
 
 #### Scenario: Nested, empty and selected ancestor folders
 
@@ -94,7 +94,8 @@ For each selected folder, the system SHALL inventory its source attributes read-
 #### Scenario: An attribute cannot be represented
 
 - **WHEN** the destination lacks a compatible field or the service cannot set or verify the source color
-- **THEN** the job counts the affected folder as incomplete and records the attribute and reason in private diagnostics
+- **THEN** the job logs the folder path, attribute, failed operation and reason, processes the remaining attributes, folders and documents, and finishes as completed with warnings if all other work succeeds
+- **AND** the UI shows an aggregate warning count while the details remain in the job log
 
 ### Requirement: Incremental writes to existing files
 
