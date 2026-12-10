@@ -6,7 +6,7 @@ The trial uses a fixed source site ID and one configured site pair. It persists 
 
 ## Goals / Non-Goals
 
-Preserve the visible folder tree and the revisions accessible to the execution identity. Use the existing destination library's schema and security configuration. Replicating custom columns, views and unique ACLs requires a separate scope decision.
+Preserve the visible folder tree and the revisions accessible to the execution identity. Use the existing destination library's schema and security configuration. Replicating custom column definitions, views and unique ACLs requires a separate scope decision.
 
 ## Decisions
 
@@ -18,6 +18,8 @@ Preserve the visible folder tree and the revisions accessible to the execution i
 6. **Track cleanup independently.** Release verified staging per document to control peak storage. Retain the remaining staging of terminal unsuccessful jobs for seven days, using idempotent deletion including snapshots. Keep inventory, comparison and cleanup state private. Track application-owned blobs separately from SharePoint-provisioned migration containers with their own expiry.
 
 7. **Constrain source operations to reads.** Expose only listing, metadata, version and content reads to the copy worker on the source side. Bind every document write to the confirmed destination tenant and drive. Keep checkpoints and migration markers in private job storage. The separately authorized site-level read grant remains a setup operation. If a source file changes externally, report the discrepancy without attempting to restore it.
+
+8. **Verify folder metadata separately from document history.** Inventory folder and backing list-item fields, including color, without changing the source. Map custom values to compatible destination fields by stable schema identity and type. Treat service-generated identifiers as reconciliation keys. Record unsupported metadata and missing schema in private diagnostics. In the pilot, verify explicit and default colors by API readback and by opening the destination library. Compare existing folder attributes to the last verified snapshot before applying source-only changes; guard updates against concurrent edits. Track folder discrepancies separately from document counts and payload bytes.
 
 ## Risks / Trade-offs
 

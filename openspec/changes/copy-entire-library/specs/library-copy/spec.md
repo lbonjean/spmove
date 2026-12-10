@@ -71,6 +71,31 @@ The system SHALL preserve relative paths and verify selected source content, UTC
 - **WHEN** the current version is 5.1 and five older revisions exist
 - **THEN** the job counts and copies only the 5.1 payload for a new file and verifies that the single destination revision represents that source revision
 
+### Requirement: Folder attribute fidelity
+
+For each selected folder, the system SHALL inventory its source attributes read-only, reproduce all transferable metadata values including folder color, and verify them by destination readback. This applies to both revision modes. Any required value that cannot be read, represented, written or verified SHALL prevent a fully verified result. The UI SHALL summarize affected folder counts and keep attribute-level evidence private.
+
+#### Scenario: Nested, empty and selected ancestor folders
+
+- **WHEN** a whole-library job includes an empty colored folder and a nested folder with custom metadata
+- **THEN** both folders are reproduced with their values, including an explicit color or the default color state
+- **AND** a capped run applies the same checks to the ancestors of its selected documents
+
+#### Scenario: A folder color changes between copies
+
+- **WHEN** only the source color changed since the last verified copy and the destination folder still matches the previous snapshot
+- **THEN** the job updates and verifies only the folder change, and writes no document revision
+
+#### Scenario: A folder differs at the destination
+
+- **WHEN** a destination attribute differs and no verified baseline establishes a source-only change
+- **THEN** the job preserves the destination value and counts a folder conflict; matching values require no write
+
+#### Scenario: An attribute cannot be represented
+
+- **WHEN** the destination lacks a compatible field or the service cannot set or verify the source color
+- **THEN** the job counts the affected folder as incomplete and records the attribute and reason in private diagnostics
+
 ### Requirement: Incremental writes to existing files
 
 The system SHALL compare existing files before writing. It SHALL skip equivalent revisions, write only newer source revisions selected by the mode and protect divergent or unverified destination content. A retry SHALL avoid duplicating a previously written revision.

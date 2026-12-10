@@ -21,6 +21,8 @@
 
 - [ ] 3.5 Test with a write-capable source identity that all source file operations are reads in both copy modes, including conflict, retry and cleanup paths. Compare source content hashes, paths, metadata, permissions, checkout state and versions before and after the pilot; verify external edits are never reverted.
 
+- [ ] 3.6 Inventory folder attributes and map their values, including color and custom fields. Verify nested and empty folders, selected ancestors, explicit and default colors, source-only recoloring, destination edits, missing fields and unchanged reruns. Check color in the live target library and confirm summary counts, zero document writes on recoloring, and zero source folder mutations.
+
 ## 4. Report, clean up and run the pilot
 
 - [ ] 4.1 Show aggregate counts, selected and written volume in MB/GB, progress and cleanup status to the job owner. Test snapshot removal, retryable cleanup and seven-day failure retention while preserving private reports.
