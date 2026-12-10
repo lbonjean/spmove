@@ -9,15 +9,17 @@
 ## 2. Inventory and confirm
 
 - [ ] 2.1 Implement paged, read-only inventory with stable IDs and relative paths. Test nested and empty folders, duplicate names, equal-content revisions, pagination and inaccessible items.
-- [ ] 2.2 Show inventory totals and version-setting compatibility in the browser. Bind confirmation to the inventory and operator, and reject incomplete inventories and nonempty destinations. Verify preview produces no destination writes.
+- [ ] 2.2 Show inventory totals and version-setting compatibility in the browser. Add and validate the limit and revision-mode controls. Bind confirmation to the selected inventory and operator, and reject incomplete inventories. Test limits below and above the document count, stable order and retry selection. Verify preview produces no destination writes.
 
 ## 3. Execute and resume
 
-- [ ] 3.1 Claim the destination, create the inventoried folder tree and persist per-file work. Test competing submissions, external collisions and source drift.
+- [ ] 3.1 Claim the destination, create the inventoried folder tree and persist per-file work. Test populated destinations, competing submissions, external collisions and source drift.
 - [ ] 3.2 Adapt version staging, author resolution, import and verification to document-scoped records. Test draft histories, unmapped authors and duplicate deliveries on separate same-name files.
 - [ ] 3.3 Resume after interrupted staging and lost import acknowledgements. Verify completed documents are skipped, uncertain outcomes are reported and destination version counts stay exact.
 
+- [ ] 3.4 Prove safe append on SharePoint with a matching prefix and divergent histories. Test current-only initialization, identical-content newer revisions, a repeated no-op, concurrent destination edits and a retry after partial append. Verify old versions remain intact.
+
 ## 4. Report, clean up and run the pilot
 
-- [ ] 4.1 Show per-document results, aggregate progress and cleanup status to the job owner. Test snapshot removal, retryable cleanup and seven-day failure retention while preserving private reports.
-- [ ] 4.2 Confirm the selected ITCE source library and empty test destination with the operator. Run inventory first, then a confirmed copy and an interrupted repeat in a fresh destination. Record counts, bytes, folder paths, version comparisons, grants and cleanup evidence.
+- [ ] 4.1 Show aggregate counts, selected and written volume in MB/GB, progress and cleanup status to the job owner. Test snapshot removal, retryable cleanup and seven-day failure retention while preserving private reports.
+- [ ] 4.2 Confirm the selected ITCE source library and empty test destination with the operator. Run a capped inventory first, then verify both modes, an unchanged rerun, an incremental update and an interrupted repeat against the populated destination. Record counts, bytes, folder paths, version comparisons, grants and cleanup evidence.

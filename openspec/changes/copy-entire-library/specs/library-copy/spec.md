@@ -39,28 +39,51 @@ The system SHALL allow a verified owner on both sides to establish missing site 
 - **WHEN** the source grant was established but destination setup failed
 - **THEN** retry reuses the verified source grant and checks the destination grant before allowing the copy
 
-### Requirement: Read-only whole-library inventory
+### Requirement: Read-only selection and preview
 
-The system SHALL inventory the selected source recursively, including empty folders. Before submission it SHALL show the site and library pair, folder count, document count, version count and total bytes across versions, counting the current version once per document. It SHALL flag incomplete enumeration or inaccessible items and require a complete inventory and explicit operator confirmation to start the copy.
+The system SHALL offer unlimited documents or a positive document limit and full history or current version only. It SHALL preserve a deterministic selection across preview, confirmation and recovery. The preview SHALL identify the selected libraries, document count and volume of selected revisions. Incomplete inventories SHALL block confirmation.
 
-#### Scenario: Inspect a library without copying it
+#### Scenario: A trial is limited to ten documents
 
-- **WHEN** the operator inventories a library containing nested folders, empty folders and two revisions with identical bytes
-- **THEN** both revisions count toward the version and byte totals, all user folders are included, and the destination remains untouched
+- **WHEN** a library contains more than ten documents and the operator sets the limit to ten
+- **THEN** the same ten documents across the folder tree are compared and processed, including any skipped files, and preview makes no destination writes
 
-### Requirement: Reproduce and verify the inventoried contents
+### Requirement: Selected revision fidelity
 
-The system SHALL copy the confirmed inventory into an initially empty destination library, preserve relative paths and empty folders, and verify every document's revision count, labels, bytes, hashes, UTC modification times and resolved authors. It SHALL identify conflicts, changes since inventory and verification failures by path. Success SHALL require all inventoried contents to be accounted for.
+The system SHALL preserve relative paths and verify selected source content, UTC timestamps and resolved authors. Full-history copies SHALL preserve available revision labels and history. Current-only copies SHALL transfer only the current source revision and preserve existing destination history. Unlimited copies SHALL also preserve empty folders.
 
-#### Scenario: A library contains duplicate filenames in separate folders
+#### Scenario: Only the current draft is selected
 
-- **WHEN** both files are copied, including their available major and minor revisions
-- **THEN** both destination paths and their respective histories verify, using the original submitter for unmapped authors
+- **WHEN** the current version is 5.1 and five older revisions exist
+- **THEN** the job counts and copies only the 5.1 payload for a new file and verifies that the single destination revision represents that source revision
 
-#### Scenario: Destination contents or source revisions change
+### Requirement: Incremental writes to existing files
 
-- **WHEN** the initial destination is nonempty, an unrelated target appears during execution, or the source inventory becomes stale
-- **THEN** the job reports the affected library or path and protects existing target content from overwrite
+The system SHALL compare existing files before writing. It SHALL skip equivalent revisions, write only newer source revisions selected by the mode and protect divergent or unverified destination content. A retry SHALL avoid duplicating a previously written revision.
+
+#### Scenario: Full history is extended
+
+- **WHEN** the destination has matching 1.0 and 2.0 and the source adds 2.1 and 3.0
+- **THEN** full-history mode appends only 2.1 and 3.0, preserves the existing versions and skips all writes on an unchanged rerun
+
+#### Scenario: Current-only copy runs again
+
+- **WHEN** the last verified source revision was 2.0, the destination is unchanged, and the source now has 2.1 and 3.0
+- **THEN** current-only mode adds just 3.0 and a subsequent run with the same revision skips the file
+
+#### Scenario: Existing content cannot be reconciled
+
+- **WHEN** histories diverge, the destination was independently edited, or a newer source revision cannot be established
+- **THEN** the job records a conflict and leaves that file intact
+
+### Requirement: Aggregate reporting
+
+The operator report SHALL show counts of selected, created, updated, skipped, conflicted and failed documents and the volume written in MB or GB. The report SHALL omit individual file rows. Transferred volume SHALL count each successfully written revision once.
+
+#### Scenario: All selected documents already match
+
+- **WHEN** a repeated job compares ten documents and finds no new revisions
+- **THEN** the summary shows ten skipped documents and zero bytes written
 
 ### Requirement: Recoverable library job
 
@@ -78,4 +101,4 @@ After successful verification the system SHALL remove temporary document bytes, 
 #### Scenario: Operator reviews cleanup
 
 - **WHEN** a terminal job is reopened
-- **THEN** the operator can distinguish the copy outcome from pending or completed cleanup and inspect the per-document results
+- **THEN** the operator can distinguish the copy outcome from pending or completed cleanup and inspect the aggregate copy results
