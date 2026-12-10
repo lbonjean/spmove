@@ -39,6 +39,20 @@ The system SHALL allow a verified owner on both sides to establish missing site 
 - **WHEN** the source grant was established but destination setup failed
 - **THEN** retry reuses the verified source grant and checks the destination grant before allowing the copy
 
+### Requirement: Source document immutability
+
+The system SHALL treat source files as read-only during setup, inventory, copying, comparison, retries, recovery and cleanup, regardless of the effective permissions of any user or application. This covers contents, names, locations, metadata, permissions, checkout state and version history.
+
+#### Scenario: An identity can write to the source
+
+- **WHEN** a copy runs or resumes with an identity that has source write access
+- **THEN** it issues no source file mutations, including writes of progress markers, check-ins, publishing, moves or deletions
+
+#### Scenario: A source revision changes during transfer
+
+- **WHEN** another user edits a source file after inventory
+- **THEN** the job records the discrepancy and preserves that user's edit and all source revisions
+
 ### Requirement: Read-only selection and preview
 
 The system SHALL offer unlimited documents or a positive document limit and full history or current version only. It SHALL preserve a deterministic selection across preview, confirmation and recovery. The preview SHALL identify the selected libraries, document count and volume of selected revisions. Incomplete inventories SHALL block confirmation.

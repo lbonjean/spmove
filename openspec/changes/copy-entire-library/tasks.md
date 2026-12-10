@@ -19,6 +19,8 @@
 
 - [ ] 3.4 Prove safe append on SharePoint with a matching prefix and divergent histories. Test current-only initialization, identical-content newer revisions, a repeated no-op, concurrent destination edits and a retry after partial append. Verify old versions remain intact.
 
+- [ ] 3.5 Test with a write-capable source identity that all source file operations are reads in both copy modes, including conflict, retry and cleanup paths. Compare source content hashes, paths, metadata, permissions, checkout state and versions before and after the pilot; verify external edits are never reverted.
+
 ## 4. Report, clean up and run the pilot
 
 - [ ] 4.1 Show aggregate counts, selected and written volume in MB/GB, progress and cleanup status to the job owner. Test snapshot removal, retryable cleanup and seven-day failure retention while preserving private reports.

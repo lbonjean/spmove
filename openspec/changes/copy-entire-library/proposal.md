@@ -7,6 +7,7 @@ The current trial can verify one document and its revisions between two configur
 ## What Changes
 
 - Let a migration operator choose any source site in cxnhub.be and destination site in cxndev.be. At library lookup, verify delegated sign-in and site ownership on both sides. Let the verified owner establish missing site grants for the source app and destination managed identity.
+- Treat every source document and revision as read-only throughout the job, including recovery and cleanup, regardless of granted privileges.
 - Offer all documents or a maximum document count for a trial run, with full history or current version only.
 - Preview the selected document count and size. Preserve paths and verify the selected revisions after confirmation.
 - Compare existing destination files. Skip equivalent versions and append only proven newer source versions. Preserve divergent files for review.

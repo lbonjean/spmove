@@ -17,6 +17,8 @@ Preserve the visible folder tree and the revisions accessible to the execution i
 5. **Count outcomes once.** Derive aggregate status from durable per-document outcomes. The preview sums bytes of selected revisions. The completion report sums bytes of successfully written revisions, excluding skips and duplicate attempts. Display decimal MB or GB and retain exact bytes internally. Keep paths and per-version comparisons in private evidence; the operator sees aggregate counts and volume.
 6. **Track cleanup independently.** Release verified staging per document to control peak storage. Retain the remaining staging of terminal unsuccessful jobs for seven days, using idempotent deletion including snapshots. Keep inventory, comparison and cleanup state private. Track application-owned blobs separately from SharePoint-provisioned migration containers with their own expiry.
 
+7. **Constrain source operations to reads.** Expose only listing, metadata, version and content reads to the copy worker on the source side. Bind every document write to the confirmed destination tenant and drive. Keep checkpoints and migration markers in private job storage. The separately authorized site-level read grant remains a setup operation. If a source file changes externally, report the discrepancy without attempting to restore it.
+
 ## Risks / Trade-offs
 
 - A long inventory may become stale. Recheck document revisions, folder membership and unexpected target content before declaring success. Report drift so the operator can inventory again.
@@ -25,4 +27,4 @@ Preserve the visible folder tree and the revisions accessible to the execution i
 
 ## Migration Plan
 
-Use the existing trial sites as initial form values. Enable tenant-bound site selection and inventory first. Use ITCE for the pilot once the operator verifies ownership on both selected sites, establishes the runtime grants and selects the libraries. Start with a capped test in an empty destination, repeat against the same contents, add source revisions and test incremental recovery in both modes. To roll back, disable new whole-library submissions and retain the state needed to finish or reconcile accepted imports.
+Use the existing trial sites as initial form values. Enable tenant-bound site selection and inventory first. Use ITCE for the pilot once the operator verifies ownership on both selected sites, establishes the runtime grants and selects the libraries. Start with a capped test in an empty destination, repeat against the same contents, have a fixture author add revisions between runs and test incremental recovery in both modes. To roll back, disable new whole-library submissions and retain the state needed to finish or reconcile accepted imports.
