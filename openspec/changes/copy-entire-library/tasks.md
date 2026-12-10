@@ -2,8 +2,9 @@
 
 ## 1. Configure and verify site access
 
-- [ ] 1.1 Add a tenant-bound site-pair registry and operator setup instructions. Seed the existing pair and test repeat registration and wrong-tenant rejection.
-- [ ] 1.2 Update site and library selection and verify separate errors for unconfigured sites, unauthorized pairs and missing runtime grants. Confirm entering a URL never writes a grant. Document the administrator, reader, destination worker and submitter roles in process.md.
+- [ ] 1.1 Replace fixed site pairs with tenant-bound URL selection. Verify delegated sessions on both sides and the configured source client. Test new sites, foreign tenants, missing sessions and wrong-client sign-in.
+- [ ] 1.2 Enforce owner checks on both selected sites at library lookup and submission. Test a read-only or edit-only user on either side, including with existing app grants, and verify no grant writes occur if either ownership check fails.
+- [ ] 1.3 Add owner-authorized setup and readback of source read and destination fullcontrol grants. Test denied consent, partial success, retry and actual runtime access. Update process.md with operator ownership, delegated consent and execution permissions.
 
 ## 2. Inventory and confirm
 

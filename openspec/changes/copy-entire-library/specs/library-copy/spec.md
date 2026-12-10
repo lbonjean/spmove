@@ -6,19 +6,38 @@ Copy the document and folder contents of an explicitly selected library across t
 
 ## ADDED Requirements
 
-### Requirement: Explicit site pairing and grant diagnostics
+### Requirement: Tenant-bound site choice and ownership
 
-The system SHALL offer each operator the registered site pairs they are authorized to use. It SHALL validate the selected sites, libraries and execution identities before accepting a copy. Entering a URL SHALL never create or extend a permission grant.
+At “Bibliotheken ophalen” the system SHALL accept source and destination sites chosen within their respective configured tenants without prior pair registration. It SHALL verify delegated sign-in on each side, the configured source client, and site ownership by the operator's respective accounts before offering libraries or allowing any grant write.
 
-#### Scenario: An operator chooses an unregistered source site
+#### Scenario: An operator chooses a new pair
 
-- **WHEN** the operator enters a URL for ITCE and only devtestspmove is registered for that operator
-- **THEN** the UI identifies the source site as unconfigured and starts no transfer
+- **WHEN** a migration operator signs in through the configured source app in cxnhub.be and a delegated destination session in cxndev.be, and owns both selected sites
+- **THEN** the pair is eligible for setup even on its first use
 
-#### Scenario: A configured site lacks its grant
+#### Scenario: The source session is missing or belongs to the wrong tenant or client
 
-- **WHEN** either execution identity lacks the required access to its selected site
-- **THEN** the UI identifies the affected site and denied operation, and no copy starts
+- **WHEN** the operator requests libraries with an invalid source session
+- **THEN** the UI requests the correct source sign-in, retains both URLs and makes no grant changes
+
+#### Scenario: Ownership cannot be established on one side
+
+- **WHEN** either site is outside the configured tenant or the operator has only read or edit access on either site, even with existing runtime grants
+- **THEN** lookup identifies the affected side, returns no library choices and starts no grant or copy operation
+
+### Requirement: Owner-authorized runtime grants
+
+The system SHALL allow a verified owner on both sides to establish missing site grants using the respective tenant's delegated management session. It SHALL grant the source reader read on the chosen source site and the destination managed identity fullcontrol on the chosen destination site, reuse matching grants and verify runtime access before accepting a copy.
+
+#### Scenario: Delegated grant setup is denied
+
+- **WHEN** an owner requests a missing grant and consent or effective management permissions are insufficient
+- **THEN** the UI reports the affected site, principal and failed operation and starts no transfer
+
+#### Scenario: Grant setup resumes after partial success
+
+- **WHEN** the source grant was established but destination setup failed
+- **THEN** retry reuses the verified source grant and checks the destination grant before allowing the copy
 
 ### Requirement: Read-only whole-library inventory
 
