@@ -1,0 +1,19 @@
+{
+  "features": {
+    "ghcr.io/lbonjean/devcontainer/npm-global-packages:latest": {
+      "version": "3.0.0",
+      "resolved": "ghcr.io/lbonjean/devcontainer/npm-global-packages@sha256:3f96f4d5c7feefba309f351610f91ac358365ffb639ec58f3de592661ca47554",
+      "integrity": "sha256:3f96f4d5c7feefba309f351610f91ac358365ffb639ec58f3de592661ca47554"
+    },
+    "ghcr.io/lbonjean/devcontainer/powershell-modules:latest": {
+      "version": "1.0.0",
+      "resolved": "ghcr.io/lbonjean/devcontainer/powershell-modules@sha256:faa8d969cac6e59392b8ffd8d6ae77e302ec7b300699150e7407eaa91a3c426e",
+      "integrity": "sha256:faa8d969cac6e59392b8ffd8d6ae77e302ec7b300699150e7407eaa91a3c426e"
+    },
+    "ghcr.io/va-h/devcontainers-features/uv:1": {
+      "version": "1.1.4",
+      "resolved": "ghcr.io/va-h/devcontainers-features/uv@sha256:a15737142539d150ef4d358e2d6a7424a0a2f3dc43b29a3aa1b50162a8b11bc1",
+      "integrity": "sha256:a15737142539d150ef4d358e2d6a7424a0a2f3dc43b29a3aa1b50162a8b11bc1"
+    }
+  }
+}
