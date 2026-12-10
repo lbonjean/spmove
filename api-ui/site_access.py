@@ -1,0 +1,286 @@
+"""Tenant-bound delegated setup, separate from unattended source and target access."""
+import json
+import os
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from uuid import UUID, uuid4
+
+import msal
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceNotFoundError
+
+from source_inventory import GRAPH, segment
+
+
+class AccessError(Exception):
+    def __init__(self, side, operation, code, sign_in=False):
+        self.side, self.operation, self.code, self.sign_in = side, operation, code, sign_in
+        self.site = self.principal = None
+        super().__init__(f"{side}: {operation} ({code})")
+
+
+def site_url(value):
+    parsed = urllib.parse.urlsplit(value)
+    parts = urllib.parse.unquote(parsed.path).strip("/").split("/")
+    if (parsed.scheme != "https" or not parsed.hostname or parsed.netloc.casefold() != parsed.hostname
+            or not parsed.hostname.endswith(".sharepoint.com") or parsed.query or parsed.fragment
+            or any(p in (".", "..") or "\\" in p or any(ord(c) < 32 for c in p) for p in parts)):
+        raise ValueError("Geef een directe HTTPS SharePoint-site- of bibliotheeklink op.")
+    return parsed.hostname, "/" + "/".join(parts) if parts != [""] else ""
+
+
+def tenant_url(value, configured):
+    host, path = site_url(value)
+    if host != site_url(configured)[0]:
+        raise ValueError("De site hoort niet bij de ingestelde tenant.")
+    return "https://" + host + "/".join(urllib.parse.quote(p, safe="") for p in path.split("/"))
+
+
+def settings(side, policy):
+    if side not in ("source", "destination"):
+        raise ValueError("Onbekende aanmeldzijde.")
+    prefix = "SOURCE" if side == "source" else "DESTINATION_DELEGATED"
+    tenant = str(UUID(os.environ["SOURCE_TENANT_ID" if side == "source" else "DESTINATION_TENANT_ID"]))
+    return {"tenant": tenant, "client": str(UUID(os.environ[prefix + "_CLIENT_ID"])),
+            "secret": os.environ[prefix + "_CLIENT_SECRET"],
+            "origin": "https://" + site_url(policy[side])[0]}
+
+
+def msal_app(config, cache):
+    return msal.ConfidentialClientApplication(config["client"], client_credential=config["secret"],
+        authority="https://login.microsoftonline.com/" + config["tenant"], token_cache=cache)
+
+
+def session_blob(blobs, account, side):
+    return blobs.get_blob_client("jobs", "delegated/" + str(UUID(account["id"])) + "/" + side + ".json")
+
+
+def begin_sign_in(blobs, account, policy, side, selection):
+    config = settings(side, policy)
+    cache = msal.SerializableTokenCache()
+    flow = msal_app(config, cache).initiate_auth_code_flow(
+        [config["origin"] + "/AllSites.FullControl"],
+        redirect_uri=policy["origin"] + "/api/operator/session/" + side + "/callback",
+        state=str(uuid4()), prompt="select_account")
+    if "auth_uri" not in flow:
+        raise AccessError(side, "sign-in", "AuthorizationUnavailable", True)
+    record = {"owner": account["id"], "side": side, "tenant": config["tenant"], "client": config["client"],
+              "expires": time.time() + 600, "flow": flow, "selection": selection}
+    blobs.get_blob_client("jobs", "delegated-flows/" + flow["state"] + ".json").upload_blob(
+        json.dumps(record).encode(), overwrite=False)
+    return flow["auth_uri"]
+
+
+def finish_sign_in(blobs, account, policy, side, params):
+    # State is an opaque UUID; never use arbitrary callback input as a blob path.
+    state = str(UUID(params.get("state", "")))
+    blob = blobs.get_blob_client("jobs", "delegated-flows/" + state + ".json")
+    try:
+        download = blob.download_blob()
+        record = json.loads(download.readall())
+    except ResourceNotFoundError:
+        raise AccessError(side, "sign-in", "ExpiredFlow", True) from None
+    config = settings(side, policy)
+    if (record["owner"] != account["id"] or record["side"] != side
+            or record["tenant"] != config["tenant"] or record["client"] != config["client"]
+            or record["expires"] < time.time()):
+        raise AccessError(side, "sign-in", "SessionMismatch", True)
+    # Claim the one-time flow before redemption. Concurrent or replayed callbacks fail closed.
+    blob.delete_blob(etag=download.properties.etag, match_condition=MatchConditions.IfNotModified)
+    cache = msal.SerializableTokenCache()
+    result = msal_app(config, cache).acquire_token_by_auth_code_flow(record["flow"], dict(params))
+    claims = result.get("id_token_claims", {})
+    if ("access_token" not in result or claims.get("tid") != config["tenant"]
+            or claims.get("aud") != config["client"] or not claims.get("oid")):
+        raise AccessError(side, "sign-in", "ConsentOrIdentityRejected", True)
+    session = {"tenant": config["tenant"], "client": config["client"], "oid": claims["oid"],
+               "expires": time.time() + 3600, "cache": cache.serialize()}
+    session_blob(blobs, account, side).upload_blob(json.dumps(session).encode(), overwrite=True)
+    return record["selection"]
+
+
+class DelegatedSite:
+    """Only this setup client can write site grants; source content APIs remain GET-only."""
+    def __init__(self, blobs, account, policy, side):
+        self.side = side
+        self.config = settings(side, policy)
+        try:
+            saved = json.loads(session_blob(blobs, account, side).download_blob().readall())
+        except ResourceNotFoundError:
+            raise AccessError(side, "sign-in", "MissingSession", True) from None
+        if (saved["tenant"] != self.config["tenant"] or saved["client"] != self.config["client"]
+                or saved["expires"] < time.time()):
+            raise AccessError(side, "sign-in", "SessionMismatch", True)
+        cache = msal.SerializableTokenCache()
+        cache.deserialize(saved["cache"])
+        app = msal_app(self.config, cache)
+        accounts = [a for a in app.get_accounts() if a.get("local_account_id") == saved["oid"]
+                    and a.get("realm") == self.config["tenant"]]
+        if len(accounts) != 1:
+            raise AccessError(side, "sign-in", "AccountMismatch", True)
+        self.tokens = {}
+        for resource, scopes in (("https://graph.microsoft.com", ["https://graph.microsoft.com/Sites.FullControl.All",
+                                                                 "https://graph.microsoft.com/User.Read"]),
+                                 (self.config["origin"], [self.config["origin"] + "/AllSites.FullControl"])):
+            result = app.acquire_token_silent(scopes, account=accounts[0])
+            if not result or "access_token" not in result:
+                raise AccessError(side, "sign-in", "DelegatedConsentRequired", True)
+            self.tokens[resource] = result["access_token"]
+        # Refreshed credentials stay in memory; the next request can use the persisted refresh token.
+
+    def request(self, operation, url, body=None):
+        if url.startswith(GRAPH + "/"):
+            resource = "https://graph.microsoft.com"
+        elif url.startswith(self.config["origin"] + "/") and "/_api/" in url:
+            resource = self.config["origin"]
+        else:
+            raise AccessError(self.side, operation, "UnexpectedResource")
+        if body is not None:
+            # Do not expose a generic delegated source write capability.
+            if operation != "site-grant" or not url.startswith(GRAPH + "/sites/") or not url.endswith("/permissions"):
+                raise AccessError(self.side, operation, "MutationForbidden")
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(url, data=data, headers={
+            "Authorization": "Bearer " + self.tokens[resource], "Accept": "application/json" if resource ==
+            "https://graph.microsoft.com" else "application/json;odata=nometadata",
+            "Content-Type": "application/json"})
+        # Graph and REST setup requests must never forward delegated tokens across redirects.
+        class NoRedirect(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *args, **kwargs):
+                return None
+        try:
+            with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as result:
+                return json.load(result)
+        except urllib.error.HTTPError as error:
+            code = "HTTP" + str(error.code)
+            error.close()
+            raise AccessError(self.side, operation, code) from None
+
+    def collection(self, url):
+        while url:
+            page = self.request("site-read", url)
+            yield from page["value"]
+            url = page.get("@odata.nextLink") or page.get("odata.nextLink")
+
+    def resolve(self, value, configured):
+        url = tenant_url(value, configured)
+        host, path = site_url(url)
+        while True:
+            try:
+                site = self.request("resolve-site", GRAPH + "/sites/" + host + ":" +
+                    ("/".join(segment(p) for p in path.split("/")) or "/"))
+                break
+            except AccessError as error:
+                if error.code != "HTTP404" or not path:
+                    raise
+                path = path.rsplit("/", 1)[0]
+        actual = tenant_url(site["webUrl"], configured).rstrip("/")
+        if actual != ("https://" + host + "/".join(segment(p) for p in path.split("/"))).rstrip("/"):
+            raise AccessError(self.side, "resolve-site", "SiteMismatch")
+        if site["id"].split(",")[0].lower() != host:
+            raise AccessError(self.side, "resolve-site", "TenantMismatch")
+        return {"id": site["id"], "webUrl": actual}
+
+    def require_owner(self, site):
+        api = site["webUrl"] + "/_api/web"
+        user = self.request("owner-check", api + "/currentuser?$select=Id,IsSiteAdmin")
+        if user.get("IsSiteAdmin") is True:
+            return
+        owners = self.request("owner-check", api + "/AssociatedOwnerGroup?$select=Id")
+        def verify_owner_role():
+            roles = self.request("owner-check", api + "/roleassignments/getbyprincipalid(" +
+                str(int(owners["Id"])) + ")/roledefinitionbindings?$select=RoleTypeKind,BasePermissions")
+            if not any(r.get("RoleTypeKind") == 5 or
+                       (int(r.get("BasePermissions", {}).get("High", 0)) == 2147483647 and
+                        int(r.get("BasePermissions", {}).get("Low", 0)) == 4294967295) for r in roles["value"]):
+                raise AccessError(self.side, "owner-check", "SiteOwnerRequired")
+        # Use the caller's effective SharePoint group membership, never an app-only permission mask.
+        url = api + "/currentuser/groups?$select=Id"
+        while url:
+            groups = self.request("owner-check", url)
+            if owners.get("Id") in [g["Id"] for g in groups["value"]]:
+                verify_owner_role()
+                return
+            url = groups.get("odata.nextLink") or groups.get("@odata.nextLink")
+        # SharePoint's Groups property omits membership inherited through Entra groups.
+        # Resolve only the signed-in user's own memberships/ownerships using User.Read.
+        memberships = owned = None
+        for principal in self.collection(api + "/sitegroups/getbyid(" + str(int(owners["Id"])) + ")/users?$select=LoginName"):
+            claim = principal.get("LoginName", "").casefold().split("|")
+            if len(claim) != 3 or (claim[0],claim[1]) not in (
+                    ("c:0t.c","tenant"), ("c:0o.c","federateddirectoryclaimprovider")):
+                continue
+            owner_claim = claim[2].endswith("_o") and claim[0] == "c:0o.c"
+            group_id = str(UUID(claim[2][:-2] if owner_claim else claim[2]))
+            if owner_claim:
+                if owned is None:
+                    owned = {o["id"].casefold() for o in self.collection(GRAPH + "/me/ownedObjects")
+                             if o.get("@odata.type") == "#microsoft.graph.group"}
+                if group_id in owned:
+                    verify_owner_role()
+                    return
+            else:
+                if memberships is None:
+                    memberships = {g["id"].casefold() for g in self.collection(GRAPH + "/me/transitiveMemberOf")
+                                   if g.get("@odata.type") == "#microsoft.graph.group"}
+                if group_id in memberships:
+                    verify_owner_role()
+                    return
+        raise AccessError(self.side, "owner-check", "SiteOwnerRequired")
+
+
+def verified_sites(blobs, account, policy, data):
+    # Validate both URLs and both sessions before any tenant calls or grant writes.
+    for side in ("source", "destination"):
+        tenant_url(data[side], policy[side])
+    source = DelegatedSite(blobs, account, policy, "source")
+    destination = DelegatedSite(blobs, account, policy, "destination")
+    sites = [source.resolve(data["source"], policy["source"]),
+             destination.resolve(data["destination"], policy["destination"])]
+    source.require_owner(sites[0])
+    destination.require_owner(sites[1])
+    return source, destination, sites
+
+
+def grant_plans(source, destination, sites):
+    plans = []
+    for client, site, principal, role in (
+            (source, sites[0], os.environ["SOURCE_CLIENT_ID"], "read"),
+            (destination, sites[1], os.environ["AZURE_CLIENT_ID"], "fullcontrol")):
+        principal = str(UUID(principal))
+        matches = []
+        try:
+            for permission in client.collection(GRAPH + "/sites/" + segment(site["id"]) + "/permissions"):
+                identities = permission.get("grantedToIdentitiesV2", []) + permission.get("grantedToIdentities", [])
+                if any(i.get("application", {}).get("id", "").casefold() == principal for i in identities):
+                    matches.append(permission)
+            if any(set(p.get("roles", [])) != {role} for p in matches):
+                raise AccessError(client.side, "grant-readback", "ExistingGrantRoleMismatch")
+        except AccessError as error:
+            error.site, error.principal = site["webUrl"], principal
+            raise
+        plans.append({"side":client.side, "site":site["webUrl"], "siteId":site["id"],
+                      "principal":principal, "role":role, "ready":bool(matches)})
+    return plans
+
+
+def establish_grants(source, destination, sites):
+    # Inspect both grants first: an unreadable or conflicting grant must not cause a write on the other side.
+    plans = grant_plans(source, destination, sites)
+    for client, plan in zip((source, destination), plans):
+        if plan["ready"]:
+            continue
+        try:
+            client.request("site-grant", GRAPH + "/sites/" + segment(plan["siteId"]) + "/permissions", {
+                "roles":[plan["role"]], "grantedToIdentities":[{"application":{"id":plan["principal"]}}]})
+            # A partial success is durable at SharePoint. Retry reads and reuses it before doing any further writes.
+            verified = grant_plans(source, destination, sites)
+            if not verified[0 if client.side == "source" else 1]["ready"]:
+                raise AccessError(client.side, "grant-readback", "GrantNotVisible")
+        except AccessError as error:
+            if error.site is None:
+                error.site, error.principal = plan["site"], plan["principal"]
+            raise
+    return grant_plans(source, destination, sites)

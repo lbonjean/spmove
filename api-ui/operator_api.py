@@ -2,15 +2,18 @@
 import base64
 import json
 import os
+import urllib.error
 from urllib.parse import quote, unquote, urlsplit
 from uuid import UUID, uuid4
 
 import azure.functions as func
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
 
 from job_worker import clients
 from source_inventory import GRAPH, SourceGraph, segment
 from trial_import import Trial, TrialError
+from site_access import (AccessError, begin_sign_in, finish_sign_in, verified_sites,
+                         tenant_url, grant_plans, establish_grants)
 
 ui = func.Blueprint()
 
@@ -81,7 +84,7 @@ def operator_route(req: func.HttpRequest):
                     if m.get("submitter") == account["id"]:
                         out.append({k: unquote(m.get(k,"")) if k == "file" else m.get(k) for k in ("job","file","phase","revisions","differences","mapped","fallback","operation","error")})
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
-            if req.method != "POST" or action not in ("libraries", "submit"):
+            if req.method != "POST" or action not in ("libraries", "grants", "submit"):
                 return response({}, 404)
             data = req.get_json()
             keys = {"source", "destination"}
@@ -89,15 +92,39 @@ def operator_route(req: func.HttpRequest):
                 keys |= {"sourcedrive", "destdrive", "file"}
             if not isinstance(data, dict) or set(data) != keys or not all(isinstance(v, str) and v for v in data.values()):
                 raise ValueError("Ongeldige invoer.")
-            state = {"site": policy["destination"], "job": str(uuid4()), "upn": account["upn"],
+            delegated_source, delegated_destination, sites = verified_sites(blobs, account, policy, data)
+            source_site, destination_site = sites
+            if action == "grants":
+                return response({"grants":establish_grants(delegated_source, delegated_destination, sites)})
+            source_libs = selected(libraries(delegated_source, source_site["id"]), source_site["webUrl"], data["source"], data.get("sourcedrive"))
+            dest_libs = selected(libraries(delegated_destination, destination_site["id"]), destination_site["webUrl"], data["destination"], data.get("destdrive"))
+            if action == "libraries":
+                return response({"source": source_libs, "destination": dest_libs,
+                                 "grants":grant_plans(delegated_source, delegated_destination, sites)})
+            if not all(p["ready"] for p in grant_plans(delegated_source, delegated_destination, sites)):
+                raise ValueError("Stel eerst de getoonde sitetoegang voor beide uitvoeringsidentiteiten in.")
+            state = {"site": destination_site["webUrl"], "sourcesite": source_site["id"], "destsite":destination_site["id"],
+                     "sourcetenant":os.environ["SOURCE_TENANT_ID"], "desttenant":os.environ["DESTINATION_TENANT_ID"],
+                     "sourceclient":os.environ["SOURCE_CLIENT_ID"], "destclient":os.environ["AZURE_CLIENT_ID"],
+                     "job": str(uuid4()), "upn": account["upn"],
                      "submitter": account["id"], "phase": "requested"}
             trial = Trial(state, blobs, credential)
-            source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
-            source_libs = selected(libraries(source, os.environ["SOURCE_SITE_ID"]), policy["source"], data["source"], data.get("sourcedrive"))
-            site = trial.request("destination-site", GRAPH + "/sites/" + trial.origin[8:] + ":" + trial.web_path)
-            dest_libs = selected(libraries(DestinationGraph(trial), site["id"]), policy["destination"], data["destination"], data.get("destdrive"))
-            if action == "libraries":
-                return response({"source": source_libs, "destination": dest_libs})
+            # Delegated ownership does not prove either unattended identity can read the selected library.
+            try:
+                source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
+                selected(libraries(source, source_site["id"]), source_site["webUrl"], data["source"], data["sourcedrive"])
+            except urllib.error.URLError as cause:
+                if isinstance(cause, urllib.error.HTTPError):
+                    cause.close()
+                error = AccessError("source", "runtime-read", "SourceRuntimeAccessFailed")
+                error.site, error.principal = source_site["webUrl"], state["sourceclient"]
+                raise error from None
+            try:
+                selected(libraries(DestinationGraph(trial), destination_site["id"]), destination_site["webUrl"], data["destination"], data["destdrive"])
+            except TrialError as cause:
+                error = AccessError("destination", "runtime-read", cause.code)
+                error.site, error.principal = destination_site["webUrl"], state["destclient"]
+                raise error from None
             name = data["file"].strip()
             parts = name.split("/")
             if any(not p or p in (".","..") or any(ord(c)<32 or c==chr(92) for c in p) for p in parts):
@@ -126,6 +153,11 @@ def operator_route(req: func.HttpRequest):
                 state["authormapjob"] = str(UUID(policy["authorMapJob"]))
             blobs.create_container("spmove-job-" + state["job"], metadata=state)
             return response({"job":state["job"]}, 202)
+    except AccessError as error:
+        detail = " · ".join(str(v) for v in (str(error), error.site, error.principal) if v)
+        return response({"message":detail, "side":error.side, "operation":error.operation,
+                         "site":error.site, "principal":error.principal,
+                         "signInSide":error.side if error.sign_in else None}, 403)
     except PermissionError:
         return response({"message":"Dit account heeft geen toegang tot deze proef."}, 403)
     except ValueError as error:
@@ -136,3 +168,38 @@ def operator_route(req: func.HttpRequest):
         return response({"message":"SharePoint-controle mislukt: " + error.code}, 409)
     except Exception:
         return response({"message":"De aanvraag kon niet worden verwerkt. Controleer het bronbestand en de sitekoppeling."}, 409)
+
+
+@ui.route(route="operator/session/{side}/start", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
+def session_start(req: func.HttpRequest):
+    try:
+        with clients() as (blobs, _):
+            policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
+            account = operator(req, policy)
+            data = req.get_json()
+            if not isinstance(data, dict) or set(data) != {"source", "destination"}:
+                raise ValueError("Ongeldige sitekeuze.")
+            selection = {side:tenant_url(data[side], policy[side]) for side in ("source", "destination")}
+            return response({"url":begin_sign_in(blobs, account, policy, req.route_params["side"], selection)})
+    except (PermissionError, AccessError):
+        return response({"message":"Aanmelden is niet toegestaan."}, 403)
+    except (ValueError, TypeError):
+        return response({"message":"Ongeldige sitekeuze."}, 400)
+    except (KeyError, ResourceNotFoundError):
+        return response({"message":"De delegated aanmeldconfiguratie ontbreekt."}, 503)
+
+
+@ui.route(route="operator/session/{side}/callback", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+def session_callback(req: func.HttpRequest):
+    try:
+        with clients() as (blobs, _):
+            policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
+            account = operator(req, policy)
+            selection = finish_sign_in(blobs, account, policy, req.route_params["side"], req.params)
+            from urllib.parse import urlencode
+            return func.HttpResponse(status_code=303, headers={
+                "Location":"/?" + urlencode(selection), "Cache-Control":"no-store", "Referrer-Policy":"no-referrer"})
+    except (PermissionError, AccessError, ValueError, ResourceNotFoundError, ResourceModifiedError):
+        return response({"message":"Aanmelden of toestemming mislukt. Keer terug en meld opnieuw aan."}, 403)
+    except KeyError:
+        return response({"message":"De delegated aanmeldconfiguratie ontbreekt."}, 503)

@@ -48,6 +48,10 @@ class Trial:
 
     def request(self, operation, url, body=None):
         self.operation = operation
+        for field, setting in (("sourcetenant", "SOURCE_TENANT_ID"), ("desttenant", "DESTINATION_TENANT_ID"),
+                               ("sourceclient", "SOURCE_CLIENT_ID"), ("destclient", "AZURE_CLIENT_ID")):
+            if self.state.get(field) and self.state[field].casefold() != os.environ[setting].casefold():
+                raise TrialError("JobIdentityConfigurationChanged")
         if url.startswith(GRAPH + "/"):
             resource = "https://graph.microsoft.com"
         elif url.startswith(self.site + "/_api/"):
@@ -82,6 +86,8 @@ class Trial:
         graph_site = self.request("graph-site", GRAPH + "/sites/" + self.origin[8:] + ":" + self.web_path)
         if graph_site["webUrl"].rstrip("/") != self.site:
             raise TrialError("SiteMismatch")
+        if self.state.get("destsite") and graph_site["id"] != self.state["destsite"]:
+            raise TrialError("SiteMismatch")
         drive_url = GRAPH + "/sites/" + segment(graph_site["id"]) + "/drive"
         if self.state.get("destdrive"):
             available = self.request("destination-libraries", GRAPH + "/sites/" + segment(graph_site["id"]) + "/drives")
@@ -98,7 +104,7 @@ class Trial:
         self.operation = "source-inventory"
         source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"],
                              os.environ["SOURCE_CLIENT_SECRET"])
-        site_id = os.environ["SOURCE_SITE_ID"]
+        site_id = self.state.get("sourcesite") or os.environ["SOURCE_SITE_ID"]
         if self.state.get("scanfixture") == "yes":
             fixture = find_acceptance_fixture(source, site_id)
             self.report("fixture.json", fixture)

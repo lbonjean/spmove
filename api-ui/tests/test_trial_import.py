@@ -5,7 +5,7 @@ import unittest
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from trial_import import TrialError, package_container, upload_encrypted
+from trial_import import Trial, TrialError, package_container, upload_encrypted
 
 
 class Blob:
@@ -28,6 +28,18 @@ class Container:
 
 
 class PackageEncryptionTests(unittest.TestCase):
+    def test_changed_job_identity_stops_before_a_runtime_request(self):
+        import os
+        from unittest.mock import Mock, patch
+        from uuid import uuid4
+        credential=Mock()
+        state={"job":str(uuid4()),"site":"https://target.sharepoint.com/sites/trial","sourceclient":str(uuid4())}
+        trial=Trial(state,Mock(),credential)
+        with patch.dict(os.environ,SOURCE_CLIENT_ID=str(uuid4())),self.assertRaises(TrialError) as error:
+            trial.request("graph-site","https://graph.microsoft.com/v1.0/sites/target")
+        self.assertEqual(error.exception.code,"JobIdentityConfigurationChanged")
+        credential.get_token.assert_not_called()
+
     def test_roundtrip_and_snapshot_for_each_file(self):
         key = bytes(range(32))
         for parts in ([b""], [b"1234", b"567890abcdef", b"abcdefg"]):

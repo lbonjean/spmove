@@ -1,0 +1,276 @@
+import json
+import os
+import time
+import unittest
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from azure.core.exceptions import ResourceNotFoundError
+
+from site_access import (AccessError, DelegatedSite, begin_sign_in, finish_sign_in,
+                         tenant_url, verified_sites, establish_grants)
+
+
+class SiteAccessTests(unittest.TestCase):
+    def setUp(self):
+        self.tenant, self.client, self.oid = (str(uuid4()) for _ in range(3))
+        self.account = {"id": str(uuid4())}
+        self.policy = {"source":"https://src.sharepoint.com/sites/original",
+                       "destination":"https://dst.sharepoint.com/sites/original", "origin":"https://operator.test"}
+        self.env = {"SOURCE_TENANT_ID":self.tenant, "SOURCE_CLIENT_ID":self.client,
+                    "SOURCE_CLIENT_SECRET":"fixture", "DESTINATION_TENANT_ID":str(uuid4()),
+                    "DESTINATION_DELEGATED_CLIENT_ID":str(uuid4()), "DESTINATION_DELEGATED_CLIENT_SECRET":"fixture",
+                    "AZURE_CLIENT_ID":str(uuid4())}
+        self.environment = patch.dict(os.environ, self.env)
+        self.environment.start()
+        self.addCleanup(self.environment.stop)
+        self.selection = {"source":"https://src.sharepoint.com/sites/new",
+                          "destination":"https://dst.sharepoint.com/sites/new"}
+
+    def site(self):
+        site = DelegatedSite.__new__(DelegatedSite)
+        site.side = "source"
+        site.request = Mock()
+        return site
+
+    def test_new_sites_allowed_only_within_the_configured_tenant_hostname(self):
+        self.assertEqual(tenant_url(self.selection["source"], self.policy["source"]), self.selection["source"])
+        for value in ("https://foreign.sharepoint.com/sites/new", "https://src.sharepoint.com.evil.test/sites/new",
+                      "https://src.sharepoint.com:443/sites/new", "https://src.sharepoint.com/sites/%2e%2e",
+                      "https://src.sharepoint.com/sites/x?redirect=foreign", "https://user@src.sharepoint.com/sites/x"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                tenant_url(value, self.policy["source"])
+
+    def test_missing_expired_and_wrong_client_sessions_fail_before_tenant_requests(self):
+        blobs = Mock()
+        blobs.get_blob_client.return_value.download_blob.side_effect = ResourceNotFoundError()
+        with self.assertRaises(AccessError) as error, patch("site_access.msal_app") as app:
+            DelegatedSite(blobs, self.account, self.policy, "source")
+        self.assertTrue(error.exception.sign_in)
+        app.assert_not_called()
+        blobs.get_blob_client.return_value.download_blob.side_effect = None
+        for changed in ({"tenant":str(uuid4())}, {"client":str(uuid4())}, {"expires":time.time()-1}):
+            saved = dict(tenant=self.tenant, client=self.client, expires=time.time()+3600, **{})
+            saved.update(changed)
+            blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value = json.dumps(saved).encode()
+            with self.subTest(changed=changed), self.assertRaises(AccessError), patch("site_access.msal_app") as app:
+                DelegatedSite(blobs, self.account, self.policy, "source")
+            app.assert_not_called()
+
+    def test_both_sessions_verified_before_site_resolution(self):
+        with patch("site_access.DelegatedSite",side_effect=[Mock(),AccessError("destination","sign-in","Missing",True)]) as site:
+            with self.assertRaises(AccessError):
+                verified_sites(Mock(), self.account, self.policy, self.selection)
+            site.return_value.resolve.assert_not_called()
+
+    def test_new_site_resolves_and_foreign_service_result_is_rejected(self):
+        site = self.site()
+        site.request.return_value = {"id":"src.sharepoint.com,site,web", "webUrl":self.selection["source"]}
+        resolved = site.resolve(self.selection["source"],self.policy["source"])
+        self.assertEqual(resolved["webUrl"], self.selection["source"])
+        site.request.return_value = {"id":"dst.sharepoint.com,site,web", "webUrl":self.selection["source"]}
+        with self.assertRaises(AccessError):
+            site.resolve(self.selection["source"],self.policy["source"])
+
+    def test_library_link_resolves_to_containing_site_only_on_not_found(self):
+        site = self.site()
+        site.request.side_effect = [AccessError("source","resolve-site","HTTP404"),
+                                   {"id":"src.sharepoint.com,site,web", "webUrl":self.selection["source"]}]
+        self.assertEqual(site.resolve(self.selection["source"]+"/Docs",self.policy["source"])["webUrl"],
+                         self.selection["source"])
+        site.request.side_effect = AccessError("source","resolve-site","HTTP403")
+        with self.assertRaises(AccessError):
+            site.resolve(self.selection["source"]+"/Docs",self.policy["source"])
+
+    def test_readers_and_editors_are_not_owners_even_with_application_grants(self):
+        for groups in ([{"Id":2}], [{"Id":3}], []):
+            site = self.site()
+            site.request.side_effect = [{"Id":10,"IsSiteAdmin":False},{"Id":1},{"value":groups},{"value":[]}]
+            with self.subTest(groups=groups), self.assertRaises(AccessError) as error:
+                site.require_owner({"webUrl":self.selection["source"]})
+            self.assertEqual(error.exception.code, "SiteOwnerRequired")
+            self.assertTrue(all(len(c.args)==2 for c in site.request.call_args_list))
+
+    def test_site_admin_and_owner_group_members_are_accepted(self):
+        for replies in ([{"Id":10,"IsSiteAdmin":True}],
+                        [{"Id":10,"IsSiteAdmin":False},{"Id":1},{"value":[{"Id":1}]},
+                         {"value":[{"RoleTypeKind":5}]}]):
+            site = self.site()
+            site.request.side_effect = replies
+            site.require_owner({"webUrl":self.selection["source"]})
+
+    def test_owner_membership_can_be_on_a_later_page(self):
+        site = self.site()
+        site.request.side_effect = [{"Id":10,"IsSiteAdmin":False},{"Id":1},
+            {"value":[{"Id":2}],"odata.nextLink":self.selection["source"]+"/_api/next"}, {"value":[{"Id":1}]},
+            {"value":[{"RoleTypeKind":5}]}]
+        site.require_owner({"webUrl":self.selection["source"]})
+
+    def test_owner_group_with_only_edit_permissions_is_rejected(self):
+        site=self.site()
+        site.request.side_effect=[{"Id":10,"IsSiteAdmin":False},{"Id":1},{"value":[{"Id":1}]},
+                                 {"value":[{"RoleTypeKind":6,"BasePermissions":{"High":432,"Low":1011030767}}]}]
+        with self.assertRaises(AccessError):
+            site.require_owner({"webUrl":self.selection["source"]})
+
+    def test_nested_directory_membership_and_microsoft_365_ownership_are_supported(self):
+        group_id=str(uuid4())
+        for claim,endpoint in (("c:0t.c|tenant|"+group_id,"transitiveMemberOf"),
+                               ("c:0o.c|federateddirectoryclaimprovider|"+group_id,"transitiveMemberOf"),
+                               ("c:0o.c|federateddirectoryclaimprovider|"+group_id+"_o","ownedObjects")):
+            site=self.site()
+            site.request.side_effect=[{"Id":10,"IsSiteAdmin":False},{"Id":1},{"value":[]},
+                {"value":[{"LoginName":claim}]},
+                {"value":[],"@odata.nextLink":"https://graph.microsoft.com/v1.0/me/"+endpoint+"?$skiptoken=next"},
+                {"value":[{"id":group_id,"@odata.type":"#microsoft.graph.group"}]},
+                {"value":[{"RoleTypeKind":5}]}]
+            with self.subTest(claim=claim):
+                site.require_owner({"webUrl":self.selection["source"]})
+                self.assertTrue(any("/me/"+endpoint in c.args[1] for c in site.request.call_args_list))
+
+    def test_unrelated_group_and_directory_read_failure_do_not_establish_ownership(self):
+        group_id=str(uuid4())
+        for result in ({"value":[{"id":str(uuid4()),"@odata.type":"#microsoft.graph.group"}]},
+                       AccessError("source","owner-check","HTTP403")):
+            site=self.site()
+            site.request.side_effect=[{"Id":10,"IsSiteAdmin":False},{"Id":1},{"value":[]},
+                {"value":[{"LoginName":"c:0t.c|tenant|"+group_id}]},result]
+            with self.subTest(result=result),self.assertRaises(AccessError):
+                site.require_owner({"webUrl":self.selection["source"]})
+
+    def test_either_ownership_failure_stops_before_libraries_or_mutations(self):
+        for side in (0,1):
+            sites = [Mock(), Mock()]
+            sites[side].require_owner.side_effect = AccessError("source" if side==0 else "destination","owner-check","SiteOwnerRequired")
+            with self.subTest(side=side), patch("site_access.DelegatedSite",side_effect=sites):
+                with self.assertRaises(AccessError):
+                    verified_sites(Mock(),self.account,self.policy,self.selection)
+            for site in sites:
+                site.collection.assert_not_called()
+                site.request.assert_not_called()
+
+    def test_sign_in_keeps_selection_private_and_uses_configured_source_client(self):
+        blobs, app = Mock(), Mock()
+        state = str(uuid4())
+        app.initiate_auth_code_flow.return_value = {"state":state,"auth_uri":"https://login.microsoftonline.com/authorize"}
+        with patch("site_access.msal_app",return_value=app) as factory:
+            url = begin_sign_in(blobs,self.account,self.policy,"source",self.selection)
+        self.assertEqual(factory.call_args.args[0]["client"],self.client)
+        saved = json.loads(blobs.get_blob_client.return_value.upload_blob.call_args.args[0])
+        self.assertEqual(saved["selection"], self.selection)
+        self.assertNotIn("sharepoint",url)
+
+    def test_callback_rejects_wrong_owner_client_tenant_or_expired_state_before_redemption(self):
+        for changed in ({"owner":str(uuid4())}, {"client":str(uuid4())}, {"tenant":str(uuid4())},
+                        {"side":"destination"}, {"expires":0}):
+            record = dict(owner=self.account["id"],side="source",client=self.client,tenant=self.tenant,
+                          expires=time.time()+600)
+            record.update(changed)
+            blobs=Mock()
+            blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value=json.dumps(record).encode()
+            with self.subTest(changed=changed), patch("site_access.msal_app") as app, self.assertRaises(AccessError):
+                finish_sign_in(blobs,self.account,self.policy,"source",{"state":str(uuid4()),"code":"fixture"})
+            app.assert_not_called()
+            blobs.get_blob_client.return_value.delete_blob.assert_not_called()
+
+    def test_callback_rejects_denied_consent_and_wrong_token_identity(self):
+        valid = {"tid":self.tenant,"aud":self.client,"oid":self.oid}
+        for result in ({"error":"access_denied"}, {"access_token":"fixture","id_token_claims":dict(valid,tid=str(uuid4()))},
+                       {"access_token":"fixture","id_token_claims":dict(valid,aud=str(uuid4()))}):
+            blobs, app = Mock(), Mock()
+            record = dict(owner=self.account["id"],side="source",client=self.client,tenant=self.tenant,
+                          expires=time.time()+600,flow={"state":"state"},selection=self.selection)
+            blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value=json.dumps(record).encode()
+            app.acquire_token_by_auth_code_flow.return_value = result
+            with self.subTest(result=result), patch("site_access.msal_app",return_value=app), self.assertRaises(AccessError):
+                finish_sign_in(blobs,self.account,self.policy,"source",{"state":str(uuid4()),"code":"fixture"})
+            blobs.get_blob_client.return_value.upload_blob.assert_not_called()
+
+    def test_successful_callback_saves_only_server_side_tokens_and_returns_urls(self):
+        blobs, app = Mock(), Mock()
+        record = dict(owner=self.account["id"],side="source",client=self.client,tenant=self.tenant,
+                      expires=time.time()+600,flow={"state":"state"},selection=self.selection)
+        blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value=json.dumps(record).encode()
+        app.acquire_token_by_auth_code_flow.return_value = {
+            "access_token":"private-token", "id_token_claims":{"tid":self.tenant,"aud":self.client,"oid":self.oid}}
+        with patch("site_access.msal_app",return_value=app):
+            result = finish_sign_in(blobs,self.account,self.policy,"source",{"state":str(uuid4()),"code":"fixture"})
+        self.assertEqual(result,self.selection)
+        saved = json.loads(blobs.get_blob_client.return_value.upload_blob.call_args.args[0])
+        self.assertEqual(saved["client"],self.client)
+        blobs.get_blob_client.return_value.delete_blob.assert_called_once()
+
+    def test_session_requires_account_and_tokens_for_both_audiences(self):
+        for bad in ("account","consent",None):
+            blobs, app = Mock(), Mock()
+            saved = dict(tenant=self.tenant,client=self.client,expires=time.time()+3600,oid=self.oid,cache="{}")
+            blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value=json.dumps(saved).encode()
+            app.get_accounts.return_value = [{"local_account_id":self.oid if bad!="account" else "foreign", "realm":self.tenant}]
+            app.acquire_token_silent.side_effect = [{"access_token":"graph"}, None if bad=="consent" else {"access_token":"sharepoint"}]
+            with self.subTest(bad=bad), patch("site_access.msal_app",return_value=app):
+                if bad:
+                    with self.assertRaises(AccessError):
+                        DelegatedSite(blobs,self.account,self.policy,"source")
+                else:
+                    site = DelegatedSite(blobs,self.account,self.policy,"source")
+                    self.assertEqual(set(site.tokens),{"https://graph.microsoft.com","https://src.sharepoint.com"})
+
+    def test_grant_setup_resumes_after_partial_success_and_reuses_correct_grants(self):
+        clients = [Mock(side="source"),Mock(side="destination")]
+        sites = [{"id":"source","webUrl":self.selection["source"]},
+                 {"id":"destination","webUrl":self.selection["destination"]}]
+        state = [{"granted":False},{"granted":False,"deny":True}]
+        for index, (client, principal, role) in enumerate(zip(clients,[self.client,self.env["AZURE_CLIENT_ID"]],["read","fullcontrol"])):
+            def read(url,i=index,p=principal,r=role):
+                return [{"roles":[r],"grantedToIdentitiesV2":[{"application":{"id":p}}]}] if state[i]["granted"] else []
+            def write(operation,url,body,i=index):
+                if state[i].get("deny"):
+                    raise AccessError("destination","site-grant","HTTP403")
+                state[i]["granted"]=True
+            client.collection.side_effect = read
+            client.request.side_effect = write
+        with self.assertRaises(AccessError):
+            establish_grants(*clients,sites)
+        self.assertTrue(state[0]["granted"])
+        self.assertFalse(state[1]["granted"])
+        state[1]["deny"] = False
+        self.assertTrue(all(p["ready"] for p in establish_grants(*clients,sites)))
+        self.assertTrue(all(p["ready"] for p in establish_grants(*clients,sites)))
+        self.assertEqual(clients[0].request.call_count,1)
+        self.assertEqual(clients[1].request.call_count,2)
+
+    def test_conflicting_or_unreadable_destination_grant_causes_no_source_grant_write(self):
+        for denied in (False,True):
+            source,destination = Mock(side="source"),Mock(side="destination")
+            source.collection.return_value=[]
+            destination.collection.return_value=[{"roles":["write"],"grantedToIdentitiesV2":[
+                {"application":{"id":self.env["AZURE_CLIENT_ID"]}}]}]
+            if denied:
+                destination.collection.side_effect = AccessError("destination","grant-readback","HTTP403")
+            with self.subTest(denied=denied),self.assertRaises(AccessError):
+                establish_grants(source,destination,[{"id":"s","webUrl":self.selection["source"]},
+                                                     {"id":"d","webUrl":self.selection["destination"]}])
+            source.request.assert_not_called()
+            destination.request.assert_not_called()
+
+    def test_missing_grant_readback_is_an_error(self):
+        source,destination=Mock(side="source"),Mock(side="destination")
+        source.collection.return_value=[]
+        destination.collection.return_value=[]
+        with self.assertRaises(AccessError) as error:
+            establish_grants(source,destination,[{"id":"s","webUrl":self.selection["source"]},
+                                                 {"id":"d","webUrl":self.selection["destination"]}])
+        self.assertEqual(error.exception.code,"GrantNotVisible")
+        destination.request.assert_not_called()
+
+    def test_setup_client_cannot_mutate_source_contents_or_follow_foreign_pages(self):
+        site = DelegatedSite.__new__(DelegatedSite)
+        site.side, site.config = "source", {"origin":"https://src.sharepoint.com"}
+        with self.assertRaises(AccessError):
+            site.request("file-write","https://graph.microsoft.com/v1.0/drives/d/items/i",{"name":"changed"})
+        with self.assertRaises(AccessError):
+            list(site.collection("https://foreign.test/next"))
+
+
+if __name__ == "__main__":
+    unittest.main()
