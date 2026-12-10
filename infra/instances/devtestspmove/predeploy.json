@@ -1,0 +1,9 @@
+{
+  "instance": "devtestspmove",
+  "sourceTenantId": "c49ed456-5b96-40d7-b0a9-018e2e631e07",
+  "destinationTenantId": "4d47c882-a02f-47b6-9335-89ea4dd168e8",
+  "sourceSiteId": "itcebvba.sharepoint.com,ab66b750-effe-403c-b440-83797a944750,dfca2a3c-9cad-4327-a30f-80a9e5f99ff7",
+  "sourceClientId": "fd9a70f7-1ecb-4d55-a3da-222b45d9099b",
+  "sourceApplicationObjectId": "0004f664-1803-44ee-8205-3d1376f2523c",
+  "sourcePrincipalId": "4e60467f-5758-4227-a987-d7939ac21615"
+}

@@ -1,0 +1,138 @@
+"""Authenticated UI endpoints for the two-site trial behind the linked SWA backend."""
+import base64
+import json
+import os
+from urllib.parse import quote, unquote, urlsplit
+from uuid import UUID, uuid4
+
+import azure.functions as func
+from azure.core.exceptions import ResourceNotFoundError
+
+from job_worker import clients
+from source_inventory import GRAPH, SourceGraph, segment
+from trial_import import Trial, TrialError
+
+ui = func.Blueprint()
+
+
+def response(data, status=200):
+    return func.HttpResponse(json.dumps(data), status_code=status, mimetype="application/json",
+                             headers={"Cache-Control": "no-store"})
+
+
+def operator(req, policy):
+    encoded = req.headers.get("X-MS-CLIENT-PRINCIPAL", "")
+    try:
+        principal = json.loads(base64.b64decode(encoded, validate=True))
+    except (ValueError, UnicodeError):
+        raise PermissionError from None
+    if not isinstance(principal, dict) or principal.get("identityProvider") != "aad":
+        raise PermissionError
+    account = policy["operators"].get(principal.get("userId", ""))
+    if (not account or "authenticated" not in principal.get("userRoles", [])
+            or principal.get("userDetails", "").casefold() != account["upn"].casefold()
+            or account["tenant"] != os.environ["DESTINATION_TENANT_ID"]):
+        raise PermissionError
+    if req.method == "POST" and req.headers.get("Origin") != policy["origin"]:
+        raise PermissionError
+    return account
+
+
+def libraries(graph, site):
+    return [{k: d[k] for k in ("id", "name", "webUrl")} for d in
+            graph.collection(GRAPH + "/sites/" + segment(site) + "/drives?$select=id,name,webUrl")]
+
+
+def selected(libs, site, url, drive_id=None):
+    def canonical(value):
+        p = urlsplit(value)
+        if p.scheme != "https" or p.username or p.password or p.query or p.fragment or p.port:
+            raise ValueError("Ongeldige site- of bibliotheeklink.")
+        return p.hostname, unquote(p.path).rstrip("/")
+    pair = canonical(url)
+    allowed = libs if pair == canonical(site) else [d for d in libs if canonical(d["webUrl"]) == pair]
+    if not allowed or (drive_id is not None and drive_id not in {d["id"] for d in allowed}):
+        raise ValueError("Selecteer een bibliotheek binnen de ingestelde site.")
+    return allowed
+
+
+class DestinationGraph:
+    def __init__(self, trial):
+        self.trial = trial
+
+    def collection(self, url):
+        while url:
+            page = self.trial.request("destination-libraries", url)
+            yield from page["value"]
+            url = page.get("@odata.nextLink")
+
+
+@ui.route(route="operator/{action}", methods=["GET", "POST"], auth_level=func.AuthLevel.ANONYMOUS)
+def operator_route(req: func.HttpRequest):
+    try:
+        with clients() as (blobs, credential):
+            policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
+            account = operator(req, policy)
+            action = req.route_params["action"]
+            if req.method == "GET" and action == "jobs":
+                out = []
+                for row in blobs.list_containers(name_starts_with="spmove-job-", include_metadata=True):
+                    m = row.metadata
+                    if m.get("submitter") == account["id"]:
+                        out.append({k: unquote(m.get(k,"")) if k == "file" else m.get(k) for k in ("job","file","phase","revisions","differences","mapped","fallback","operation","error")})
+                return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
+            if req.method != "POST" or action not in ("libraries", "submit"):
+                return response({}, 404)
+            data = req.get_json()
+            keys = {"source", "destination"}
+            if action == "submit":
+                keys |= {"sourcedrive", "destdrive", "file"}
+            if not isinstance(data, dict) or set(data) != keys or not all(isinstance(v, str) and v for v in data.values()):
+                raise ValueError("Ongeldige invoer.")
+            state = {"site": policy["destination"], "job": str(uuid4()), "upn": account["upn"],
+                     "submitter": account["id"], "phase": "requested"}
+            trial = Trial(state, blobs, credential)
+            source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
+            source_libs = selected(libraries(source, os.environ["SOURCE_SITE_ID"]), policy["source"], data["source"], data.get("sourcedrive"))
+            site = trial.request("destination-site", GRAPH + "/sites/" + trial.origin[8:] + ":" + trial.web_path)
+            dest_libs = selected(libraries(DestinationGraph(trial), site["id"]), policy["destination"], data["destination"], data.get("destdrive"))
+            if action == "libraries":
+                return response({"source": source_libs, "destination": dest_libs})
+            name = data["file"].strip()
+            parts = name.split("/")
+            if any(not p or p in (".","..") or any(ord(c)<32 or c==chr(92) for c in p) for p in parts):
+                raise ValueError("Geef een bestandspad binnen de geselecteerde bronbibliotheek op.")
+            base = GRAPH + "/drives/" + segment(data["sourcedrive"]) + "/root:/" + "/".join(segment(p) for p in parts)
+            item = source.metadata(base + "?$select=id,name,file")
+            if "file" not in item:
+                raise ValueError("De bron moet een bestand zijn.")
+            versions = list(source.collection(GRAPH + "/drives/" + segment(data["sourcedrive"]) + "/items/" + segment(item["id"]) + "/versions?$select=id"))
+            listing = trial.request("destination-list", GRAPH + "/drives/" + segment(data["destdrive"]) + "/list?$select=id")
+            api = trial.site + "/_api/web"
+            settings = trial.request("destination-versioning", api + "/lists(guid'" + str(UUID(listing["id"])) + "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit,EffectiveBasePermissions")
+            perm = settings["EffectiveBasePermissions"]
+            if not int(perm["Low"]) & (1 << 30):
+                raise PermissionError
+            if (not versions or not settings["EnableVersioning"] or sum(v["id"].endswith(".0") for v in versions) > int(settings["MajorVersionLimit"])
+                    or (any(not v["id"].endswith(".0") for v in versions) and not settings["EnableMinorVersions"])):
+                raise ValueError("De doelbibliotheek kan deze versiegeschiedenis niet bewaren.")
+            login = "i:0#.f|membership|" + account["upn"]
+            user = trial.request("resolve-submitter", api + "/ensureuser", {"logonName":login})
+            if user["LoginName"].casefold() != login.casefold():
+                raise PermissionError
+            trial.package_user(user, account["id"])
+            state.update({k:data[k] for k in ("sourcedrive","destdrive")}, file=quote(item["name"], safe=""), sourceitem=item["id"], encodedfile="yes")
+            if policy.get("authorMapJob"):
+                state["authormapjob"] = str(UUID(policy["authorMapJob"]))
+            blobs.create_container("spmove-job-" + state["job"], metadata=state)
+            return response({"job":state["job"]}, 202)
+    except PermissionError:
+        return response({"message":"Dit account heeft geen toegang tot deze proef."}, 403)
+    except ValueError as error:
+        return response({"message":str(error)[:160]}, 400)
+    except (ResourceNotFoundError, KeyError):
+        return response({"message":"De configuratie of koppeling ontbreekt."}, 503)
+    except TrialError as error:
+        return response({"message":"SharePoint-controle mislukt: " + error.code}, 409)
+    except Exception:
+        return response({"message":"De aanvraag kon niet worden verwerkt. Controleer het bronbestand en de sitekoppeling."}, 409)

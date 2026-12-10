@@ -1,0 +1,121 @@
+"""Private per-job control records, with a renewable Azure lease for worker delivery."""
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import os
+import urllib.error
+from threading import Event, Thread
+from uuid import UUID
+
+from azure.core import MatchConditions
+from azure.core.exceptions import HttpResponseError, ResourceModifiedError, ResourceNotFoundError, ServiceRequestError, ServiceResponseError
+from azure.identity import ManagedIdentityCredential
+from azure.storage.blob import BlobServiceClient
+
+from trial_import import Trial, TrialError
+
+
+@contextmanager
+def clients():
+    with ManagedIdentityCredential(client_id=os.environ["AZURE_CLIENT_ID"]) as credential:
+        account = os.environ["AzureWebJobsStorage__accountName"]
+        with BlobServiceClient(f"https://{account}.blob.core.windows.net", credential=credential) as blobs:
+            yield blobs, credential
+
+
+ACTIVE = ("requested", "preparing", "dispatching", "submitted")
+TERMINAL = ("verified", "mismatch", "failed", "indeterminate")
+
+
+def cleanup_due(state, now):
+    if state.get("phase") not in TERMINAL or state.get("cleaned") == "yes":
+        return False
+    if state["phase"] == "verified":
+        return True
+    ended = state.get("ended")
+    return bool(ended and now >= datetime.fromisoformat(ended) + timedelta(days=7))
+
+
+def cleanup(blobs, job):
+    prefix = str(UUID(job)) + "/"
+    for name in ("content", "manifest"):
+        container = blobs.get_container_client(name)
+        for item in container.list_blobs(name_starts_with=prefix):
+            try:
+                container.delete_blob(item.name, delete_snapshots="include")
+            except ResourceNotFoundError:
+                continue
+
+
+def run_job(job_id):
+    with clients() as (blobs, credential):
+        control = blobs.get_container_client("spmove-job-" + str(UUID(job_id)))
+        try:
+            lease = control.acquire_lease(lease_duration=60)
+        except HttpResponseError as error:
+            if error.error_code == "LeaseAlreadyPresent":
+                return
+            raise
+        done, lost = Event(), Event()
+
+        def renew():
+            while not done.wait(20):
+                try:
+                    lease.renew()
+                except HttpResponseError:
+                    lost.set()
+                    return
+
+        thread = Thread(target=renew, daemon=True)
+        thread.start()
+        try:
+            props = control.get_container_properties()
+            state = props.metadata
+            trial = Trial(state, blobs, credential)
+
+            def save(phase, **values):
+                nonlocal props, state
+                if lost.is_set():
+                    raise ResourceModifiedError("Job lease lost")
+                if phase in TERMINAL and not state.get("ended"):
+                    values["ended"] = datetime.now(timezone.utc).isoformat()
+                state = dict(state, phase=phase, **values)
+                control.set_container_metadata(state, lease=lease, etag=props.etag,
+                                               match_condition=MatchConditions.IfNotModified)
+                props = control.get_container_properties()
+
+            phase = state["phase"]
+            if cleanup_due(state, datetime.now(timezone.utc)):
+                cleanup(blobs, job_id)
+                save(phase, cleaned="yes")
+                return
+            try:
+                if phase in ("requested", "preparing"):
+                    save("preparing")
+                    trial.submit(save)
+                elif phase == "submitted":
+                    trial.verify(save)
+                elif phase == "dispatching":
+                    trial.read_back(save, recovering=True)
+            except ResourceModifiedError:
+                raise
+            except Exception as error:
+                code = error.code if isinstance(error, TrialError) else type(error).__name__
+                if state["phase"] == "dispatching":
+                    attempts = int(state.get("checks", "0")) + 1
+                    save("indeterminate" if attempts >= 10 else "dispatching", checks=str(attempts),
+                         operation=trial.operation, error=code)
+                else:
+                    transient = (isinstance(error, (ServiceRequestError, ServiceResponseError, TimeoutError, ConnectionError))
+                                 or isinstance(error, urllib.error.URLError) and not isinstance(error, urllib.error.HTTPError)
+                                 or getattr(error, "status_code", None) in (408, 429, 500, 502, 503, 504)
+                                 or code in ("HTTP408","HTTP429","HTTP500","HTTP502","HTTP503","HTTP504","DirectoryUnavailable"))
+                    attempts = int(state.get("retries","0")) + 1
+                    if transient and attempts <= 3:
+                        save(state["phase"], retries=str(attempts), operation=trial.operation)
+                    else:
+                        save("failed", operation=trial.operation, error=str(code))
+        finally:
+            done.set()
+            thread.join()
+            if not lost.is_set():
+                lease.release()

@@ -1,0 +1,186 @@
+param instance string
+param location string = resourceGroup().location
+param staticSiteLocation string
+param sourceTenantId string
+param sourceClientId string
+param sourceSiteId string
+param deployRbac bool = false
+param deploySecrets bool = false
+@secure()
+param sourceClientSecret string = ''
+
+var suffix = uniqueString(resourceGroup().id, instance)
+var trial = 'spmove-${suffix}'
+resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-${trial}'
+  location: location
+}
+resource network 'Microsoft.Network/virtualNetworks@2024-05-01' = {
+  name: 'vnet-${trial}'
+  location: location
+  properties: {
+    addressSpace: { addressPrefixes: ['10.46.0.0/24'] }
+    subnets: [
+      {
+        name: 'worker'
+        properties: {
+          addressPrefix: '10.46.0.0/26'
+          delegations: [{
+            name: 'flex'
+            properties: { serviceName: 'Microsoft.App/environments' }
+          }]
+        }
+      }
+      {
+        name: 'private-endpoints'
+        properties: { addressPrefix: '10.46.0.64/26' }
+      }
+    ]
+  }
+}
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: 'stspmove${suffix}'
+  location: location
+  sku: { name: 'Standard_LRS' }
+  kind: 'StorageV2'
+  properties: {
+    minimumTlsVersion: 'TLS1_2'
+    supportsHttpsTrafficOnly: true
+    allowSharedKeyAccess: false
+    allowBlobPublicAccess: false
+    publicNetworkAccess: 'Disabled'
+  }
+}
+resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
+}
+resource containers 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = [for name in ['deployment', 'content', 'manifest', 'jobs']: {
+  parent: blobs
+  name: name
+  properties: { publicAccess: 'None' }
+}]
+resource queues 'Microsoft.Storage/storageAccounts/queueServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
+}
+resource work 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' = {
+  parent: queues
+  name: 'work'
+}
+resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+  name: 'kv-${trial}'
+  location: location
+  properties: {
+    tenantId: tenant().tenantId
+    sku: { family: 'A', name: 'standard' }
+    enableRbacAuthorization: true
+    enabledForTemplateDeployment: false
+    publicNetworkAccess: 'Disabled'
+  }
+}
+resource secret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (deploySecrets) {
+  parent: vault
+  name: 'source-client-secret'
+  properties: { value: sourceClientSecret }
+}
+var services = ['blob', 'queue', 'table', 'vault']
+module endpoints 'modules/private-endpoint.bicep' = [for service in services: {
+  name: 'endpoint-${service}'
+  params: {
+    location: location
+    networkId: network.id
+    subnetId: '${network.id}/subnets/private-endpoints'
+    targetId: service == 'vault' ? vault.id : storage.id
+    groupId: service
+    zoneName: service == 'vault' ? 'privatelink.vaultcore.azure.net' : 'privatelink.${service}.core.windows.net'
+  }
+}]
+var storageRoles = [
+  'b7e6dc6d-f1e8-4753-8033-0f276bb0955b' // Host storage and staging blobs
+  '974c5e8b-45b9-4653-ba55-5f855dd0fb88' // Queue messages
+]
+resource assignments 'Microsoft.Authorization/roleAssignments@2022-04-01' = [for role in storageRoles: if (deployRbac) {
+  scope: storage
+  name: guid(storage.id, identity.id, role)
+  properties: {
+    principalType: 'ServicePrincipal'
+    principalId: identity.properties.principalId
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', role)
+  }
+}]
+var secretReader = '4633458b-17de-408a-b874-0445c86b69e6'
+resource vaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (deployRbac) {
+  scope: vault
+  name: guid(vault.id, identity.id, secretReader)
+  properties: {
+    principalType: 'ServicePrincipal'
+    principalId: identity.properties.principalId
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', secretReader)
+  }
+}
+resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
+  name: 'plan-${trial}'
+  location: location
+  kind: 'functionapp'
+  sku: { name: 'FC1', tier: 'FlexConsumption' }
+  properties: { reserved: true }
+}
+resource worker 'Microsoft.Web/sites@2024-04-01' = {
+  name: 'func-${trial}'
+  location: location
+  kind: 'functionapp,linux'
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${identity.id}': {} }
+  }
+  properties: {
+    serverFarmId: plan.id
+    httpsOnly: true
+    virtualNetworkSubnetId: '${network.id}/subnets/worker'
+    keyVaultReferenceIdentity: identity.id
+    functionAppConfig: {
+      deployment: {
+        storage: {
+          type: 'blobContainer'
+          value: '${storage.properties.primaryEndpoints.blob}deployment'
+          authentication: { type: 'UserAssignedIdentity', userAssignedIdentityResourceId: identity.id }
+        }
+      }
+      runtime: { name: 'python', version: '3.12' }
+      scaleAndConcurrency: { maximumInstanceCount: 40, instanceMemoryMB: 2048 }
+    }
+    siteConfig: {
+      minTlsVersion: '1.2'
+      ftpsState: 'Disabled'
+      appSettings: [
+        { name: 'AzureWebJobsStorage__accountName', value: storage.name }
+        { name: 'AzureWebJobsStorage__credential', value: 'managedidentity' }
+        { name: 'AzureWebJobsStorage__clientId', value: identity.properties.clientId }
+        { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
+        { name: 'SOURCE_TENANT_ID', value: sourceTenantId }
+        { name: 'SOURCE_CLIENT_ID', value: sourceClientId }
+        { name: 'SOURCE_SITE_ID', value: sourceSiteId }
+        { name: 'DESTINATION_TENANT_ID', value: tenant().tenantId }
+        { name: 'SOURCE_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/source-client-secret)' }
+      ]
+    }
+  }
+  dependsOn: [endpoints, containers, assignments]
+}
+resource swa 'Microsoft.Web/staticSites@2024-04-01' = {
+  name: 'swa-${trial}'
+  location: staticSiteLocation
+  sku: { name: 'Standard', tier: 'Standard' }
+  properties: {}
+}
+resource backend 'Microsoft.Web/staticSites/linkedBackends@2024-04-01' = {
+  parent: swa
+  name: 'worker'
+  properties: { backendResourceId: worker.id, region: location }
+}
+output destinationTenantId string = tenant().tenantId
+output workerPrincipalId string = identity.properties.principalId
+output workerClientId string = identity.properties.clientId
+output siteHostname string = swa.properties.defaultHostname
+output vaultUri string = vault.properties.vaultUri

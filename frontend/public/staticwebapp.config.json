@@ -1,0 +1,8 @@
+{
+  "routes": [
+    {"route": "/api/*", "allowedRoles": ["migrationoperator"]},
+    {"route": "/.auth/login/github", "statusCode": 404}
+  ],
+  "navigationFallback": {"rewrite": "/index.html", "exclude": ["/api/*", "/assets/*", "/.auth/*"]},
+  "globalHeaders": {"X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin"}
+}

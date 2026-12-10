@@ -1,0 +1,11 @@
+{
+  "instance": "devtestspmove",
+  "sourceTenantId": "c49ed456-5b96-40d7-b0a9-018e2e631e07",
+  "destinationTenantId": "4d47c882-a02f-47b6-9335-89ea4dd168e8",
+  "subscriptionId": "b36d7c89-0bae-4170-8907-ff075eae1dea",
+  "resourceGroup": "2026-12-testspmove-rg",
+  "workerPrincipalId": "e918fb48-1600-4c78-9b8c-5062c8d9b14c",
+  "workerClientId": "baf970ad-9a6c-4af1-9245-5aee6a52cbc3",
+  "siteHostname": "proud-grass-031bde403.3.azurestaticapps.net",
+  "vaultUri": "https://kv-spmove-bw2sh6xkibqgm.vault.azure.net/"
+}

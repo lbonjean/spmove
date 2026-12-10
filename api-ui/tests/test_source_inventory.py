@@ -1,0 +1,82 @@
+import hashlib
+import io
+import unittest
+
+from source_inventory import inventory, utc_instant, locate_document
+
+
+class Source:
+    def __init__(self):
+        self.payloads = {"/content": b"current", "/versions/1.1/content": b"draft",
+                         "/versions/1.0/content": b"first"}
+        self.etags = iter(["same", "same"])
+
+    def collection(self, url):
+        if "/drives?" in url:
+            return [{"id": "library"}]
+        return [{"id": label, "size": size, "lastModifiedBy": {"user": {"id": author}},
+                 "lastModifiedDateTime": "2026-03-01T10:00:00+01:00"}
+                for label, size, author in [("2.0", 7, "alice"), ("1.1", 5, "bob"),
+                                            ("1.0", 5, "alice")]]
+
+    def open(self, url):
+        return io.BytesIO(self.payloads[url.split("/items/item")[1]])
+
+    def metadata(self, url):
+        return {"eTag": next(self.etags), "file": {}, "size": 7}
+
+
+class InventoryTests(unittest.TestCase):
+    def test_hashes_current_and_historical_versions(self):
+        rows = inventory(Source(), "site", "library", "item")["revisions"]
+        for row, label, content, author in zip(rows, ["2.0", "1.1", "1.0"],
+                                               [b"current", b"draft", b"first"],
+                                               ["alice", "bob", "alice"], strict=True):
+            self.assertEqual(row, {"label": label, "bytes": len(content), "authorId": author,
+                                   "utc": "2026-03-01T09:00:00+00:00",
+                                   "sha256": hashlib.sha256(content).hexdigest()})
+
+    def test_rejects_source_change_during_read(self):
+        graph = Source()
+        graph.etags = iter(["before", "after"])
+        with self.assertRaisesRegex(ValueError, "changed"):
+            inventory(graph, "site", "library", "item")
+
+    def test_rejects_foreign_library(self):
+        with self.assertRaisesRegex(ValueError, "outside"):
+            inventory(Source(), "site", "other", "item")
+
+    def test_fractional_seconds_survive_utc_conversion(self):
+        self.assertEqual(utc_instant("2026-03-01T10:00:00.1234567+01:00"),
+                         "2026-03-01T09:00:00.1234567+00:00")
+
+    def test_document_url_is_resolved_only_in_configured_drive(self):
+        class Libraries:
+            def collection(self, url):
+                return [{"id": "lib", "webUrl": "https://example.test/Shared%20Documents"}]
+
+            def metadata(self, url):
+                if not url.endswith("/drives/lib/root:/folder/A%23B.docx?$select=id,file"):
+                    raise AssertionError("Unexpected document path")
+                return {"id": "doc", "file": {}}
+
+        graph = Libraries()
+        self.assertEqual(locate_document(graph, "site", "https://example.test/Shared%20Documents/folder/A%23B.docx"),
+                         ("lib", "doc"))
+        with self.assertRaises(ValueError):
+            locate_document(graph, "site", "https://other.test/Shared%20Documents/folder/A%23B.docx")
+
+    def test_exact_filename_lookup_detects_duplicate_in_nested_folder(self):
+        from source_inventory import find_document
+
+        class Tree:
+            def collection(self, url):
+                if "/drives?" in url:
+                    return [{"id": "lib"}]
+                if "/root/" in url:
+                    return [{"name": "nested", "id": "folder", "folder": {}},
+                            {"name": "testfile001.md", "id": "first", "file": {}}]
+                return [{"name": "testfile001.md", "id": "second", "file": {}}]
+
+        with self.assertRaisesRegex(ValueError, "Multiple source"):
+            find_document(Tree(), "site", "testfile001.md")

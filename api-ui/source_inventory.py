@@ -1,0 +1,210 @@
+"""Read one trial file using app-only Graph access. Output only version metadata."""
+import argparse
+import hashlib
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
+from uuid import UUID
+
+GRAPH = "https://graph.microsoft.com/v1.0"
+
+
+class DownloadRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise ValueError("Insecure download redirect")
+        redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if redirected:
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+class SourceGraph:
+    def __init__(self, tenant_id, client_id, secret):
+        self.http = urllib.request.build_opener(DownloadRedirect())
+        form = urllib.parse.urlencode(dict(client_id=str(UUID(client_id)),
+            client_secret=secret, grant_type="client_credentials",
+            scope="https://graph.microsoft.com/.default")).encode()
+        endpoint = f"https://login.microsoftonline.com/{UUID(tenant_id)}/oauth2/v2.0/token"
+        with self.http.open(endpoint, form, timeout=30) as response:
+            self.token = json.load(response)["access_token"]
+
+    def open(self, url, offset=0):
+        if not url.startswith(GRAPH + "/"):
+            raise ValueError("Unexpected Graph URL")
+        request = urllib.request.Request(url)
+        if offset:
+            request.add_header("Range", f"bytes={offset}-")
+        request.add_unredirected_header("Authorization", "Bearer " + self.token)
+        return self.http.open(request, timeout=90)
+
+    def metadata(self, url):
+        with self.open(url) as response:
+            return json.load(response)
+
+    def collection(self, url):
+        while url:
+            page = self.metadata(url)
+            yield from page["value"]
+            url = page.get("@odata.nextLink")
+
+
+def segment(value):
+    return urllib.parse.quote(value, safe="")
+
+
+def utc_instant(value):
+    # Preserve Graph fractional seconds beyond Python datetime's microsecond precision.
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})", value)
+    if not match:
+        raise ValueError("Invalid source revision timestamp")
+    base, fraction, offset = match.groups()
+    utc = datetime.fromisoformat(base + offset.replace("Z", "+00:00")).astimezone(timezone.utc)
+    return utc.strftime("%Y-%m-%dT%H:%M:%S") + (fraction or "") + "+00:00"
+
+
+def locate_document(graph, site_id, document_url):
+    doc = urllib.parse.urlsplit(document_url)
+    if doc.scheme != "https" or doc.username or doc.password or doc.fragment or doc.query:
+        raise ValueError("Supply the direct HTTPS document URL")
+    path = urllib.parse.unquote(doc.path)
+    matches = []
+    for drive in graph.collection(f"{GRAPH}/sites/{segment(site_id)}/drives?$select=id,webUrl"):
+        root = urllib.parse.urlsplit(drive["webUrl"])
+        prefix = urllib.parse.unquote(root.path).rstrip("/") + "/"
+        if root.netloc.lower() == doc.netloc.lower() and path.startswith(prefix):
+            matches.append((drive["id"], path[len(prefix):]))
+    if len(matches) != 1:
+        raise ValueError("Document URL does not identify a configured source library")
+    drive_id, relative_path = matches[0]
+    parts = relative_path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError("Invalid document path")
+    path = "/".join(segment(part) for part in parts)
+    item = graph.metadata(f"{GRAPH}/drives/{segment(drive_id)}/root:/{path}?$select=id,file")
+    if "file" not in item:
+        raise ValueError("Expected a file URL")
+    return drive_id, item["id"]
+
+
+def find_document(graph, site_id, name):
+    if not name or "/" in name or "\\" in name:
+        raise ValueError("Supply a file name")
+    matches = []
+    drives = graph.collection(f"{GRAPH}/sites/{segment(site_id)}/drives?$select=id")
+    for drive in drives:
+        base = f"{GRAPH}/drives/{segment(drive['id'])}"
+        folders = ["root"]
+        while folders:
+            parent = folders.pop()
+            children = graph.collection(f"{base}/{parent}/children?$select=id,name,file,folder,remoteItem")
+            for child in children:
+                if child.get("remoteItem"):
+                    continue
+                if "folder" in child:
+                    folders.append("items/" + segment(child["id"]))
+                elif "file" in child and child["name"].casefold() == name.casefold():
+                    matches.append((drive["id"], child["id"]))
+                    if len(matches) > 1:
+                        raise ValueError("Multiple source documents match the name; supply its direct URL")
+    if not matches:
+        raise ValueError("Source document not found in the accessible libraries")
+    return matches[0]
+
+
+def find_acceptance_fixture(graph, site_id):
+    """Inspect only metadata in the default Documenten library and stop at the first match."""
+    drive = graph.metadata(f"{GRAPH}/sites/{segment(site_id)}/drive?$select=id,name")
+    if drive["name"] != "Documenten":
+        raise ValueError("Unexpected source library")
+    base = f"{GRAPH}/drives/{segment(drive['id'])}"
+    folders = ["root"]
+    inspected = 0
+    while folders:
+        for item in graph.collection(base + "/" + folders.pop() + "/children?$select=id,name,folder,file,remoteItem"):
+            if "remoteItem" in item:
+                continue
+            path = "items/" + segment(item["id"])
+            if "folder" in item:
+                folders.append(path)
+            elif "file" in item:
+                inspected += 1
+                versions = list(graph.collection(base + "/" + path + "/versions?$select=id,lastModifiedBy"))
+                authors = {v.get("lastModifiedBy", {}).get("user", {}).get("id") for v in versions}
+                if (len(versions) >= 3 and len(authors - {None}) >= 2
+                        and any(not v["id"].endswith(".0") for v in versions)):
+                    return {"inspected": inspected, "candidate": item["name"]}
+    return {"inspected": inspected, "candidate": None}
+
+
+def inventory(graph, site_id, drive_id, item_id):
+    drives = graph.collection(f"{GRAPH}/sites/{segment(site_id)}/drives?$select=id")
+    if not any(drive["id"] == drive_id for drive in drives):
+        raise ValueError("Library outside the configured source site")
+    item = f"{GRAPH}/drives/{segment(drive_id)}/items/{segment(item_id)}"
+    metadata = item + "?$select=id,eTag,file,size"
+    before = graph.metadata(metadata)
+    if "file" not in before or not before.get("eTag"):
+        raise ValueError("Expected a versioned source file")
+    versions = list(graph.collection(item + "/versions"))
+    if not versions or len({v["id"] for v in versions}) != len(versions):
+        raise ValueError("Missing or duplicate source revisions")
+    rows = []
+    for index, version in enumerate(versions):
+        label = version["id"]
+        author = version.get("lastModifiedBy", {}).get("user", {}).get("id")
+        instant = utc_instant(version["lastModifiedDateTime"])
+        if not author:
+            raise ValueError("Source revision lacks author or timestamp")
+        url = item + ("/content" if index == 0 else f"/versions/{segment(label)}/content")
+        digest = hashlib.sha256()
+        size = 0
+        with graph.open(url) as content:
+            while chunk := content.read(1024 * 1024):
+                digest.update(chunk)
+                size += len(chunk)
+        if size != version["size"] or (index == 0 and size != before["size"]):
+            raise ValueError("Revision size changed or transfer was incomplete")
+        rows.append(dict(label=label, utc=instant,
+                         authorId=author, bytes=size, sha256=digest.hexdigest()))
+    if graph.metadata(metadata)["eTag"] != before["eTag"]:
+        raise ValueError("Source file changed during inventory")
+    return dict(siteId=site_id, driveId=drive_id, itemId=item_id, revisions=rows)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--handoff", required=True)
+    target = parser.add_mutually_exclusive_group(required=True)
+    target.add_argument("--document-url")
+    target.add_argument("--name")
+    target.add_argument("--drive")
+    parser.add_argument("--item")
+    args = parser.parse_args()
+    if bool(args.drive) != bool(args.item):
+        parser.error("--drive and --item must be supplied together")
+    try:
+        with open(args.handoff, encoding="utf-8") as source:
+            cfg = json.load(source)
+        graph = SourceGraph(cfg["sourceTenantId"], cfg["sourceClientId"],
+                            os.environ["SPMOVE_SOURCE_CLIENT_SECRET"])
+        if args.name:
+            drive, item = find_document(graph, cfg["sourceSiteId"], args.name)
+        elif args.document_url:
+            drive, item = locate_document(graph, cfg["sourceSiteId"], args.document_url)
+        else:
+            drive, item = args.drive, args.item
+        print(json.dumps(inventory(graph, cfg["sourceSiteId"], drive, item), indent=2))
+    except urllib.error.HTTPError as error:
+        sys.exit(f"Source request failed with HTTP {error.code}")
+    except urllib.error.URLError:
+        sys.exit("Source endpoint unavailable")
+    except ValueError as error:
+        sys.exit(f"Source inventory incomplete: {error}")
+    except (KeyError, OSError) as error:
+        sys.exit(f"Source inventory incomplete ({type(error).__name__})")

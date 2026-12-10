@@ -1,0 +1,52 @@
+import threading
+import unittest
+from contextlib import contextmanager
+from types import SimpleNamespace
+from unittest.mock import patch
+from uuid import uuid4
+
+from azure.core.exceptions import HttpResponseError
+from job_worker import run_job
+
+
+class DeliveryTests(unittest.TestCase):
+    def test_two_workers_and_a_later_duplicate_dispatch_only_once(self):
+        started, finish = threading.Event(), threading.Event()
+        locked = threading.Lock()
+        job = str(uuid4())
+        class Control:
+            state = {"phase":"requested","job":job,"site":"https://example.sharepoint.com/sites/test"}
+            def acquire_lease(self, lease_duration):
+                if not locked.acquire(blocking=False):
+                    error = HttpResponseError("Already leased")
+                    error.error_code = "LeaseAlreadyPresent"
+                    raise error
+                return SimpleNamespace(renew=lambda: None, release=locked.release)
+            def get_container_properties(self):
+                return SimpleNamespace(metadata=self.state.copy(),etag="etag")
+            def set_container_metadata(self, values, **kwargs):
+                self.state = values.copy()
+        control = Control()
+        @contextmanager
+        def clients():
+            yield SimpleNamespace(get_container_client=lambda name: control), object()
+        calls = []
+        def submit(trial, save):
+            calls.append(trial.job)
+            started.set()
+            if not finish.wait(5):
+                raise RuntimeError("test timed out")
+            save("submitted",importid=str(uuid4()))
+        with patch("job_worker.clients",clients), patch("job_worker.Trial.submit",submit), patch("job_worker.Trial.verify") as verify:
+            first = threading.Thread(target=run_job,args=(job,))
+            first.start()
+            self.assertTrue(started.wait(5))
+            try:
+                run_job(job)
+            finally:
+                finish.set()
+                first.join(5)
+            self.assertFalse(first.is_alive())
+            run_job(job)
+            self.assertEqual(calls,[job])
+            verify.assert_called_once()

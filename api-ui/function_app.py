@@ -1,0 +1,81 @@
+"""One-document operator trial. A private control container is the submission boundary."""
+import logging
+import os
+from typing import List
+
+import azure.functions as func
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+from azure.identity import ManagedIdentityCredential
+from azure.storage.blob import BlobServiceClient
+
+from trial_import import Trial, TrialError
+
+from operator_api import ui
+
+app = func.FunctionApp()
+app.register_functions(ui)
+
+
+@app.timer_trigger(schedule="0 */1 * * * *", arg_name="timer", use_monitor=True)
+def process_trial(timer: func.TimerRequest):
+    account = os.environ["AzureWebJobsStorage__accountName"]
+    credential = ManagedIdentityCredential(client_id=os.environ["AZURE_CLIENT_ID"])
+    blobs = BlobServiceClient(f"https://{account}.blob.core.windows.net", credential=credential)
+    control = blobs.get_container_client("spmove-trial")
+    try:
+        try:
+            properties = control.get_container_properties()
+        except ResourceNotFoundError:
+            return
+        state = properties.metadata
+        if state.get("phase") not in ("requested", "submitted"):
+            return
+
+        def save(phase, **details):
+            nonlocal properties, state
+            state = dict(state, phase=phase, **details)
+            control.set_container_metadata(state, etag=properties.etag,
+                                           match_condition=MatchConditions.IfNotModified)
+            properties = control.get_container_properties()
+
+        trial = Trial(state, blobs, credential)
+        try:
+            if state["phase"] == "requested":
+                save("preparing")
+                trial.submit(save)
+            else:
+                trial.verify(save)
+        except ResourceModifiedError:
+            return
+        except Exception as error:
+            operation = trial.operation
+            code = error.code if isinstance(error, TrialError) else type(error).__name__
+            # After dispatch, a lost response must never produce a second import.
+            phase = "indeterminate" if state["phase"] == "dispatching" else "failed"
+            save(phase, operation=operation, error=str(code))
+            logging.error("Trial %s stopped during %s (%s)", trial.job, operation, code)
+    except ResourceModifiedError:
+        return
+    finally:
+        blobs.close()
+        credential.close()
+
+
+@app.timer_trigger(schedule="0 */1 * * * *", arg_name="timer", use_monitor=True)
+@app.queue_output(arg_name="work", queue_name="work", connection="AzureWebJobsStorage")
+def dispatch_jobs(timer: func.TimerRequest, work: func.Out[List[str]]):
+    from datetime import datetime, timezone
+    from job_worker import ACTIVE, cleanup_due, clients
+    with clients() as (blobs, _):
+        pending = [row.metadata["job"] for row in blobs.list_containers(
+            name_starts_with="spmove-job-", include_metadata=True)
+                   if row.metadata.get("phase") in ACTIVE or cleanup_due(row.metadata, datetime.now(timezone.utc))]
+        if pending:
+            work.set(pending)
+
+
+@app.queue_trigger(arg_name="message", queue_name="work", connection="AzureWebJobsStorage")
+def process_job(message: func.QueueMessage):
+    from job_worker import run_job
+    run_job(message.get_body().decode())

@@ -1,0 +1,406 @@
+"""Run the controlled import against the two explicitly selected SharePoint sites."""
+import base64
+import hashlib
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from uuid import UUID, uuid5
+
+from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+from azure.storage.blob import ContainerClient, ContentSettings
+from cryptography.hazmat.primitives import padding
+from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
+
+from checkpoint import stage_revision
+from author_resolution import DirectoryUnavailable, resolve_revisions
+from migration_manifest import file_manifests
+from source_inventory import DownloadRedirect, GRAPH, SourceGraph, find_acceptance_fixture, find_document, inventory, segment
+from version_comparison import compare_versions
+
+
+class TrialError(Exception):
+    def __init__(self, code):
+        self.code = code
+        super().__init__(code)
+
+
+class Trial:
+    def __init__(self, state, blobs, credential):
+        self.job = str(UUID(state["job"]))
+        self.state = dict(state)
+        if state.get("encodedfile") == "yes":
+            self.state["file"] = urllib.parse.unquote(state["file"])
+        self.blobs = blobs
+        self.credential = credential
+        self.site = state["site"].rstrip("/")
+        parsed = urllib.parse.urlsplit(self.site)
+        if (parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".sharepoint.com")
+                or parsed.netloc != parsed.hostname or parsed.query or parsed.fragment):
+            raise TrialError("InvalidTarget")
+        self.origin = "https://" + parsed.hostname
+        self.web_path = parsed.path
+        self.operation = "preflight"
+        self.http = urllib.request.build_opener(DownloadRedirect())
+
+    def request(self, operation, url, body=None):
+        self.operation = operation
+        if url.startswith(GRAPH + "/"):
+            resource = "https://graph.microsoft.com"
+        elif url.startswith(self.site + "/_api/"):
+            resource = self.origin
+        else:
+            raise TrialError("InvalidResource")
+        token = self.credential.get_token(resource + "/.default").token
+        data = None if body is None else json.dumps(body).encode()
+        request = urllib.request.Request(url, data=data, headers={
+            "Content-Type": "application/json;odata=nometadata", "Accept": "application/json;odata=nometadata"
+            if resource == self.origin else "application/json"})
+        request.add_unredirected_header("Authorization", "Bearer " + token)
+        try:
+            with self.http.open(request, timeout=60) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            raise TrialError("HTTP" + str(error.code)) from None
+
+    def report(self, name, data):
+        blob = self.blobs.get_blob_client("jobs", self.job + "/" + name)
+        try:
+            blob.upload_blob(json.dumps(data).encode(), overwrite=False)
+        except ResourceExistsError:
+            if self.saved(name) != data:
+                raise TrialError("JobEvidenceChanged") from None
+
+    def saved(self, name):
+        return json.loads(self.blobs.get_blob_client("jobs", self.job + "/" + name).download_blob().readall())
+
+    def submit(self, save):
+        api = self.site + "/_api"
+        graph_site = self.request("graph-site", GRAPH + "/sites/" + self.origin[8:] + ":" + self.web_path)
+        if graph_site["webUrl"].rstrip("/") != self.site:
+            raise TrialError("SiteMismatch")
+        drive_url = GRAPH + "/sites/" + segment(graph_site["id"]) + "/drive"
+        if self.state.get("destdrive"):
+            available = self.request("destination-libraries", GRAPH + "/sites/" + segment(graph_site["id"]) + "/drives")
+            if self.state["destdrive"] not in [d["id"] for d in available["value"]]:
+                raise TrialError("UnexpectedDestinationLibrary")
+            drive_url = GRAPH + "/drives/" + segment(self.state["destdrive"])
+        drive = self.request("graph-library", drive_url)
+        library = self.request("graph-list", drive_url + "/list?$select=id,webUrl")
+        web = self.request("sharepoint-web", api + "/web?$select=Id,ServerRelativeUrl,UIVersion")
+        settings = self.request("library-settings", api + "/web/lists(guid'" + str(UUID(library["id"])) +
+                                "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit")
+        if not settings["EnableVersioning"]:
+            raise TrialError("VersioningDisabled")
+        self.operation = "source-inventory"
+        source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"],
+                             os.environ["SOURCE_CLIENT_SECRET"])
+        site_id = os.environ["SOURCE_SITE_ID"]
+        if self.state.get("scanfixture") == "yes":
+            fixture = find_acceptance_fixture(source, site_id)
+            self.report("fixture.json", fixture)
+            save("preparing", inspected=str(fixture["inspected"]),
+                 candidate=urllib.parse.quote(fixture["candidate"] or "", safe=""))
+        if self.state.get("sourcedrive"):
+            drive_id = self.state["sourcedrive"]
+            item_id = self.state.get("sourceitem") or source.metadata(GRAPH + "/drives/" + segment(drive_id) + "/root:/" +
+                                      segment(self.state["file"]) + "?$select=id")["id"]
+        else:
+            drive_id, item_id = find_document(source, site_id, self.state["file"])
+        source_rows = inventory(source, site_id, drive_id, item_id)
+        rows = source_rows["revisions"]
+        save("preparing", labels=",".join(r["label"] for r in rows),
+             authorcount=str(len({r["authorId"] for r in rows})))
+        if (int(settings["MajorVersionLimit"]) < sum(r["label"].endswith(".0") for r in rows) or
+                (not settings["EnableMinorVersions"] and any(not r["label"].endswith(".0") for r in rows))):
+            raise TrialError("VersionSettingsIncompatible")
+        self.report("inventory.json", source_rows)
+        login = "i:0#.f|membership|" + self.state["upn"]
+        user = self.request("resolve-submitter", api + "/web/ensureuser", {"logonName": login})
+        if user["LoginName"].casefold() != login.casefold():
+            raise TrialError("SubmitterMismatch")
+        try:
+            mapping = json.loads(self.blobs.get_blob_client("jobs", "author-map.json").download_blob().readall())
+        except ResourceNotFoundError:
+            mapping = {}
+        if self.state.get("authormapjob"):
+            reference = str(UUID(self.state["authormapjob"])) + "/author-map.json"
+            approved = json.loads(self.blobs.get_blob_client("jobs", reference).download_blob().readall())
+            for tenant, entries in approved.items():
+                target_map = mapping.setdefault(tenant, {})
+                for source_id, target_account in entries.items():
+                    if source_id in target_map and target_map[source_id] != target_account:
+                        raise TrialError("ExistingMappingConflict")
+                    target_map[source_id] = target_account
+        requested_source = None
+        if self.state.get("mapalias"):
+            self.operation = "identify-source-author"
+            item_url = GRAPH + "/drives/" + segment(drive_id) + "/items/" + segment(item_id)
+            versions = list(source.collection(item_url + "/versions"))
+            alias = self.state["mapalias"].casefold()
+            matches = set()
+            for version in versions:
+                identity = version.get("lastModifiedBy") or {}
+                user_info = identity.get("user") or {}
+                claims = [user_info.get("email"), user_info.get("userPrincipalName"),
+                          (identity.get("siteUser") or {}).get("loginName")]
+                for claim in filter(None, claims):
+                    address = claim.split("|")[-1].casefold()
+                    if "@" in address and alias in (address, address.split("@")[0]):
+                        matches.add(str(UUID(user_info["id"])))
+            if len(matches) != 1:
+                raise TrialError("SourceLoginNotUniquelyIdentified")
+            requested_source = matches.pop()
+            tenant_map = mapping.setdefault(os.environ["SOURCE_TENANT_ID"], {})
+            entry = {"id": str(UUID(self.state["mapobject"])), "login": self.state["maplogin"]}
+            if requested_source in tenant_map and tenant_map[requested_source] != entry:
+                raise TrialError("ExistingMappingConflict")
+            tenant_map[requested_source] = entry
+            self.report("author-map.json", mapping)
+        resolved = resolve_revisions(rows, os.environ["SOURCE_TENANT_ID"], mapping,
+                                     self.package_user(user, self.state["submitter"]),
+                                     self.resolve_mapping)
+        self.report("resolutions.json", resolved)
+        if requested_source:
+            mapped = [v for v, r in resolved.items() if r["sourceAuthorId"] == requested_source]
+            if not mapped or any(resolved[v]["substitution"] for v in mapped):
+                raise TrialError("RequestedMappingUnresolved")
+            save("preparing", mapped=",".join(mapped),
+                 fallback=",".join(v for v, r in resolved.items() if r["substitution"]))
+
+        save("preparing", mapped=",".join(v for v,r in resolved.items() if not r["substitution"]),
+             fallback=",".join(v for v,r in resolved.items() if r["substitution"]))
+        provision = self.request("provision-import-containers", api + "/site/ProvisionMigrationContainers", {})
+        if "ProvisionMigrationContainers" in provision:
+            provision = provision["ProvisionMigrationContainers"]
+        key = base64.b64decode(provision["EncryptionKey"], validate=True)
+        if len(key) != 32:
+            raise TrialError("InvalidPackageKey")
+        content = package_container(provision["DataContainerUri"])
+        manifests = package_container(provision["MetadataContainerUri"])
+        try:
+            self.operation = "stage-revisions"
+            staged = {}
+            item = GRAPH + "/drives/" + segment(drive_id) + "/items/" + segment(item_id)
+            for i, row in enumerate(rows):
+                path = "/content" if i == 0 else "/versions/" + segment(row["label"]) + "/content"
+                name = f"revision-{i}.dat"
+                blob = self.blobs.get_blob_client("content", self.job + "/" + name)
+                stage_revision(blob, source, item + path, row, {
+                    "job": self.job, "revision": row["label"], "item": item_id, "library": drive_id,
+                    "sourcetenant": os.environ["SOURCE_TENANT_ID"], "sourcesite": site_id,
+                    "destinationlibrary": drive["id"], "destinationfolder": "spmove-" + self.job})
+                snapshot = blob.create_snapshot()["snapshot"]
+                data = self.blobs.get_blob_client("content", self.job + "/" + name, snapshot=snapshot)
+                digest = hashlib.sha256()
+                upload_encrypted(content, name, data.download_blob().chunks(), key, digest)
+                if digest.hexdigest() != row["sha256"] or data.get_blob_properties().size != row["bytes"]:
+                    raise TrialError("StagedRevisionMismatch")
+                staged[row["label"]] = dict(name=name, snapshot=snapshot, sha256=digest.hexdigest(), bytes=row["bytes"])
+            if inventory(source, site_id, drive_id, item_id) != source_rows:
+                raise TrialError("SourceChanged")
+            folder_name = "spmove-" + self.job
+            try:
+                folder = self.saved("folder.json")
+            except ResourceNotFoundError:
+                created = self.request("create-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/root/children",
+                                       {"name": folder_name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"})
+                folder = {"id": created["id"], "webUrl": created["webUrl"]}
+                self.report("folder.json", folder)
+            ids = self.request("resolve-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/items/" +
+                               segment(folder["id"]) + "?$select=sharepointIds")["sharepointIds"]
+            folder_path = urllib.parse.unquote(urllib.parse.urlsplit(folder["webUrl"]).path)
+            list_path = urllib.parse.unquote(urllib.parse.urlsplit(drive["webUrl"]).path)
+            if not folder_path.startswith(self.web_path + "/"):
+                raise TrialError("DestinationPathMismatch")
+            try:
+                target = self.saved("target.json")
+            except ResourceNotFoundError:
+                newest = self.request("destination-item-number", api + "/web/lists(guid'" + str(UUID(library["id"])) +
+                                      "')/items?$select=Id&$orderby=Id%20desc&$top=1")["value"]
+                root = self.request("library-root", api + "/web/lists(guid'" + str(UUID(library["id"])) +
+                                    "')/RootFolder?$select=UniqueId")
+                target = dict(rootFolderId=root["UniqueId"], itemNumber=max(int(entry["Id"]) for entry in newest) + 1, siteUrl=self.site, webPath=self.web_path, webId=web["Id"], listId=library["id"],
+                              folderId=ids["listItemUniqueId"], fileId=str(uuid5(UUID(self.job), self.state["file"])),
+                              folderPath=folder_path, listPath=list_path, relativeFolder=folder_path[len(self.web_path)+1:],
+                              name=self.state["file"], buildVersion="16.0.0.0", databaseVersion="11552",
+                              siteVersion=str(web["UIVersion"]))
+                self.report("target.json", target)
+            self.operation = "stage-manifests"
+            for name, xml in file_manifests(target, source_rows, staged, resolved).items():
+                blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)
+                try:
+                    blob.upload_blob(xml, overwrite=False)
+                except ResourceExistsError:
+                    if blob.download_blob().readall() != xml:
+                        raise TrialError("ManifestCheckpointMismatch") from None
+                blob.create_snapshot()
+                upload_encrypted(manifests, name, [xml], key)
+            self.report("intent.json", dict(driveId=drive["id"], folderId=folder["id"], name=self.state["file"],
+                                            siteId=graph_site["id"], target=target))
+            save("dispatching")
+            result = self.request("create-migration-job", api + "/site/CreateMigrationJobEncrypted",
+                                  {"gWebId": web["Id"], "azureContainerSourceUri": provision["DataContainerUri"],
+                                   "azureContainerManifestUri": provision["MetadataContainerUri"], "azureQueueReportUri": None,
+                                   "options": {"AES256CBCKey": provision["EncryptionKey"]}})
+            job_id = result.get("value") or result.get("CreateMigrationJobEncrypted")
+            save("submitted", importid=str(UUID(job_id)))
+            # The log container and decryption key are available only in this invocation.
+            try:
+                trace = migration_trace(manifests, key)
+                if trace:
+                    save("submitted", trace=trace)
+            except Exception:
+                # The durable progress endpoint still owns the outcome.
+                pass
+        finally:
+            manifests.close()
+            content.close()
+
+    def resolve_mapping(self, entry):
+        api = self.site + "/_api"
+        picker = "/SP.UI.ApplicationPages.ClientPeoplePickerWebServiceInterface.clientPeoplePickerResolveUser"
+        try:
+            result = self.request("resolve-mapped-user", api + picker, {"queryParams": {
+                "QueryString": entry["login"], "AllowEmailAddresses": False,
+                "PrincipalSource": 15, "PrincipalType": 1, "MaximumEntitySuggestions": 1}})
+        except TrialError as error:
+            if error.code in ("HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
+                raise DirectoryUnavailable from None
+            raise
+        entity = json.loads(result["value"] if "value" in result else result["ClientPeoplePickerResolveUser"])
+        if entity.get("IsResolved") is False and not entity.get("MultipleMatches"):
+            return None
+        if not entity.get("IsResolved"):
+            raise TrialError("AmbiguousAccount")
+        target_id = str(UUID(entry["id"]))
+        found_id = entity.get("EntityData", {}).get("ObjectId")
+        if not found_id:
+            raise TrialError("UnverifiedAccount")
+        if str(UUID(found_id)) != target_id:
+            return None
+        site_user = self.request("ensure-mapped-user", api + "/web/ensureuser", {"logonName": entity["Key"]})
+        if site_user["LoginName"].casefold() != entity["Key"].casefold():
+            raise TrialError("MappedLoginMismatch")
+        return self.package_user(site_user, target_id)
+
+    def package_user(self, user, object_id):
+        identity = user.get("UserId")
+        if not identity or not identity.get("NameId"):
+            url = self.site + "/_api/web/getuserbyid(" + str(int(user["Id"])) + ")?$select=UserId"
+            identity = self.request("read-user-system-id", url).get("UserId") or {}
+        puid = str(identity.get("NameId", "")).strip().lower().removeprefix("0x")
+        if not re.fullmatch(r"[a-f0-9]{16}", puid):
+            raise TrialError("InvalidUserSystemId")
+        return {"id": object_id, "login": user["LoginName"], "systemId": puid}
+
+    def verify(self, save):
+        job_id = str(UUID(self.state["importid"]))
+        cursor = int(self.state.get("cursor", "0"))
+        progress = self.request("migration-progress", self.site + f"/_api/site/GetMigrationJobProgress(jobId='{job_id}',nextToken={cursor})")
+        # The service returns a list of serialized migration event records.
+        payload = progress.get("GetMigrationJobProgress", progress)
+        logs = payload["Logs"]
+        if isinstance(logs, dict):
+            logs = logs["results"]
+        events = [json.loads(e) if isinstance(e, str) else e for e in logs]
+        issues = [e for e in events if e.get("Event") in ("JobFatalError", "JobError", "JobWarning")]
+        def summary(event):
+            text = str(event.get("Message") or event.get("ErrorMessage") or event.get("ErrorCode") or "unspecified")
+            text = re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+|[A-Za-z0-9+/=_-]{24,}", "[redacted]", text)
+            return re.sub(r"[^a-zA-Z0-9 ,.:_()/'-]", " ", text)[:350]
+        issues.sort(key=lambda e: e.get("Event") == "JobWarning")
+        notes = " | ".join(dict.fromkeys(summary(e) for e in issues))[:2300] or self.state.get("detail", "")
+        end = next((e for e in events if e.get("Event") == "JobEnd"), None)
+        if not end:
+            if any(e.get("Event") == "JobFatalError" for e in issues):
+                save("failed", operation="migration-service", error="FatalError", detail=notes)
+                return
+            save("submitted", cursor=str(int(payload["NextToken"])), detail=notes)
+            return
+        if int(end.get("TotalErrors", 0)):
+            save("failed", operation="migration-service", error="ImportErrors", detail=notes,
+                 errors=str(end["TotalErrors"]), files=str(end.get("FilesCreated", "")))
+            return
+        self.read_back(save)
+
+    def read_back(self, save, recovering=False):
+        intent = self.saved("intent.json")
+        if recovering:
+            settings = self.request("destination-version-settings", self.site + "/_api/web/lists(guid'" +
+                                    str(UUID(intent["target"]["listId"])) + "')?$select=EnableMinorVersions,ForceCheckout")
+            save("dispatching", minor=str(bool(settings["EnableMinorVersions"])).lower(),
+                 checkout=str(bool(settings["ForceCheckout"])).lower())
+        source = self.saved("inventory.json")
+        resolved = self.saved("resolutions.json")
+        item = self.request("destination-item", GRAPH + "/drives/" + segment(intent["driveId"]) +
+                            "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
+                            "?$select=id,sharepointIds")
+        if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
+            raise TrialError("DestinationIdentityMismatch")
+        graph = SourceGraph.__new__(SourceGraph)
+        graph.http = self.http
+        graph.token = self.credential.get_token("https://graph.microsoft.com/.default").token
+        self.operation = "destination-readback"
+        dest = inventory(graph, intent["siteId"], intent["driveId"], item["id"])
+        result = compare_versions(source["revisions"], dest["revisions"], resolved)
+        self.report("recovery-comparison.json" if recovering else "comparison.json", dict(result, observed=dest["revisions"]))
+        fields = ",".join(sorted({d["field"] for d in result["differences"]}))
+        save("verified" if result["verified"] else "mismatch", revisions=str(len(dest["revisions"])),
+             differences=str(len(result["differences"])), fields=fields, recovered="yes" if recovering else "no")
+
+
+def migration_trace(container, key):
+    """Retain only SharePoint/.NET method names from service diagnostics."""
+    for attempt in range(10):
+        for entry in container.list_blobs(include=["metadata"]):
+            if not entry.name.lower().endswith((".log", ".err")) or entry.size > 2_000_000:
+                continue
+            data = container.get_blob_client(entry.name).download_blob().readall()
+            metadata = {k.lower(): v for k, v in (entry.metadata or {}).items()}
+            if metadata.get("iv"):
+                iv = base64.b64decode(metadata["iv"], validate=True)
+                decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
+                data = decryptor.update(data) + decryptor.finalize()
+            lines = data.decode("utf-8", errors="ignore").replace("\x00", "")
+            methods = re.findall(r"\bat ((?:Microsoft\.SharePoint|System)\.[A-Za-z0-9._]+)\(", lines)
+            if methods:
+                return " ".join(dict.fromkeys(methods))[:1500]
+        if attempt < 9:
+            time.sleep(8)
+    return ""
+
+
+def package_container(url):
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".blob.core.windows.net"):
+        raise TrialError("UnexpectedPackageContainer")
+    return ContainerClient.from_container_url(url)
+
+
+def upload_encrypted(container, name, chunks, key, digest=None):
+    iv = os.urandom(16)
+    encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
+    padder = padding.PKCS7(128).padder()
+
+    transport_md5 = hashlib.md5(usedforsecurity=False)
+
+    def ciphertext():
+        for chunk in chunks:
+            if digest is not None:
+                digest.update(chunk)
+            block = encryptor.update(padder.update(chunk))
+            if block:
+                transport_md5.update(block)
+                yield block
+        tail = encryptor.update(padder.finalize()) + encryptor.finalize()
+        transport_md5.update(tail)
+        yield tail
+
+    blob = container.get_blob_client(name)
+    blob.upload_blob(ciphertext(), metadata={"IV": base64.b64encode(iv).decode()}, overwrite=False)
+    blob.set_http_headers(ContentSettings(content_md5=transport_md5.digest()))
+    blob.create_snapshot()
