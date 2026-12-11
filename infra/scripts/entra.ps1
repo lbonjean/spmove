@@ -7,11 +7,15 @@ param(
     [guid]$SourceTenantId,
     [guid]$DestinationTenantId,
     [ValidateSet('Source','Destination')][string]$Side,
+    [switch]$CreateClientSecret,
     [uri]$SourceSiteUrl,
     [uri]$DestinationSiteUrl
 )
 
 $ErrorActionPreference = 'Stop'
+if ($CreateClientSecret -and ($Phase -ne 'PreDeploy' -or $Side -ne 'Destination')) {
+    throw '-CreateClientSecret requires -Phase PreDeploy -Side Destination.'
+}
 $graph = 'https://graph.microsoft.com/v1.0'
 $instancePath = Join-Path $PSScriptRoot "../instances/$Instance"
 $handoffPath = Join-Path $instancePath 'predeploy.json'
@@ -43,7 +47,7 @@ if (!$context -or $operatorTenant -ne $expectedTenant.ToString()) {
 }
 if ($Side) {
     . (Join-Path $PSScriptRoot 'delegated-application.ps1')
-    Set-DelegatedApplication -Phase $Phase -Side $Side -InstancePath $instancePath
+    Set-DelegatedApplication -Phase $Phase -Side $Side -InstancePath $instancePath -CreateClientSecret:$CreateClientSecret
     return
 }
 $siteUrl = if ($Phase -eq 'PreDeploy') { $SourceSiteUrl } else { $DestinationSiteUrl }

@@ -20,25 +20,36 @@ if (!$account.id -or !$account.tenantId -or $source.destinationTenantId -ne $acc
     ($SubscriptionId -and "$SubscriptionId" -ne $account.id)) { throw 'Azure subscription, destination tenant or instance mismatch.' }
 if ([guid]$source.sourceTenantId -eq [guid]::Empty -or [guid]$source.sourceClientId -eq [guid]::Empty -or
     $source.sourceTenantId -eq $source.destinationTenantId -or !$source.sourceSiteId) { throw 'Invalid source handoff.' }
+if ([guid]$source.destinationDelegatedClientId -eq [guid]::Empty -or
+    [guid]$source.destinationDelegatedApplicationObjectId -eq [guid]::Empty) { throw 'Run destination Entra PreDeploy before deploying the delegated app settings.' }
 Write-Information -InformationAction Continue "Deploying $Instance in tenant $($account.tenantId), subscription $($account.id), group $ResourceGroup."
 $name = "spmove-$([datetime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
 $inputs = @{
     SPMOVE_SOURCE_TENANT_ID=$source.sourceTenantId
     SPMOVE_SOURCE_CLIENT_ID=$source.sourceClientId
+    SPMOVE_DESTINATION_DELEGATED_CLIENT_ID=$source.destinationDelegatedClientId
     SPMOVE_SOURCE_SITE_ID=$source.sourceSiteId
     SPMOVE_SOURCE_CLIENT_SECRET=''
+    SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET=''
 }
+$secretInputs = [ordered]@{
+    SPMOVE_SOURCE_CLIENT_SECRET='source-client-secret'
+    SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET='destination-delegated-client-secret'
+}
+$expected = @{}
 $original = @{}
 foreach ($key in $inputs.Keys) { $original[$key] = [Environment]::GetEnvironmentVariable($key) }
 try {
     if ($DeploySecrets) {
-        $inputs.SPMOVE_SOURCE_CLIENT_SECRET = $original.SPMOVE_SOURCE_CLIENT_SECRET
-        if (!$inputs.SPMOVE_SOURCE_CLIENT_SECRET) {
-            if ($env:CI -or [Console]::IsInputRedirected) { throw 'Supply SPMOVE_SOURCE_CLIENT_SECRET securely for -DeploySecrets.' }
-            $inputs.SPMOVE_SOURCE_CLIENT_SECRET = Read-Host -Prompt 'SPMOVE_SOURCE_CLIENT_SECRET' -MaskInput
+        foreach ($variable in $secretInputs.Keys) {
+            $inputs[$variable] = $original[$variable]
+            if (!$inputs[$variable]) {
+                if ($env:CI -or [Console]::IsInputRedirected) { throw "Supply $variable securely for -DeploySecrets." }
+                $inputs[$variable] = Read-Host -Prompt $variable -MaskInput
+            }
+            $expected[$variable] = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([string]$inputs[$variable]))
+            if (!$inputs[$variable]) { throw "$variable must have a value." }
         }
-        if (!$inputs.SPMOVE_SOURCE_CLIENT_SECRET) { throw 'Source secret must have a value.' }
-        $expected = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($inputs.SPMOVE_SOURCE_CLIENT_SECRET))
     }
     foreach ($key in $inputs.Keys) { [Environment]::SetEnvironmentVariable($key, $inputs[$key]) }
     $parameterPath = Join-Path $instancePath 'main.bicepparam'
@@ -60,20 +71,23 @@ try {
     } finally { [IO.File]::Delete($tempPath) }
     Write-Information -InformationAction Continue "Deployment $name completed."
     if ($DeploySecrets) {
-        try {
-            $secretUri = "$($outputs.vaultUri.value.TrimEnd('/'))/secrets/source-client-secret"
-            $response = az keyvault secret show --id $secretUri --query value --output json --only-show-errors 2>$null
-            if ($LASTEXITCODE) { throw 'Readback unavailable.' }
-            $actual = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($response | ConvertFrom-Json -NoEnumerate)))
-            if ([Convert]::ToHexString($expected) -ceq [Convert]::ToHexString($actual)) { Write-Information -InformationAction Continue 'source-client-secret verified.' }
-            else { Write-Host -ForegroundColor Red 'WARNING source-client-secret mismatched. Operator review required.' }
-        } catch { Write-Host -ForegroundColor Red 'WARNING source-client-secret unverified. Operator review required.' }
+        foreach ($variable in $secretInputs.Keys) {
+            $secretName = $secretInputs[$variable]
+            try {
+                $secretUri = "$($outputs.vaultUri.value.TrimEnd('/'))/secrets/$secretName"
+                $response = az keyvault secret show --id $secretUri --query value --output json --only-show-errors 2>$null
+                if ($LASTEXITCODE) { throw 'Readback unavailable.' }
+                $actual = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($response | ConvertFrom-Json -NoEnumerate)))
+                if ([Convert]::ToHexString($expected[$variable]) -ceq [Convert]::ToHexString($actual)) { Write-Information -InformationAction Continue "$secretName verified." }
+                else { Write-Host -ForegroundColor Red "WARNING $secretName mismatched. Operator review required." }
+            } catch { Write-Host -ForegroundColor Red "WARNING $secretName unverified. Operator review required." }
+        }
     }
 } finally {
     foreach ($key in $original.Keys) { [Environment]::SetEnvironmentVariable($key, $original[$key]) }
     $inputs.Clear()
     $original.Clear()
     $response = $null
-    $expected = $null
+    $expected.Clear()
     $actual = $null
 }

@@ -3,11 +3,14 @@ param location string = resourceGroup().location
 param staticSiteLocation string
 param sourceTenantId string
 param sourceClientId string
+param destinationDelegatedClientId string
 param sourceSiteId string
 param deployRbac bool = false
 param deploySecrets bool = false
 @secure()
 param sourceClientSecret string = ''
+@secure()
+param destinationDelegatedClientSecret string = ''
 
 var suffix = uniqueString(resourceGroup().id, instance)
 var trial = 'spmove-${suffix}'
@@ -83,6 +86,11 @@ resource secret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (deploySecre
   parent: vault
   name: 'source-client-secret'
   properties: { value: sourceClientSecret }
+}
+resource destinationSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (deploySecrets) {
+  parent: vault
+  name: 'destination-delegated-client-secret'
+  properties: { value: destinationDelegatedClientSecret }
 }
 var services = ['blob', 'queue', 'table', 'vault']
 module endpoints 'modules/private-endpoint.bicep' = [for service in services: {
@@ -162,11 +170,14 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'SOURCE_CLIENT_ID', value: sourceClientId }
         { name: 'SOURCE_SITE_ID', value: sourceSiteId }
         { name: 'DESTINATION_TENANT_ID', value: tenant().tenantId }
+        { name: 'DESTINATION_DELEGATED_CLIENT_ID', value: destinationDelegatedClientId }
         { name: 'SOURCE_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/source-client-secret)' }
+        { name: 'DESTINATION_DELEGATED_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/destination-delegated-client-secret)' }
       ]
     }
   }
-  dependsOn: [endpoints, containers, assignments]
+  // Secret references use versionless URI strings, so their creation dependency is explicit.
+  dependsOn: [endpoints, containers, assignments, secret, destinationSecret]
 }
 resource swa 'Microsoft.Web/staticSites@2024-04-01' = {
   name: 'swa-${trial}'

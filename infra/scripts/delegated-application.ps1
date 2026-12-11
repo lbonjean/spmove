@@ -4,7 +4,8 @@ function Set-DelegatedApplication {
     param(
         [Parameter(Mandatory)][ValidateSet('PreDeploy','PostDeploy')][string]$Phase,
         [Parameter(Mandatory)][ValidateSet('Source','Destination')][string]$Side,
-        [Parameter(Mandatory)][string]$InstancePath
+        [Parameter(Mandatory)][string]$InstancePath,
+        [switch]$CreateClientSecret
     )
     $ErrorActionPreference = 'Stop'
     $graph = 'https://graph.microsoft.com/v1.0'
@@ -20,6 +21,11 @@ function Set-DelegatedApplication {
     if ($app.appId -ne "$clientId" -or !$app.id -or
         $handoff[$objectField] -and $handoff[$objectField] -ne $app.id) { throw 'Unexpected application registration.' }
     if ($Phase -eq 'PostDeploy' -and !$handoff[$objectField]) { throw 'Run PreDeploy for this side before PostDeploy.' }
+    if ($CreateClientSecret) {
+        if ($Phase -ne 'PreDeploy' -or $Side -ne 'Destination') { throw 'Initial destination credentials belong to PreDeploy.' }
+        if (@($app.passwordCredentials | Where-Object { $_ }).Count) { throw 'The destination app already has password credentials. Reuse an existing value or arrange an explicit rotation.' }
+        if ($env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET) { throw 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET already contains an input. Use deploy.ps1 -DeploySecrets.' }
+    }
 
     $wanted = @(
         @{resource='00000003-0000-0000-c000-000000000000'; type='Scope'; name='Sites.FullControl.All'}
@@ -81,6 +87,23 @@ function Set-DelegatedApplication {
             [IO.File]::Move($tempPath, $handoffPath, $true)
         } finally { [IO.File]::Delete($tempPath) }
     }
+    if ($CreateClientSecret) {
+        # Explicit first credential only. Keep its one-time value in this operator process for Bicep input.
+        $credential = $null
+        try {
+            $credentialBody = @{passwordCredential=@{displayName="spmove-$($handoff.instance)-delegated";endDateTime=[datetime]::UtcNow.AddDays(90).ToString('o')}}
+            $credential = Invoke-MgGraphRequest -Method POST -Uri "$appUri/addPassword" -ContentType 'application/json' -Body ($credentialBody | ConvertTo-Json)
+            if (!$credential.secretText -or !$credential.keyId) { throw 'Entra did not return a usable initial credential. Review the app before retrying.' }
+            $credentialKeyId = $credential.keyId
+            if ($credential.secretText.Length -lt 24 -or $credential.secretText -cnotmatch '[a-z]' -or
+                $credential.secretText -cnotmatch '[A-Z]' -or $credential.secretText -notmatch '\d' -or
+                $credential.secretText -notmatch '[^\p{L}\p{N}\s]') { throw "Credential $credentialKeyId does not meet the configured password requirements. Review the app before retrying." }
+            [Environment]::SetEnvironmentVariable('SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET', $credential.secretText)
+        } finally {
+            if ($credential) { $credential.Clear() }
+        }
+        $verified = Invoke-MgGraphRequest -Method GET -Uri ($appUri + $select)
+    }
     [pscustomobject]@{
         Phase=$Phase; Side=$Side; Instance=$handoff.instance
         TenantId=$(if ($source) { $handoff.sourceTenantId } else { $handoff.destinationTenantId })
@@ -89,5 +112,8 @@ function Set-DelegatedApplication {
         Permissions=($wanted | ForEach-Object { "$($_.type):$($_.name)" }) -join '; '
         HasUnexpiredClientSecret=[bool]@($verified.passwordCredentials | Where-Object { [datetimeoffset]$_.endDateTime -gt [datetimeoffset]::UtcNow }).Count
         Consent='Managed separately by the tenant administrator'
+        ClientSecretCreated=$CreateClientSecret.IsPresent
+        SecretInputVariable=$(if ($CreateClientSecret) { 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET' } else { $null })
+        CredentialKeyId=$(if ($CreateClientSecret) { $credentialKeyId } else { $null })
     }
 }

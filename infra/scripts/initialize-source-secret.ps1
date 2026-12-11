@@ -31,6 +31,7 @@ $app = Invoke-MgGraphRequest -Method GET -Uri "$($appUri)?`$select=id,appId,pass
 if ($app.appId -ne $source.sourceClientId) { throw 'Unexpected source registration.' }
 if (@($app.passwordCredentials).Count -gt 0) { throw 'Registration already has password credentials. Use the existing value or arrange an explicit rotation.' }
 if ($env:SPMOVE_SOURCE_CLIENT_SECRET) { throw 'An existing secret input is available. Use deploy.ps1 -DeploySecrets.' }
+if (!$env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET) { throw 'Supply SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET securely before initial source credential setup; -DeploySecrets requires both declared values.' }
 
 # The operator invokes this only for first setup. Entra returns the value once.
 $body = @{passwordCredential=@{displayName="spmove-$Instance";endDateTime=[datetime]::UtcNow.AddDays(90).ToString('o')}}

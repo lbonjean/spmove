@@ -42,3 +42,21 @@ Replaced the long inline configuration blocks with calls to the existing `infra/
 The setup uses the existing Get-MgContext tenant/readback pattern and supports UserProvidedAccessToken. The internal helper is called only by the existing entrypoint, preserving phase ordering and avoiding a third setup phase or another operator entrypoint. Consent and credential delivery remain operator-owned. The first user command is source PreDeploy in the current PowerShell session, with subsequent commands given after reviewing its output.
 
 PowerShell syntax checks passed and all 21 Pester checks passed, covering the supplied-token regression, foreign-tenant rejection, app-only contexts, phase separation, callback readback and repeat behavior, plus the original trial tests. Initial test failures came from fixture scope when moving from inline blocks to a script and an incomplete expected callback URL; both test issues were corrected. PSScriptAnalyzer was unavailable and is recorded in environment-todo.md. No live tenant changes were executed by the agent. Task 1.3 remains open for operator execution and live acceptance.
+
+## Secret deployment steering
+
+```text
+dit zou ook ergens in de instructions moeten beschreven zijn.
+```
+
+```text
+iets met bicep deploysecrets
+```
+
+The operator returned verified source and destination phase summaries and a source-consent screenshot. The destination callback was set successfully; the destination still had no unexpired client credential. Recorded those non-secret results and the verified destination application object ID in project documentation and the instance handoff.
+
+Followed the existing shared Bicep secret-deployment instructions: added the destination secure parameter, vault secret, destination client setting and versionless Function reference to the existing main.bicep/deploy.ps1 route. The single DeploySecrets switch now validates both declared inputs, passes literal values through environment-backed secure parameters, restores process environment changes and checks authorized readback using in-memory hashes. With the switch off, it requests no secret input and performs no secret writes/readback. No Key Vault CLI write path, RBAC elevation or credential rotation was introduced.
+
+Added an explicit CreateClientSecret option to Destination PreDeploy for the first credential only. It refuses existing credentials or an existing input, keeps the one-time value in the named current-process input and returns only safe metadata. Ordinary phase calls never create credentials. The subsequent Bicep deployment requires the existing source value too; if unavailable, it must come from an authorized secure handoff rather than automatic replacement. The agent did not issue credentials or deploy secrets. The next operator command deliberately creates the first destination credential in the existing destination Graph session.
+
+Validation: Bicep template and parameter compilation passed using empty secret inputs; both compiled secret resources are guarded by deploySecrets. Native PowerShell syntax checks passed. Pester passed 33 checks; the destination-only issuance case is marked not applicable for the source test instance. Tests verify literal special-character and Unicode input transfer, secret-free ordinary deployments, missing-input rejection, environment restoration, both readback warnings, explicit first-credential issuance and refusal to repeat or issue in PostDeploy. The first issuance mock needed its typed URI converted to a string; production behavior was unaffected. PSScriptAnalyzer remains unavailable. No live secret delivery or delegated runtime acceptance has been claimed.

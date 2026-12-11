@@ -52,6 +52,30 @@ The original trial setup without -Side remains available for its existing site-g
 
 Return each phase's Format-List summary and a separate confirmation of admin consent. ConfigurationVerified confirms the phase's declarations or callback, not consent or effective runtime access. HasUnexpiredClientSecret reports credential metadata only; an existing secret value cannot be retrieved from the registration.
 
-The SPMove deployment owner then incorporates the verified destination delegated client ID and its secure credential reference into repeatable deployment inputs. The existing source credential can be reused. Credential values use the established secure Key Vault handoff channel. Backend publication and real-browser login, ownership and runtime-access verification follow. Task 1.3 remains open until those live checks pass. No tenant changes were executed in preparing these scripts.
+The source and destination PreDeploy and PostDeploy summaries were returned by the operator on 2026-12-11. Source declarations and callback already matched; destination declarations and callback were updated and verified. Source consent was also shown in the operator's screenshot. Destination consent still needs separate confirmation. The verified destination application object ID is 9f845bfb-4bb9-435d-8ee4-c8a0ad5c068c. The source has an unexpired password credential; the destination reported none.
 
-References checked on 2026-12-11: [update an application](https://learn.microsoft.com/en-us/graph/api/application-update?view=graph-rest-1.0), [required API access](https://learn.microsoft.com/en-us/graph/api/resources/requiredresourceaccess?view=graph-rest-1.0), [Web redirect URI configuration](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url), [supplied-token Graph connections](https://learn.microsoft.com/en-us/powershell/module/microsoft.graph.authentication/connect-mggraph?view=graph-powershell-1.0) and [organization tenant-ID readback](https://learn.microsoft.com/en-us/graph/api/organization-list?view=graph-rest-1.0). Azure MCP best-practices tools were unavailable; official Microsoft guidance was used.
+For that first destination credential only, run the following in the current destination Graph PowerShell session:
+
+```powershell
+./infra/scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Destination -CreateClientSecret | Format-List
+```
+
+The explicit switch creates one 90-day password and places its one-time value in SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET in that same process. Only the input variable name and non-secret credential key ID are returned. Existing credentials or an existing input cause refusal rather than a replacement. Keep the session open until credential delivery.
+
+The deployment owner uses the existing Bicep deploySecrets route:
+
+```powershell
+./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -NoGhContext -DeploySecrets
+```
+
+This command requires an existing Azure CLI context in destination tenant 4d47c882-a02f-47b6-9335-89ea4dd168e8, subscription b36d7c89-0bae-4170-8907-ff075eae1dea. It creates or updates both declared Key Vault secrets. Supply the existing source credential through SPMOVE_SOURCE_CLIENT_SECRET or its masked prompt; the destination input is taken from the same-session environment variable. The script never generates replacement inputs. If the existing source value is unavailable, obtain it through the authorized secure handoff before running the deployment; do not generate a substitute.
+
+Bicep supplies versionless Function secret references and the destination client ID from the tracked handoff. Missing inputs fail before deployment. Readback mismatch or unavailable readback produces a red operator-review warning and does not change the deployment outcome. After confirmed delivery, clear the session input:
+
+```powershell
+$env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET = $null
+```
+
+Backend publication and real-browser login, ownership and runtime-access verification follow. Task 1.3 remains open until those live checks pass. No credentials were issued and no secret deployment was executed by the agent while preparing these commands.
+
+References checked on 2026-12-11: [update an application](https://learn.microsoft.com/en-us/graph/api/application-update?view=graph-rest-1.0), [required API access](https://learn.microsoft.com/en-us/graph/api/resources/requiredresourceaccess?view=graph-rest-1.0), [Web redirect URI configuration](https://learn.microsoft.com/en-us/entra/identity-platform/reply-url), [supplied-token Graph connections](https://learn.microsoft.com/en-us/powershell/module/microsoft.graph.authentication/connect-mggraph?view=graph-powershell-1.0), [organization tenant-ID readback](https://learn.microsoft.com/en-us/graph/api/organization-list?view=graph-rest-1.0), [explicit credential issuance](https://learn.microsoft.com/en-us/graph/api/application-addpassword?view=graph-rest-1.0), [secure Bicep parameters](https://learn.microsoft.com/en-us/azure/azure-resource-manager/bicep/parameters) and [versionless Function Key Vault references](https://learn.microsoft.com/en-us/azure/app-service/app-service-key-vault-references). Azure MCP best-practices tools were unavailable; official Microsoft guidance was used.

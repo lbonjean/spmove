@@ -21,6 +21,8 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
                 passwordCredentials=@()
             }
         }
+        $originalDestinationInput = [Environment]::GetEnvironmentVariable('SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET')
+        $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET=$null
         @{
             instance='test'; sourceTenantId='c49ed456-5b96-40d7-b0a9-018e2e631e07'
             destinationTenantId='4d47c882-a02f-47b6-9335-89ea4dd168e8'
@@ -37,6 +39,10 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
         Mock Invoke-MgGraphRequest {
             if ($Method -eq 'GET' -and $Uri -like '*/organization?*') { return $fixture.Organization }
             if ($Uri -like '*/applications(appId=*') {
+                if ($Method -eq 'POST' -and $Uri.ToString().EndsWith('/addPassword')) {
+                    $fixture.App.passwordCredentials=@(@{keyId='credential-key';endDateTime=[datetimeoffset]::UtcNow.AddDays(90).ToString('o')})
+                    return @{keyId='credential-key';secretText='Synthetic-one-time-destination-credential-123!'}
+                }
                 if ($Method -eq 'GET') { return $fixture.App }
                 if ($Method -eq 'PATCH') {
                     $patch = $Body | ConvertFrom-Json -AsHashtable
@@ -57,6 +63,9 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
             }
             throw "Unexpected Graph operation: $Method $Uri"
         }
+    }
+    AfterEach {
+        [Environment]::SetEnvironmentVariable('SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET',$originalDestinationInput)
     }
 
     It 'accepts a supplied token after authoritative tenant readback' {
@@ -115,5 +124,28 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
         $run.Phase='PostDeploy'
         { & $entry @run } | Should -Throw '*PreDeploy*'
         Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -ne 'GET' } -Times 0 -Exactly
+    }
+
+    It 'never issues a client credential during an ordinary phase run' {
+        & $entry @run | Out-Null
+        Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Uri -like '*/addPassword' } -Times 0 -Exactly
+        $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeNullOrEmpty
+    }
+
+    It 'rejects credential issuance in PostDeploy before reaching Graph' {
+        $run.Phase='PostDeploy'
+        { & $entry @run -CreateClientSecret } | Should -Throw '*requires -Phase PreDeploy -Side Destination*'
+        Should -Invoke Invoke-MgGraphRequest -Times 0 -Exactly
+    }
+
+    It 'creates a first destination credential only on explicit request and prevents repeat issuance' -Skip:($Side -ne 'destination') {
+        $result = & $entry @run -CreateClientSecret
+        $result.ClientSecretCreated | Should -BeTrue
+        $result.HasUnexpiredClientSecret | Should -BeTrue
+        $result.SecretInputVariable | Should -Be 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET'
+        $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeExactly 'Synthetic-one-time-destination-credential-123!'
+        ($result | ConvertTo-Json) | Should -Not -Match 'Synthetic-one-time'
+        { & $entry @run -CreateClientSecret } | Should -Throw '*already has password credentials*'
+        Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Uri -like '*/addPassword' } -Times 1 -Exactly
     }
 }
