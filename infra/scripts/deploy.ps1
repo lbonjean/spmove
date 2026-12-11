@@ -73,14 +73,21 @@ try {
     if ($DeploySecrets) {
         foreach ($variable in $secretInputs.Keys) {
             $secretName = $secretInputs[$variable]
+            $readbackFailure = 'Key Vault readback request did not complete.'
             try {
                 $secretUri = "$($outputs.vaultUri.value.TrimEnd('/'))/secrets/$secretName"
-                $response = az keyvault secret show --id $secretUri --query value --output json --only-show-errors 2>$null
-                if ($LASTEXITCODE) { throw 'Readback unavailable.' }
+                $response = az keyvault secret show --id $secretUri --query value --output json --only-show-errors 2>&1
+                if ($LASTEXITCODE) {
+                    # Report only recognized service codes, never raw CLI output or secret-bearing responses.
+                    $code = [regex]::Match(($response -join "`n"), '\((ForbiddenByConnection|ForbiddenByRbac|Forbidden|Unauthorized|SecretNotFound|ConnectionError|ServiceRequestError)\)')
+                    $readbackFailure = if ($code.Success) { "Key Vault readback failed ($($code.Groups[1].Value))." } else { 'Key Vault readback request failed.' }
+                    throw 'Readback unavailable.'
+                }
+                $readbackFailure = 'Key Vault readback response could not be decoded.'
                 $actual = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes(($response | ConvertFrom-Json -NoEnumerate)))
                 if ([Convert]::ToHexString($expected[$variable]) -ceq [Convert]::ToHexString($actual)) { Write-Information -InformationAction Continue "$secretName verified." }
                 else { Write-Host -ForegroundColor Red "WARNING $secretName mismatched. Operator review required." }
-            } catch { Write-Host -ForegroundColor Red "WARNING $secretName unverified. Operator review required." }
+            } catch { Write-Host -ForegroundColor Red "WARNING $secretName unverified. Operator review required. $readbackFailure" }
         }
     }
 } finally {

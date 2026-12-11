@@ -25,6 +25,7 @@ Describe 'Bicep secret deployment inputs' {
         $fixture=@{
             source=$env:SPMOVE_SOURCE_CLIENT_SECRET; destination=$env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET
             captured=$null; failDeployment=$false; mismatch=$false; denyReadback=$false
+            readbackError='ERROR: (Forbidden) Private diagnostic text that must not be echoed.'
         }
         @{
             instance='test'; sourceTenantId=$sourceTenant;destinationTenantId=$tenant
@@ -51,7 +52,7 @@ Describe 'Bicep secret deployment inputs' {
                 } | ConvertTo-Json -Depth 4)
             }
             if ($Arguments[0] -eq 'keyvault') {
-                if ($fixture.denyReadback) { $global:LASTEXITCODE=1;return }
+                if ($fixture.denyReadback) { $global:LASTEXITCODE=1;return $fixture.readbackError }
                 $secretUri=$Arguments[[array]::IndexOf($Arguments,'--id')+1]
                 if ($fixture.mismatch) { return ('mismatch' | ConvertTo-Json) }
                 $value=if ($secretUri.EndsWith('/source-client-secret')) { $fixture.source } else { $fixture.destination }
@@ -124,5 +125,15 @@ Describe 'Bicep secret deployment inputs' {
         $fixture.denyReadback=$true
         & $entry @parameters -DeploySecrets
         Should -Invoke Write-Host -ParameterFilter { $ForegroundColor -eq 'Red' -and $Object -like '*unverified*Operator review required*' } -Times 2 -Exactly
+        Should -Invoke Write-Host -ParameterFilter { $Object -like '*readback failed (Forbidden)*' } -Times 2 -Exactly
+        Should -Invoke Write-Host -ParameterFilter { $Object -like '*Private diagnostic*' } -Times 0 -Exactly
+    }
+
+    It 'does not echo an unknown CLI error or its possible secret-bearing text' {
+        $fixture.denyReadback=$true
+        $fixture.readbackError='ERROR: (UnknownProviderCode) ' + $fixture.source
+        & $entry @parameters -DeploySecrets
+        Should -Invoke Write-Host -ParameterFilter { $Object -like '*readback request failed*' } -Times 2 -Exactly
+        Should -Invoke Write-Host -ParameterFilter { $Object.Contains($fixture.source) -or $Object.Contains('UnknownProviderCode') } -Times 0 -Exactly
     }
 }

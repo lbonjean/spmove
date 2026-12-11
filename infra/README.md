@@ -27,6 +27,8 @@ When explicitly requested because the source value is unavailable, `scripts/entr
 
 Bicep is the secret writer. The operator script passes values through environment-backed secure parameters, restores modified environment state in finally, and verifies literal UTF-8 input hashes against authorized versionless readback. It neither creates credentials nor writes secrets through a separate CLI data-plane path. Never put credential values in command arguments, output, chat or tracked handoffs.
 
+Readback warnings distinguish an input mismatch from unavailable verification. Recognized CLI service codes are reported without raw response text. A completed Bicep deployment can still have unverified readback when the operator cannot reach or read the private vault. Diagnose with a metadata-only query; do not broaden permissions or vault networking solely to verify secrets.
+
 ## Teardown
 
 Record ownership before provisioning and retain the accepted verification report. Identify trial-created credentials, site permission IDs, application role assignments, registration, and Azure resources from the handoffs and operator records. Coordinate removal of the test copy with the site owner, revoke only trial-created grants and credentials, and remove only trial-owned Azure resources. Check the resource group for pre-existing resources before considering deletion. Key Vault soft-delete retention applies.

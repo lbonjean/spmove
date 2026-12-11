@@ -70,3 +70,17 @@ ok, maar zorg eerst dat het entra.ps1 op de source een secret aanmaakt.
 Extended the existing CreateClientSecret switch to Source PreDeploy. The explicit source request adds a 90-day credential without revoking earlier credentials and retains the one-time value only in SPMOVE_SOURCE_CLIENT_SECRET in the operator's PowerShell process. Source and destination input variables are selected by side. A populated matching input blocks issuance, and a deterministic managed source credential name blocks duplicate issuance after a lost process value. Destination first-credential safeguards are retained. The next operator actions are source Graph sign-in in the same PowerShell process and Source PreDeploy with CreateClientSecret. The agent did not issue credentials, deploy secrets or change the destination sign-in architecture.
 
 Validation: native PowerShell parsing and all 36 Pester checks passed. Both side-specific issuance cases now run, including preservation of earlier source credentials, correct environment-variable selection, no secret value in the returned summary, no issuance with an existing input, no deletion, duplicate prevention across a lost session value and rejection in PostDeploy. Git whitespace validation passed. PSScriptAnalyzer remains unavailable as previously recorded.
+
+## Reported deployment and unavailable verification
+
+User-reported output excerpt, verbatim:
+
+```text
+Deployment spmove-20261211-071432 completed.
+WARNING source-client-secret unverified. Operator review required.
+WARNING destination-delegated-client-secret unverified. Operator review required.
+```
+
+The operator reported a completed secret deployment, with both value readbacks unverified. No mismatches or failed deployment were reported. Inspection confirmed that the script discarded CLI stderr, hiding the diagnostic reason. Changed readback to capture the CLI response privately and report only a recognized service-code allowlist or a generic failure category. Raw diagnostics, secret values and hashes are never printed. This does not retry deployment, change access or assume whether networking or authorization caused the live failure.
+
+Validation: eight focused deployment checks passed, including literal value handling, both warnings, recognized error-code reporting and suppression of unknown/raw diagnostic content. Native PowerShell syntax and git whitespace checks passed. A synthetic native-process stderr/exit-code check also confirmed the redirection path. No live vault read was performed by the agent. The next operator command is a metadata-only read of the source secret to establish the actual failure reason. PSScriptAnalyzer remains unavailable as previously recorded.
