@@ -10,6 +10,8 @@ Use PowerShell 7 and Microsoft.Graph.Authentication for the directory steps. Use
 
 Directory setup requires permissions to read and manage the application and service principal and to assign application roles. For delegated Graph application consent use an authorized Privileged Role Administrator or equivalent. For site grants use an operator with delegated Sites.FullControl.All, the required SharePoint administrative role and membership of the trial site. The operator session and the worker have separate grants. [Application role assignment](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-post-approleassignedto) · [Site grants](https://learn.microsoft.com/en-us/graph/api/site-post-permissions).
 
+For the whole-library change's existing delegated source and destination registrations, use the [tenant administrator handoff](delegated-app-handoff.md). It contains a standalone PowerShell block per tenant for Web callbacks and declared API permissions. Each administrator handles consent; backend credential configuration and live acceptance follow separately.
+
 ## Teardown
 
 Record ownership before provisioning and retain the accepted verification report. Identify trial-created credentials, site permission IDs, application role assignments, registration, and Azure resources from the handoffs and operator records. Coordinate removal of the test copy with the site owner, revoke only trial-created grants and credentials, and remove only trial-owned Azure resources. Check the resource group for pre-existing resources before considering deletion. Key Vault soft-delete retention applies.
