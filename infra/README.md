@@ -10,7 +10,7 @@ Use PowerShell 7 and Microsoft.Graph.Authentication for the directory steps. Use
 
 Directory setup requires permissions to read and manage the application and service principal and to assign application roles. For delegated Graph application consent use an authorized Privileged Role Administrator or equivalent. For site grants use an operator with delegated Sites.FullControl.All, the required SharePoint administrative role and membership of the trial site. The operator session and the worker have separate grants. [Application role assignment](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-post-approleassignedto) · [Site grants](https://learn.microsoft.com/en-us/graph/api/site-post-permissions).
 
-For the whole-library change's existing delegated source and destination registrations, use the [tenant administrator handoff](delegated-app-handoff.md). It contains a standalone PowerShell block per tenant for Web callbacks and declared API permissions. Each administrator handles consent; backend credential configuration and live acceptance follow separately.
+For the whole-library change's existing delegated source and destination registrations, use `scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Source` or `-Side Destination` in the matching existing Graph session. This configures permission declarations and records application IDs. The matching PostDeploy phase consumes deployment outputs to set Web callbacks. The [tenant administrator handoff](delegated-app-handoff.md) provides the short invocation blocks. Each administrator handles consent; backend credential configuration and live acceptance follow separately.
 
 ## Teardown
 

@@ -4,28 +4,47 @@
 param(
     [Parameter(Mandatory)][ValidateSet('PreDeploy','PostDeploy')][string]$Phase,
     [Parameter(Mandatory)][ValidatePattern('^[a-z0-9][a-z0-9-]{0,39}$')][string]$Instance,
-    [Parameter(Mandatory)][guid]$SourceTenantId,
-    [Parameter(Mandatory)][guid]$DestinationTenantId,
+    [guid]$SourceTenantId,
+    [guid]$DestinationTenantId,
+    [ValidateSet('Source','Destination')][string]$Side,
     [uri]$SourceSiteUrl,
     [uri]$DestinationSiteUrl
 )
 
 $ErrorActionPreference = 'Stop'
 $graph = 'https://graph.microsoft.com/v1.0'
+$instancePath = Join-Path $PSScriptRoot "../instances/$Instance"
+$handoffPath = Join-Path $instancePath 'predeploy.json'
+$previous = if (Test-Path -LiteralPath $handoffPath) {
+    Get-Content -Raw -LiteralPath $handoffPath | ConvertFrom-Json
+}
+if ($Side) {
+    if (!$previous -or $previous.instance -ne $Instance) { throw 'The selected instance requires a valid predeploy.json.' }
+    if ($PSBoundParameters.ContainsKey('SourceTenantId') -and "$SourceTenantId" -ne $previous.sourceTenantId -or
+        $PSBoundParameters.ContainsKey('DestinationTenantId') -and "$DestinationTenantId" -ne $previous.destinationTenantId) { throw 'Explicit tenant IDs disagree with the instance handoff.' }
+    $SourceTenantId = [guid]$previous.sourceTenantId
+    $DestinationTenantId = [guid]$previous.destinationTenantId
+}
+if ([guid]::Empty -in @($SourceTenantId, $DestinationTenantId) -or $SourceTenantId -eq $DestinationTenantId) {
+    throw 'Supply distinct, nonempty source and destination tenant IDs, or use -Side with the instance handoff.'
+}
 $context = Get-MgContext
-$expectedTenant = if ($Phase -eq 'PreDeploy') { $SourceTenantId } else { $DestinationTenantId }
+$expectedTenant = if ($Side -eq 'Source' -or (!$Side -and $Phase -eq 'PreDeploy')) { $SourceTenantId } else { $DestinationTenantId }
 $operatorTenant = $context.TenantId
 if ($context -and !$operatorTenant) {
     $organizations = (Invoke-MgGraphRequest -Method GET -Uri "$graph/organization?`$select=id").value
-    if (@($organizations).Count -ne 1) { throw 'Cannot verify the Graph tenant.' }
+    if (@($organizations).Count -ne 1 -or !$organizations[0].id) { throw 'Cannot verify the Graph tenant.' }
     $operatorTenant = $organizations[0].id
 }
 if (!$context -or $operatorTenant -ne $expectedTenant.ToString()) {
+    if ($Side) { throw "An existing Graph session in the $Side tenant $expectedTenant is required." }
     if ($Phase -eq 'PreDeploy') { throw 'PreDeploy requires a Graph context in the explicit source tenant.' }
     throw 'PostDeploy requires a Graph context in the explicit destination tenant.'
 }
-if ($SourceTenantId -eq $DestinationTenantId -or [guid]::Empty -in @($SourceTenantId, $DestinationTenantId)) {
-    throw 'Supply distinct, nonempty source and destination tenant IDs.'
+if ($Side) {
+    . (Join-Path $PSScriptRoot 'delegated-application.ps1')
+    Set-DelegatedApplication -Phase $Phase -Side $Side -InstancePath $instancePath
+    return
 }
 $siteUrl = if ($Phase -eq 'PreDeploy') { $SourceSiteUrl } else { $DestinationSiteUrl }
 if (!$siteUrl -or !$siteUrl.IsAbsoluteUri -or $siteUrl.Scheme -ne 'https' -or
@@ -41,11 +60,6 @@ function Get-GraphCollection ([string]$Uri) {
     }
 }
 
-$instancePath = Join-Path $PSScriptRoot "../instances/$Instance"
-$handoffPath = Join-Path $instancePath 'predeploy.json'
-$previous = if (Test-Path -LiteralPath $handoffPath) {
-    Get-Content -Raw -LiteralPath $handoffPath | ConvertFrom-Json
-}
 $site = Invoke-MgGraphRequest -Method GET -Uri "$graph/sites/$($siteUrl.Host):$($siteUrl.AbsolutePath)"
 if (!$site.id -or $site.siteCollection.hostName -and $site.siteCollection.hostName -ne $siteUrl.Host -or
     $site.webUrl.TrimEnd('/') -ne $siteUrl.AbsoluteUri.TrimEnd('/')) {
@@ -124,6 +138,11 @@ if (!$grants.Count) {
 $handoff = [ordered]@{
     instance=$Instance; sourceTenantId="$SourceTenantId"; destinationTenantId="$DestinationTenantId"; sourceSiteId=$site.id
     sourceClientId=$app.appId; sourceApplicationObjectId=$app.id; sourcePrincipalId=$principal.id
+}
+if ($previous) {
+    foreach ($property in $previous.PSObject.Properties) {
+        if (!$handoff.Contains($property.Name)) { $handoff[$property.Name] = $property.Value }
+    }
 }
 $null = New-Item -ItemType Directory -Force -Path $instancePath
 $tempPath = Join-Path $instancePath ([IO.Path]::GetRandomFileName())
