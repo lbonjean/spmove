@@ -23,6 +23,8 @@ Both secrets target the instance's existing vault, `https://kv-spmove-bw2sh6xkib
 
 The destination client ID is read from the verified Entra PreDeploy handoff. If that application has no password credentials, explicitly run `scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Destination -CreateClientSecret`. It creates one 90-day credential and holds its value only in the current process's named input variable; its returned summary contains no credential value. It refuses to issue a replacement when credentials or an input value already exist. Keep that PowerShell process open for `scripts/deploy.ps1 -DeploySecrets`, then clear the input after successful delivery. Reuse the valid source credential when providing the source input.
 
+When explicitly requested because the source value is unavailable, `scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Source -CreateClientSecret` adds a source credential and places its one-time value in SPMOVE_SOURCE_CLIENT_SECRET. Earlier source credentials are preserved. A source setup credential with the same managed name, or an already populated matching input, blocks repeat issuance. The current source Graph session is required. Ordinary phases remain idempotent and do not issue credentials.
+
 Bicep is the secret writer. The operator script passes values through environment-backed secure parameters, restores modified environment state in finally, and verifies literal UTF-8 input hashes against authorized versionless readback. It neither creates credentials nor writes secrets through a separate CLI data-plane path. Never put credential values in command arguments, output, chat or tracked handoffs.
 
 ## Teardown

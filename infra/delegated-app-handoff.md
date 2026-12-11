@@ -62,18 +62,27 @@ For that first destination credential only, run the following in the current des
 
 The explicit switch creates one 90-day password and places its one-time value in SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET in that same process. Only the input variable name and non-secret credential key ID are returned. Existing credentials or an existing input cause refusal rather than a replacement. Keep the session open until credential delivery.
 
+If the source credential's existing value is unavailable and the operator explicitly wants a new source credential, Source PreDeploy also accepts the switch:
+
+```powershell
+./infra/scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Source -CreateClientSecret | Format-List
+```
+
+Run this in the existing source Graph session. It adds one 90-day source credential while preserving earlier credentials, and holds the new value in SPMOVE_SOURCE_CLIENT_SECRET in the same process. The deterministic source setup credential name prevents a repeat issuance even after the input variable is lost. An already populated matching input also stops creation. Existing source and destination vault values remain untouched until the explicit Bicep deployment. In this operator session the user requested source issuance before further destination-flow decisions; no destination-flow redesign is performed by this command.
+
 The deployment owner uses the existing Bicep deploySecrets route:
 
 ```powershell
 ./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -NoGhContext -DeploySecrets
 ```
 
-This command requires an existing Azure CLI context in destination tenant 4d47c882-a02f-47b6-9335-89ea4dd168e8, subscription b36d7c89-0bae-4170-8907-ff075eae1dea. It creates or updates both declared Key Vault secrets. Supply the existing source credential through SPMOVE_SOURCE_CLIENT_SECRET or its masked prompt; the destination input is taken from the same-session environment variable. The script never generates replacement inputs. If the existing source value is unavailable, obtain it through the authorized secure handoff before running the deployment; do not generate a substitute.
+This command requires an existing Azure CLI context in destination tenant 4d47c882-a02f-47b6-9335-89ea4dd168e8, subscription b36d7c89-0bae-4170-8907-ff075eae1dea. It creates or updates both declared Key Vault secrets. Supply the source credential through SPMOVE_SOURCE_CLIENT_SECRET or its masked prompt; the destination input is taken from the same-session environment variable. An explicitly issued source credential above supplies the source input directly. The deployment script never generates replacement inputs. If the source value is unavailable, obtain it through the authorized secure handoff or explicitly issue the requested source credential before deployment.
 
 Bicep supplies versionless Function secret references and the destination client ID from the tracked handoff. Missing inputs fail before deployment. Readback mismatch or unavailable readback produces a red operator-review warning and does not change the deployment outcome. After confirmed delivery, clear the session input:
 
 ```powershell
 $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET = $null
+$env:SPMOVE_SOURCE_CLIENT_SECRET = $null
 ```
 
 Backend publication and real-browser login, ownership and runtime-access verification follow. Task 1.3 remains open until those live checks pass. No credentials were issued and no secret deployment was executed by the agent while preparing these commands.

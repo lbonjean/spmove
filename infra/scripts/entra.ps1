@@ -13,8 +13,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-if ($CreateClientSecret -and ($Phase -ne 'PreDeploy' -or $Side -ne 'Destination')) {
-    throw '-CreateClientSecret requires -Phase PreDeploy -Side Destination.'
+if ($CreateClientSecret -and ($Phase -ne 'PreDeploy' -or !$Side)) {
+    throw '-CreateClientSecret requires -Phase PreDeploy and -Side Source or Destination.'
 }
 $graph = 'https://graph.microsoft.com/v1.0'
 $instancePath = Join-Path $PSScriptRoot "../instances/$Instance"

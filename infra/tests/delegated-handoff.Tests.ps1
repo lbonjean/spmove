@@ -22,6 +22,8 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
             }
         }
         $originalDestinationInput = [Environment]::GetEnvironmentVariable('SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET')
+        $originalSourceInput = [Environment]::GetEnvironmentVariable('SPMOVE_SOURCE_CLIENT_SECRET')
+        $env:SPMOVE_SOURCE_CLIENT_SECRET=$null
         $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET=$null
         @{
             instance='test'; sourceTenantId='c49ed456-5b96-40d7-b0a9-018e2e631e07'
@@ -40,8 +42,9 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
             if ($Method -eq 'GET' -and $Uri -like '*/organization?*') { return $fixture.Organization }
             if ($Uri -like '*/applications(appId=*') {
                 if ($Method -eq 'POST' -and $Uri.ToString().EndsWith('/addPassword')) {
-                    $fixture.App.passwordCredentials=@(@{keyId='credential-key';endDateTime=[datetimeoffset]::UtcNow.AddDays(90).ToString('o')})
-                    return @{keyId='credential-key';secretText='Synthetic-one-time-destination-credential-123!'}
+                    $displayName=($Body | ConvertFrom-Json).passwordCredential.displayName
+                    $fixture.App.passwordCredentials=@($fixture.App.passwordCredentials) + @{keyId='credential-key';displayName=$displayName;endDateTime=[datetimeoffset]::UtcNow.AddDays(90).ToString('o')}
+                    return @{keyId='credential-key';secretText='Synthetic-one-time-credential-123!'}
                 }
                 if ($Method -eq 'GET') { return $fixture.App }
                 if ($Method -eq 'PATCH') {
@@ -66,6 +69,7 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
     }
     AfterEach {
         [Environment]::SetEnvironmentVariable('SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET',$originalDestinationInput)
+        [Environment]::SetEnvironmentVariable('SPMOVE_SOURCE_CLIENT_SECRET',$originalSourceInput)
     }
 
     It 'accepts a supplied token after authoritative tenant readback' {
@@ -130,22 +134,38 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
         & $entry @run | Out-Null
         Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Uri -like '*/addPassword' } -Times 0 -Exactly
         $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeNullOrEmpty
+        $env:SPMOVE_SOURCE_CLIENT_SECRET | Should -BeNullOrEmpty
     }
 
     It 'rejects credential issuance in PostDeploy before reaching Graph' {
         $run.Phase='PostDeploy'
-        { & $entry @run -CreateClientSecret } | Should -Throw '*requires -Phase PreDeploy -Side Destination*'
+        { & $entry @run -CreateClientSecret } | Should -Throw '*requires -Phase PreDeploy and -Side*'
         Should -Invoke Invoke-MgGraphRequest -Times 0 -Exactly
     }
 
-    It 'creates a first destination credential only on explicit request and prevents repeat issuance' -Skip:($Side -ne 'destination') {
+    It 'issues a credential only on explicit request, without removing existing credentials or duplicating on retry' {
+        $inputVariable=if ($Side -eq 'source') { 'SPMOVE_SOURCE_CLIENT_SECRET' } else { 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET' }
+        if ($Side -eq 'source') {
+            $fixture.App.passwordCredentials=@(@{keyId='legacy-key';displayName='existing-source-credential';endDateTime=[datetimeoffset]::UtcNow.AddDays(30).ToString('o')})
+        }
         $result = & $entry @run -CreateClientSecret
         $result.ClientSecretCreated | Should -BeTrue
         $result.HasUnexpiredClientSecret | Should -BeTrue
-        $result.SecretInputVariable | Should -Be 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET'
-        $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeExactly 'Synthetic-one-time-destination-credential-123!'
+        $result.SecretInputVariable | Should -Be $inputVariable
+        [Environment]::GetEnvironmentVariable($inputVariable) | Should -BeExactly 'Synthetic-one-time-credential-123!'
         ($result | ConvertTo-Json) | Should -Not -Match 'Synthetic-one-time'
-        { & $entry @run -CreateClientSecret } | Should -Throw '*already has password credentials*'
+        { & $entry @run -CreateClientSecret } | Should -Throw '*already contains an input*'
+        [Environment]::SetEnvironmentVariable($inputVariable,$null)
+        { & $entry @run -CreateClientSecret } | Should -Throw '*already*'
+        if ($Side -eq 'source') { $fixture.App.passwordCredentials.keyId | Should -Contain 'legacy-key' }
         Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Uri -like '*/addPassword' } -Times 1 -Exactly
+        Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -eq 'DELETE' } -Times 0 -Exactly
+    }
+
+    It 'refuses credential creation when the matching input is already available' {
+        $inputVariable=if ($Side -eq 'source') { 'SPMOVE_SOURCE_CLIENT_SECRET' } else { 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET' }
+        [Environment]::SetEnvironmentVariable($inputVariable,'Synthetic-existing-input-123!')
+        { & $entry @run -CreateClientSecret } | Should -Throw '*already contains an input*'
+        Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -ne 'GET' } -Times 0 -Exactly
     }
 }

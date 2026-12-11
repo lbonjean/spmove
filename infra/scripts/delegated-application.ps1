@@ -12,6 +12,8 @@ function Set-DelegatedApplication {
     $handoffPath = Join-Path $InstancePath 'predeploy.json'
     $handoff = Get-Content -Raw -LiteralPath $handoffPath | ConvertFrom-Json -AsHashtable
     $source = $Side -eq 'Source'
+    $secretInputVariable = if ($source) { 'SPMOVE_SOURCE_CLIENT_SECRET' } else { 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET' }
+    $credentialDisplayName = if ($source) { "spmove-$($handoff.instance)-source" } else { "spmove-$($handoff.instance)-delegated" }
     $clientId = [guid]$(if ($source) { $handoff.sourceClientId } else { $handoff.destinationDelegatedClientId })
     if ($clientId -eq [guid]::Empty) { throw 'The instance handoff lacks the selected delegated client ID.' }
     $objectField = if ($source) { 'sourceApplicationObjectId' } else { 'destinationDelegatedApplicationObjectId' }
@@ -22,9 +24,13 @@ function Set-DelegatedApplication {
         $handoff[$objectField] -and $handoff[$objectField] -ne $app.id) { throw 'Unexpected application registration.' }
     if ($Phase -eq 'PostDeploy' -and !$handoff[$objectField]) { throw 'Run PreDeploy for this side before PostDeploy.' }
     if ($CreateClientSecret) {
-        if ($Phase -ne 'PreDeploy' -or $Side -ne 'Destination') { throw 'Initial destination credentials belong to PreDeploy.' }
-        if (@($app.passwordCredentials | Where-Object { $_ }).Count) { throw 'The destination app already has password credentials. Reuse an existing value or arrange an explicit rotation.' }
-        if ($env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET) { throw 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET already contains an input. Use deploy.ps1 -DeploySecrets.' }
+        if ($Phase -ne 'PreDeploy') { throw 'Explicit credential creation belongs to PreDeploy.' }
+        if ([Environment]::GetEnvironmentVariable($secretInputVariable)) { throw "$secretInputVariable already contains an input. Use deploy.ps1 -DeploySecrets." }
+        $existingCredentials = @($app.passwordCredentials | Where-Object { $_ })
+        if (!$source -and $existingCredentials.Count) { throw 'The destination app already has password credentials. Reuse an existing value or arrange an explicit rotation.' }
+        if ($source -and ($existingCredentials | Where-Object { $_.displayName -eq $credentialDisplayName })) {
+            throw 'A source setup credential was already issued. Reuse its value or arrange an explicit rotation.'
+        }
     }
 
     $wanted = @(
@@ -88,17 +94,17 @@ function Set-DelegatedApplication {
         } finally { [IO.File]::Delete($tempPath) }
     }
     if ($CreateClientSecret) {
-        # Explicit first credential only. Keep its one-time value in this operator process for Bicep input.
+        # Explicit issuance only; existing source credentials remain usable until the new value is deployed.
         $credential = $null
         try {
-            $credentialBody = @{passwordCredential=@{displayName="spmove-$($handoff.instance)-delegated";endDateTime=[datetime]::UtcNow.AddDays(90).ToString('o')}}
+            $credentialBody = @{passwordCredential=@{displayName=$credentialDisplayName;endDateTime=[datetime]::UtcNow.AddDays(90).ToString('o')}}
             $credential = Invoke-MgGraphRequest -Method POST -Uri "$appUri/addPassword" -ContentType 'application/json' -Body ($credentialBody | ConvertTo-Json)
-            if (!$credential.secretText -or !$credential.keyId) { throw 'Entra did not return a usable initial credential. Review the app before retrying.' }
+            if (!$credential.secretText -or !$credential.keyId) { throw 'Entra did not return a usable credential. Review the app before retrying.' }
             $credentialKeyId = $credential.keyId
             if ($credential.secretText.Length -lt 24 -or $credential.secretText -cnotmatch '[a-z]' -or
                 $credential.secretText -cnotmatch '[A-Z]' -or $credential.secretText -notmatch '\d' -or
                 $credential.secretText -notmatch '[^\p{L}\p{N}\s]') { throw "Credential $credentialKeyId does not meet the configured password requirements. Review the app before retrying." }
-            [Environment]::SetEnvironmentVariable('SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET', $credential.secretText)
+            [Environment]::SetEnvironmentVariable($secretInputVariable, $credential.secretText)
         } finally {
             if ($credential) { $credential.Clear() }
         }
@@ -113,7 +119,7 @@ function Set-DelegatedApplication {
         HasUnexpiredClientSecret=[bool]@($verified.passwordCredentials | Where-Object { [datetimeoffset]$_.endDateTime -gt [datetimeoffset]::UtcNow }).Count
         Consent='Managed separately by the tenant administrator'
         ClientSecretCreated=$CreateClientSecret.IsPresent
-        SecretInputVariable=$(if ($CreateClientSecret) { 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET' } else { $null })
+        SecretInputVariable=$(if ($CreateClientSecret) { $secretInputVariable } else { $null })
         CredentialKeyId=$(if ($CreateClientSecret) { $credentialKeyId } else { $null })
     }
 }
