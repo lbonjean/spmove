@@ -1,6 +1,6 @@
 import unittest
 
-from version_comparison import compare_versions
+from version_comparison import compare_versions, compare_selected
 
 
 class ComparisonTests(unittest.TestCase):
@@ -22,3 +22,9 @@ class ComparisonTests(unittest.TestCase):
     def test_reports_unexpected_and_missing_labels(self):
         result = compare_versions(self.source, [dict(self.target[0], label="2.0")], self.resolved)
         self.assertEqual({d["field"] for d in result["differences"]}, {"missing", "unexpected"})
+
+    def test_current_only_allows_native_numbering_but_still_checks_content_author_time_and_count(self):
+        native = dict(self.target[0],label="1.0")
+        self.assertTrue(compare_selected(self.source,[native],self.resolved,"current")["verified"])
+        self.assertFalse(compare_selected(self.source,[dict(native,sha256="changed")],self.resolved,"current")["verified"])
+        self.assertFalse(compare_selected(self.source,[native,native],self.resolved,"current")["verified"])

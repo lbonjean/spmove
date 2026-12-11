@@ -19,7 +19,7 @@ from checkpoint import stage_revision
 from author_resolution import DirectoryUnavailable, resolve_revisions
 from migration_manifest import file_manifests
 from source_inventory import DownloadRedirect, GRAPH, SourceGraph, find_acceptance_fixture, find_document, inventory, segment
-from version_comparison import compare_versions
+from version_comparison import compare_selected
 
 
 class TrialError(Exception):
@@ -46,8 +46,10 @@ class Trial:
         self.operation = "preflight"
         self.http = urllib.request.build_opener(DownloadRedirect())
 
-    def request(self, operation, url, body=None):
+    def request(self, operation, url, body=None, *, method=None, etag=None):
         self.operation = operation
+        if (body is not None or method not in (None, "GET")) and getattr(self, "guard", None):
+            self.guard()
         for field, setting in (("sourcetenant", "SOURCE_TENANT_ID"), ("desttenant", "DESTINATION_TENANT_ID"),
                                ("sourceclient", "SOURCE_CLIENT_ID"), ("destclient", "AZURE_CLIENT_ID")):
             if self.state.get(field) and self.state[field].casefold() != os.environ[setting].casefold():
@@ -60,13 +62,15 @@ class Trial:
             raise TrialError("InvalidResource")
         token = self.credential.get_token(resource + "/.default").token
         data = None if body is None else json.dumps(body).encode()
-        request = urllib.request.Request(url, data=data, headers={
+        request = urllib.request.Request(url, data=data, method=method, headers={
             "Content-Type": "application/json;odata=nometadata", "Accept": "application/json;odata=nometadata"
             if resource == self.origin else "application/json"})
         request.add_unredirected_header("Authorization", "Bearer " + token)
+        if etag:
+            request.add_header("If-Match", etag)
         try:
             with self.http.open(request, timeout=60) as response:
-                return json.load(response)
+                return {} if response.status == 204 else json.load(response)
         except urllib.error.HTTPError as error:
             raise TrialError("HTTP" + str(error.code)) from None
 
@@ -116,11 +120,16 @@ class Trial:
                                       segment(self.state["file"]) + "?$select=id")["id"]
         else:
             drive_id, item_id = find_document(source, site_id, self.state["file"])
-        source_rows = inventory(source, site_id, drive_id, item_id)
+        mode = self.state.get("versionmode", "history")
+        if self.state.get("sourceetag"):
+            if source.metadata(GRAPH + "/drives/" + segment(drive_id) + "/items/" + segment(item_id) +
+                               "?$select=eTag")["eTag"] != self.state["sourceetag"]:
+                raise TrialError("SourceChangedSincePreview")
+        source_rows = inventory(source, site_id, drive_id, item_id, mode=mode)
         rows = source_rows["revisions"]
         save("preparing", labels=",".join(r["label"] for r in rows),
              authorcount=str(len({r["authorId"] for r in rows})))
-        if (int(settings["MajorVersionLimit"]) < sum(r["label"].endswith(".0") for r in rows) or
+        if mode == "history" and (int(settings["MajorVersionLimit"]) < sum(r["label"].endswith(".0") for r in rows) or
                 (not settings["EnableMinorVersions"] and any(not r["label"].endswith(".0") for r in rows))):
             raise TrialError("VersionSettingsIncompatible")
         self.report("inventory.json", source_rows)
@@ -206,7 +215,7 @@ class Trial:
                 if digest.hexdigest() != row["sha256"] or data.get_blob_properties().size != row["bytes"]:
                     raise TrialError("StagedRevisionMismatch")
                 staged[row["label"]] = dict(name=name, snapshot=snapshot, sha256=digest.hexdigest(), bytes=row["bytes"])
-            if inventory(source, site_id, drive_id, item_id) != source_rows:
+            if inventory(source, site_id, drive_id, item_id, mode=mode) != source_rows:
                 raise TrialError("SourceChanged")
             folder_name = "spmove-" + self.job
             try:
@@ -236,7 +245,7 @@ class Trial:
                               siteVersion=str(web["UIVersion"]))
                 self.report("target.json", target)
             self.operation = "stage-manifests"
-            for name, xml in file_manifests(target, source_rows, staged, resolved).items():
+            for name, xml in file_manifests(target, source_rows, staged, resolved, mode=mode).items():
                 blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)
                 try:
                     blob.upload_blob(xml, overwrite=False)
@@ -344,7 +353,7 @@ class Trial:
         resolved = self.saved("resolutions.json")
         item = self.request("destination-item", GRAPH + "/drives/" + segment(intent["driveId"]) +
                             "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
-                            "?$select=id,sharepointIds")
+                            "?$select=id,eTag,sharepointIds")
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
             raise TrialError("DestinationIdentityMismatch")
         graph = SourceGraph.__new__(SourceGraph)
@@ -352,11 +361,12 @@ class Trial:
         graph.token = self.credential.get_token("https://graph.microsoft.com/.default").token
         self.operation = "destination-readback"
         dest = inventory(graph, intent["siteId"], intent["driveId"], item["id"])
-        result = compare_versions(source["revisions"], dest["revisions"], resolved)
+        result = compare_selected(source["revisions"], dest["revisions"], resolved, self.state.get("versionmode", "history"))
         self.report("recovery-comparison.json" if recovering else "comparison.json", dict(result, observed=dest["revisions"]))
         fields = ",".join(sorted({d["field"] for d in result["differences"]}))
         save("verified" if result["verified"] else "mismatch", revisions=str(len(dest["revisions"])),
-             differences=str(len(result["differences"])), fields=fields, recovered="yes" if recovering else "no")
+             differences=str(len(result["differences"])), fields=fields, recovered="yes" if recovering else "no",
+             destinationetag=item.get("eTag", ""))
 
 
 def migration_trace(container, key):

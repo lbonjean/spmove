@@ -1,0 +1,411 @@
+import json
+import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError, ResourceModifiedError
+from library_inventory import tree, revisions, options, compatible
+from library_job import LibraryJob, claim_destination, release_destination
+from trial_import import TrialError
+from operator_api import confirm_library
+import folder_metadata
+
+
+class Blob:
+    def __init__(self):
+        self.data = None
+        self.etag = 0
+
+    def upload_blob(self, data, overwrite=False, **kwargs):
+        if "etag" in kwargs:
+            if kwargs["etag"] != self.etag:
+                raise ResourceModifiedError("stale checkpoint")
+        if self.data is not None and not overwrite:
+            raise ResourceExistsError()
+        self.data = data
+        self.etag += 1
+        return {"etag":self.etag}
+
+    def download_blob(self):
+        if self.data is None:
+            raise ResourceNotFoundError()
+        return SimpleNamespace(readall=lambda:self.data, properties=SimpleNamespace(etag=self.etag))
+
+    def delete_blob(self, **kwargs):
+        assert kwargs["etag"] == self.etag
+        self.data = None
+
+
+class Control:
+    def __init__(self):
+        self.metadata = None
+
+    def get_container_properties(self):
+        if self.metadata is None:
+            raise ResourceNotFoundError()
+        return SimpleNamespace(metadata=self.metadata.copy(), etag="etag")
+
+    def acquire_lease(self, **kwargs):
+        return self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        pass
+
+    def set_container_metadata(self, metadata, **kwargs):
+        self.metadata = metadata.copy()
+
+    def renew(self):
+        pass
+
+    def release(self):
+        pass
+
+
+class Blobs:
+    def __init__(self):
+        self.blobs, self.controls = {}, {}
+
+    def get_blob_client(self, container, name):
+        return self.blobs.setdefault((container,name), Blob())
+
+    def get_container_client(self, name):
+        return self.controls.setdefault(name, Control())
+
+    def create_container(self, name, metadata):
+        control = self.get_container_client(name)
+        if control.metadata is not None:
+            raise ResourceExistsError()
+        control.metadata = metadata.copy()
+
+
+def settings(**overrides):
+    return dict(EnableVersioning=True, EnableMinorVersions=True, MajorVersionLimit=100,
+                ForceCheckout=False, EffectiveBasePermissions={"Low":str(1<<30)}, **overrides)
+
+
+class Graph:
+    def __init__(self, count=2):
+        self.count, self.urls = count, []
+
+    def metadata(self, url):
+        self.urls.append(url)
+        if "/root/children" in url:
+            return {"value":[{"id":"i"+str(i), "name":f"{i:02}.md", "file":{}, "eTag":"source-etag"}
+                             for i in reversed(range(self.count))]}
+        if "/versions" in url:
+            return {"value":[{"id":label, "size":size, "lastModifiedDateTime":"2026-12-11T12:00:00Z",
+                              "lastModifiedBy":{"user":{"id":"author"}}} for label,size in (("2.0",10),("1.0",3))]}
+        if url.endswith("?$select=eTag"):
+            return {"eTag":"source-etag"}
+        raise AssertionError(url)
+
+    def open(self, url):
+        raise AssertionError("Preview must not download document bytes")
+
+
+class InventoryTests(unittest.TestCase):
+    def test_limit_is_applied_after_deterministic_sort_and_counts_skips_in_the_selection(self):
+        self.assertEqual([row["id"] for row in tree(Graph(12),"src",10)["documents"]], ["i"+str(i) for i in range(10)])
+        self.assertEqual(tree(Graph(2),"src",10)["available"], 2)
+        self.assertEqual(options("history",None), ("history",None))
+        for limit in (0,-1,1.5,True,"10"):
+            with self.subTest(limit=limit), self.assertRaises(ValueError):
+                options("history",limit)
+
+    def test_paged_nested_and_empty_folders_and_equal_sized_revisions_remain_distinct(self):
+        graph = Mock()
+        graph.metadata.side_effect = [
+            {"value":[{"id":"nested", "name":"A", "folder":{}, "eTag":"e"}], "@odata.nextLink":"https://graph.microsoft.com/v1.0/next"},
+            {"value":[{"id":"empty", "name":"Empty", "folder":{}, "eTag":"e"}]},
+            {"value":[]},
+            {"value":[{"id":"doc", "name":"same.md", "file":{}, "eTag":"e"}]}]
+        result = tree(graph,"src")
+        self.assertEqual([row["path"] for row in result["documents"]], ["A/same.md"])
+        self.assertEqual([row["path"] for row in result["folders"]], ["A","Empty"])
+        graph = Mock()
+        graph.metadata.side_effect = [{"value":[{"id":"1.0","size":3,"lastModifiedDateTime":"2026-12-11T12:00:00Z","lastModifiedBy":{"user":{"id":"a"}}},
+                                                {"id":"1.1","size":3,"lastModifiedDateTime":"2026-12-11T12:01:00Z","lastModifiedBy":{"user":{"id":"a"}}}]}, {"eTag":"e"}]
+        self.assertEqual([r["label"] for r in revisions(graph,"src",{"id":"doc","etag":"e"},"history")], ["1.1","1.0"])
+
+    def test_incomplete_pagination_foreign_redirect_duplicates_and_inaccessible_content_block_preview(self):
+        for page in ({"value":[], "@odata.nextLink":"https://foreign.test/token"}, {},
+                     {"value":[{"id":"x","name":"x","file":{},"eTag":"e"}]*2}):
+            graph = Mock()
+            graph.metadata.return_value = page
+            with self.subTest(page=page), self.assertRaises(ValueError):
+                tree(graph,"src")
+        graph = Mock()
+        graph.metadata.side_effect = PermissionError()
+        with self.assertRaises(PermissionError):
+            tree(graph,"src")
+
+
+class JobTests(unittest.TestCase):
+    def setUp(self):
+        self.blobs, self.credential = Blobs(), Mock()
+        self.state = {"job":str(uuid4()), "kind":"library", "phase":"inventory-requested", "submitter":str(uuid4()),
+            "upn":"user@example.test", "site":"https://dst.sharepoint.com/sites/test", "sourcetenant":"source", "desttenant":"dest",
+            "sourceclient":"source-client", "destclient":"destination-client", "sourcesite":"src-site", "destsite":"dst-site",
+            "sourcedrive":"src", "destdrive":"dst", "versionmode":"history", "limit":""}
+
+    def job(self):
+        return LibraryJob(self.state, self.blobs, self.credential)
+
+    def test_preview_resumes_in_batches_and_makes_no_destination_writes(self):
+        def save(phase, **data):
+            self.state.update(phase=phase, **data)
+        graph = Graph(6)
+        with patch.object(LibraryJob,"source",return_value=graph), patch.object(LibraryJob,"settings",return_value=settings()), patch.object(
+                LibraryJob,"request",side_effect=AssertionError("Unexpected destination write")):
+            self.job().preview(save)
+            self.assertEqual(self.state["phase"], "inventorying")
+            self.assertEqual(self.state["scanned"], "5")
+            self.job().preview(save)
+        self.assertEqual(self.state["phase"], "preview")
+        self.assertEqual(self.state["selectedbytes"], "78")
+        self.assertEqual(self.state["selected"], "6")
+        self.assertEqual(len([url for url in graph.urls if "/versions" in url]), 6)
+
+    def test_current_only_preview_counts_only_the_current_payload_and_checks_settings(self):
+        self.state["versionmode"] = "current"
+        with patch.object(LibraryJob,"source",return_value=Graph(2)), patch.object(LibraryJob,"settings",return_value=settings()):
+            saved = Mock()
+            self.job().preview(saved)
+        self.assertEqual(saved.call_args.kwargs["selectedbytes"], "20")
+        self.assertEqual(saved.call_args.kwargs["versioncount"], "2")
+        self.assertFalse(compatible([], dict(settings(),ForceCheckout=True)))
+        self.assertFalse(compatible([], dict(settings(),EnableVersioning=False)))
+
+    def test_destination_claim_is_exclusive_idempotent_and_conditionally_released(self):
+        claim_destination(self.blobs,self.state)
+        claim_destination(self.blobs,self.state)
+        with self.assertRaises(ValueError):
+            claim_destination(self.blobs,dict(self.state,job=str(uuid4())))
+        release_destination(self.blobs,self.state)
+        claim_destination(self.blobs,dict(self.state,job=str(uuid4())))
+
+    def test_uncertain_child_stops_the_parent_and_keeps_the_destination_reserved(self):
+        progress = {"outcomes":{"doc":{"outcome":"indeterminate"}},"warnings":{}}
+        save = Mock()
+        with patch("library_job.release_destination") as release:
+            self.job().summary(save,{"documents":[{}]},progress)
+        self.assertEqual(save.call_args.args,("indeterminate",))
+        self.assertEqual(save.call_args.kwargs["error"],"ChildImportUncertain")
+        release.assert_not_called()
+
+    def test_confirmation_is_bound_to_owner_and_frozen_selection_and_rechecks_owners(self):
+        self.state.update(phase="preview",compatible="yes")
+        self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
+        self.job().report("selection.json",{"source":"https://src.sharepoint.com/sites/test","destination":self.state["site"]})
+        self.job().report("library-inventory.json",{"documents":[]})
+        account = {"id":self.state["submitter"]}
+        with patch("operator_api.verified_sites",return_value=(Mock(),Mock(),[{"id":"src-site"},{"id":"dst-site"}])) as owners, patch(
+                "operator_api.grant_plans",return_value=[{"ready":True},{"ready":True}]), patch.object(LibraryJob,"settings",return_value=settings()):
+            with self.assertRaises(PermissionError):
+                confirm_library(self.blobs,self.credential,{"id":"foreign"},{},{"job":self.state["job"]})
+            result = confirm_library(self.blobs,self.credential,account,{},{"job":self.state["job"]})
+            self.assertEqual(result,{"job":self.state["job"]})
+            self.assertEqual(self.blobs.get_container_client("spmove-job-"+self.state["job"]).metadata["phase"],"requested")
+            with self.assertRaises(ValueError):
+                confirm_library(self.blobs,self.credential,account,{},{"job":self.state["job"],"limit":99})
+            owners.side_effect = PermissionError()
+            with self.assertRaises(PermissionError):
+                confirm_library(self.blobs,self.credential,account,{},{"job":self.state["job"]})
+
+    def test_existing_unverified_file_is_never_imported_and_unchanged_verified_baseline_skips(self):
+        job = self.job()
+        row = {"id":"i0","path":"test.md","etag":"source-etag"}
+        progress = {"outcomes":{}}
+        existing = {"id":"dest-file","eTag":"dest-etag"}
+        with patch.object(LibraryJob,"source",return_value=Graph()), patch.object(LibraryJob,"optional_item",return_value=existing):
+            job.document(row,progress)
+            self.assertEqual(progress["outcomes"]["i0"]["outcome"],"conflicted")
+            self.assertEqual(self.blobs.controls,{})
+            job.baseline_blob(row).upload_blob(json.dumps({"sourceetag":"source-etag","destinationid":"dest-file","destinationetag":"dest-etag"}).encode())
+            progress = {"outcomes":{}}
+            job.document(row,progress)
+            self.assertEqual(progress["outcomes"]["i0"]["outcome"],"skipped")
+
+    def test_resumed_documents_reuse_children_and_same_names_in_different_folders_get_distinct_jobs(self):
+        job = self.job()
+        progress = {"documents":{},"folders":{},"warnings":{},"outcomes":{}}
+        first = {"id":"a","path":"A/same.md","etag":"source-etag"}
+        second = dict(first,id="b",path="B/same.md")
+        with patch.object(LibraryJob,"source",return_value=Graph()),patch.object(LibraryJob,"optional_item",return_value=None):
+            job.document(first,progress)
+            job.checkpoint(progress)
+            resumed = self.job().progress()
+            self.job().document(first,resumed)
+            self.job().document(second,resumed)
+        self.assertEqual(len(self.blobs.controls),2)
+        self.assertEqual(progress["outcomes"]["a"]["child"],resumed["outcomes"]["a"]["child"])
+        self.assertNotEqual(resumed["outcomes"]["a"]["child"],resumed["outcomes"]["b"]["child"])
+
+    def test_publishing_reconciles_lost_ack_and_counts_bytes_once_without_reimport(self):
+        job = self.job()
+        file_id = str(uuid4())
+        row = {"id":"i0","path":"A/test.md","etag":"source-etag","versions":[{"bytes":7}]}
+        evidence = {"label":"1.0","bytes":7,"utc":"2026-12-11T12:00:00Z","authorId":"author","sha256":"digest"}
+        child = Mock(state={"destinationetag":"verified-stage-etag"})
+        child.saved.side_effect = lambda name: {"intent.json":{"folderId":"temporary","target":{"fileId":file_id},"name":"test.md"},
+            "inventory.json":{"revisions":[evidence]},"resolutions.json":{"1.0":{"destinationAuthorId":"author"}}}[name]
+        existing = {"id":"dest-file","eTag":"dest-etag","sharepointIds":{"listItemUniqueId":file_id}}
+        progress = {"outcomes":{"i0":{"child":"child"}},"folders":{"A":{"id":"parent"}},"warnings":{}}
+        with patch.object(LibraryJob,"optional_item",return_value=existing), patch("library_job.inventory",return_value={"revisions":[evidence]}), patch.object(
+                LibraryJob,"request",side_effect=lambda op,*args,**kwargs: {"value":[{}]} if op=="staging-folder-contents" else {"eTag":"folder-etag"}) as request:
+            job.publish(row,progress,child,existing)
+            job.publish(row,progress,child,existing)
+        self.assertEqual(progress["outcomes"]["i0"]["written"],7)
+        self.assertEqual(progress["outcomes"]["i0"]["outcome"],"created")
+        self.assertFalse(any(call.args[0]=="publish-new-file" for call in request.call_args_list))
+
+    def test_external_creation_during_publish_is_a_conflict_and_edited_staging_is_never_moved(self):
+        job = self.job()
+        file_id = str(uuid4())
+        child = Mock(state={"destinationetag":"verified-stage-etag"})
+        child.saved.return_value = {"folderId":"temp","name":"test.md","target":{"fileId":file_id}}
+        row = {"id":"doc","path":"test.md"}
+        def call(op,*args,**kwargs):
+            if op=="read-staged-file":
+                return {"id":"stage","eTag":"verified-stage-etag","sharepointIds":{"listItemUniqueId":file_id}}
+            self.assertEqual(op,"publish-new-file")
+            self.assertEqual(kwargs["method"],"PATCH")
+            self.assertEqual(kwargs["etag"],"verified-stage-etag")
+            self.assertIn("conflictBehavior=fail",args[0])
+            raise TrialError("HTTP409")
+        progress = {"outcomes":{"doc":{}},"folders":{"":{"id":"root"}}}
+        with patch.object(LibraryJob,"request",side_effect=call):
+            job.publish(row,progress,child,None)
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
+        with patch.object(LibraryJob,"request",return_value={"id":"stage","eTag":"externally-edited","sharepointIds":{"listItemUniqueId":file_id}}) as request:
+            with self.assertRaisesRegex(TrialError,"VerifiedStagingChanged"):
+                job.publish(row,progress,child,None)
+            self.assertEqual(request.call_count,1)
+
+    def test_summary_is_derived_from_outcomes_and_never_counts_retries_or_skips_as_written(self):
+        progress = {"outcomes":{"a":{"outcome":"created","written":7},"b":{"outcome":"skipped"},
+                                "c":{"outcome":"conflicted"}},"warnings":{}}
+        save = Mock()
+        with patch("library_job.release_destination"):
+            self.job().summary(save,{"documents":[{},{},{}]},progress)
+            self.job().summary(save,{"documents":[{},{},{}]},progress)
+        self.assertEqual(save.call_args.args,("completed",))
+        self.assertEqual(save.call_args.kwargs["writtenbytes"],"7")
+        self.assertEqual(save.call_args.kwargs["created"],"1")
+        self.assertEqual(save.call_args.kwargs["skipped"],"1")
+        self.assertEqual(save.call_args.kwargs["conflicted"],"1")
+
+    def test_known_lost_lease_prevents_external_writes_and_progress_changes(self):
+        from azure.core.exceptions import ResourceModifiedError
+        job = self.job()
+        job.guard = Mock(side_effect=ResourceModifiedError("lease lost"))
+        with self.assertRaises(ResourceModifiedError):
+            job.request("publish", "https://graph.microsoft.com/v1.0/drives/dst/items/doc", {},method="PATCH",etag="old")
+        with self.assertRaises(ResourceModifiedError):
+            job.checkpoint({})
+        self.credential.get_token.assert_not_called()
+        self.assertEqual(self.blobs.blobs,{})
+
+    def test_stale_worker_cannot_overwrite_a_newer_progress_checkpoint(self):
+        self.job().checkpoint({"outcomes":{}})
+        first, second = self.job(), self.job()
+        progress = first.progress()
+        second.progress()
+        progress["outcomes"]["a"] = {"outcome":"created"}
+        first.checkpoint(progress)
+        with self.assertRaises(ResourceModifiedError):
+            second.checkpoint({"outcomes":{}})
+        self.assertIn("a",self.job().progress()["outcomes"])
+
+    def test_failed_progress_read_after_import_ack_remains_pending_then_indeterminate_without_resubmission(self):
+        from contextlib import contextmanager
+        from job_worker import run_job
+        state = dict(self.state,kind="library-document",phase="submitted",importid=str(uuid4()))
+        self.blobs.create_container("spmove-job-"+state["job"],metadata=state)
+        @contextmanager
+        def clients():
+            yield self.blobs,self.credential
+        with patch("job_worker.clients",clients),patch("job_worker.Trial.verify",side_effect=TrialError("HTTP403")) as verify, patch(
+                "job_worker.Trial.submit") as submit:
+            for attempt in range(10):
+                run_job(state["job"])
+                phase = self.blobs.get_container_client("spmove-job-"+state["job"]).metadata["phase"]
+                self.assertEqual(phase,"indeterminate" if attempt==9 else "submitted")
+            self.assertEqual(verify.call_count,10)
+            submit.assert_not_called()
+
+    def test_preview_api_creates_only_private_inventory_work_and_rejects_a_file_override(self):
+        import base64
+        from contextlib import contextmanager
+        from operator_api import operator_route
+        import azure.functions as func
+        source,destination = "https://src.sharepoint.com/sites/test",self.state["site"]
+        policy = {"origin":"https://operator.test", "operators":{"sub":{"id":self.state["submitter"],"upn":"user@example.test","tenant":"dest"}}}
+        blobs = Mock()
+        blobs.get_container_client.return_value.get_container_properties.return_value.metadata={"policy":json.dumps(policy)}
+        @contextmanager
+        def clients():
+            yield blobs,self.credential
+        claims = {"identityProvider":"aad","userId":"sub","userDetails":"user@example.test","userRoles":["authenticated"]}
+        payload = {"source":source,"destination":destination,"sourcedrive":"src","destdrive":"dst","mode":"history","limit":10}
+        def request(data):
+            return func.HttpRequest("POST","https://operator.test/api/operator/preview",route_params={"action":"preview"},
+                headers={"Origin":policy["origin"],"X-MS-CLIENT-PRINCIPAL":base64.b64encode(json.dumps(claims).encode()).decode()},body=json.dumps(data).encode())
+        libs = [[{"id":"src","name":"Documents","webUrl":source+"/Docs"}],
+                [{"id":"dst","name":"Target","webUrl":destination+"/Docs"}]]
+        with patch.dict("os.environ",SOURCE_TENANT_ID="source",DESTINATION_TENANT_ID="dest",SOURCE_CLIENT_ID="source-client",SOURCE_CLIENT_SECRET="private-fixture",AZURE_CLIENT_ID="worker"), patch(
+                "operator_api.clients",clients),patch("operator_api.verified_sites",return_value=(Mock(),Mock(),[
+                    {"id":"src-site","webUrl":source},{"id":"dst-site","webUrl":destination}])),patch(
+                "operator_api.grant_plans",return_value=[{"ready":True},{"ready":True}]),patch(
+                "operator_api.libraries",side_effect=libs+libs),patch("operator_api.SourceGraph"),patch("operator_api.Trial") as trial:
+            response = operator_route.build().get_user_function()(request(payload))
+            self.assertEqual(response.status_code,202)
+            state = blobs.create_container.call_args.kwargs["metadata"]
+            self.assertEqual(state["kind"],"library")
+            self.assertEqual(state["phase"],"inventory-requested")
+            trial.return_value.request.assert_not_called()
+            self.assertNotIn(b"private-fixture",response.get_body())
+            response = operator_route.build().get_user_function()(request(dict(payload,file="other.md")))
+            self.assertEqual(response.status_code,400)
+
+
+class FolderTests(unittest.TestCase):
+    def test_omitted_hidden_color_is_not_assumed_to_be_the_default_color(self):
+        trial, warnings = Mock(), {}
+        trial.request.return_value = {"eTag":"etag","fields":{}}
+        folder_metadata.apply(trial,"dst",{"path":"A","attributes":{"_ColorHex":{"type":"text","value":None}}},
+                              {"id":"folder","created":True},{"_ColorHex":{"text":{}}},warnings)
+        self.assertEqual(len(warnings),1)
+        self.assertFalse(any(call.args[0]=="folder-field-write" for call in trial.request.call_args_list))
+
+    def test_unreadable_color_and_field_metadata_warn_without_blocking_contents(self):
+        warnings, graph = {}, Mock()
+        graph.metadata.side_effect = [{"Title":"Folder"},TrialError("HTTP403")]
+        result = folder_metadata.snapshot(graph,"src",{"id":"folder","path":"A"},{"Title":{"text":{},"id":"schema"}},warnings)
+        self.assertEqual(result["Title"]["value"],"Folder")
+        self.assertEqual(len(warnings),1)
+        graph.metadata.side_effect = TrialError("HTTP403")
+        self.assertEqual(folder_metadata.snapshot(graph,"src",{"id":"folder","path":"B"},{},warnings),{})
+        self.assertEqual(len(warnings),2)
+
+    def test_unavailable_attribute_warns_and_other_fields_continue_without_overwriting_existing_folders(self):
+        warnings, trial = {}, Mock()
+        folder = {"path":"A","attributes":{"_ColorHex":{"type":"text","value":"#ff0000"},"Title":{"type":"text","value":"Folder"}}}
+        columns = {name:{"text":{}} for name in ("_ColorHex","Title")}
+        def request(op,url,body=None,**kwargs):
+            if op=="folder-field-read":
+                return {"eTag":"etag","fields":{"_ColorHex":"#000000","Title":"Old"}}
+            if op=="folder-field-write" and "_ColorHex" in body:
+                raise TrialError("HTTP400")
+            return {"Title":"Folder"}
+        trial.request.side_effect = request
+        folder_metadata.apply(trial,"dst",folder,{"id":"folder","created":True},columns,warnings)
+        self.assertEqual(len(warnings),1)
+        self.assertTrue(any(call.args[0]=="folder-field-write" and call.args[2]=={"Title":"Folder"} for call in trial.request.call_args_list))
+        trial.request.reset_mock()
+        folder_metadata.apply(trial,"dst",folder,{"id":"folder","created":False},columns,warnings)
+        self.assertFalse(any(call.args[0]=="folder-field-write" for call in trial.request.call_args_list))

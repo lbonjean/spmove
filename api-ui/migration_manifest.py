@@ -7,8 +7,17 @@ from xml.etree import ElementTree as ET
 from source_inventory import utc_instant
 
 
-def file_manifests(target, inventory, staged, resolutions):
+def file_manifests(target, inventory, staged, resolutions, mode="history"):
     """Use a stable file ID and an existing trial folder from the import intent."""
+    if mode == "current":
+        if len(inventory["revisions"]) != 1:
+            raise ValueError("Current-only requires exactly one selected revision")
+        current = inventory["revisions"][0]
+        label = current["label"]
+        inventory = dict(inventory, revisions=[dict(current, label="1.0")])
+        staged, resolutions = {"1.0":staged[label]}, {"1.0":resolutions[label]}
+    elif mode != "history":
+        raise ValueError("Invalid revision mode")
     folder = PurePosixPath(target["relativeFolder"])
     name = target["name"]
     if (folder.is_absolute() or ".." in folder.parts or not name or name in (".", "..")

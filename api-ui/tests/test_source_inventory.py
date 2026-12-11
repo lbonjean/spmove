@@ -27,6 +27,11 @@ class Source:
 
 
 class InventoryTests(unittest.TestCase):
+    def test_current_only_reads_no_historical_payload(self):
+        source = Source()
+        source.payloads = {"/content":b"current"}
+        result = inventory(source,"site","library","item",mode="current")
+        self.assertEqual([r["label"] for r in result["revisions"]],["2.0"])
     def test_hashes_current_and_historical_versions(self):
         rows = inventory(Source(), "site", "library", "item")["revisions"]
         for row, label, content, author in zip(rows, ["2.0", "1.1", "1.0"],

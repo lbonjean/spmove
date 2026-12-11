@@ -2,6 +2,13 @@
 from source_inventory import utc_instant
 
 
+def compare_selected(expected, observed, resolutions, mode="history"):
+    # Current-only preserves the selected snapshot; destination-native labels may differ.
+    if mode == "current" and len(expected) == len(observed) == 1:
+        observed = [dict(observed[0], label=expected[0]["label"])]
+    return compare_versions(expected, observed, resolutions)
+
+
 def compare_versions(expected, observed, resolutions):
     """Return a report without document bytes, credentials or identity lookup data."""
     differences = []

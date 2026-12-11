@@ -8,8 +8,8 @@
 
 ## 2. Inventory and confirm
 
-- [ ] 2.1 Implement paged, read-only inventory with stable IDs and relative paths. Test nested and empty folders, duplicate names, equal-content revisions, pagination and inaccessible items.
-- [ ] 2.2 Show inventory totals and version-setting compatibility in the browser. Add and validate the limit and revision-mode controls. Bind confirmation to the selected inventory and operator, and reject incomplete content enumeration while allowing folder attribute warnings. Test limits below and above the document count, stable order and retry selection. Verify preview produces no destination writes.
+- [x] 2.1 Implement paged, read-only inventory with stable IDs and relative paths. Test nested and empty folders, duplicate names, equal-content revisions, pagination and inaccessible items.
+- [x] 2.2 Show inventory totals and version-setting compatibility in the browser. Add and validate the limit and revision-mode controls. Bind confirmation to the selected inventory and operator, and reject incomplete content enumeration while allowing folder attribute warnings. Test limits below and above the document count, stable order and retry selection. Verify preview produces no destination writes.
 
 ## 3. Execute and resume
 

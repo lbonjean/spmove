@@ -12,6 +12,9 @@ from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
 from job_worker import clients
 from source_inventory import GRAPH, SourceGraph, segment
 from trial_import import Trial, TrialError
+from library_inventory import options
+from library_job import LibraryJob, claim_destination
+from azure.core import MatchConditions
 from site_access import (AccessError, begin_sign_in, finish_sign_in, verified_sites,
                          tenant_url, grant_plans, establish_grants)
 
@@ -70,6 +73,39 @@ class DestinationGraph:
             url = page.get("@odata.nextLink")
 
 
+def confirm_library(blobs, credential, account, policy, data):
+    if not isinstance(data, dict) or set(data) != {"job"}:
+        raise ValueError("Ongeldige bevestiging.")
+    job = str(UUID(data["job"]))
+    control = blobs.get_container_client("spmove-job-" + job)
+    with control.acquire_lease(lease_duration=60) as lease:
+        props = control.get_container_properties()
+        state = props.metadata
+        if state.get("kind") != "library" or state.get("submitter") != account["id"]:
+            raise PermissionError
+        trial = LibraryJob(state, blobs, credential)
+        selection = trial.saved("selection.json")
+        delegated_source, delegated_destination, sites = verified_sites(blobs, account, policy, selection)
+        if [site["id"] for site in sites] != [state["sourcesite"], state["destsite"]]:
+            raise PermissionError
+        if not all(row["ready"] for row in grant_plans(delegated_source, delegated_destination, sites)):
+            raise ValueError("Controleer eerst de sitetoegang.")
+        if state["phase"] != "preview":
+            if state["phase"] in ("requested", "preparing", "completed"):
+                return {"job":job}
+            raise ValueError("De inventarisatie is nog niet klaar of is mislukt.")
+        if state.get("compatible") != "yes":
+            raise ValueError("De doelbibliotheek kan de geselecteerde versies niet bewaren.")
+        frozen = trial.saved("library-inventory.json")
+        from library_inventory import compatible
+        if not compatible(frozen["documents"], trial.settings(), state["versionmode"]):
+            raise ValueError("De versie-instellingen zijn gewijzigd. Maak een nieuwe preview.")
+        claim_destination(blobs, state)
+        control.set_container_metadata(dict(state, phase="requested"), lease=lease, etag=props.etag,
+                                       match_condition=MatchConditions.IfNotModified)
+    return {"job":job}
+
+
 @ui.route(route="operator/{action}", methods=["GET", "POST"], auth_level=func.AuthLevel.ANONYMOUS)
 def operator_route(req: func.HttpRequest):
     try:
@@ -81,17 +117,29 @@ def operator_route(req: func.HttpRequest):
                 out = []
                 for row in blobs.list_containers(name_starts_with="spmove-job-", include_metadata=True):
                     m = row.metadata
-                    if m.get("submitter") == account["id"]:
-                        out.append({k: unquote(m.get(k,"")) if k == "file" else m.get(k) for k in ("job","file","phase","revisions","differences","mapped","fallback","operation","error")})
+                    if m.get("submitter") == account["id"] and m.get("kind") != "library-document":
+                        out.append({k: unquote(m.get(k,"")) if k in ("file", "sourcename", "destname") else m.get(k) for k in (
+                            "job","file","phase","kind","sourcename","destname","versionmode","limit","selected","available",
+                            "selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
+                            "skipped","conflicted","failed","warnings","cleaned","revisions","differences","mapped","fallback","operation","error")})
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
-            if req.method != "POST" or action not in ("libraries", "grants", "submit"):
+            if req.method != "POST" or action not in ("libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
+            if action == "confirm":
+                return response(confirm_library(blobs, credential, account, policy, data), 202)
             keys = {"source", "destination"}
             if action == "submit":
                 keys |= {"sourcedrive", "destdrive", "file"}
-            if not isinstance(data, dict) or set(data) != keys or not all(isinstance(v, str) and v for v in data.values()):
+            if action == "preview":
+                keys |= {"sourcedrive", "destdrive", "mode", "limit"}
+            if (not isinstance(data, dict) or set(data) != keys
+                    or not all(isinstance(data[k], str) and data[k] for k in keys - {"limit"})):
                 raise ValueError("Ongeldige invoer.")
+            if action == "preview":
+                options(data["mode"], data["limit"])
+                if data["sourcedrive"] == data["destdrive"]:
+                    raise ValueError("Bron- en doelbibliotheek moeten verschillen.")
             delegated_source, delegated_destination, sites = verified_sites(blobs, account, policy, data)
             source_site, destination_site = sites
             if action == "grants":
@@ -125,6 +173,16 @@ def operator_route(req: func.HttpRequest):
                 error = AccessError("destination", "runtime-read", cause.code)
                 error.site, error.principal = destination_site["webUrl"], state["destclient"]
                 raise error from None
+            if action == "preview":
+                state.update(kind="library", phase="inventory-requested", versionmode=data["mode"],
+                    limit="" if data["limit"] is None else str(data["limit"]), sourcedrive=data["sourcedrive"], destdrive=data["destdrive"],
+                    sourcename=quote(next(row["name"] for row in source_libs if row["id"] == data["sourcedrive"]), safe=""),
+                    destname=quote(next(row["name"] for row in dest_libs if row["id"] == data["destdrive"]), safe=""))
+                if policy.get("authorMapJob"):
+                    state["authormapjob"] = str(UUID(policy["authorMapJob"]))
+                trial.report("selection.json", {key:data[key] for key in ("source", "destination")})
+                blobs.create_container("spmove-job-" + state["job"], metadata=state)
+                return response({"job":state["job"]}, 202)
             name = data["file"].strip()
             parts = name.split("/")
             if any(not p or p in (".","..") or any(ord(c)<32 or c==chr(92) for c in p) for p in parts):
@@ -151,6 +209,7 @@ def operator_route(req: func.HttpRequest):
             state.update({k:data[k] for k in ("sourcedrive","destdrive")}, file=quote(item["name"], safe=""), sourceitem=item["id"], encodedfile="yes")
             if policy.get("authorMapJob"):
                 state["authormapjob"] = str(UUID(policy["authorMapJob"]))
+            claim_destination(blobs, state)
             blobs.create_container("spmove-job-" + state["job"], metadata=state)
             return response({"job":state["job"]}, 202)
     except AccessError as error:

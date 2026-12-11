@@ -142,7 +142,9 @@ def find_acceptance_fixture(graph, site_id):
     return {"inspected": inspected, "candidate": None}
 
 
-def inventory(graph, site_id, drive_id, item_id):
+def inventory(graph, site_id, drive_id, item_id, mode="history"):
+    if mode not in ("history", "current"):
+        raise ValueError("Invalid revision mode")
     drives = graph.collection(f"{GRAPH}/sites/{segment(site_id)}/drives?$select=id")
     if not any(drive["id"] == drive_id for drive in drives):
         raise ValueError("Library outside the configured source site")
@@ -154,6 +156,8 @@ def inventory(graph, site_id, drive_id, item_id):
     versions = list(graph.collection(item + "/versions"))
     if not versions or len({v["id"] for v in versions}) != len(versions):
         raise ValueError("Missing or duplicate source revisions")
+    if mode == "current":
+        versions = versions[:1]
     rows = []
     for index, version in enumerate(versions):
         label = version["id"]

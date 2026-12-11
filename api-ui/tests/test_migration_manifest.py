@@ -49,3 +49,14 @@ class ManifestTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     self.build()
                 self.staged["1.1"][key] = original
+
+    def test_current_only_package_uses_one_native_revision_and_preserves_audit_values(self):
+        row = dict(self.rows[0],label="5.1")
+        result = file_manifests(self.target,{"revisions":[row]}, {"5.1":self.staged["2.0"]},
+                                {"5.1":self.users["2.0"]}, mode="current")
+        files = ET.fromstring(result["Manifest.xml"]).findall(".//{*}File")
+        self.assertEqual(len(files),1)
+        self.assertEqual(files[0].get("Version"),"1.0")
+        self.assertEqual(files[0].get("TimeLastModified"),"2026-01-03T12:00:00")
+        self.assertEqual(files[0].get("ModifiedBy"),"1")
+        self.assertEqual(row["label"],"5.1")

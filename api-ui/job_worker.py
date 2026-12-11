@@ -22,14 +22,14 @@ def clients():
             yield blobs, credential
 
 
-ACTIVE = ("requested", "preparing", "dispatching", "submitted")
-TERMINAL = ("verified", "mismatch", "failed", "indeterminate")
+ACTIVE = ("requested", "preparing", "dispatching", "submitted", "inventory-requested", "inventorying")
+TERMINAL = ("verified", "mismatch", "failed", "indeterminate", "completed")
 
 
 def cleanup_due(state, now):
     if state.get("phase") not in TERMINAL or state.get("cleaned") == "yes":
         return False
-    if state["phase"] == "verified":
+    if state["phase"] == "verified" or (state["phase"] == "completed" and not int(state.get("failed", "0")) and not int(state.get("conflicted", "0"))):
         return True
     ended = state.get("ended")
     return bool(ended and now >= datetime.fromisoformat(ended) + timedelta(days=7))
@@ -70,26 +70,48 @@ def run_job(job_id):
         try:
             props = control.get_container_properties()
             state = props.metadata
-            trial = Trial(state, blobs, credential)
+            if state.get("kind") == "library":
+                from library_job import LibraryJob
+                trial = LibraryJob(state, blobs, credential)
+            else:
+                trial = Trial(state, blobs, credential)
+
+            def guard():
+                if lost.is_set():
+                    raise ResourceModifiedError("Job lease lost")
+
+            trial.guard = guard
 
             def save(phase, **values):
                 nonlocal props, state
-                if lost.is_set():
-                    raise ResourceModifiedError("Job lease lost")
+                guard()
                 if phase in TERMINAL and not state.get("ended"):
                     values["ended"] = datetime.now(timezone.utc).isoformat()
                 state = dict(state, phase=phase, **values)
                 control.set_container_metadata(state, lease=lease, etag=props.etag,
                                                match_condition=MatchConditions.IfNotModified)
                 props = control.get_container_properties()
+                if phase in ("verified", "mismatch", "completed") and state.get("destdrive") and state.get("kind") != "library-document":
+                    from library_job import release_destination
+                    release_destination(blobs, state)
 
             phase = state["phase"]
             if cleanup_due(state, datetime.now(timezone.utc)):
+                if state.get("kind") == "library":
+                    from library_job import release_destination
+                    if phase not in ("failed", "indeterminate"):
+                        release_destination(blobs, state)
+                    children = [row["child"] for row in trial.progress().get("outcomes", {}).values() if row.get("child")]
+                    if any(blobs.get_container_client("spmove-job-" + child).get_container_properties().metadata.get("cleaned") != "yes"
+                           for child in children):
+                        return
                 cleanup(blobs, job_id)
                 save(phase, cleaned="yes")
                 return
             try:
-                if phase in ("requested", "preparing"):
+                if state.get("kind") == "library":
+                    trial.step(save)
+                elif phase in ("requested", "preparing"):
                     save("preparing")
                     trial.submit(save)
                 elif phase == "submitted":
@@ -100,9 +122,9 @@ def run_job(job_id):
                 raise
             except Exception as error:
                 code = error.code if isinstance(error, TrialError) else type(error).__name__
-                if state["phase"] == "dispatching":
+                if state["phase"] in ("dispatching", "submitted"):
                     attempts = int(state.get("checks", "0")) + 1
-                    save("indeterminate" if attempts >= 10 else "dispatching", checks=str(attempts),
+                    save("indeterminate" if attempts >= 10 else state["phase"], checks=str(attempts),
                          operation=trial.operation, error=code)
                 else:
                     transient = (isinstance(error, (ServiceRequestError, ServiceResponseError, TimeoutError, ConnectionError))

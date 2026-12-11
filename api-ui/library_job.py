@@ -1,0 +1,350 @@
+"""Durable library preview and new-file copy using verified, isolated document imports."""
+import hashlib
+import json
+import os
+import urllib.error
+from urllib.parse import quote
+from uuid import UUID, uuid5
+
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+
+from library_inventory import tree, revisions, compatible
+from source_inventory import GRAPH, SourceGraph, inventory, segment
+from trial_import import Trial, TrialError
+from version_comparison import compare_selected
+import folder_metadata
+
+
+def claim_key(state):
+    binding = state["desttenant"] + ":" + state["destdrive"]
+    return "library-locks/" + hashlib.sha256(binding.encode()).hexdigest() + ".json"
+
+
+def claim_destination(blobs, state):
+    """Keep the library reserved across invocations, including ambiguous imports."""
+    blob = blobs.get_blob_client("jobs", claim_key(state))
+    try:
+        blob.upload_blob(json.dumps({"job":state["job"]}).encode(), overwrite=False)
+    except ResourceExistsError:
+        previous = blob.download_blob()
+        owner = json.loads(previous.readall())
+        if owner["job"] != state["job"]:
+            try:
+                old = blobs.get_container_client("spmove-job-" + str(UUID(owner["job"]))).get_container_properties().metadata
+            except ResourceNotFoundError:
+                old = {}
+            if old.get("phase") not in ("verified", "mismatch", "completed"):
+                raise ValueError("Er loopt al een opdracht voor deze doelbibliotheek, of de uitkomst vereist controle.") from None
+            blob.upload_blob(json.dumps({"job":state["job"]}).encode(), overwrite=True,
+                             etag=previous.properties.etag, match_condition=MatchConditions.IfNotModified)
+
+
+def release_destination(blobs, state):
+    blob = blobs.get_blob_client("jobs", claim_key(state))
+    try:
+        found = blob.download_blob()
+        if json.loads(found.readall())["job"] == state["job"]:
+            blob.delete_blob(etag=found.properties.etag, match_condition=MatchConditions.IfNotModified)
+    except ResourceNotFoundError:
+        pass
+
+
+class DestinationReader:
+    def __init__(self, trial):
+        self.trial = trial
+
+    def metadata(self, url):
+        return self.trial.request("library-read", url)
+
+
+class LibraryJob(Trial):
+    def source(self):
+        return SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
+
+    def progress(self):
+        try:
+            download = self.blobs.get_blob_client("jobs", self.job + "/library-progress.json").download_blob()
+            self._progress_etag = download.properties.etag
+            return json.loads(download.readall())
+        except ResourceNotFoundError:
+            self._progress_etag = None
+            return {"documents":{}, "folders":{}, "warnings":{}}
+
+    def checkpoint(self, progress):
+        if getattr(self, "guard", None):
+            self.guard()
+        blob = self.blobs.get_blob_client("jobs", self.job + "/library-progress.json")
+        etag = getattr(self, "_progress_etag", None)
+        kwargs = {"overwrite":False} if etag is None else {
+            "overwrite":True, "etag":etag, "match_condition":MatchConditions.IfNotModified}
+        result = blob.upload_blob(json.dumps(progress).encode(), **kwargs)
+        self._progress_etag = result["etag"]
+
+    def settings(self):
+        listing = self.request("library-list", GRAPH + "/drives/" + segment(self.state["destdrive"]) + "/list?$select=id")
+        return self.request("library-settings", self.site + "/_api/web/lists(guid'" + str(UUID(listing["id"])) +
+                            "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit,ForceCheckout,EffectiveBasePermissions")
+
+    def step(self, save):
+        if self.state["sourcetenant"] == self.state["desttenant"] or self.state["sourcedrive"] == self.state["destdrive"]:
+            raise TrialError("SourceDestinationMustDiffer")
+        if self.state["phase"] in ("inventory-requested", "inventorying"):
+            self.preview(save)
+        elif self.state["phase"] in ("requested", "preparing"):
+            self.copy(save)
+
+    def preview(self, save):
+        source = self.source()
+        try:
+            selection = self.saved("library-tree.json")
+        except ResourceNotFoundError:
+            selection = tree(source, self.state["sourcedrive"],
+                             int(self.state["limit"]) if self.state.get("limit") else None)
+            self.report("library-tree.json", selection)
+        progress = self.progress()
+        # A bounded number of files per delivery avoids an HTTP-bound preview.
+        pending = [row for row in selection["documents"] if row["id"] not in progress["documents"]]
+        for row in pending[:5]:
+            progress["documents"][row["id"]] = dict(row, versions=revisions(
+                source, self.state["sourcedrive"], row, self.state["versionmode"]))
+            self.checkpoint(progress)
+        if len(pending) > 5:
+            save("inventorying", scanned=str(len(progress["documents"])))
+            return
+        documents = [progress["documents"][row["id"]] for row in selection["documents"]]
+        settings = self.settings()
+        if not int(settings["EffectiveBasePermissions"]["Low"]) & (1 << 30):
+            raise TrialError("DestinationFullControlRequired")
+        result = dict(selection, documents=documents, settings=settings)
+        warnings = progress["warnings"]
+        columns = {}
+        if result["folders"]:
+            try:
+                columns = folder_metadata.schema(source, self.state["sourcesite"], self.state["sourcedrive"])
+            except (TrialError, ValueError, OSError):
+                folder_metadata.warning(warnings, "", "*", "schema", "SourceFolderSchemaUnavailable")
+        for folder in result["folders"]:
+            folder["attributes"] = folder_metadata.snapshot(source, self.state["sourcedrive"], folder, columns, warnings)
+        self.checkpoint(progress)
+        self.report("library-inventory.json", result)
+        save("preview", selected=str(len(documents)), available=str(selection["available"]),
+             foldercount=str(len(selection["folders"])),
+             selectedbytes=str(sum(v["bytes"] for row in documents for v in row["versions"])),
+             versioncount=str(sum(len(row["versions"]) for row in documents)),
+             warnings=str(len(warnings)),
+             compatible="yes" if compatible(documents, settings, self.state["versionmode"]) else "no")
+
+    def optional_item(self, path):
+        base = GRAPH + "/drives/" + segment(self.state["destdrive"])
+        url = base + ("/root:/" + "/".join(segment(p) for p in path.split("/")) if path else "/root")
+        try:
+            return self.request("destination-path", url + "?$select=id,eTag,file,folder,sharepointIds,parentReference")
+        except TrialError as error:
+            if error.code == "HTTP404":
+                return None
+            raise
+
+    def copy(self, save):
+        claim_destination(self.blobs, self.state)
+        frozen = self.saved("library-inventory.json")
+        progress = self.progress()
+        if not compatible(frozen["documents"], self.settings(), self.state["versionmode"]):
+            raise TrialError("VersionSettingsChanged")
+        if frozen["folders"]:
+            source = self.source()
+            for folder in frozen["folders"]:
+                found = source.metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
+                                        "/items/" + segment(folder["id"]) + "?$select=eTag")
+                if found["eTag"] != folder["etag"]:
+                    raise TrialError("SourceFolderChangedSincePreview")
+        # Preview rows and execution outcomes are separate durable records.
+        outcomes = progress.setdefault("outcomes", {})
+        if "" not in progress["folders"]:
+            root = self.optional_item("")
+            if not root or "folder" not in root:
+                raise TrialError("DestinationRootUnavailable")
+            progress["folders"][""] = {"id":root["id"], "created":False}
+        for folder in frozen["folders"]:
+            path = folder["path"]
+            if path in progress["folders"]:
+                continue
+            parent, _, name = path.rpartition("/")
+            existing = self.optional_item(path)
+            if existing and "folder" not in existing:
+                progress["folders"][path] = {"blocked":True}
+                progress["warnings"][path + ":folder"] = "DestinationFolderConflict"
+            elif existing:
+                progress["folders"][path] = {"id":existing["id"], "created":False}
+            elif progress["folders"][parent].get("blocked"):
+                progress["folders"][path] = {"blocked":True}
+            else:
+                try:
+                    result = self.request("create-library-folder", GRAPH + "/drives/" + segment(self.state["destdrive"]) +
+                        "/items/" + segment(progress["folders"][parent]["id"]) + "/children",
+                        {"name":name, "folder":{}, "@microsoft.graph.conflictBehavior":"fail"})
+                    progress["folders"][path] = {"id":result["id"], "created":True}
+                except TrialError as error:
+                    if error.code != "HTTP409":
+                        raise
+                    return  # Re-read a racing creation on the next leased delivery.
+            self.checkpoint(progress)
+        if frozen["folders"] and not progress.get("folderfieldschecked"):
+            try:
+                columns = folder_metadata.schema(DestinationReader(self), self.state["destsite"], self.state["destdrive"])
+            except (TrialError, ValueError):
+                columns = {}
+                folder_metadata.warning(progress["warnings"], "", "*", "schema", "DestinationFolderSchemaUnavailable")
+            for folder in frozen["folders"]:
+                target = progress["folders"][folder["path"]]
+                if not target.get("blocked"):
+                    folder_metadata.apply(self, self.state["destdrive"], folder, target, columns, progress["warnings"])
+            progress["folderfieldschecked"] = True
+            self.checkpoint(progress)
+        for row in frozen["documents"]:
+            if outcomes.get(row["id"], {}).get("outcome"):
+                continue
+            parent = row["path"].rpartition("/")[0]
+            if progress["folders"][parent].get("blocked"):
+                outcomes[row["id"]] = {"outcome":"conflicted", "reason":"DestinationFolderConflict"}
+            else:
+                try:
+                    self.document(row, progress)
+                except TrialError as error:
+                    if error.code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
+                        raise
+                    outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=error.code)
+                except urllib.error.HTTPError as error:
+                    code = "HTTP" + str(error.code)
+                    error.close()
+                    if code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
+                        raise TrialError(code) from None
+                    outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=code)
+            self.checkpoint(progress)
+            self.summary(save, frozen, progress)
+            return
+        self.summary(save, frozen, progress)
+
+    def baseline_blob(self, row):
+        key = ":".join((self.state["sourcetenant"], self.state["sourcedrive"], row["id"],
+                        self.state["desttenant"], self.state["destdrive"], self.state["versionmode"], row["path"]))
+        return self.blobs.get_blob_client("jobs", "library-baselines/" + hashlib.sha256(key.encode()).hexdigest() + ".json")
+
+    def document(self, row, progress):
+        outcomes = progress["outcomes"]
+        outcome = outcomes.setdefault(row["id"], {})
+        current = self.source().metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
+                                       "/items/" + segment(row["id"]) + "?$select=eTag")
+        if current["eTag"] != row["etag"]:
+            if outcome.get("child"):
+                child = self.blobs.get_container_client("spmove-job-" + outcome["child"]).get_container_properties().metadata
+                if child["phase"] in ("requested", "preparing", "dispatching", "submitted"):
+                    return
+                if child["phase"] == "indeterminate":
+                    outcome.update(outcome="indeterminate", reason="ChildImportUncertain")
+                    return
+            outcome.update(outcome="failed", reason="SourceChangedSincePreview")
+            return
+        existing = self.optional_item(row["path"])
+        if not outcome.get("child") and existing:
+            try:
+                baseline = json.loads(self.baseline_blob(row).download_blob().readall())
+            except ResourceNotFoundError:
+                baseline = {}
+            same = (baseline.get("sourceetag") == row["etag"] and baseline.get("destinationid") == existing["id"]
+                    and baseline.get("destinationetag") == existing.get("eTag"))
+            outcome.update(outcome="skipped" if same else "conflicted", reason="" if same else "ExistingDestinationUnverified")
+            return
+        child_id = str(uuid5(UUID(self.job), row["id"]))
+        control = self.blobs.get_container_client("spmove-job-" + child_id)
+        try:
+            child_state = control.get_container_properties().metadata
+        except ResourceNotFoundError:
+            child_state = dict(self.state, job=child_id, kind="library-document", parent=self.job, phase="requested",
+                sourceitem=row["id"], sourceetag=row["etag"], file=quote(row["path"].rsplit("/", 1)[-1], safe=""), encodedfile="yes")
+            for key in ("ended", "selected", "selectedbytes", "compatible", "scanned", "cleaned"):
+                child_state.pop(key, None)
+            self.blobs.create_container("spmove-job-" + child_id, metadata=child_state)
+        outcome["child"] = child_id
+        if child_state["phase"] == "indeterminate":
+            outcome.update(outcome="indeterminate", reason="ChildImportUncertain")
+        elif child_state["phase"] in ("failed", "mismatch"):
+            outcome.update(outcome="failed", reason=child_state.get("error") or child_state["phase"])
+        elif child_state["phase"] == "verified":
+            outcome["publishing"] = True
+            self.checkpoint(progress)
+            child = Trial(child_state, self.blobs, self.credential)
+            self.publish(row, progress, child, existing)
+
+    def publish(self, row, progress, child, existing):
+        outcome = progress["outcomes"][row["id"]]
+        intent = child.saved("intent.json")
+        wanted = intent["target"]["fileId"]
+        if existing and existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
+            outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
+            return
+        base = GRAPH + "/drives/" + segment(self.state["destdrive"])
+        if not existing:
+            staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
+                                  "?$select=id,eTag,sharepointIds")
+            if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
+                raise TrialError("StagedIdentityMismatch")
+            if not child.state.get("destinationetag") or staged.get("eTag") != child.state["destinationetag"]:
+                raise TrialError("VerifiedStagingChanged")
+            # Move only the verified new file; conflict=fail protects an external creation.
+            parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
+            try:
+                self.request("publish-new-file", base + "/items/" + segment(staged["id"]) +
+                    "?@microsoft.graph.conflictBehavior=fail", {"parentReference":{"id":parent},
+                    "name":row["path"].rsplit("/", 1)[-1]}, method="PATCH", etag=staged["eTag"])
+            except TrialError as error:
+                if error.code in ("HTTP409", "HTTP412"):
+                    outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
+                    return
+                raise
+            existing = self.optional_item(row["path"])
+        if not existing or existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
+            raise TrialError("PublishedIdentityMismatch")
+        graph = SourceGraph.__new__(SourceGraph)
+        graph.http, graph.token = self.http, self.credential.get_token("https://graph.microsoft.com/.default").token
+        observed = inventory(graph, self.state["destsite"], self.state["destdrive"], existing["id"])
+        result = compare_selected(child.saved("inventory.json")["revisions"], observed["revisions"],
+                                  child.saved("resolutions.json"), self.state["versionmode"])
+        after = self.optional_item(row["path"])
+        if not result["verified"] or not after or after["eTag"] != existing["eTag"]:
+            outcome.update(outcome="failed", reason="PublishedVerificationMismatch")
+            return
+        self.baseline_blob(row).upload_blob(json.dumps({"sourceetag":row["etag"], "destinationid":existing["id"],
+            "destinationetag":existing["eTag"]}).encode(), overwrite=True)
+        outcome.update(outcome="created", written=sum(v["bytes"] for v in row["versions"]))
+        # Delete only our own empty import folder, with its current ETag.
+        folder_url = base + "/items/" + segment(intent["folderId"])
+        try:
+            folder = self.request("staging-folder-etag", folder_url + "?$select=eTag")
+            children = self.request("staging-folder-contents", folder_url + "/children?$top=1")
+            if children["value"] or children.get("@odata.nextLink"):
+                progress["warnings"][row["id"] + ":staging"] = "StagingFolderNotEmpty"
+            else:
+                self.request("remove-empty-staging-folder", folder_url, method="DELETE", etag=folder["eTag"])
+        except TrialError as error:
+            progress["warnings"][row["id"] + ":staging"] = error.code
+
+    def summary(self, save, frozen, progress):
+        outcomes = progress.get("outcomes", {})
+        counts = {name:sum(row.get("outcome") == name for row in outcomes.values())
+                  for name in ("created", "skipped", "conflicted", "failed")}
+        done = sum(counts.values()) == len(frozen["documents"])
+        uncertain = any(row.get("outcome") == "indeterminate" for row in outcomes.values())
+        for row in outcomes.values():
+            if row.get("outcome") == "failed" and row.get("child"):
+                child = self.blobs.get_container_client("spmove-job-" + row["child"]).get_container_properties().metadata
+                if child["phase"] in ("requested", "preparing", "dispatching", "submitted"):
+                    done = False
+                if child["phase"] == "indeterminate":
+                    uncertain = True
+        phase = "indeterminate" if uncertain else "completed" if done else "preparing"
+        save(phase, **{key:str(value) for key,value in counts.items()}, updated="0",
+             writtenbytes=str(sum(row.get("written", 0) for row in outcomes.values())),
+             warnings=str(len(progress["warnings"])), error="ChildImportUncertain" if uncertain else "")
+        if done and not uncertain:
+            release_destination(self.blobs, self.state)

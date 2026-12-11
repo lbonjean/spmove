@@ -101,13 +101,17 @@ For each selected folder, the system SHALL inventory its source attributes read-
 
 The system SHALL compare existing files before writing. It SHALL skip equivalent revisions, write only newer source revisions selected by the mode and protect divergent or unverified destination content. A retry SHALL avoid duplicating a previously written revision.
 
+Until preservation-safe append is verified, the first release SHALL skip only proven unchanged copies and preserve other existing files as conflicts.
+
 #### Scenario: Full history is extended
 
+- **GIVEN** preservation-safe append has been verified and enabled
 - **WHEN** the destination has matching 1.0 and 2.0 and the source adds 2.1 and 3.0
 - **THEN** full-history mode appends only 2.1 and 3.0, preserves the existing versions and skips all writes on an unchanged rerun
 
 #### Scenario: Current-only copy runs again
 
+- **GIVEN** preservation-safe append has been verified and enabled
 - **WHEN** the last verified source revision was 2.0, the destination is unchanged, and the source now has 2.1 and 3.0
 - **THEN** current-only mode adds just 3.0 and a subsequent run with the same revision skips the file
 
