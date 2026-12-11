@@ -43,8 +43,10 @@ In the destination Graph session, after destination PreDeploy:
 
 The current deployment yields these callbacks:
 
-- Source: `https://proud-grass-031bde403.3.azurestaticapps.net/api/operator/session/source/callback`.
-- Destination: `https://proud-grass-031bde403.3.azurestaticapps.net/api/operator/session/destination/callback`.
+- Source: `https://proud-grass-031bde403.3.azurestaticapps.net/auth/source/callback`.
+- Destination: `https://proud-grass-031bde403.3.azurestaticapps.net/auth/destination/callback`.
+
+These are Web redirect URIs for static code-relay pages, not SPA registrations. Run PostDeploy again for each side after this callback change; it adds the new URI and preserves existing ones. Publish both Frontend and Worker before retrying sign-in from the app. No new credentials, consent or Bicep secret deployment are required solely for this callback change. The page receives only a short-lived authorization code in a URL fragment, removes it from the address bar and sends it to the protected API using the existing SWA session. Tokens and the client credential remain server-side.
 
 The original trial setup without -Side remains available for its existing site-grant provisioning. Use -Side for this app-registration handoff so those site-grant operations are not invoked.
 
@@ -52,7 +54,7 @@ The original trial setup without -Side remains available for its existing site-g
 
 Return each phase's Format-List summary and a separate confirmation of admin consent. ConfigurationVerified confirms the phase's declarations or callback, not consent or effective runtime access. HasUnexpiredClientSecret reports credential metadata only; an existing secret value cannot be retrieved from the registration.
 
-The source and destination PreDeploy and PostDeploy summaries were returned by the operator on 2026-12-11. Source declarations and callback already matched; destination declarations and callback were updated and verified. Source consent was also shown in the operator's screenshot. Destination consent still needs separate confirmation. The verified destination application object ID is 9f845bfb-4bb9-435d-8ee4-c8a0ad5c068c. The source has an unexpired password credential; the destination reported none.
+The original source and destination PreDeploy and PostDeploy summaries were returned by the operator on 2026-12-11. Those summaries verified the earlier direct API callbacks; the static callback URIs above still require PostDeploy acceptance. Source consent was shown in the operator's screenshot. Destination consent still needs separate confirmation. The verified destination application object ID is 9f845bfb-4bb9-435d-8ee4-c8a0ad5c068c. The operator later created a destination credential and deployed both secrets; both Function Key Vault references resolved. Literal input integrity remains unverified. These observations do not establish delegated token redemption or site access.
 
 For that first destination credential only, run the following in the current destination Graph PowerShell session:
 

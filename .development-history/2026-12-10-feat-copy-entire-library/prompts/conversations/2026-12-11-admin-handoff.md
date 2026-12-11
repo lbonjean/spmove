@@ -84,3 +84,27 @@ WARNING destination-delegated-client-secret unverified. Operator review required
 The operator reported a completed secret deployment, with both value readbacks unverified. No mismatches or failed deployment were reported. Inspection confirmed that the script discarded CLI stderr, hiding the diagnostic reason. Changed readback to capture the CLI response privately and report only a recognized service-code allowlist or a generic failure category. Raw diagnostics, secret values and hashes are never printed. This does not retry deployment, change access or assume whether networking or authorization caused the live failure.
 
 Validation: eight focused deployment checks passed, including literal value handling, both warnings, recognized error-code reporting and suppression of unknown/raw diagnostic content. Native PowerShell syntax and git whitespace checks passed. A synthetic native-process stderr/exit-code check also confirmed the redirection path. No live vault read was performed by the agent. The next operator command is a metadata-only read of the source secret to establish the actual failure reason. PSScriptAnalyzer remains unavailable as previously recorded.
+
+## Independent source sign-in callback repair
+
+User prompts, verbatim:
+
+```text
+check eens goed in de poc, want het heeft gewerkt.
+```
+
+```text
+is in een van de vorige commits
+```
+
+```text
+los je dat op dat het hier ook werkt? en keep it safe, let op met access tokens. kijk eens hier, daar zit ook zoiets in, een aparte authenticatie naar een backend [https://github.com/cxnmsp/cxnmsp-panel](https://github.com/cxnmsp/cxnmsp-panel)
+```
+
+Earlier browser evidence contained an authorization code. That credential is omitted here; no live authorization response, cookie or token was used by the agent or copied into the repository. The operator confirmed their enrolled destination website identity and migrationoperator role through both ARM and the browser. The prior working PoC commit f570fb4 obtained source tokens with client_credentials; that source reader is unchanged. The new eec6fa9 delegated setup flow added separate ownership/grant verification required by this change and returned directly to a protected API route, where the operator saw a platform HTML 401. The exact platform rejection was not traced live.
+
+Read cxnmsp/cxnmsp-panel at commit 1d3220a350a652799daf0fc4da7a3e626875bf68 through the GitHub connector, particularly its CallbackView, router, API service, static routes and token-acquisition ADR. Its independent frontend callback supplies the relevant landing-page pattern. Its frontend token cache and credential diagnostics were not copied. Repaired this project's callback transport using isolated static /auth/source/callback and /auth/destination/callback pages and code-only fragment response mode. The page scrubs the address before any request and relays only code/state (or error/state) through a same-origin authenticated POST. SWA API role rules, linked-backend protection, enrolled operator/Origin checks and one-time owner/tenant/client/expiry/MSAL validations remain in place. Tokens, credentials and PKCE verifier stay server-side; the page has no browser storage or provider/token diagnostics. New callback URIs are added by the established Entra PostDeploy phase, preserving existing Web redirect URIs. The source app-only reader and destination managed identity are unchanged.
+
+Updated process.md, the administrator handoff and design with the callback migration and separate acceptance requirements. No tenant, consent, credential, infrastructure or publication operation was performed by the agent. Task 1.3 remains open for publication and fresh browser acceptance on both sides. The next operator step is source PostDeploy in the matching existing Graph context, followed by destination PostDeploy and publication of both components.
+
+Validation: 57 Python tests, six Node callback tests (run without subprocess isolation), all 37 Pester tests, TypeScript validation and the Vite production build passed. The first real-library test fixture lacked HTTP response headers and was corrected before the final Python run. MSAL emits its general form_post recommendation; the documented code-only fragment transport is deliberate. Build output contains the static page, relay script and route configuration. A local SWA CLI emulator attempt exited before opening a listener, so emulator route acceptance is unverified; no permissions were changed to troubleshoot that environment. Real Entra/SWA browser acceptance still requires operator publication. Whitespace validation passed and all existing history directories have their indexes.

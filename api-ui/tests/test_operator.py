@@ -37,6 +37,75 @@ class BoundaryTests(unittest.TestCase):
         self.assertFalse(cleanup_due({"phase":"failed","ended":now.isoformat()},now))
         self.assertTrue(cleanup_due({"phase":"failed","ended":(now-timedelta(days=7)).isoformat()},now))
 
+
+class CallbackBoundaryTests(unittest.TestCase):
+    def callback(self, payload=None, origin="https://operator.test", principal=True, raw=None, failure=None):
+        from contextlib import contextmanager
+        from unittest.mock import Mock
+        from operator_api import session_callback
+        import azure.functions as func
+        policy = {"origin":"https://operator.test", "operators":{
+            "sub":{"id":"operator-id", "upn":"user@example.test", "tenant":"tenant"}}}
+        blobs = Mock()
+        blobs.get_container_client.return_value.get_container_properties.return_value.metadata = {"policy":json.dumps(policy)}
+        @contextmanager
+        def clients():
+            yield blobs, Mock()
+        headers = {"Content-Type":"application/json", "Origin":origin}
+        if principal:
+            headers["X-MS-CLIENT-PRINCIPAL"] = base64.b64encode(json.dumps({
+                "identityProvider":"aad", "userId":"sub", "userDetails":"user@example.test",
+                "userRoles":["authenticated", "migrationoperator"]}).encode()).decode()
+        request = func.HttpRequest("POST", "https://operator.test/api/operator/session/source/callback",
+            headers=headers, route_params={"side":"source"}, params={"code":"ignored-query-code"},
+            body=raw if raw is not None else json.dumps(payload).encode())
+        with patch.dict(os.environ, DESTINATION_TENANT_ID="tenant"), patch("operator_api.clients",clients), patch(
+                "operator_api.finish_sign_in", side_effect=failure, return_value={
+                    "source":"https://src.sharepoint.com/sites/new", "destination":"https://dst.sharepoint.com/sites/new"}) as finish:
+            response = session_callback.build().get_user_function()(request)
+        return response, finish
+
+    def test_callback_returns_only_restored_urls_and_uses_body_not_query(self):
+        payload = {"state":"00000000-0000-4000-8000-000000000001", "code":"private-code-fixture"}
+        response, finish = self.callback(payload)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.headers["Cache-Control"], "no-store")
+        self.assertEqual(finish.call_args.args[-1], payload)
+        self.assertEqual(set(json.loads(response.get_body())), {"redirect"})
+        self.assertNotIn(b"private-code-fixture", response.get_body())
+
+    def test_callback_requires_enrolled_swa_identity_and_same_origin_before_redemption(self):
+        payload = {"state":"00000000-0000-4000-8000-000000000001", "code":"private-code-fixture"}
+        for options in ({"principal":False}, {"origin":"https://foreign.test"}, {"origin":""}):
+            with self.subTest(options=options):
+                response, finish = self.callback(payload, **options)
+                self.assertEqual(response.status_code, 403)
+                finish.assert_not_called()
+
+    def test_callback_rejects_tokens_identity_overrides_malformed_or_oversized_input(self):
+        valid = {"state":"00000000-0000-4000-8000-000000000001", "code":"private-code-fixture"}
+        for payload in (None, [], {}, dict(valid,access_token="token-fixture"),
+                        dict(valid,owner="someone-else"), dict(valid,error="access_denied"),
+                        dict(valid,code=7), dict(valid,state="invalid")):
+            with self.subTest(payload=payload):
+                response, finish = self.callback(payload)
+                self.assertEqual(response.status_code, 403)
+                finish.assert_not_called()
+        for raw in (b"malformed", b"x" * 20001):
+            response, finish = self.callback(raw=raw)
+            self.assertEqual(response.status_code, 403)
+            finish.assert_not_called()
+
+    def test_callback_never_echoes_provider_error_or_replay_details(self):
+        from site_access import AccessError
+        from azure.core.exceptions import ResourceModifiedError
+        for failure in (AccessError("source","sign-in","private-provider-fixture"),
+                        ResourceModifiedError("private-provider-fixture")):
+            response, _ = self.callback({"state":"00000000-0000-4000-8000-000000000001",
+                                        "error":"private-provider-fixture"}, failure=failure)
+            self.assertEqual(response.status_code, 403)
+            self.assertNotIn(b"private-provider-fixture", response.get_body())
+
 class SubmissionTests(unittest.TestCase):
     def run_request(self, payload, permission=True, login="i:0#.f|membership|luc@example.com", access_failure=None,
                     runtime_source_error=None, capture=None):

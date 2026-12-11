@@ -156,9 +156,37 @@ class SiteAccessTests(unittest.TestCase):
         with patch("site_access.msal_app",return_value=app) as factory:
             url = begin_sign_in(blobs,self.account,self.policy,"source",self.selection)
         self.assertEqual(factory.call_args.args[0]["client"],self.client)
+        self.assertEqual(app.initiate_auth_code_flow.call_args.kwargs["redirect_uri"],
+                         self.policy["origin"] + "/auth/source/callback")
+        self.assertEqual(app.initiate_auth_code_flow.call_args.kwargs["response_mode"], "fragment")
         saved = json.loads(blobs.get_blob_client.return_value.upload_blob.call_args.args[0])
         self.assertEqual(saved["selection"], self.selection)
         self.assertNotIn("sharepoint",url)
+
+    def test_real_msal_generates_code_only_fragment_response_and_keeps_pkce_private(self):
+        from msal import ConfidentialClientApplication
+        from urllib.parse import urlsplit, parse_qs
+        http = Mock()
+        http.get.return_value.status_code = 200
+        http.get.return_value.headers = {}
+        http.get.return_value.text = json.dumps({
+            "authorization_endpoint":"https://login.microsoftonline.com/" + self.tenant + "/oauth2/v2.0/authorize",
+            "token_endpoint":"https://login.microsoftonline.com/" + self.tenant + "/oauth2/v2.0/token"})
+        app = ConfidentialClientApplication(self.client, client_credential="private-fixture",
+            authority="https://login.microsoftonline.com/" + self.tenant,
+            instance_discovery=False, http_client=http)
+        blobs = Mock()
+        with patch("site_access.msal_app", return_value=app):
+            url = begin_sign_in(blobs, self.account, self.policy, "source", self.selection)
+        query = parse_qs(urlsplit(url).query)
+        self.assertEqual(query["client_id"], [self.client])
+        self.assertEqual(query["response_type"], ["code"])
+        self.assertEqual(query["response_mode"], ["fragment"])
+        self.assertEqual(query["code_challenge_method"], ["S256"])
+        saved = json.loads(blobs.get_blob_client.return_value.upload_blob.call_args.args[0])
+        self.assertTrue(saved["flow"]["code_verifier"])
+        self.assertNotIn(saved["flow"]["code_verifier"], url)
+        self.assertNotIn("private-fixture", url)
 
     def test_callback_rejects_wrong_owner_client_tenant_or_expired_state_before_redemption(self):
         for changed in ({"owner":str(uuid4())}, {"client":str(uuid4())}, {"tenant":str(uuid4())},
@@ -199,6 +227,19 @@ class SiteAccessTests(unittest.TestCase):
         saved = json.loads(blobs.get_blob_client.return_value.upload_blob.call_args.args[0])
         self.assertEqual(saved["client"],self.client)
         blobs.get_blob_client.return_value.delete_blob.assert_called_once()
+
+    def test_consumed_flow_cannot_be_redeemed_again(self):
+        from azure.core.exceptions import ResourceModifiedError
+        blobs, app = Mock(), Mock()
+        state = str(uuid4())
+        record = dict(owner=self.account["id"], side="source", client=self.client, tenant=self.tenant,
+                      expires=time.time()+600, flow={"state":state}, selection=self.selection)
+        blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value = json.dumps(record).encode()
+        blobs.get_blob_client.return_value.delete_blob.side_effect = ResourceModifiedError("already consumed")
+        with patch("site_access.msal_app", return_value=app), self.assertRaises(ResourceModifiedError):
+            finish_sign_in(blobs, self.account, self.policy, "source", {"state":state,"code":"fixture"})
+        app.acquire_token_by_auth_code_flow.assert_not_called()
+        blobs.get_blob_client.return_value.upload_blob.assert_not_called()
 
     def test_session_requires_account_and_tokens_for_both_audiences(self):
         for bad in ("account","consent",None):

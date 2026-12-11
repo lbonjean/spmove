@@ -62,8 +62,8 @@ def begin_sign_in(blobs, account, policy, side, selection):
     cache = msal.SerializableTokenCache()
     flow = msal_app(config, cache).initiate_auth_code_flow(
         [config["origin"] + "/AllSites.FullControl"],
-        redirect_uri=policy["origin"] + "/api/operator/session/" + side + "/callback",
-        state=str(uuid4()), prompt="select_account")
+        redirect_uri=policy["origin"] + "/auth/" + side + "/callback",
+        state=str(uuid4()), prompt="select_account", response_mode="fragment")
     if "auth_uri" not in flow:
         raise AccessError(side, "sign-in", "AuthorizationUnavailable", True)
     record = {"owner": account["id"], "side": side, "tenant": config["tenant"], "client": config["client"],

@@ -68,7 +68,7 @@ function Set-DelegatedApplication {
             $deployment.destinationTenantId -ne $handoff.destinationTenantId) { throw 'Deployment and instance tenant handoffs disagree.' }
         $hostname = $deployment.siteHostname
         if (!$hostname -or $hostname -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]+$') { throw 'Invalid deployed site hostname.' }
-        $callback = "https://$hostname/api/operator/session/$($Side.ToLowerInvariant())/callback"
+        $callback = "https://$hostname/auth/$($Side.ToLowerInvariant())/callback"
         $changed = $callback -cnotin @($app.web.redirectUris)
         $body = @{web=@{redirectUris=@(@($app.web.redirectUris) + $callback | Where-Object { $_ } | Select-Object -Unique)}}
     }

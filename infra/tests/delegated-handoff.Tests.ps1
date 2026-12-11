@@ -118,7 +118,7 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
         $saved.destinationDelegatedClientId | Should -Be '89043e56-b073-4bda-9271-fe65fa5c485b'
         $run.Phase='PostDeploy'
         $second = & $entry @run
-        $second.WebCallback | Should -Be ("https://fixture.azurestaticapps.net/api/operator/session/{0}/callback" -f $Side.ToLowerInvariant())
+        $second.WebCallback | Should -Be ("https://fixture.azurestaticapps.net/auth/{0}/callback" -f $Side.ToLowerInvariant())
         @($fixture.App.web.redirectUris).Count | Should -Be 2
         & $entry @run | Out-Null
         Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -eq 'PATCH' } -Times 2 -Exactly

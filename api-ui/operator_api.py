@@ -189,17 +189,25 @@ def session_start(req: func.HttpRequest):
         return response({"message":"De delegated aanmeldconfiguratie ontbreekt."}, 503)
 
 
-@ui.route(route="operator/session/{side}/callback", methods=["GET"], auth_level=func.AuthLevel.ANONYMOUS)
+@ui.route(route="operator/session/{side}/callback", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
 def session_callback(req: func.HttpRequest):
     try:
         with clients() as (blobs, _):
             policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
             account = operator(req, policy)
-            selection = finish_sign_in(blobs, account, policy, req.route_params["side"], req.params)
+            # Only the same-origin callback page relays a code. Never accept tokens,
+            # identities or callback values from the URL, or return provider errors.
+            if len(req.get_body()) > 20000:
+                raise ValueError
+            data = req.get_json()
+            if (not isinstance(data, dict) or set(data) not in ({"state", "code"}, {"state", "error"})
+                    or not all(isinstance(value, str) and value for value in data.values())
+                    or len(data["state"]) != 36):
+                raise ValueError
+            selection = finish_sign_in(blobs, account, policy, req.route_params["side"], data)
             from urllib.parse import urlencode
-            return func.HttpResponse(status_code=303, headers={
-                "Location":"/?" + urlencode(selection), "Cache-Control":"no-store", "Referrer-Policy":"no-referrer"})
-    except (PermissionError, AccessError, ValueError, ResourceNotFoundError, ResourceModifiedError):
+            return response({"redirect":"/?" + urlencode(selection)})
+    except (PermissionError, AccessError, ValueError, TypeError, ResourceNotFoundError, ResourceModifiedError):
         return response({"message":"Aanmelden of toestemming mislukt. Keer terug en meld opnieuw aan."}, 403)
     except KeyError:
         return response({"message":"De delegated aanmeldconfiguratie ontbreekt."}, 503)
