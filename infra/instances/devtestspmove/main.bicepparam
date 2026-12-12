@@ -2,6 +2,7 @@ using '../../main.bicep'
 
 param staticSiteLocation = 'westeurope'
 param instance = 'devtestspmove'
+param storageOperatorIp = '84.196.62.215'
 param sourceTenantId = readEnvironmentVariable('SPMOVE_SOURCE_TENANT_ID')
 param sourceClientId = readEnvironmentVariable('SPMOVE_SOURCE_CLIENT_ID')
 param destinationDelegatedClientId = readEnvironmentVariable('SPMOVE_DESTINATION_DELEGATED_CLIENT_ID')

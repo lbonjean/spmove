@@ -5,6 +5,9 @@ param sourceTenantId string
 param sourceClientId string
 param destinationDelegatedClientId string
 param sourceSiteId string
+@description('Single trusted public IPv4 address for storage diagnostics. Empty disables public network access.')
+@maxLength(15)
+param storageOperatorIp string = ''
 param deployRbac bool = false
 param deploySecrets bool = false
 @secure()
@@ -51,7 +54,18 @@ resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
     supportsHttpsTrafficOnly: true
     allowSharedKeyAccess: false
     allowBlobPublicAccess: false
-    publicNetworkAccess: 'Disabled'
+    publicNetworkAccess: empty(storageOperatorIp) ? 'Disabled' : 'Enabled'
+    networkAcls: {
+      defaultAction: 'Deny'
+      bypass: 'None'
+      ipRules: empty(storageOperatorIp) ? [] : [
+        {
+          action: 'Allow'
+          value: storageOperatorIp
+        }
+      ]
+      virtualNetworkRules: []
+    }
   }
 }
 resource blobs 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
