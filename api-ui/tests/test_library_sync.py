@@ -433,3 +433,64 @@ class SyncTests(TestCase):
         sync.report(self.save,progress)
         self.assertEqual(self.save.call_args.kwargs["fieldwarnings"],"1")
         self.assertEqual(self.save.call_args.kwargs["warnings"],"2")
+
+    def test_history_does_not_infer_destination_label_from_current_source(self):
+        self.baseline()
+        self.job.state.update(sync="history",versionmode="history")
+        row=dict(self.row,versions=[dict(label="1.0",bytes=3)])
+        self.job.optional_item.return_value=self.old
+        self.job.request=Mock(return_value={"value":[{"id":"0.1"}]})
+        result={}
+        replacement.classify(self.job,row,self.old,result)
+        self.assertEqual(result["previous"],dict(id="old",etag="old-tag"))
+        self.job.request.assert_called_once_with("check-single-version",
+            "https://graph.microsoft.com/v1.0/drives/dst/items/old/versions")
+        self.job.request.return_value={"value":[{"id":"1.0"}]}
+        result={}
+        replacement.classify(self.job,row,self.old,result)
+        self.assertEqual(result["outcome"],"skipped")
+        self.job.optional_item.return_value=dict(self.old,eTag="edited")
+        result={}
+        replacement.classify(self.job,row,self.old,result)
+        self.assertEqual(result["outcome"],"conflicted")
+        self.job.optional_item.return_value=self.old
+        for response in ({"value":[]},{"value":[{"id":"1.0"},{"id":"0.1"}]},
+                         {"value":[{"id":"1.0"}],"@odata.nextLink":"more"}):
+            self.job.request.return_value=response
+            result={}
+            replacement.classify(self.job,row,self.old,result)
+            self.assertEqual(result["outcome"],"conflicted")
+            self.assertNotIn("previous",result)
+
+    def test_verified_destination_label_avoids_extra_read_only_for_exact_match(self):
+        progress,child=self.publish_setup()
+        self.job.state.update(versionmode="current")
+        del progress["outcomes"]["doc"]["previous"]
+        child.verified_label="0.2"
+        row=dict(self.row,versions=[dict(bytes=3)])
+        self.job.publish(row,progress,child,None)
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"created")
+        self.job.request.reset_mock()
+        self.job.state.update(sync="history",versionmode="history")
+        for label in ("0.2","1.0"):
+            result={}
+            replacement.classify(self.job,dict(row,versions=[dict(label=label,bytes=3)]),self.new,result)
+            if label=="0.2":
+                self.assertEqual(result["outcome"],"skipped")
+            else:
+                self.assertEqual(result["previous"]["id"],self.new["id"])
+        self.job.request.assert_not_called()
+
+    def test_final_readback_records_native_label_only_after_verified_current_copy(self):
+        child=Mock()
+        child.saved.side_effect=lambda name: {"inventory.json":{"revisions":[dict(label="1.0",authorId="src",
+            utc="2026-01-01T00:00:00Z",sha256="hash",bytes=3)]},
+            "resolutions.json":{"1.0":{"destinationAuthorId":"dest"}}}[name]
+        observed=dict(label="0.1",authorId="dest",utc="2026-01-01T00:00:00Z",sha256="hash",bytes=3)
+        with patch("library_job.inventory",return_value={"revisions":[observed]}):
+            self.assertTrue(self.job.revalidate(child,self.new))
+            self.assertEqual(child.verified_label,"0.1")
+            observed["sha256"]="different"
+            other=Mock(saved=child.saved)
+            self.assertFalse(self.job.revalidate(other,self.new))
+            self.assertNotIn("verified_label",vars(other))

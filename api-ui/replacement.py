@@ -6,6 +6,20 @@ from source_inventory import GRAPH, segment
 from trial_import import TrialError
 
 
+def single_label(job, row, existing, proof):
+    """Earlier current-only baselines did not save the verified destination label."""
+    if proof.get("destinationlabel"):
+        return proof["destinationlabel"]
+    versions = job.request("check-single-version", item_url(job, existing) + "/versions")
+    values = versions.get("value", [])
+    if len(values) != 1 or versions.get("@odata.nextLink"):
+        return None
+    after = job.optional_item(row["path"])
+    if not after or after.get("id") != existing["id"] or after.get("eTag") != existing["eTag"]:
+        return None
+    return values[0].get("id")
+
+
 def classify(job, row, existing, outcome):
     """Only direct synchronization can replace a baseline. No matches by name alone."""
     mode = job.state["versionmode"]
@@ -21,10 +35,17 @@ def classify(job, row, existing, outcome):
                 and proof.get("destinationetag") == existing["eTag"]):
             continue
         same = proof["sourceetag"] == row["etag"]
-        if same and (scope == mode or scope == "history" or
-                     (len(row["versions"]) == 1 and row["versions"][0].get("label") == "1.0")):
+        if same and (scope == mode or scope == "history"):
             outcome.update(outcome="skipped", reason="")
             return
+        if same and mode == "history" and scope == "current" and len(row["versions"]) == 1:
+            label = single_label(job,row,existing,proof)
+            if not label:
+                outcome.update(outcome="conflicted",reason="ExistingDestinationUnverified")
+                return
+            if label == row["versions"][0]["label"]:
+                outcome.update(outcome="skipped",reason="")
+                return
         if direct and not (scope == "history" and mode == "current"):
             outcome["previous"] = {"id":existing["id"], "etag":existing["eTag"]}
             return

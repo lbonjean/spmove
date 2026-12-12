@@ -425,8 +425,11 @@ class LibraryJob(Trial):
         graph.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         graph.http, graph.token = self.http, self.credential.get_token("https://graph.microsoft.com/.default").token
         observed = inventory(graph, self.state["destsite"], self.state["destdrive"], item["id"])
-        return compare_selected(child.saved("inventory.json")["revisions"], observed["revisions"],
-                                child.saved("resolutions.json"), self.state["versionmode"])["verified"]
+        verified = compare_selected(child.saved("inventory.json")["revisions"], observed["revisions"],
+                                    child.saved("resolutions.json"), self.state["versionmode"])["verified"]
+        if verified and self.state["versionmode"] == "current" and len(observed["revisions"]) == 1:
+            child.verified_label = observed["revisions"][0]["label"]
+        return verified
 
     def publish(self, row, progress, child, existing):
         outcome = progress["outcomes"][row["id"]]
@@ -492,8 +495,10 @@ class LibraryJob(Trial):
         if not verified or not after or after["id"] != existing["id"] or after["eTag"] != existing["eTag"]:
             outcome.update(outcome="failed", reason="PublishedVerificationMismatch")
             return
-        self.baseline_blob(row).upload_blob(json.dumps({"sourceetag":row["etag"], "destinationid":existing["id"],
-            "destinationetag":existing["eTag"]}).encode(), overwrite=True)
+        proof = dict(sourceetag=row["etag"],destinationid=existing["id"],destinationetag=existing["eTag"])
+        if self.state["versionmode"] == "current" and isinstance(getattr(child,"verified_label",None),str):
+            proof["destinationlabel"] = child.verified_label
+        self.baseline_blob(row).upload_blob(json.dumps(proof).encode(), overwrite=True)
         outcome.update(written=sum(v["bytes"] for v in row["versions"]))
         if previous:
             replacement.finish(self, progress, row, existing)
