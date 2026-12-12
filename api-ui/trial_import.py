@@ -136,7 +136,8 @@ class Trial:
         for member in members:
             member.submitters = submitters
         if getattr(self,"prepared_package",False):
-            prepared = [(child.saved("inventory.json"),child.saved("resolutions.json")) for child in members]
+            with timed(stats,"evidence"):
+                prepared = prepared_evidence(members)
         elif len(members) > 1 and mode == "current":
             prepared = prepare_current(members, source, api, settings,stats)
         else:
@@ -352,9 +353,12 @@ class Trial:
             data = self.blobs.get_blob_client("content", self.job + "/" + name, snapshot=snapshot)
             digest = hashlib.sha256()
             with timed(stats,"azuretransfer"):
-                cost = upload_encrypted(content, name, data.download_blob().chunks(), key, digest)
+                download = data.download_blob()
+                if download.size != row["bytes"]:
+                    raise TrialError("StagedRevisionMismatch")
+                cost = upload_encrypted(content, name, download.chunks(), key, digest, size=download.size)
             self.cipher_ns = getattr(self,"cipher_ns",0) + cost
-            if digest.hexdigest() != row["sha256"] or data.get_blob_properties().size != row["bytes"]:
+            if digest.hexdigest() != row["sha256"]:
                 raise TrialError("StagedRevisionMismatch")
             staged[row["label"]] = dict(name=name, snapshot=snapshot, sha256=digest.hexdigest(), bytes=row["bytes"])
         # Frozen library files are ETag-checked immediately before dispatch.
@@ -514,7 +518,7 @@ def package_container(url):
     return ContainerClient.from_container_url(url)
 
 
-def upload_encrypted(container, name, chunks, key, digest=None):
+def upload_encrypted(container, name, chunks, key, digest=None, *, size=None):
     start = time.thread_time_ns()
     iv = os.urandom(16)
     encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
@@ -541,8 +545,17 @@ def upload_encrypted(container, name, chunks, key, digest=None):
         yield tail
 
     blob = container.get_blob_client(name)
-    blob.upload_blob(ciphertext(), metadata={"IV": base64.b64encode(iv).decode()}, overwrite=False)
-    blob.set_http_headers(ContentSettings(content_md5=transport_md5.digest()))
+    metadata={"IV": base64.b64encode(iv).decode()}
+    if size is not None and 0<=size<=4*1024*1024:
+        # A known small snapshot fits in one Put Blob including its ciphertext MD5.
+        payload=b"".join(ciphertext())
+        if len(payload)!=(size//16+1)*16:
+            raise TrialError("StagedRevisionMismatch")
+        blob.upload_blob(payload, metadata=metadata, overwrite=False,
+                         content_settings=ContentSettings(content_md5=transport_md5.digest()))
+    else:
+        blob.upload_blob(ciphertext(), metadata=metadata, overwrite=False)
+        blob.set_http_headers(ContentSettings(content_md5=transport_md5.digest()))
     blob.create_snapshot()
     return cipher_ns
 
@@ -580,6 +593,16 @@ def prepare_current(members, source, api, settings, stats=None):
         return [child.prepare_source(source,api,settings,lambda *a,**k: None,groups[i%lanes][i//lanes])
                 for i,child in enumerate(members)]
 
+def prepared_evidence(members):
+    """Read immutable private evidence in member order before provisioning."""
+    def read(child):
+        return child.saved("inventory.json"),child.saved("resolutions.json")
+    if len(members)==1:
+        return [read(members[0])]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(read,members))
+
+
 def stage_current(package,members,prepared,source,content,key,drive):
     """Stage independent encrypted blobs with the original per-child evidence."""
     def stage(index):
@@ -593,9 +616,16 @@ def stage_current(package,members,prepared,source,content,key,drive):
 
     if len(set(child.job for child in members)) != len(members) or len(members) != len(prepared):
         raise TrialError("InvalidPackageMembers")
-    large = any(row["bytes"] > 4*1024*1024 for rows,_ in prepared for row in rows["revisions"])
-    with ThreadPoolExecutor(max_workers=2 if large else 4) as pool:
-        return list(pool.map(stage,range(len(members))))
+    # A single large file must not halve the throughput of every small file.
+    from threading import BoundedSemaphore
+    large_slots=BoundedSemaphore(2)
+    def bounded(index):
+        if any(row["bytes"]>4*1024*1024 for row in prepared[index][0]["revisions"]):
+            with large_slots:
+                return stage(index)
+        return stage(index)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(bounded,range(len(members))))
 
 
 def verify_before_dispatch(source,members):

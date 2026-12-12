@@ -59,3 +59,88 @@ class PackageEncryptionTests(unittest.TestCase):
     def test_container_requires_trusted_https_storage_origin(self):
         with self.assertRaises(TrialError):
             package_container("https://example.com/manifest")
+
+    def test_small_snapshots_upload_ciphertext_and_md5_atomically(self):
+        from unittest.mock import Mock
+        for payload in (b"",b"0123456789abcdef",b"x"*(4*1024*1024)):
+            container=Mock()
+            digest=hashlib.sha256()
+            upload_encrypted(container,"file",[payload],bytes(32),digest,size=len(payload))
+            blob=container.get_blob_client.return_value
+            blob.upload_blob.assert_called_once()
+            args,options=blob.upload_blob.call_args
+            self.assertIsInstance(args[0],bytes)
+            self.assertEqual(options["content_settings"].content_md5,hashlib.md5(args[0],usedforsecurity=False).digest())
+            self.assertFalse(options["overwrite"])
+            self.assertEqual(digest.digest(),hashlib.sha256(payload).digest())
+            blob.set_http_headers.assert_not_called()
+            blob.create_snapshot.assert_called_once()
+
+    def test_large_snapshot_keeps_streaming_upload(self):
+        container=Container()
+        data=b"x"*(4*1024*1024+1)
+        upload_encrypted(container,"file",[data],bytes(32),size=len(data))
+        self.assertEqual(container.blob.md5,hashlib.md5(container.blob.payload,usedforsecurity=False).digest())
+
+    def test_sdk_sends_one_conditional_put_then_snapshot_for_small_ciphertext(self):
+        from azure.core.pipeline.transport import HttpResponse, RequestsTransport
+        from azure.storage.blob import ContainerClient
+        calls=[]
+        class Capture(RequestsTransport):
+            def send(self,request,**kwargs):
+                calls.append(request)
+                response=HttpResponse(request,None)
+                response.body=lambda: b""
+                response.status_code=201
+                response.headers={"x-ms-snapshot":"2026-01-01T00:00:00.0000000Z"}
+                return response
+        with ContainerClient("https://example.blob.core.windows.net","test",transport=Capture()) as container:
+            upload_encrypted(container,"file",[b"abc"],bytes(32),size=3)
+        self.assertEqual(len(calls),2)
+        upload,snapshot=calls
+        self.assertEqual(upload.method,"PUT")
+        self.assertEqual(upload.headers["If-None-Match"],"*")
+        self.assertIn("x-ms-meta-IV",upload.headers)
+        self.assertEqual(base64.b64decode(upload.headers["x-ms-blob-content-md5"]),
+                         hashlib.md5(upload.body,usedforsecurity=False).digest())
+        self.assertIn("comp=snapshot",snapshot.url)
+
+    def test_evidence_keeps_member_order_and_aborts_on_missing_record(self):
+        from unittest.mock import Mock
+        from trial_import import prepared_evidence
+        children=[Mock() for _ in range(10)]
+        for i,child in enumerate(children):
+            child.saved.side_effect=lambda name,index=i:(index,name)
+        self.assertEqual(prepared_evidence(children),[
+            ((i,"inventory.json"),(i,"resolutions.json")) for i in range(10)])
+        children[4].saved.side_effect=TrialError("missing")
+        with self.assertRaises(TrialError):
+            prepared_evidence(children)
+
+    def test_mixed_staging_limits_large_files_to_two(self):
+        from threading import Barrier, Lock
+        from unittest.mock import Mock
+        from trial_import import stage_current
+        members=[Mock(job=str(i)) for i in range(6)]
+        sizes=[5,5,1,1,5,5]
+        prepared=[(dict(revisions=[dict(bytes=n*1024*1024)]),None) for n in sizes]
+        first=Barrier(4,timeout=3)
+        second=Barrier(2,timeout=3)
+        lock=Lock()
+        active=peak=0
+        def stage(source,rows,content,key,drive,package,prefix):
+            nonlocal active,peak
+            index=int(prefix[:-1])
+            large=sizes[index]>4
+            with lock:
+                active+=int(large)
+                peak=max(active,peak)
+            (first if index<4 else second).wait()
+            with lock:
+                active-=int(large)
+            return index
+        for member in members:
+            member.stage_content.side_effect=stage
+        result=stage_current(Mock(job="p"),members,prepared,Mock(),Mock(),b"",{})
+        self.assertEqual([x[1] for x in result],list(range(6)))
+        self.assertEqual(peak,2)
