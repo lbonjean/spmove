@@ -85,3 +85,5 @@ Source authentication is reused within one library invocation. A transfer packag
 ## Grouped post-read validation
 
 For eight or more files sharing a parent on a page, the inventory now checks their ETags together after reading the revision metadata. A match requires the same source ID and exact name, file type and ETag. A changed item is rechecked at the original path. Files beyond three folder responses fall back to individual checks. Interrupted pages still require post-read validation on resume. The 64-file unit fixture required 65 requests instead of 128. The first 256 live checks were all satisfied by grouped responses. This reduces calls without assuming any specific service quota or time saving.
+
+For large folders the first three Graph pages may never include the next group. The first 3,584 grouped checks included 2,607 individual fallbacks. Request name ordering and retain a single folder-specific continuation in private job progress. This is only a hint to find the appropriate folder page. Reread it after fetching the next group of versions. An expired continuation falls back to the first page. Unmatched documents still receive direct checks.

@@ -285,3 +285,30 @@ class BatchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"SourceChanged"):
             library_batches.verify_group(source,"drive","A #/B",[dict(id="file",path="A #/B/a",etag="same")],"history",Mock())
         self.assertIn("/root:/A%20%23/B:/children?",source.metadata.call_args.args[0])
+
+    def test_large_folder_uses_fresh_pages_at_previous_position_and_recovers_expired_link(self):
+        from urllib.error import HTTPError
+        group = [dict(id="doc",path="folder/doc",etag="tag")]
+        progress = {}
+        graph = Mock()
+        next_page = library_batches.GRAPH + "/drives/drive/items/folder/children?cursor=2"
+        match = {"value":[dict(name="doc",id="doc",file={},eTag="tag")]}
+        graph.metadata.side_effect = [{"value":[],"@odata.nextLink":next_page}, match, match,
+                                      HTTPError(next_page,410,"",{},None),match]
+        for _ in range(3):
+            self.assertEqual(library_batches.verify_group(graph,"drive","folder",group,"history",Mock(),progress),[])
+        urls = [call.args[0] for call in graph.metadata.call_args_list]
+        self.assertIn("$orderby=name", urls[0])
+        self.assertEqual(urls[1:4],[next_page]*3)
+        self.assertEqual(urls[4], urls[0])
+        self.assertNotIn("folderhint",progress)
+
+    def test_large_folder_never_uses_an_external_continuation(self):
+        source=Mock()
+        source.metadata.return_value={"value":[], "@odata.nextLink":"https://other.invalid/drives"}
+        progress={"folderhint":{"parent":"folder","url":"https://other.invalid/drives"}}
+        group=[dict(id="doc",path="folder/doc",etag="tag")]
+        self.assertEqual(library_batches.verify_group(source,"drive","folder",group,"history",Mock(),progress),group)
+        source.metadata.assert_called_once()
+        self.assertTrue(source.metadata.call_args.args[0].startswith(library_batches.GRAPH + "/"))
+        self.assertNotIn("folderhint",progress)

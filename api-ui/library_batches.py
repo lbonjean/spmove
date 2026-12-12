@@ -72,12 +72,18 @@ def dense_folders(rows):
     return {path:group for path, group in groups.items() if len(group) >= 8}
 
 
-def verify_group(source, drive, parent, group, mode, check_cancel):
+def verify_group(source, drive, parent, group, mode, check_cancel, progress=None):
     """Match post-read ETags by exact ID and name. Never infer absence from a partial list."""
     root = GRAPH + "/drives/" + segment(drive) + "/root"
     if parent:
         root += ":/" + "/".join(segment(part) for part in parent.split("/")) + ":"
-    url = root + "/children?$select=id,name,eTag,file,remoteItem"
+    first = root + "/children?$select=id,name,eTag,file,remoteItem&$orderby=name"
+    # Retain a paging hint only. Always refetch after the version reads.
+    hint = (progress or {}).get("folderhint", {})
+    url = hint.get("url") if hint.get("parent") == parent else None
+    if not url or not url.startswith(GRAPH + "/"):
+        url = first
+    best, hits = None, 0
     remaining = {row["id"]:row for row in group}
     # A very large folder can cost more to enumerate than direct checks.
     for _ in range(3):
@@ -85,10 +91,14 @@ def verify_group(source, drive, parent, group, mode, check_cancel):
         try:
             page = source.metadata(url)
         except urllib.error.HTTPError as error:
-            if error.code not in (400, 404, 414):
+            if error.code not in (400, 404, 410, 414):
                 raise
             error.close()
+            if url != first:
+                url = first
+                continue
             break
+        before = len(remaining)
         for item in page["value"]:
             row = remaining.get(item.get("id"))
             if not row:
@@ -99,9 +109,17 @@ def verify_group(source, drive, parent, group, mode, check_cancel):
             if item["eTag"] != row["etag"]:
                 row["versions"] = refreshed_versions(source, drive, row, mode)
             del remaining[row["id"]]
+        matched = before - len(remaining)
+        if matched and matched >= hits:
+            best, hits = url, matched
         url = page.get("@odata.nextLink")
         if not remaining or not url or not url.startswith(GRAPH + "/"):
             break
+    if progress is not None:
+        resume = best or url
+        progress.pop("folderhint", None)
+        if resume and resume != first and resume.startswith(GRAPH + "/"):
+            progress["folderhint"] = {"parent":parent, "url":resume}
     return list(remaining.values())
 
 
@@ -170,7 +188,7 @@ def read_page(job, source, index, kind, offset, columns, pool, progress):
             process(pending, read)
             missing = []
             for parent, group in groups.items():
-                missing.extend(verify_group(source, drive, parent, group, mode, job.check_cancel))
+                missing.extend(verify_group(source, drive, parent, group, mode, job.check_cancel, progress))
             if missing:
                 process(iter(missing), lambda row: verify_single(source, drive, row, mode))
             if groups:
