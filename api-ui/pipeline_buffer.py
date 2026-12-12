@@ -26,6 +26,27 @@ def occupied(pending):
                d["local"]["package"].get("import",{}).get("phase")=="dispatching") for d in pending)
 
 
+def verified_backlog(states,limit):
+    """Probe from durable publications at the current width, never pending moves."""
+    active=[d for d in states if d["step"]=="verify"]
+    if len(active)!=limit or any(d.get("error") or d["step"] in ("uncertain","fallback") for d in states):
+        return False
+    proven=False
+    for data in active:
+        package=data["local"]["package"]
+        state=package.get("import",{})
+        outcomes=data["local"]["outcomes"]
+        if (state.get("phase")!="verified" or state.get("partial") or package.get("sampleFailure")
+                or not state.get("importid") or not outcomes
+                or any(row.get("outcome") not in (None,"created") or row["import"]["phase"]!="verified"
+                       for row in outcomes.values())):
+            return False
+        if data.get("verifyadmitted")==limit:
+            proven |= sum(row.get("outcome")=="created" and "written" in row
+                          for row in outcomes.values())>=24
+    return proven
+
+
 def capacity(job,cursor,states):
     """Probe acknowledged imports separately from verified publications."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
@@ -78,6 +99,11 @@ def capacity(job,cursor,states):
                           success=0)
             cursor["probeafter"]=now+60
             return window["limit"]
+    if waiting and verify["limit"]<MAX_VERIFY and verified_backlog(states,verify["limit"]):
+        verify["limit"]+=1
+        window["success"]=verify["success"]=0
+        cursor["probeafter"]=now+STEP_SECONDS
+        return window["limit"]
     if not done:
         return window["limit"]
     slot=verify if waiting else window

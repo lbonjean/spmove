@@ -825,3 +825,27 @@ class PipelineTests(TestCase):
         cursor={"importwindow":dict(limit=8,success=3)}
         done=dict(step="done",admitted=2,local=dict(outcomes={"1":dict(outcome="created")}))
         self.assertEqual(buffer.capacity(self.job,cursor,[done]),2)
+
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_waiting_import_can_use_proven_publications_inside_a_large_package(self,clock):
+        import pipeline_buffer as buffer
+        cursor=dict(importwindow=dict(limit=4,success=0),verifywindow=dict(limit=1,success=0))
+        state=dict(phase="verified",importid=str(uuid4()))
+        results={i:{"import":{"phase":"verified"},"outcome":"created","written":i} for i in range(24)}
+        results[23].pop("outcome")
+        active=dict(step="verify",verifyadmitted=1,local=dict(package={"import":state},outcomes=results))
+        waiting=dict(step="readback")
+        buffer.capacity(self.job,cursor,[active,waiting])
+        self.assertEqual(cursor["verifywindow"]["limit"],1)
+        results[23]["outcome"]="created"
+        for change in (dict(partial=True),dict(phase="imported"),dict(importid=None)):
+            with patch.dict(state,change):
+                buffer.capacity(self.job,cursor,[active,waiting])
+                self.assertEqual(cursor["verifywindow"]["limit"],1)
+        self.assertEqual(buffer.capacity(self.job,cursor,[active,waiting]),4)
+        self.assertEqual(cursor["verifywindow"]["limit"],2)
+        clock.return_value+=121
+        buffer.capacity(self.job,cursor,[active,waiting])
+        self.assertEqual(cursor["verifywindow"]["limit"],2)
+        buffer.capacity(self.job,cursor,[dict(active,limited="HTTP429"),waiting])
+        self.assertEqual(cursor["verifywindow"]["limit"],1)

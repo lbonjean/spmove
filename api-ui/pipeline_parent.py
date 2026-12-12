@@ -274,6 +274,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
         if not disabled(job):
             cursor.pop("sampledstopped",None)
     previous_limit=cursor.get("importwindow",{}).get("limit",2)
+    previous_verify=cursor.get("verifywindow",{}).get("limit",2)
     limit=buffer.capacity(job,cursor,states)
     verify_limit=cursor["verifywindow"]["limit"]
     rows={r["id"]:r for r in progress["batch"]["documents"]}
@@ -309,7 +310,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
     if pending:
         remaining={d["key"] for d in states if d["step"] in (*store.STAGES,*buffer.WAITING,"uncertain")}
         progress["pipeline"]=[g for g in progress["pipeline"] if g["child"] in remaining]
-        if merged or limit!=previous_limit:
+        if merged or limit!=previous_limit or verify_limit!=previous_verify:
             job.checkpoint(progress)
         if not cooling and len(remaining)==len(pending):
             buffer.release(job,pending,limit,verify_limit)
