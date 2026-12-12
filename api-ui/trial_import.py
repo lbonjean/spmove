@@ -188,7 +188,7 @@ class Trial:
                     first = max(int(entry["Id"]) for entry in newest) + 1
                     if getattr(self,"prepared_package",False):
                         from pipeline_store import reserve
-                        first = reserve(self.job_owner,first,len(members))
+                        first = reserve(self.job_owner,first,len(members),ids.get("listItemId"))
                     target = dict(rootFolderId=root["UniqueId"], itemNumber=first, siteUrl=self.site, webPath=self.web_path, webId=web["Id"], listId=library["id"],
                                   folderId=ids["listItemUniqueId"], fileId=str(uuid5(UUID(self.job), self.state["file"])),
                                   folderPath=folder_path, listPath=list_path, relativeFolder=folder_path[len(self.web_path)+1:],

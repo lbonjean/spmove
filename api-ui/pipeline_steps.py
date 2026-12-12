@@ -102,6 +102,15 @@ def advance(job,data,save):
                 data["diagnosis"]=diagnose_wait(package)
             return "status",60
         if state["phase"]=="failed":
+            # SharePoint reports package totals. Only JobEnd with a positive
+            # partial count permits independent checks of new current files.
+            files=str(state.get("files",""))
+            if (state.get("error")=="ImportErrors" and state.get("operation")=="migration-service"
+                    and files.isdecimal() and 0<int(files)<len(outcomes)
+                    and job.state.get("sync")=="current" and state.get("versionmode")=="current"
+                    and all(not item.get("previous") for item in outcomes.values())):
+                update("imported",partial=True)
+                return "readback",0
             for result in outcomes.values():
                 result["import"].update(phase="failed")
                 result.update(outcome="failed",reason=state.get("error","PackageImportFailed"))
@@ -111,6 +120,9 @@ def advance(job,data,save):
         return "readback",0
     if step!="verify":
         raise TrialError("InvalidPackageStage")
+    if state.get("partial"):
+        for member in package.members:
+            member.partial_import=True
     if state["phase"] in ("imported","dispatching"):
         package.read_back(update,recovering=state["phase"]=="dispatching")
     if state["phase"]!="verified":
@@ -120,7 +132,7 @@ def advance(job,data,save):
         if child["phase"] not in ("failed","mismatch","verified"):
             raise TrialError("IncompletePackageReadback")
         child["lastInPackage"]=pos==len(work["ids"])-1
-    if not state.get("cleaned"):
+    if not state.get("cleaned") and not state.get("partial"):
         job.guard()
         cleanup(job.blobs,state["job"])
         update("verified",cleaned="yes")

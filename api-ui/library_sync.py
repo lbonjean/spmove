@@ -250,6 +250,8 @@ def report(save, progress, phase="preparing", **extra):
         cursor["difffields"] = sync_recovery.differences(progress)
         cursor["issue"] = ",".join(safe) or "Other"
     checks = ",".join(f"{key}={value}" for key,value in sorted(cursor.get("stagechecks",{}).items()))
+    if cursor.get("lastimporterror"):
+        extra["lastimporterror"] = cursor["lastimporterror"]
     extra.setdefault("pipelinestages","")
     if not extra["pipelinestages"]:
         extra.update(downloadsample="",downloaddepth="",downloadempty="",downloadfiles="",downloadready="")

@@ -98,10 +98,14 @@ def change(blob,update):
     raise ResourceModifiedError("Pipeline counter busy")
 
 
-def reserve(job,minimum,count):
+def reserve(job,minimum,count,folder_id=None):
     def allocate(data):
         start=max(data.get("next",0),minimum)
         data["next"]=start+count
+        # The staging folder can disappear before a peer reports JobEnd.
+        # Record its actual list ID in the existing CAS, without an extra write.
+        if folder_id is not None:
+            data["folders"]=(data.get("folders",[])+[int(folder_id)])[-64:]
         return start
     return change(shared(job,"numbers"),allocate)
 

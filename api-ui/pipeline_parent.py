@@ -251,12 +251,22 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
                 if previous.get("stage")!=stage or time()-previous["at"]>=60:
                     store.send(job.credential,job.job,key,stage)
                     notified[key]=dict(stage=stage,at=time())
+        if first_pass and not cooling and not job.state.get("limited"):
+            from import_diagnostics import review
+            review(job,progress)
         if (first_pass and not cooling and not job.state.get("limited") and len(remaining)==len(pending)
                 and sum(d["step"] in ("readback","verify") for d in pending)<buffer.MAX_VERIFY
                 and monotonic()<deadline):
             from staging_recheck import recover_idle
-            recovered=recover_idle(job,progress)
-            if recovered is not None:
+            # Drain legacy package-wide failures within a bounded spare interval.
+            # Do not delay new admission or hold the coordinator for a large file.
+            recovery_deadline=min(deadline,monotonic()+7)
+            for _ in range(6):
+                if monotonic()>=recovery_deadline:
+                    break
+                recovered=recover_idle(job,progress)
+                if recovered is None:
+                    break
                 visible["outcomes"][recovered]=progress["outcomes"][recovered]
         if (len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<2
                 and sum(d["step"]=="package" for d in pending)<3
@@ -290,6 +300,9 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
     progress.pop("refillblocked",None)
     progress.pop("adopted",None)
     del progress["pipeline"]
+    if not cooling and not job.state.get("limited"):
+        from import_diagnostics import review
+        review(job,progress)
     job.checkpoint(progress)
     report(save,progress,pipelinestages="",**details)
     return False

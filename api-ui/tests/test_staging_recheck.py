@@ -152,3 +152,38 @@ class RecheckTests(TestCase):
         staging_recheck.recover_idle(self.job,self.progress)
         self.job.optional_item.assert_not_called()
         self.job.process_document.assert_not_called()
+
+    def test_closed_package_error_rechecks_members_without_resubmitting(self):
+        self.prepare_idle()
+        state=self.record["import"]
+        state.pop("error")
+        self.record["reason"]="ImportErrors"
+        self.progress["outcomes"]["peer"]=dict(reason="ImportErrors",**{"import":dict(package="pkg")})
+        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]),patch.object(Trial,"submit") as submit:
+            self.assertEqual(staging_recheck.recover_idle(self.job,self.progress),"file")
+            submit.assert_not_called()
+        self.job.revalidate.assert_called_once()
+        self.job.process_document.assert_called_once()
+        self.assertFalse(state["lastInPackage"])
+        self.assertEqual(state["phase"],"verified")
+        self.assertEqual(self.record["priorreason"],"ImportErrors")
+
+    def test_package_failure_recheck_requires_terminal_error_and_exact_evidence(self):
+        self.prepare_idle()
+        state=self.record["import"]
+        state.pop("error")
+        self.record["reason"]="ImportErrors"
+        for reason in ("FatalError","PackageImportFailed","MissingImportId"):
+            self.assertFalse(staging_recheck.eligible(self.row,dict(self.record,reason=reason)))
+        for key in ("previous","publishing"):
+            self.assertFalse(staging_recheck.eligible(self.row,dict(self.record,**{key:True})))
+        for phase in ("submitted","dispatching","verified"):
+            state["phase"]=phase
+            self.assertFalse(staging_recheck.eligible(self.row,self.record))
+        state["phase"]="failed"
+        self.job.revalidate.return_value=False
+        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+            staging_recheck.recover_idle(self.job,self.progress)
+        self.job.process_document.assert_not_called()
+        self.assertEqual(self.record["outcome"],"failed")
+        self.assertEqual(self.record["earlycheck"],"different")

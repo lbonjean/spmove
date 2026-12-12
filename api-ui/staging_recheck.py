@@ -15,8 +15,12 @@ def eligible(row, result):
     return (state.get("package") and
             ((result.get("outcome") == "conflicted" and result.get("reason") == "DestinationChangedBeforePublish"
               and state.get("phase") == "verified") or
-             (result.get("outcome") == "failed" and result.get("reason") == "UnstableStagingRead"
-              and state.get("phase") == "failed" and state.get("error") == "UnstableStagingRead")))
+             (result.get("outcome") == "failed" and state.get("phase") == "failed" and
+              ((result.get("reason") == "UnstableStagingRead" and state.get("error") == "UnstableStagingRead")
+               # ImportErrors is recorded only after JobEnd with TotalErrors.
+               # A package failure does not identify which members are absent.
+               or (result.get("reason") == "ImportErrors" and not result.get("publishing")
+                   and not state.get("error") and not state.get("destinationetag"))))))
 
 
 def inspect(job, row, result):
@@ -147,7 +151,7 @@ def recover_idle(job,progress):
             or "package" in progress or not progress.get("inline")):
         return
     outcomes=progress["outcomes"]
-    candidates={key for key,result in outcomes.items() if result.get("reason")=="UnstableStagingRead"
+    candidates={key for key,result in outcomes.items() if result.get("reason") in ("UnstableStagingRead","ImportErrors")
                 and not result.get("earlycheck") and not result.get("publishing")}
     if not candidates:
         return
@@ -169,6 +173,13 @@ def recover_idle(job,progress):
             job.checkpoint(progress)
             return
         result["earlycheck"]="verified"
+        if result["priorreason"]=="ImportErrors":
+            # Only the last recovered sibling needs to inspect the shared folder.
+            state=result["import"]
+            state["lastInPackage"]=not any(
+                peer.get("reason")=="ImportErrors" and not peer.get("earlycheck")
+                and peer.get("import",{}).get("package")==state["package"]
+                for peer in outcomes.values())
         job.checkpoint(progress)
         job.process_document(row,progress)
         job.checkpoint(progress)

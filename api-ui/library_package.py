@@ -149,6 +149,11 @@ def verify_member(child):
         result.update(data,phase=phase)
     try:
         child.read_back(record,recovering=False)
+    except TrialError as error:
+        if (error.code != "HTTP404" or child.operation != "destination-item"
+                or getattr(child,"partial_import",False) is not True):
+            raise
+        record("failed",error="ImportErrors")
     except HTTPError as error:
         if error.code != 409 or child.operation != "destination-readback":
             raise
