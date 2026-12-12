@@ -58,3 +58,106 @@ def check(job, page):
                 if folder.get("id") == ref["id"] and (folder.get("package") or {}).get("type") == "oneNote":
                     counts["tagged"] += 1
     return ",".join(f"{key}={value}" for key,value in sorted(counts.items())) or "none"
+
+
+def digest_match(graph, url, expected):
+    """Bound diagnostic reads even if the server advertises the wrong size."""
+    from hashlib import sha256
+    remaining = expected["bytes"]
+    if not 0 <= remaining <= 8_000_000:
+        return "large"
+    digest = sha256()
+    with graph.open(url) as body:
+        while chunk := body.read(min(remaining+1, 262144)):
+            remaining -= len(chunk)
+            if remaining < 0:
+                return "long"
+            digest.update(chunk)
+    if remaining:
+        return "short"
+    return "match" if digest.hexdigest() == expected["sha256"] else "diff"
+
+
+def sample(job, page):
+    """Compare one small failed component per error type without changing any result."""
+    from urllib.error import HTTPError, URLError
+    from azure.core.exceptions import ResourceNotFoundError
+    from source_inventory import SourceGraph
+    from trial_import import TrialError
+    chosen = {}
+    for row in page["documents"]:
+        outcome = page["outcomes"].get(row["id"],{})
+        state = outcome.get("import",{})
+        reason = outcome.get("reason")
+        if (not row["path"].casefold().endswith((".one",".onetoc2"))
+                or outcome.get("outcome") != "failed" or outcome.get("previous")
+                or state.get("phase") not in ("failed","mismatch")
+                or reason not in ("mismatch","UnstableStagingRead","HTTP409")
+                or row["versions"][0]["bytes"] > 8_000_000):
+            continue
+        if reason not in chosen or chosen[reason][0]["versions"][0]["bytes"] > row["versions"][0]["bytes"]:
+            chosen[reason] = (row,state)
+    target = SourceGraph.__new__(SourceGraph)
+    target.http = job.http
+    target.pressure = getattr(job.guard,"pressure",None)
+    target.token = job.credential.get_token("https://graph.microsoft.com/.default").token
+    report = []
+    for reason,(row,state) in sorted(chosen.items()):
+        try:
+            checks = component_reads(job,target,row,state)
+        except (TrialError,HTTPError) as error:
+            if error.code in (429,503,"HTTP429","HTTP503"):
+                raise
+            if isinstance(error,HTTPError):
+                error.close()
+            checks = "unavailable"
+        except (KeyError,ValueError,IndexError,ResourceNotFoundError,URLError,TimeoutError):
+            checks = "unknown"
+        report.append(reason+"="+checks)
+    return ",".join(report) or "none"
+
+
+def component_reads(job,target,row,state):
+    from urllib.error import HTTPError
+    from uuid import UUID, uuid5
+    from trial_import import Trial
+
+    child_id = str(uuid5(UUID(job.job),row["workid"]))
+    if (state["job"] != child_id or state["parent"] != job.job or state["sourceitem"] != row["id"]
+            or state["sourceetag"] != row["etag"] or state["versionmode"] != "current"
+            or any(state[k] != job.state[k] for k in ("sourcedrive","destdrive","sourcesite","destsite","site"))):
+        return "identity"
+    child = Trial(state,job.blobs,job.credential)
+    intent = child.saved("intent.json")
+    inventory = child.saved("inventory.json")
+    if (inventory["itemId"] != row["id"] or inventory["driveId"] != state["sourcedrive"]
+            or intent["name"] != row["path"].split("/")[-1] or intent["driveId"] != state["destdrive"]
+            or len(inventory["revisions"]) != 1):
+        return "identity"
+    expected = inventory["revisions"][0]
+    dest = GRAPH+"/drives/"+segment(state["destdrive"])+"/items/"
+    url = dest+segment(intent["folderId"])+":/"+segment(intent["name"])+"?$select=id,eTag,sharepointIds"
+    staged = target.metadata(url)
+    if staged["sharepointIds"]["listItemUniqueId"] != str(uuid5(UUID(child_id),intent["name"])):
+        return "identity"
+    source = job.source()
+    original = GRAPH+"/drives/"+segment(state["sourcedrive"])+"/items/"+segment(row["id"])
+    if source.metadata(original+"?$select=eTag")["eTag"] != row["etag"]:
+        return "changed"
+    item = dest+segment(staged["id"])
+    version = next(iter(target.collection(item+"/versions?$select=id,size")),None)
+    if not version:
+        return "noversion"
+    checks = []
+    for graph,link in ((source,original),(target,item),(target,item+"/versions/"+segment(version["id"]))):
+        try:
+            checks.append(digest_match(graph,link+"/content",expected))
+        except HTTPError as error:
+            if error.code in (429,503):
+                raise
+            error.close()
+            checks.append("http"+str(error.code))
+    if (target.metadata(url)["eTag"] != staged["eTag"]
+            or source.metadata(original+"?$select=eTag")["eTag"] != row["etag"]):
+        return "changed"
+    return "-".join(checks)

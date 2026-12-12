@@ -300,6 +300,14 @@ def run(job, save):
         except (KeyError,ValueError,ResourceNotFoundError,TimeoutError,URLError):
             status = "unknown"
         save("preparing",notebookroots=status)
+    if (job.state.get("sync") == "current" and cursor["page"] and "package" not in progress
+            and "tagged=" in job.state.get("notebookroots","") and not job.state.get("notebookreads")):
+        from notebook_check import sample
+        try:
+            reads = sample(job,job.saved("sync/results/0.json"))
+        except (KeyError,ValueError,ResourceNotFoundError,TimeoutError):
+            reads = "unknown"
+        save("preparing",notebookreads=reads)
     settings = job.settings()
     if not compatible([],settings,cursor["mode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
         raise TrialError("DestinationSettingsInvalid")
