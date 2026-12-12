@@ -62,23 +62,57 @@ def check(job, page):
 
 def digest_match(graph, url, expected):
     """Bound diagnostic reads even if the server advertises the wrong size."""
+    if not 0 <= expected["bytes"] <= 8_000_000:
+        return "large"
+    with graph.open(url) as body:
+        return compare_body(body,expected)
+
+
+def compare_body(body,expected):
     from hashlib import sha256
     remaining = expected["bytes"]
-    if not 0 <= remaining <= 8_000_000:
-        return "large"
     digest = sha256()
-    with graph.open(url) as body:
-        while chunk := body.read(min(remaining+1, 262144)):
-            remaining -= len(chunk)
-            if remaining < 0:
-                return "long"
-            digest.update(chunk)
+    while chunk := body.read(min(remaining+1, 262144)):
+        remaining -= len(chunk)
+        if remaining < 0:
+            return "long"
+        digest.update(chunk)
     if remaining:
         return "short"
     return "match" if digest.hexdigest() == expected["sha256"] else "diff"
 
 
-def sample(job, page):
+def rest_match(job, unique_id, expected):
+    """Read only the pinned destination UUID through the validated SharePoint origin."""
+    from urllib.request import Request
+    from urllib.error import HTTPError
+    from uuid import UUID
+    if not 0 <= expected["bytes"] <= 8_000_000:
+        return "large"
+    url = job.site + "/_api/web/GetFileById('" + str(UUID(unique_id)) + "')/$value"
+    pressure = getattr(job.guard,"pressure",None)
+    if pressure:
+        pressure.check()
+    request = Request(url)
+    token = job.credential.get_token(job.origin + "/.default").token
+    request.add_unredirected_header("Authorization","Bearer "+token)
+    try:
+        with job.http.open(request,timeout=60) as body:
+            if pressure:
+                pressure.observe(body.status,body.headers)
+            if body.status != 200:
+                return "unavailable"
+            return compare_body(body,expected)
+    except HTTPError as error:
+        if pressure:
+            pressure.observe(error.code,error.headers)
+        if error.code in (429,503):
+            raise
+        error.close()
+        return "http"+str(error.code)
+
+
+def sample(job, page, *, rest=False):
     """Compare one small failed component per error type without changing any result."""
     from urllib.error import HTTPError, URLError
     from azure.core.exceptions import ResourceNotFoundError
@@ -104,7 +138,7 @@ def sample(job, page):
     report = []
     for reason,(row,state) in sorted(chosen.items()):
         try:
-            checks = component_reads(job,target,row,state)
+            checks = component_reads(job,target,row,state,rest=rest)
         except (TrialError,HTTPError) as error:
             if error.code in (429,503,"HTTP429","HTTP503"):
                 raise
@@ -117,7 +151,7 @@ def sample(job, page):
     return ",".join(report) or "none"
 
 
-def component_reads(job,target,row,state):
+def component_reads(job,target,row,state,*,rest=False):
     from urllib.error import HTTPError
     from uuid import UUID, uuid5
     from trial_import import Trial
@@ -144,6 +178,13 @@ def component_reads(job,target,row,state):
     original = GRAPH+"/drives/"+segment(state["sourcedrive"])+"/items/"+segment(row["id"])
     if source.metadata(original+"?$select=eTag")["eTag"] != row["etag"]:
         return "changed"
+    if rest:
+        result = rest_match(job,staged["sharepointIds"]["listItemUniqueId"],expected)
+        after = target.metadata(url)
+        if (after["id"] != staged["id"] or after["eTag"] != staged["eTag"]
+                or source.metadata(original+"?$select=eTag")["eTag"] != row["etag"]):
+            return "changed"
+        return result
     item = dest+segment(staged["id"])
     version = next(iter(target.collection(item+"/versions?$select=id,size")),None)
     if not version:

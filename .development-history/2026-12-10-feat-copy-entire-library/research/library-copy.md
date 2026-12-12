@@ -184,3 +184,9 @@ Two source roots have the Graph OneNote package facet. The [Microsoft conversion
 ### Evidence for the later history pass
 
 The current-only comparison accepts a single destination-native revision label. Assuming a source label of 1.0 proved the destination also held 1.0 could cause an incorrect skip during the history pass. Keep the actual label from the final verified destination read in the existing baseline alongside its ID and ETag. In history mode, skip an unchanged single revision from a current-only baseline only with an exact label match. For earlier baselines, read the destination versions and recheck the path, ID and ETag. Unexpected additional versions, pagination or a racing destination edit prevent replacement. A proven different single label still requires the guarded full-history import. This change does not initiate a history job. The 173 local backend tests include matching and differing labels, stale identities, pagination, a changed ETag and a digest mismatch.
+
+### Independent target download and timing breakdown
+
+The one-time SharePoint REST download by pinned file UUID returned the same mismatch categories as Graph for the three staged samples (different, short, different). This rules out a discrepancy confined to the Graph download in those samples. It does not identify the conversion mechanism. No staged notebook was published.
+
+The Dutch operator diagram in ITCE-kopie.html and ITCE-kopie.pdf uses 17:07:31–17:58:11 UTC (1,738 to 2,554 created, 841 to 1,129 folders). Individual selected timers total 2,098.822 seconds out of 3,040. Exclude the overlapping package, checkpoint and CPU counters. The unaccounted interval requires separate invocation and queue measurements. Playwright verified eleven expandable steps, the per-file view, mobile width and a single-page PDF.

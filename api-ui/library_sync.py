@@ -301,13 +301,14 @@ def run(job, save):
             status = "unknown"
         save("preparing",notebookroots=status)
     if (job.state.get("sync") == "current" and cursor["page"] and "package" not in progress
-            and "tagged=" in job.state.get("notebookroots","") and not job.state.get("notebookreads")):
+            and "tagged=" in job.state.get("notebookroots","") and not job.state.get("notebookrest")):
         from notebook_check import sample
         try:
-            reads = sample(job,job.saved("sync/results/0.json"))
-        except (KeyError,ValueError,ResourceNotFoundError,TimeoutError):
+            rest = bool(job.state.get("notebookreads"))
+            reads = sample(job,job.saved("sync/results/0.json"),rest=rest)
+        except (KeyError,ValueError,ResourceNotFoundError,TimeoutError,URLError):
             reads = "unknown"
-        save("preparing",notebookreads=reads)
+        save("preparing",**{"notebookrest" if rest else "notebookreads":reads})
     settings = job.settings()
     if not compatible([],settings,cursor["mode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
         raise TrialError("DestinationSettingsInvalid")

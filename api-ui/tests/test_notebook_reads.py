@@ -60,3 +60,30 @@ class NotebookReads(TestCase):
         self.assertEqual(target.open.call_count,2)
         self.assertTrue(target.open.call_args.args[0].endswith("/items/file/versions/1.0/content"))
         job.request.assert_not_called()
+
+    def test_sharepoint_read_is_bounded_and_authorization_does_not_follow_redirects(self):
+        from notebook_check import rest_match
+        from uuid import uuid4
+        uid=str(uuid4())
+        job=Mock(site="https://target.sharepoint.com/sites/test",origin="https://target.sharepoint.com")
+        job.credential.get_token.return_value.token="test"
+        body=BytesIO(b"abc")
+        body.status=200
+        body.headers={}
+        job.http.open.return_value=body
+        expected=dict(bytes=3,sha256=sha256(b"abc").hexdigest())
+        self.assertEqual(rest_match(job,uid,expected),"match")
+        req=job.http.open.call_args.args[0]
+        self.assertEqual(req.full_url,job.site+"/_api/web/GetFileById('"+uid+"')/$value")
+        self.assertEqual(req.get_method(),"GET")
+        self.assertNotIn("Authorization",req.headers)
+        self.assertIn("Authorization",req.unredirected_hdrs)
+        job.credential.get_token.assert_called_once_with(job.origin+"/.default")
+        with self.assertRaises(ValueError):
+            rest_match(job,"../outside",expected)
+        self.assertEqual(rest_match(job,uid,dict(bytes=8_000_001)),"large")
+        self.assertEqual(job.http.open.call_count,1)
+        job.http.open.side_effect=HTTPError("url",429,"wait",{"Retry-After":"120"},None)
+        with self.assertRaises(HTTPError):
+            rest_match(job,uid,expected)
+        job.guard.pressure.observe.assert_called_with(429,{"Retry-After":"120"})
