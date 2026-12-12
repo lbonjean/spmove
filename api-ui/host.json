@@ -6,8 +6,19 @@
     "version": "[4.*, 5.0.0)"
   },
   "logging": {
+    "applicationInsights": {
+      "enableDependencyTracking": false,
+      "enableLiveMetrics": false,
+      "httpAutoCollectionOptions": {
+        "enableHttpTriggerExtendedInfoCollection": false
+      },
+      "samplingSettings": {
+        "isEnabled": true,
+        "maxTelemetryItemsPerSecond": 5
+      }
+    },
     "logLevel": {
-      "default": "Warning",
+      "default": "None",
       "Host.Results": "Information",
       "Host.Aggregator": "Information"
     }

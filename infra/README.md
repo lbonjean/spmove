@@ -60,3 +60,21 @@ For a one-document trial with a specific author conversion, pass -SourceAuthorLo
 Use the built-in Microsoft sign-in provider. An operator invites the intended destination UPN to the SWA role migrationoperator. After acceptance, run register-operator.ps1 with the tenant-bound instance, SWA name, storage account, source and destination sites, and the verified destination user object ID and UPN. An optional AuthorMapJob refers to a reviewed, private job mapping to reuse. The operator script binds the SWA user identifier to the Entra account. Publish the frontend with publish.ps1 -Component Frontend. The linked backend authenticates the SWA, and the UI filters private job records by the submitter's Entra object ID.
 
 The browser receives a durable job ID. A timer enqueues active job IDs. Workers claim a per-job container lease, renew it during transfer and condition state changes on its lease and ETag. Private revision blocks can resume at their first missing byte range. An acknowledged import is polled by its existing import ID. A missing acknowledgement triggers readback against the immutable file GUID, the original revision inventory and the author resolution report. An inconclusive readback stops after ten attempts. Verified jobs release their temporary content, manifests and snapshots. Failed jobs retain them for seven days. The job reports remain private.
+
+## Worker performance
+
+The deployment creates Application Insights and a Log Analytics workspace in the Worker region. The workspace defaults to 30 days of retention. Check table-specific retention and ingestion costs in Azure Monitor. The connection string is resolved by ARM. No extra role assignments are required by this template for telemetry.
+
+The Functions host reports invocation results and aggregate metrics. Dependency tracing, extended HTTP collection and Live Metrics are disabled. Adaptive sampling targets five telemetry items per second per host instance. Use the private job record for file outcomes and throughput. A successful invocation can schedule a retry and one package can span many invocations.
+
+Run this query in the workspace to compare queue stages over the last hour.
+
+```kusto
+AppRequests
+| where TimeGenerated > ago(1h) and Name startswith "copy_"
+| summarize invocations=sum(ItemCount), failed=sumif(ItemCount, Success == false),
+    meanMs=avg(DurationMs), p95Ms=percentile(DurationMs, 95) by Name
+| order by meanMs desc
+```
+
+See [Functions monitoring](https://learn.microsoft.com/en-us/azure/azure-functions/configure-monitoring) and the [host.json reference](https://learn.microsoft.com/en-us/azure/azure-functions/functions-host-json), checked 2026-12-12.

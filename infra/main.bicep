@@ -152,10 +152,18 @@ resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
   sku: { name: 'FC1', tier: 'FlexConsumption' }
   properties: { reserved: true }
 }
+module monitoring 'modules/monitoring.bicep' = {
+  name: 'monitoring-${trial}'
+  params: { trial: trial, location: location }
+}
+resource insights 'Microsoft.Insights/components@2020-02-02' existing = {
+  name: 'appi-${trial}'
+}
 resource worker 'Microsoft.Web/sites@2024-04-01' = {
   name: 'func-${trial}'
   location: location
   kind: 'functionapp,linux'
+  tags: { 'hidden-link: /app-insights-resource-id': insights.id }
   identity: {
     type: 'UserAssigned'
     userAssignedIdentities: { '${identity.id}': {} }
@@ -180,6 +188,7 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
       minTlsVersion: '1.2'
       ftpsState: 'Disabled'
       appSettings: [
+        { name: 'APPLICATIONINSIGHTS_CONNECTION_STRING', value: insights.properties.ConnectionString }
         { name: 'AzureWebJobsStorage__accountName', value: storage.name }
         { name: 'AzureWebJobsStorage__credential', value: 'managedidentity' }
         { name: 'AzureWebJobsStorage__clientId', value: identity.properties.clientId }
@@ -195,7 +204,7 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
     }
   }
   // Secret references use versionless URI strings, so their creation dependency is explicit.
-  dependsOn: [endpoints, containers, assignments, secret, destinationSecret]
+  dependsOn: [monitoring, endpoints, containers, assignments, secret, destinationSecret]
 }
 resource swa 'Microsoft.Web/staticSites@2024-04-01' = {
   name: 'swa-${trial}'
