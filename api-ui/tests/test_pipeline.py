@@ -12,7 +12,7 @@ from library_job import LibraryJob,claim_destination
 from library_package import Package
 from library_sync import start
 from test_library_copy import Blobs
-from trial_import import TrialError
+from trial_import import Trial, TrialError
 
 
 class PipelineTests(TestCase):
@@ -716,7 +716,7 @@ class PipelineTests(TestCase):
         self.assertTrue(parent.refill(self.job,self.progress))
         self.assertNotIn("refillblocked",self.progress)
         group=self.progress["pipeline"][0]
-        self.assertEqual(len(group["ids"]),7)
+        self.assertEqual(len(group["ids"]),10)
         self.assertTrue(self.rows[2]["serial"])
         self.assertTrue(all(k not in group["ids"] for k in ("0","1","2","13")))
         self.assertTrue(all(self.rows[int(k)]["workid"].endswith("/split/1") for k in group["ids"]))
@@ -763,7 +763,7 @@ class PipelineTests(TestCase):
         self.progress["outcomes"]["0"]={"import":dict(phase="submitted")}
         self.assertFalse(parent.plan(self.job,self.progress,self.rows))
         self.assertTrue(parent.plan(self.job,self.progress,self.rows[1:]))
-        self.assertEqual(self.progress["pipeline"][0]["ids"],[str(i) for i in range(1,9)])
+        self.assertEqual(self.progress["pipeline"][0]["ids"],[str(i) for i in range(1,31)])
         self.assertEqual(self.rows[0]["workid"],"0/0/serial")
         self.assertEqual(self.progress["outcomes"]["0"]["import"]["phase"],"submitted")
 
@@ -849,3 +849,53 @@ class PipelineTests(TestCase):
         self.assertEqual(cursor["verifywindow"]["limit"],2)
         buffer.capacity(self.job,cursor,[dict(active,limited="HTTP429"),waiting])
         self.assertEqual(cursor["verifywindow"]["limit"],1)
+
+    @patch.object(store,"send")
+    def test_isolate_failed_read_before_manifest_and_keep_peers_for_submission(self,send):
+        data=self.group()
+        self.progress["pipeline"]=self.progress["pipeline"][:1]
+        local=data["local"]
+        assigned=list(local["package"]["ids"])
+        first=assigned[0]
+        self.job.source=Mock()
+        self.job.source.return_value.collection.return_value=[{"id":"src"}]
+        self.job.guard=Mock()
+        def read(reader,site,drive,item,**kwargs):
+            if item==first:
+                raise ValueError("Revision size changed or transfer was incomplete")
+            return dict(siteId=site,driveId=drive,itemId=item,revisions=[dict(label="1.0",bytes=3)])
+        with patch.object(steps,"inventory",side_effect=read),patch.object(Trial,"stage_private"),patch.object(Trial,"submit") as submit:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("package",0))
+            submit.assert_not_called()
+        self.assertEqual(local["package"]["ids"],assigned[1:])
+        self.assertEqual(local["package"]["import"]["sourceitem"],assigned[1])
+        with self.assertRaisesRegex(TrialError,"InvalidPackageStage"):
+            steps.advance(self.job,data,Mock())
+        self.assertTrue(worker.bound(self.job,data,data["key"]))
+        data["step"]="package"
+        with patch.object(steps,"prepare") as prepare:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("prepared",0))
+            self.assertEqual([m.state["sourceitem"] for m in prepare.call_args.args[0].members],assigned[1:])
+        with patch.dict(local["outcomes"][first]["import"],phase="submitted"):
+            self.assertFalse(worker.bound(self.job,data,data["key"]))
+        for key in assigned[1:]:
+            local["outcomes"][key]["import"].update(phase="verified",cleaned="yes")
+            local["outcomes"][key].update(outcome="created",written=3)
+        data["step"]="done"
+        store.record(self.blobs,self.uid,data["key"]).upload_blob(store.encoded(data))
+        self.assertFalse(parent.reconcile(self.job,self.progress,self.save))
+        self.assertEqual(self.progress["outcomes"][first],{})
+        self.assertTrue(self.rows[0]["workid"].endswith("/individual"))
+        self.assertEqual(sum(r.get("outcome")=="created" for r in self.progress["outcomes"].values()),len(assigned)-1)
+
+    def test_download_errors_outside_known_read_failures_never_shrink_a_package(self):
+        data=self.group()
+        self.job.source=Mock()
+        self.job.source.return_value.collection.return_value=[{"id":"src"}]
+        work=data["local"]["package"]
+        ids=list(work["ids"])
+        with patch.object(steps,"inventory",side_effect=ValueError("Committed staging evidence differs")):
+            with self.assertRaisesRegex(ValueError,"staging evidence"):
+                steps.advance(self.job,data,Mock())
+        self.assertEqual(work["ids"],ids)
+        self.assertNotIn("deferred",work)

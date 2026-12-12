@@ -38,8 +38,59 @@ def download(package):
             blob=revision_blob(i)
             child.stage_private(blob,reader,url,row,site,drive,item,state["destdrive"],package.job)
         child.buffer.clear()
+    def isolated(child):
+        try:
+            fetch(child)
+        except ValueError as exc:
+            code=READ_ERRORS.get(str(exc))
+            if not code or mode!="current" or package.job_owner.state.get("sync")!="current":
+                raise
+            return code
     with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
-        list(pool.map(fetch,package.members))
+        errors=list(pool.map(isolated,package.members))
+    if any(errors):
+        if all(errors):
+            raise ValueError("No readable members")
+        work=package.progress["package"]
+        work["deferred"]={k:e for k,e in zip(work["ids"],errors,strict=True) if e}
+        work["ids"]=[k for k in work["ids"] if k not in work["deferred"]]
+        initial=package.progress["outcomes"][work["ids"][0]]["import"]
+        work["import"]=dict(initial,job=work["child"],phase="preparing")
+
+
+READ_ERRORS={
+    "Revision size changed or transfer was incomplete":"IncompleteRevision",
+    "Source file changed during inventory":"RevisionChanged",
+}
+
+
+def selection_valid(local,assigned):
+    """The original assignment remains locked until the coordinator merges it."""
+    work=local["package"]
+    deferred=work.get("deferred",{})
+    if not deferred:
+        return work["ids"]==assigned
+    if (not work["ids"] or local["sync"]["mode"]!="current"
+            or work["ids"]!=[k for k in assigned if k not in deferred]
+            or not set(deferred).issubset(assigned)):
+        return False
+    for key,code in deferred.items():
+        result=local["outcomes"][key]
+        if (code not in READ_ERRORS.values() or result.get("outcome") or result.get("publishing")
+                or result.get("previous") or result["import"]["phase"]!="preparing"):
+            return False
+    return True
+
+
+def selected(local):
+    work=local["package"]
+    if not work.get("deferred"):
+        return local
+    # Keep mutable outcome and package dictionaries shared with the durable record.
+    batch=local["batch"]
+    rows=[r for r in batch["documents"] if r["id"] not in work["deferred"]]
+    return dict(local,batch=dict(batch,documents=rows),
+                outcomes={k:local["outcomes"][k] for k in work["ids"]})
 
 
 def prepare(package):
@@ -64,7 +115,7 @@ def publish(job,progress):
 
 def advance(job,data,save):
     from job_worker import cleanup
-    progress=data["local"]
+    progress=selected(data["local"])
     work=progress["package"]
     outcomes=progress["outcomes"]
     initial=outcomes[work["ids"][0]]["import"]
@@ -80,6 +131,8 @@ def advance(job,data,save):
 
     step=data["step"]
     if step=="download":
+        if state["phase"]!="preparing" or work.get("deferred") or state.get("importid"):
+            raise TrialError("InvalidPackageStage")
         download(package)
         return "package",0
     if step=="package":

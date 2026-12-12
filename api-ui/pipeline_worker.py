@@ -40,9 +40,10 @@ def bound(job,data,key):
     local=data["local"]
     work=local["package"]
     rows=local["batch"]["documents"]
+    assigned=[r["id"] for r in rows]
     if (data["key"]!=key or data["parent"]!=job.job or work["child"]!=key
-            or work["ids"]!=[r["id"] for r in rows] or len(set(work["ids"]))!=len(rows)
-            or set(work["ids"])!=set(local["outcomes"])
+            or not pipeline_steps.selection_valid(local,assigned) or len(set(assigned))!=len(rows)
+            or set(assigned)!=set(local["outcomes"])
             or key!=str(uuid5(UUID(job.job),"package/"+rows[0]["workid"]))):
         return False
     for row in rows:

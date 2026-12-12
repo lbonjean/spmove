@@ -8,6 +8,7 @@ from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
 import library_package
 import pipeline_buffer as buffer
 import pipeline_store as store
+from pipeline_steps import selected as selected_members, selection_valid
 from trial_import import TrialError
 
 
@@ -162,7 +163,7 @@ def refill(job,progress,*,look_ahead=False):
         names.add(name)
         splitting=split
         available.append(row)
-        if splitting and len(available)>=8:
+        if splitting and len(available)>=64:
             break
     progress["batch"]["selection"]=dict(eligible=len(available),duplicates=duplicates,
                                         unprepared=unprepared,oversize=oversize)
@@ -242,7 +243,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
             except ResourceExistsError:
                 data=store.read(blob)
         if (data["parent"]!=job.job or data["key"]!=key
-                or data["local"]["package"]["ids"]!=group["ids"]):
+                or not selection_valid(data["local"],group["ids"])):
             raise TrialError("PackageIdentityMismatch")
         states.append(data)
         if data["step"]!="fallback":
@@ -287,6 +288,14 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
         if local["package"].get("sampleFailure"):
             cursor["sampledstopped"]="yes"
         retain(job,local["package"])
+        for key in local["package"].get("deferred",{}):
+            # No manifest ever included this member. A fresh identity isolates
+            # its original evidence and forces a guarded individual attempt.
+            retain(job,local["outcomes"][key])
+            row=rows[key]
+            row.update(serial=True,workid=row["workid"]+"/individual")
+            progress["outcomes"][key]={}
+        local=selected_members(local)
         if data["step"]=="fallback":
             for result in local["outcomes"].values():
                 retain(job,result)
