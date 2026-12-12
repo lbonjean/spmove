@@ -6,6 +6,7 @@ from uuid import UUID, uuid5
 
 from trial_import import Trial, TrialError
 import library_document
+from copy_timing import timed
 
 
 def candidates(rows, limit=16):
@@ -27,6 +28,7 @@ class Package(Trial):
         super().__init__(state, job.blobs, job.credential)
         self.guard = getattr(job, "guard", None)
         self.progress = progress
+        self.timing = progress.get("sync",{}).get("timing")
         self.job_owner = job
         self.members = []
         for identity in progress["package"]["ids"]:
@@ -129,8 +131,9 @@ def advance(job, progress):
     outcomes = progress["outcomes"]
     initial = dict(outcomes[package["ids"][0]]["import"], job=package["child"], phase="requested")
     try:
-        state = library_document.advance(job, progress, package, initial,
-            factory=lambda state:Package(state,job,progress))
+        with timed(progress.get("sync",{}).get("timing"),"package"):
+            state = library_document.advance(job, progress, package, initial,
+                factory=lambda state:Package(state,job,progress))
     except (ValueError, HTTPError, TrialError) as error:
         # Split only before durable dispatch. Keep the old evidence and never
         # reuse member identities or staging folders for a different manifest.
@@ -233,8 +236,10 @@ def publish_ready(job,progress,rows):
 
     with ThreadPoolExecutor(max_workers=4) as pool:
         futures = [pool.submit(publish,row) for row in chosen]
-    # All threads have stopped. Save successful peers before propagating a retry.
-    job.checkpoint(progress)
+    # The caller checkpoints a successful group after recording elapsed time.
+    # On error, save completed peers here before propagating a retry.
     for future in futures:
-        future.result()
+        if future.exception() is not None:
+            job.checkpoint(progress)
+            future.result()
     return True

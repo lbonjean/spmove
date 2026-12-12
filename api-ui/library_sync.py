@@ -9,6 +9,7 @@ from urllib.parse import urlsplit, unquote
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceNotFoundError
 
+import copy_timing
 import folder_metadata
 import graph_metadata
 import library_document
@@ -242,7 +243,7 @@ def report(save, progress, phase="preparing", **extra):
     if errors:
         cursor["difffields"] = sync_recovery.differences(progress)
         cursor["issue"] = ",".join(safe) or "Other"
-    save(phase,stage="sync",blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
+    save(phase,stage="sync",timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
          pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
          difffields=cursor.get("difffields",""),issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
          fieldwarnings=str(cursor.get("fieldwarnings",0)+field_warnings(progress["warnings"])),
@@ -261,6 +262,8 @@ def run(job, save):
         progress.update(sync=start(job), inline=True, outcomes={}, folders={"":{"id":root["id"],"created":False}})
         job.checkpoint(progress)
     cursor = progress["sync"]
+    stats = cursor.setdefault("timing",{})
+    cursor.setdefault("solo",{})
     job.state["versionmode"] = cursor["mode"]
     if "fieldwarnings" not in cursor:
         cursor["fieldwarnings"] = 0
@@ -302,12 +305,14 @@ def run(job, save):
             return
         if "batch" not in progress:
             job.operation = "read-delta"
-            resolve_page(job,cursor,progress)
+            with copy_timing.timed(stats,"delta"):
+                resolve_page(job,cursor,progress)
             report(save,progress)
         sync_recovery.recover_first_page_edits(job,progress)
         batch, outcomes = progress["batch"], progress["outcomes"]
-        if not apply_folders(job,progress,deadline,save):
-            return
+        with copy_timing.timed(stats,"folders"):
+            if not apply_folders(job,progress,deadline,save):
+                return
         for position, row in enumerate(batch["documents"]):
             if time.monotonic() >= deadline:
                 report(save,progress)
@@ -324,14 +329,18 @@ def run(job, save):
             ensure_folder(job,progress,row["path"].rpartition("/")[0])
             if not compatible([row],settings,cursor["mode"]):
                 outcomes[identity] = dict(outcome="failed",reason="VersionSettingsIncompatible")
-            elif identity not in outcomes and library_package.start(job,progress,batch["documents"][position:]):
-                if not library_package.advance(job,progress):
+            elif identity not in outcomes:
+                with copy_timing.timed(stats,"targetlookup"):
+                    started = library_package.start(job,progress,batch["documents"][position:])
+                if started and not library_package.advance(job,progress):
                     report(save,progress)
                     return
-            if not library_package.publish_ready(job,progress,batch["documents"][position:position+4]):
-                if not outcomes.get(identity,{}).get("outcome"):
-                    job.process_document(row,progress)
-                job.checkpoint(progress)
+            grouped = outcomes.get(identity,{}).get("import",{}).get("package")
+            with copy_timing.timed(stats,"publish" if grouped else "single"):
+                if not library_package.publish_ready(job,progress,batch["documents"][position:position+4]):
+                    if not outcomes.get(identity,{}).get("outcome"):
+                        job.process_document(row,progress)
+            job.checkpoint(progress)
             if sync_recovery.refresh_changed(job,progress,row):
                 report(save,progress)
                 return

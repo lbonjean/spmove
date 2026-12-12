@@ -214,3 +214,20 @@ class DirectReadTests(TestCase):
         self.assertEqual(len(candidates(small,32)),18)
         small[3]["versions"][0]["bytes"]=100_000_000
         self.assertEqual(len(candidates(small,32)),3)
+
+    def test_timing_counts_cipher_cpu_only_while_encryption_runs(self):
+        from trial_import import upload_encrypted
+        from copy_timing import summary
+        ticks=[0]
+        def chunks():
+            for chunk in (b"payload",b"data"):
+                ticks[0]+=10_000_000_000
+                yield chunk
+        def clock():
+            ticks[0]+=1_000_000
+            return ticks[0]
+        container=Mock()
+        container.get_blob_client.return_value.upload_blob.side_effect=lambda stream,**kw:list(stream)
+        with patch("trial_import.time.thread_time_ns",side_effect=clock):
+            cost=upload_encrypted(container,"private",chunks(),bytes(32))
+        self.assertEqual(summary({"timing":{"crypto":cost}}),"crypto=4")

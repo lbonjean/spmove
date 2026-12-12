@@ -13,6 +13,7 @@ from azure.core import MatchConditions
 from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 
 from library_inventory import start_scan, scan_group, select_tree, revisions, compatible
+from copy_timing import add, timed
 from source_inventory import GRAPH, SourceGraph, inventory, segment
 from trial_import import Trial, TrialError
 from version_comparison import compare_selected
@@ -93,12 +94,14 @@ class LibraryJob(Trial):
         etag = getattr(self, "_progress_etag", None)
         kwargs = {"overwrite":False} if etag is None else {
             "overwrite":True, "etag":etag, "match_condition":MatchConditions.IfNotModified}
+        started = time.perf_counter_ns()
         raw = json.dumps(progress,separators=(",",":")).encode()
         # Save CPU on tiny records and retain plain JSON for the preview workflow.
         if "sync" in progress and len(raw) >= 16384:
             raw = gzip.compress(raw,compresslevel=1,mtime=0)
         result = blob.upload_blob(raw, **kwargs)
         self._progress_etag = result["etag"]
+        add(progress.get("sync",{}).get("timing"),"checkpoint",time.perf_counter_ns()-started)
 
     def settings(self):
         listing = self.request("library-list", GRAPH + "/drives/" + segment(self.state["destdrive"]) + "/list?$select=id")
@@ -413,7 +416,8 @@ class LibraryJob(Trial):
                 outcome["publishing"] = True
                 self.checkpoint(progress)
             child = Trial(child_state, self.blobs, self.credential)
-            self.publish(row, progress, child, existing)
+            with timed(progress.get("sync",{}).get("solo") if not child_state.get("package") else None,"publish"):
+                self.publish(row, progress, child, existing)
 
     def revalidate(self, child, item):
         graph = SourceGraph.__new__(SourceGraph)

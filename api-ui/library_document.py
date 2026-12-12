@@ -4,6 +4,7 @@ from uuid import UUID
 
 from azure.core.exceptions import ResourceModifiedError
 from trial_import import Trial, TrialError
+from copy_timing import timed
 
 
 def advance(job, progress, outcome, initial, factory=None):
@@ -20,6 +21,7 @@ def advance(job, progress, outcome, initial, factory=None):
             return factory(state)
         child = Trial(state, job.blobs, job.credential)
         child.guard = getattr(job, "guard", None)
+        child.timing = progress.get("sync",{}).get("solo")
         return child
 
     phase = state["phase"]
@@ -45,7 +47,8 @@ def advance(job, progress, outcome, initial, factory=None):
     if state["phase"] == "submitted":
         for pause in (0, 4, 8, 12):
             if pause:
-                time.sleep(pause)
+                with timed(progress.get("sync",{}).get("timing" if factory else "solo"),"wait"):
+                    time.sleep(pause)
             try:
                 trial().verify(save)
             except TrialError as error:

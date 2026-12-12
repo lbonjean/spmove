@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from checkpoint import stage_revision
+from copy_timing import timed, add
 from author_resolution import DirectoryUnavailable, resolve_revisions
 from migration_manifest import package_manifests
 from source_inventory import DownloadRedirect, GRAPH, SourceGraph, find_acceptance_fixture, find_document, inventory, segment
@@ -90,28 +91,31 @@ class Trial:
         return json.loads(self.blobs.get_blob_client("jobs", self.job + "/" + name).download_blob().readall())
 
     def submit(self, save):
-        api = self.site + "/_api"
-        graph_site = self.request("graph-site", GRAPH + "/sites/" + self.origin[8:] + ":" + self.web_path)
-        if graph_site["webUrl"].rstrip("/") != self.site:
-            raise TrialError("SiteMismatch")
-        if self.state.get("destsite") and graph_site["id"] != self.state["destsite"]:
-            raise TrialError("SiteMismatch")
-        drive_url = GRAPH + "/sites/" + segment(graph_site["id"]) + "/drive"
-        if self.state.get("destdrive"):
-            available = self.request("destination-libraries", GRAPH + "/sites/" + segment(graph_site["id"]) + "/drives")
-            if self.state["destdrive"] not in [d["id"] for d in available["value"]]:
-                raise TrialError("UnexpectedDestinationLibrary")
-            drive_url = GRAPH + "/drives/" + segment(self.state["destdrive"])
-        drive = self.request("graph-library", drive_url)
-        library = self.request("graph-list", drive_url + "/list?$select=id,webUrl")
-        web = self.request("sharepoint-web", api + "/web?$select=Id,ServerRelativeUrl,UIVersion")
-        settings = self.request("library-settings", api + "/web/lists(guid'" + str(UUID(library["id"])) +
-                                "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit")
-        if not settings["EnableVersioning"]:
-            raise TrialError("VersioningDisabled")
+        stats = getattr(self,"timing",None)
+        with timed(stats,"targetsetup"):
+            api = self.site + "/_api"
+            graph_site = self.request("graph-site", GRAPH + "/sites/" + self.origin[8:] + ":" + self.web_path)
+            if graph_site["webUrl"].rstrip("/") != self.site:
+                raise TrialError("SiteMismatch")
+            if self.state.get("destsite") and graph_site["id"] != self.state["destsite"]:
+                raise TrialError("SiteMismatch")
+            drive_url = GRAPH + "/sites/" + segment(graph_site["id"]) + "/drive"
+            if self.state.get("destdrive"):
+                available = self.request("destination-libraries", GRAPH + "/sites/" + segment(graph_site["id"]) + "/drives")
+                if self.state["destdrive"] not in [d["id"] for d in available["value"]]:
+                    raise TrialError("UnexpectedDestinationLibrary")
+                drive_url = GRAPH + "/drives/" + segment(self.state["destdrive"])
+            drive = self.request("graph-library", drive_url)
+            library = self.request("graph-list", drive_url + "/list?$select=id,webUrl")
+            web = self.request("sharepoint-web", api + "/web?$select=Id,ServerRelativeUrl,UIVersion")
+            settings = self.request("library-settings", api + "/web/lists(guid'" + str(UUID(library["id"])) +
+                                    "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit")
+            if not settings["EnableVersioning"]:
+                raise TrialError("VersioningDisabled")
         self.operation = "source-inventory"
-        source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"],
-                             os.environ["SOURCE_CLIENT_SECRET"])
+        with timed(stats,"sourceauth"):
+            source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"],
+                                 os.environ["SOURCE_CLIENT_SECRET"])
         mode = self.state.get("versionmode", "history")
         members = getattr(self, "members", [self])
         if self.state.get("kind") == "library-document":
@@ -123,77 +127,87 @@ class Trial:
         for member in members:
             member.submitters = submitters
         if len(members) > 1 and mode == "current":
-            prepared = prepare_current(members, source, api, settings)
+            prepared = prepare_current(members, source, api, settings,stats)
         else:
             prepared = [child.prepare_source(source, api, settings, save if child is self else lambda *a, **k: None)
                         for child in members]
-        provision = self.request("provision-import-containers", api + "/site/ProvisionMigrationContainers", {})
-        if "ProvisionMigrationContainers" in provision:
-            provision = provision["ProvisionMigrationContainers"]
-        key = base64.b64decode(provision["EncryptionKey"], validate=True)
-        if len(key) != 32:
-            raise TrialError("InvalidPackageKey")
-        content = package_container(provision["DataContainerUri"])
-        manifests = package_container(provision["MetadataContainerUri"])
+        with timed(stats,"provision"):
+            provision = self.request("provision-import-containers", api + "/site/ProvisionMigrationContainers", {})
+            if "ProvisionMigrationContainers" in provision:
+                provision = provision["ProvisionMigrationContainers"]
+            key = base64.b64decode(provision["EncryptionKey"], validate=True)
+            if len(key) != 32:
+                raise TrialError("InvalidPackageKey")
+            content = package_container(provision["DataContainerUri"])
+            manifests = package_container(provision["MetadataContainerUri"])
         try:
-            if len(members)>1 and mode=="current":
-                payloads = stage_current(self, members, prepared, source, content, key, drive)
-            else:
-                payloads = []
-                for child, (source_rows, resolved) in zip(members, prepared):
-                    staged = child.stage_content(source, source_rows, content, key, drive,
-                                                 self.job, "" if child is self else child.job + "-")
-                    payloads.append((source_rows, staged, resolved))
-            folder_name = "spmove-" + self.job
-            try:
-                folder = self.saved("folder.json")
-            except ResourceNotFoundError:
-                created = self.request("create-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/root/children",
-                                       {"name": folder_name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"})
-                folder = {"id": created["id"], "webUrl": created["webUrl"]}
-                self.report("folder.json", folder)
-            ids = self.request("resolve-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/items/" +
-                               segment(folder["id"]) + "?$select=sharepointIds")["sharepointIds"]
-            folder_path = urllib.parse.unquote(urllib.parse.urlsplit(folder["webUrl"]).path)
-            list_path = urllib.parse.unquote(urllib.parse.urlsplit(drive["webUrl"]).path)
-            if not folder_path.startswith(self.web_path + "/"):
-                raise TrialError("DestinationPathMismatch")
-            try:
-                target = self.saved("target.json")
-            except ResourceNotFoundError:
-                newest = self.request("destination-item-number", api + "/web/lists(guid'" + str(UUID(library["id"])) +
-                                      "')/items?$select=Id&$orderby=Id%20desc&$top=1")["value"]
-                root = self.request("library-root", api + "/web/lists(guid'" + str(UUID(library["id"])) +
-                                    "')/RootFolder?$select=UniqueId")
-                target = dict(rootFolderId=root["UniqueId"], itemNumber=max(int(entry["Id"]) for entry in newest) + 1, siteUrl=self.site, webPath=self.web_path, webId=web["Id"], listId=library["id"],
-                              folderId=ids["listItemUniqueId"], fileId=str(uuid5(UUID(self.job), self.state["file"])),
-                              folderPath=folder_path, listPath=list_path, relativeFolder=folder_path[len(self.web_path)+1:],
-                              name=self.state["file"], buildVersion="16.0.0.0", databaseVersion="11552",
-                              siteVersion=str(web["UIVersion"]))
-                self.report("target.json", target)
-            self.operation = "stage-manifests"
-            documents = []
-            for number, (child, payload) in enumerate(zip(members, payloads)):
-                destination = dict(target, itemNumber=target["itemNumber"] + number, name=child.state["file"],
-                                   fileId=str(uuid5(UUID(child.job), child.state["file"])))
-                documents.append((destination, *payload))
-                child.report("intent.json", dict(driveId=drive["id"], folderId=folder["id"], name=child.state["file"],
-                                                  siteId=graph_site["id"], target=destination))
-            for name, xml in package_manifests(documents, mode=mode).items():
-                blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)
+            with timed(stats,"stage"):
+                if len(members)>1 and mode=="current":
+                    payloads = stage_current(self, members, prepared, source, content, key, drive)
+                else:
+                    payloads = []
+                    for child, (source_rows, resolved) in zip(members, prepared):
+                        staged = child.stage_content(source, source_rows, content, key, drive,
+                                                     self.job, "" if child is self else child.job + "-")
+                        payloads.append((source_rows, staged, resolved))
+            for member in members:
+                add(stats,"crypto",getattr(member,"cipher_ns",0))
+            with timed(stats,"targetfolder"):
+                folder_name = "spmove-" + self.job
                 try:
-                    blob.upload_blob(xml, overwrite=False)
-                except ResourceExistsError:
-                    if blob.download_blob().readall() != xml:
-                        raise TrialError("ManifestCheckpointMismatch") from None
-                blob.create_snapshot()
-                upload_encrypted(manifests, name, [xml], key)
-            verify_before_dispatch(source,members)
+                    folder = self.saved("folder.json")
+                except ResourceNotFoundError:
+                    created = self.request("create-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/root/children",
+                                           {"name": folder_name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"})
+                    folder = {"id": created["id"], "webUrl": created["webUrl"]}
+                    self.report("folder.json", folder)
+                ids = self.request("resolve-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/items/" +
+                                   segment(folder["id"]) + "?$select=sharepointIds")["sharepointIds"]
+                folder_path = urllib.parse.unquote(urllib.parse.urlsplit(folder["webUrl"]).path)
+                list_path = urllib.parse.unquote(urllib.parse.urlsplit(drive["webUrl"]).path)
+                if not folder_path.startswith(self.web_path + "/"):
+                    raise TrialError("DestinationPathMismatch")
+                try:
+                    target = self.saved("target.json")
+                except ResourceNotFoundError:
+                    newest = self.request("destination-item-number", api + "/web/lists(guid'" + str(UUID(library["id"])) +
+                                          "')/items?$select=Id&$orderby=Id%20desc&$top=1")["value"]
+                    root = self.request("library-root", api + "/web/lists(guid'" + str(UUID(library["id"])) +
+                                        "')/RootFolder?$select=UniqueId")
+                    target = dict(rootFolderId=root["UniqueId"], itemNumber=max(int(entry["Id"]) for entry in newest) + 1, siteUrl=self.site, webPath=self.web_path, webId=web["Id"], listId=library["id"],
+                                  folderId=ids["listItemUniqueId"], fileId=str(uuid5(UUID(self.job), self.state["file"])),
+                                  folderPath=folder_path, listPath=list_path, relativeFolder=folder_path[len(self.web_path)+1:],
+                                  name=self.state["file"], buildVersion="16.0.0.0", databaseVersion="11552",
+                                  siteVersion=str(web["UIVersion"]))
+                    self.report("target.json", target)
+            with timed(stats,"manifest"):
+                self.operation = "stage-manifests"
+                documents = []
+                for number, (child, payload) in enumerate(zip(members, payloads)):
+                    destination = dict(target, itemNumber=target["itemNumber"] + number, name=child.state["file"],
+                                       fileId=str(uuid5(UUID(child.job), child.state["file"])))
+                    documents.append((destination, *payload))
+                    child.report("intent.json", dict(driveId=drive["id"], folderId=folder["id"], name=child.state["file"],
+                                                      siteId=graph_site["id"], target=destination))
+                for name, xml in package_manifests(documents, mode=mode).items():
+                    blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)
+                    try:
+                        blob.upload_blob(xml, overwrite=False)
+                    except ResourceExistsError:
+                        if blob.download_blob().readall() != xml:
+                            raise TrialError("ManifestCheckpointMismatch") from None
+                    blob.create_snapshot()
+                    cost = upload_encrypted(manifests, name, [xml], key)
+                    if isinstance(cost,int):
+                        add(stats,"crypto",cost)
+            with timed(stats,"sourcetag"):
+                verify_before_dispatch(source,members)
             save("dispatching")
-            result = self.request("create-migration-job", api + "/site/CreateMigrationJobEncrypted",
-                                  {"gWebId": web["Id"], "azureContainerSourceUri": provision["DataContainerUri"],
-                                   "azureContainerManifestUri": provision["MetadataContainerUri"], "azureQueueReportUri": None,
-                                   "options": {"AES256CBCKey": provision["EncryptionKey"]}})
+            with timed(stats,"dispatch"):
+                result = self.request("create-migration-job", api + "/site/CreateMigrationJobEncrypted",
+                                      {"gWebId": web["Id"], "azureContainerSourceUri": provision["DataContainerUri"],
+                                       "azureContainerManifestUri": provision["MetadataContainerUri"], "azureQueueReportUri": None,
+                                       "options": {"AES256CBCKey": provision["EncryptionKey"]}})
             job_id = result.get("value") or result.get("CreateMigrationJobEncrypted")
             save("submitted", importid=str(UUID(job_id)))
             if self.state.get("kind") == "library-document":
@@ -225,8 +239,9 @@ class Trial:
             drive_id, item_id = find_document(source, site_id, self.state["file"])
         mode = self.state.get("versionmode", "history")
         if source_rows is None:
-            source_rows = inventory(source, site_id, drive_id, item_id, mode=mode,
-                                buffer=getattr(self,"buffer",None), expected_etag=self.state.get("sourceetag"))
+            with timed(getattr(self,"timing",None),"source"):
+                source_rows = inventory(source, site_id, drive_id, item_id, mode=mode,
+                                        buffer=getattr(self,"buffer",None), expected_etag=self.state.get("sourceetag"))
         rows = source_rows["revisions"]
         save("preparing", labels=",".join(r["label"] for r in rows),
              authorcount=str(len({r["authorId"] for r in rows})))
@@ -307,15 +322,20 @@ class Trial:
             path = "/content" if i == 0 else "/versions/" + segment(row["label"]) + "/content"
             name = prefix + f"revision-{i}.dat"
             blob = self.blobs.get_blob_client("content", self.job + "/" + name)
+            stats = getattr(self,"timing",None)
+            started = time.perf_counter_ns()
             stage_revision(blob, source, item + path, row, {
                 "job": self.job, "revision": row["label"], "item": item_id, "library": drive_id,
                 "sourcetenant": os.environ["SOURCE_TENANT_ID"], "sourcesite": site_id,
                 "destinationlibrary": drive["id"], "destinationfolder": "spmove-" + package_id},
                 payload=getattr(self,"buffer",{}).get("payloads",{}).pop(item + path,None))
+            add(stats,"restage",time.perf_counter_ns()-started)
             snapshot = blob.create_snapshot()["snapshot"]
             data = self.blobs.get_blob_client("content", self.job + "/" + name, snapshot=snapshot)
             digest = hashlib.sha256()
-            upload_encrypted(content, name, data.download_blob().chunks(), key, digest)
+            with timed(stats,"azuretransfer"):
+                cost = upload_encrypted(content, name, data.download_blob().chunks(), key, digest)
+            self.cipher_ns = getattr(self,"cipher_ns",0) + cost
             if digest.hexdigest() != row["sha256"] or data.get_blob_properties().size != row["bytes"]:
                 raise TrialError("StagedRevisionMismatch")
             staged[row["label"]] = dict(name=name, snapshot=snapshot, sha256=digest.hexdigest(), bytes=row["bytes"])
@@ -365,7 +385,8 @@ class Trial:
     def verify(self, save):
         job_id = str(UUID(self.state["importid"]))
         cursor = int(self.state.get("cursor", "0"))
-        progress = self.request("migration-progress", self.site + f"/_api/site/GetMigrationJobProgress(jobId='{job_id}',nextToken={cursor})")
+        with timed(getattr(self,"timing",None),"poll"):
+            progress = self.request("migration-progress", self.site + f"/_api/site/GetMigrationJobProgress(jobId='{job_id}',nextToken={cursor})")
         # The service returns a list of serialized migration event records.
         payload = progress.get("GetMigrationJobProgress", progress)
         logs = payload["Logs"]
@@ -390,7 +411,8 @@ class Trial:
             save("failed", operation="migration-service", error="ImportErrors", detail=notes,
                  errors=str(end["TotalErrors"]), files=str(end.get("FilesCreated", "")))
             return
-        self.read_back(save)
+        with timed(getattr(self,"timing",None),"readback"):
+            self.read_back(save)
 
     def read_back(self, save, recovering=False):
         intent = self.saved("intent.json")
@@ -448,21 +470,28 @@ def package_container(url):
 
 
 def upload_encrypted(container, name, chunks, key, digest=None):
+    start = time.thread_time_ns()
     iv = os.urandom(16)
     encryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).encryptor()
     padder = padding.PKCS7(128).padder()
 
+    cipher_ns = time.thread_time_ns()-start
     transport_md5 = hashlib.md5(usedforsecurity=False)
 
     def ciphertext():
+        nonlocal cipher_ns
         for chunk in chunks:
             if digest is not None:
                 digest.update(chunk)
+            start = time.thread_time_ns()
             block = encryptor.update(padder.update(chunk))
+            cipher_ns += time.thread_time_ns()-start
             if block:
                 transport_md5.update(block)
                 yield block
+        start = time.thread_time_ns()
         tail = encryptor.update(padder.finalize()) + encryptor.finalize()
+        cipher_ns += time.thread_time_ns()-start
         transport_md5.update(tail)
         yield tail
 
@@ -470,9 +499,10 @@ def upload_encrypted(container, name, chunks, key, digest=None):
     blob.upload_blob(ciphertext(), metadata={"IV": base64.b64encode(iv).decode()}, overwrite=False)
     blob.set_http_headers(ContentSettings(content_md5=transport_md5.digest()))
     blob.create_snapshot()
+    return cipher_ns
 
 
-def prepare_current(members, source, api, settings):
+def prepare_current(members, source, api, settings, stats=None):
     """Parallelize only source reads, retaining ordered evidence and serial destination writes."""
     lanes = min(4,len(members))
     def read(group):
@@ -491,10 +521,12 @@ def prepare_current(members, source, api, settings):
                 raise
         return results
 
-    with ThreadPoolExecutor(max_workers=lanes) as pool:
-        groups = list(pool.map(read,[members[i::lanes] for i in range(lanes)]))
-    return [child.prepare_source(source,api,settings,lambda *a,**k: None,groups[i%lanes][i//lanes])
-            for i,child in enumerate(members)]
+    with timed(stats,"source"):
+        with ThreadPoolExecutor(max_workers=lanes) as pool:
+            groups = list(pool.map(read,[members[i::lanes] for i in range(lanes)]))
+    with timed(stats,"authors"):
+        return [child.prepare_source(source,api,settings,lambda *a,**k: None,groups[i%lanes][i//lanes])
+                for i,child in enumerate(members)]
 
 def stage_current(package,members,prepared,source,content,key,drive):
     """Stage independent encrypted blobs with the original per-child evidence."""
