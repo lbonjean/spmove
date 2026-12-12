@@ -297,6 +297,12 @@ class SiteAccessTests(unittest.TestCase):
         self.assertTrue(all(p["ready"] for p in establish_grants(*clients,sites)))
         self.assertTrue(all(p["ready"] for p in establish_grants(*clients,sites)))
         self.assertEqual(clients[0].request.call_count,1)
+        clients[0].request.assert_called_once_with("site-grant",
+            "https://graph.microsoft.com/v1.0/sites/source/permissions", {
+                "roles":["read"], "grantedToIdentities":[{"application":{
+                    "id":self.client, "displayName":"SPMove source reader"}}]})
+        self.assertEqual(clients[1].request.call_args.args[2]["grantedToIdentities"][0]["application"],
+                         {"id":self.env["AZURE_CLIENT_ID"],"displayName":"SPMove destination worker"})
         self.assertEqual(clients[1].request.call_count,2)
 
     def test_conflicting_or_unreadable_destination_grant_causes_no_source_grant_write(self):

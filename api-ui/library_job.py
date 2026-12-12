@@ -2,14 +2,15 @@
 import hashlib
 import json
 import os
+import time
 import urllib.error
 from urllib.parse import quote
-from uuid import UUID, uuid5
+from uuid import UUID, uuid4, uuid5
 
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 
-from library_inventory import tree, revisions, compatible
+from library_inventory import start_scan, scan_page, select_tree, revisions, compatible
 from source_inventory import GRAPH, SourceGraph, inventory, segment
 from trial_import import Trial, TrialError
 from version_comparison import compare_selected
@@ -94,15 +95,49 @@ class LibraryJob(Trial):
         elif self.state["phase"] in ("requested", "preparing"):
             self.copy(save)
 
+    def scan_tree(self, source, progress, save):
+        self.operation = "source-tree"
+        scan = progress.setdefault("scan", start_scan(self.state["sourcedrive"]))
+        deadline = time.monotonic() + 40
+        rows = []
+        for _ in range(64):
+            if not scan["pending"]:
+                break
+            rows.extend(scan_page(source, scan))
+            if time.monotonic() >= deadline or len(rows) >= 10000:
+                break
+        if rows or scan["pending"]:
+            # An interrupted upload cannot replace a part referenced by a newer cursor.
+            part = "tree/" + str(uuid4()) + ".json"
+            self.report(part, rows)
+            scan["parts"].append(part)
+            self.checkpoint(progress)
+        if scan["pending"]:
+            save("inventorying", scanned=str(scan["documents"]), retries="0")
+            return None
+
+        def all_rows():
+            for part in scan["parts"]:
+                yield from self.saved(part)
+
+        limit = int(self.state["limit"]) if self.state.get("limit") else None
+        selection = select_tree(all_rows(), limit)
+        if selection["available"] != scan["documents"]:
+            raise TrialError("IncompleteEnumeration")
+        self.report("library-tree.json", selection)
+        return selection
+
     def preview(self, save):
         source = self.source()
+        progress = self.progress()
         try:
             selection = self.saved("library-tree.json")
         except ResourceNotFoundError:
-            selection = tree(source, self.state["sourcedrive"],
-                             int(self.state["limit"]) if self.state.get("limit") else None)
-            self.report("library-tree.json", selection)
-        progress = self.progress()
+            selection = self.scan_tree(source, progress, save)
+            if selection is None:
+                return
+        progress.pop("scan", None)
+        self.operation = "source-revisions"
         # A bounded number of files per delivery avoids an HTTP-bound preview.
         pending = [row for row in selection["documents"] if row["id"] not in progress["documents"]]
         for row in pending[:5]:
@@ -110,7 +145,7 @@ class LibraryJob(Trial):
                 source, self.state["sourcedrive"], row, self.state["versionmode"]))
             self.checkpoint(progress)
         if len(pending) > 5:
-            save("inventorying", scanned=str(len(progress["documents"])))
+            save("inventorying", scanned=str(len(progress["documents"])), retries="0")
             return
         documents = [progress["documents"][row["id"]] for row in selection["documents"]]
         settings = self.settings()

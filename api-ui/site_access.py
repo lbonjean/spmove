@@ -280,8 +280,12 @@ def establish_grants(source, destination, sites):
         if plan["ready"]:
             continue
         try:
+            # Graph uses the application client ID for identity. Supply a descriptive
+            # display name as in the Entra setup scripts, without directory lookup.
+            application = {"id":plan["principal"], "displayName":(
+                "SPMove source reader" if plan["side"] == "source" else "SPMove destination worker")}
             client.request("site-grant", GRAPH + "/sites/" + segment(plan["siteId"]) + "/permissions", {
-                "roles":[plan["role"]], "grantedToIdentities":[{"application":{"id":plan["principal"]}}]})
+                "roles":[plan["role"]], "grantedToIdentities":[{"application":application}]})
             # A partial success is durable at SharePoint. Retry reads and reuses it before doing any further writes.
             verified = grant_plans(source, destination, sites)
             if not verified[0 if client.side == "source" else 1]["ready"]:

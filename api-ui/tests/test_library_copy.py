@@ -155,6 +155,47 @@ class JobTests(unittest.TestCase):
     def job(self):
         return LibraryJob(self.state, self.blobs, self.credential)
 
+    def test_scan_resumes_at_page_boundary_before_sort_and_limit(self):
+        self.state["limit"] = "1"
+        graph = Graph()
+        graph.metadata = Mock(side_effect=[
+            {"value":[{"id":"z","name":"z","file":{},"eTag":"e"}],
+             "@odata.nextLink":"https://graph.microsoft.com/v1.0/next"},
+            {"value":[{"id":"a","name":"a","file":{},"eTag":"e"}]},
+            {"value":[{"id":"1.0","size":8,"lastModifiedDateTime":"2026-12-11T12:00:00Z",
+                       "lastModifiedBy":{"user":{"id":"a"}}}]}, {"eTag":"e"}])
+        save = Mock()
+        with patch.object(LibraryJob,"source",return_value=graph), patch.object(
+                LibraryJob,"settings",return_value=settings()) as read_settings:
+            with patch("library_job.time") as clock:
+                clock.monotonic.side_effect = [0,41]
+                self.job().preview(save)
+            self.assertEqual(save.call_args.args, ("inventorying",))
+            read_settings.assert_not_called()
+            self.assertEqual(graph.metadata.call_count, 1)
+            self.job().preview(save)
+        self.assertEqual(graph.metadata.call_args_list[1].args[0],"https://graph.microsoft.com/v1.0/next")
+        self.assertEqual(save.call_args.args, ("preview",))
+        self.assertEqual(save.call_args.kwargs["available"],"2")
+        self.assertEqual(self.job().saved("library-inventory.json")["documents"][0]["id"],"a")
+
+    def test_scan_rejects_duplicate_or_cycle_across_checkpoints(self):
+        item = {"id":"a","name":"a","file":{},"eTag":"e"}
+        next_url = "https://graph.microsoft.com/v1.0/next"
+        for page in ({"value":[item]}, {"value":[], "@odata.nextLink":next_url},
+                     {"value":[], "@odata.nextLink":""}):
+            self.state["job"] = str(uuid4())
+            graph = Mock()
+            graph.metadata.side_effect = [{"value":[item],"@odata.nextLink":next_url},page]
+            with self.subTest(page=page), patch.object(LibraryJob,"source",return_value=graph):
+                with patch("library_job.time") as clock:
+                    clock.monotonic.side_effect = [0,41]
+                    self.job().preview(Mock())
+                with self.assertRaises(ValueError):
+                    self.job().preview(Mock())
+                with self.assertRaises(ResourceNotFoundError):
+                    self.job().saved("library-inventory.json")
+
     def test_preview_resumes_in_batches_and_makes_no_destination_writes(self):
         def save(phase, **data):
             self.state.update(phase=phase, **data)
@@ -320,6 +361,24 @@ class JobTests(unittest.TestCase):
         with self.assertRaises(ResourceModifiedError):
             second.checkpoint({"outcomes":{}})
         self.assertIn("a",self.job().progress()["outcomes"])
+
+    def test_source_throttle_defers_inventory_without_reading_or_importing_again(self):
+        from contextlib import contextmanager
+        from urllib.error import HTTPError
+        from job_worker import run_job
+        self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
+        @contextmanager
+        def clients():
+            yield self.blobs,self.credential
+        blocked = HTTPError("https://graph.microsoft.com",429,"busy",{"Retry-After":"120"},None)
+        with patch("job_worker.clients",clients),patch.object(LibraryJob,"source",side_effect=blocked) as read:
+            run_job(self.state["job"])
+            run_job(self.state["job"])
+            read.assert_called_once()
+        state = self.blobs.get_container_client("spmove-job-"+self.state["job"]).metadata
+        self.assertEqual(state["phase"],"inventory-requested")
+        self.assertEqual(state["retries"],"1")
+        self.assertTrue(state["retryafter"])
 
     def test_failed_progress_read_after_import_ack_remains_pending_then_indeterminate_without_resubmission(self):
         from contextlib import contextmanager
