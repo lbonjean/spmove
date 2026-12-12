@@ -766,3 +766,46 @@ class PipelineTests(TestCase):
         self.assertEqual(self.progress["pipeline"][0]["ids"],[str(i) for i in range(1,9)])
         self.assertEqual(self.rows[0]["workid"],"0/0/serial")
         self.assertEqual(self.progress["outcomes"]["0"]["import"]["phase"],"submitted")
+
+    def test_completed_work_frees_capacity_without_losing_evidence_or_advancing_delta(self):
+        import pipeline_buffer as buffer
+        from copy import deepcopy
+        rows=[dict(id=str(n),etag="tag",path=str(n)) for n in range(2100)]
+        self.progress["batch"].update(documents=rows,next="next",ahead=12)
+        self.progress["pipeline"]=[dict(ids=["2099"])]
+        before=deepcopy(self.progress["sync"])
+        with patch("library_sync.resolve_page") as resolve:
+            self.assertFalse(buffer.extend(self.job,self.progress))
+            resolve.assert_not_called()
+        outcomes=self.progress["outcomes"]
+        for row in rows[:1900]:
+            outcomes[row["id"]]={"outcome":"created","written":10,"import":dict(cleaned="yes",phase="verified")}
+        outcomes["1"]["import"]["cleaned"]="no"
+        outcomes["1900"]=dict(outcome="failed")
+        original=deepcopy(outcomes)
+        def resolve(job,cursor,progress):
+            progress["batch"]=dict(documents=[dict(id="new",path="new",etag="tag")],folders=[],removed=[],next="more")
+        with patch("library_sync.resolve_page",resolve):
+            self.assertTrue(buffer.extend(self.job,self.progress))
+        self.assertEqual(self.progress["sync"],before)
+        self.assertEqual(len(rows),2101)
+        self.assertIn("evidence",outcomes["0"])
+        self.assertNotIn("evidence",outcomes["1"])
+        self.assertEqual(outcomes["1900"],dict(outcome="failed"))
+        self.assertEqual(buffer.complete_results(self.job,outcomes),original)
+        with patch.object(self.job,"saved",return_value={}):
+            with self.assertRaises(TrialError):
+                buffer.complete_results(self.job,outcomes)
+        outcomes["0"]["written"]=11
+        with self.assertRaises(TrialError):
+            buffer.complete_results(self.job,outcomes)
+
+    def test_drained_tail_never_races_prior_submission(self):
+        self.progress["batch"].update(documents=self.rows*34,next="next")
+        self.progress["outcomes"]["0"]={"import":dict(phase="submitted")}
+        with patch("pipeline_buffer.extend",return_value=True) as extend,patch.object(parent,"refill",return_value=True):
+            self.assertFalse(parent.resume_tail(self.job,self.progress))
+            extend.assert_not_called()
+            self.progress["outcomes"]["0"]={}
+            self.assertTrue(parent.resume_tail(self.job,self.progress))
+            extend.assert_called_once()

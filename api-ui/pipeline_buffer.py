@@ -1,5 +1,8 @@
 """Bound the working set without advancing a pending synchronization cursor."""
 from copy import copy
+from hashlib import sha256
+import json
+from trial_import import TrialError
 from time import time
 
 import pipeline_store as store
@@ -80,12 +83,55 @@ def capacity(job,cursor,states):
     return window["limit"]
 
 
+def digest(records):
+    return sha256(json.dumps(records,sort_keys=True,separators=(",",":")).encode()).hexdigest()
+
+
+def compact(job,progress):
+    """Keep row identity and counters live. Archive only verified, cleaned new files."""
+    outcomes=progress["outcomes"]
+    active={key for group in progress.get("pipeline",[]) for key in group["ids"]}
+    records={key:value for key,value in outcomes.items()
+             if key not in active and value.get("outcome")=="created" and not value.get("previous")
+             and value.get("import",{}).get("phase")=="verified"
+             and value["import"].get("cleaned")=="yes" and "written" in value}
+    if len(records)<500:
+        return
+    fingerprint=digest(records)
+    job.report("sync/completed/"+fingerprint+".json",records)
+    for key,value in records.items():
+        outcomes[key]=dict(outcome="created",written=value["written"],evidence=fingerprint)
+
+
+def complete_results(job,outcomes):
+    """Reassemble the normal page report with its original publication evidence."""
+    result=dict(outcomes)
+    for fingerprint in {r["evidence"] for r in outcomes.values() if "evidence" in r}:
+        if not isinstance(fingerprint,str) or len(fingerprint)!=64 or any(c not in "0123456789abcdef" for c in fingerprint):
+            raise TrialError("JobEvidenceChanged")
+        records=job.saved("sync/completed/"+fingerprint+".json")
+        if digest(records)!=fingerprint:
+            raise TrialError("JobEvidenceChanged")
+        for key,value in records.items():
+            if result.get(key)!=dict(outcome="created",written=value["written"],evidence=fingerprint):
+                raise TrialError("JobEvidenceChanged")
+            result[key]=value
+    if any("evidence" in r for r in result.values()):
+        raise TrialError("JobEvidenceChanged")
+    return result
+
+
 def extend(job,progress):
     from library_sync import resolve_page
     batch=progress["batch"]
     if (job.state.get("sync")!="current" or "next" not in batch or batch.get("aheadreason")
-            or batch.get("ahead",0)>=12 or len(batch["documents"])>=2000):
+            or batch.get("ahead",0)>=48 or len(batch["documents"])>=8000):
         return False
+    if len(batch["documents"])>=2000:
+        outstanding=sum(progress["outcomes"].get(r["id"],{}).get("outcome")!="created"
+                        for r in batch["documents"])
+        if outstanding>=2000:
+            return False
     reader=copy(job)
     reader.checkpoint=lambda _: None
     shadow={}
@@ -106,6 +152,8 @@ def extend(job,progress):
         batch["aheadreason"]="overlap"
         job.checkpoint(progress)
         return False
+    if len(batch["documents"])>=2000:
+        compact(job,progress)
     for field in ("documents","folders","removed"):
         batch[field].extend(page[field])
     del batch["next"]

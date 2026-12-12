@@ -19,6 +19,7 @@ import library_package
 import sync_recovery
 import staging_recheck
 import pipeline_parent
+import pipeline_buffer
 from library_inventory import component, compatible, revisions
 from library_job import DestinationReader, claim_destination
 from source_inventory import GRAPH, segment
@@ -354,6 +355,12 @@ def run(job, save):
         with copy_timing.timed(stats,"folders"):
             if not apply_folders(job,progress,deadline,save):
                 return
+        if pipeline_parent.resume_tail(job,progress):
+            pipeline_parent.reconcile(job,progress,save)
+            return
+        if batch.get("processed",0)<len(batch["folders"]):
+            # A folder-only continuation still requires the normal metadata pass.
+            continue
         for position, row in enumerate(batch["documents"]):
             if time.monotonic() >= deadline:
                 report(save,progress)
@@ -406,7 +413,7 @@ def run(job, save):
             job.checkpoint(progress)
             report(save,progress)
             return
-        job.report(f"sync/results/{cursor['page']}.json",dict(outcomes=outcomes, warnings=progress["warnings"],
+        job.report(f"sync/results/{cursor['page']}.json",dict(outcomes=pipeline_buffer.complete_results(job,outcomes), warnings=progress["warnings"],
                     removed=batch["removed"], documents=batch["documents"], folders=batch["folders"]))
         index = cursor["review"]
         if not index.get("incomplete") and index["next"] == cursor["page"]:

@@ -18,6 +18,22 @@ def can_split(job,row):
             and "/split/" not in row["workid"] and job.state.get("sync")=="current")
 
 
+def resume_tail(job,progress):
+    """Refill a drained window before the serial tail, without racing a publication."""
+    batch=progress["batch"]
+    if (getattr(job,"pipeline_enabled",False) is not True or job.state.get("sync")!="current"
+            or job.state.get("limited") or "package" in progress or "pipeline" in progress
+            or len(batch["documents"])<2000 or "next" not in batch
+            or any(r and not r.get("outcome") for r in progress["outcomes"].values())
+            or not buffer.extend(job,progress)):
+        return False
+    progress["pipeline"]=[]
+    if refill(job,progress):
+        return True
+    del progress["pipeline"]
+    return False
+
+
 def plan(job,progress,rows):
     """Choose disjoint chunks before any worker can publish. Existing targets stay serial."""
     if (not getattr(job,"pipeline_enabled",False) or "package" in progress or "pipeline" in progress
