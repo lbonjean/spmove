@@ -5,7 +5,7 @@ import ts from 'typescript';
 
 const source = readFileSync(new URL('../src/library-form.ts',import.meta.url),'utf8');
 const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ES2022}}).outputText;
-const {failureDetail,libraryOptions,volume,libraryProgress} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
+const {downloadDetail,failureDetail,libraryOptions,volume,libraryProgress} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
 
 test('whole-library defaults, a positive cap and current-only mode produce explicit preview options', () => {
   assert.deepEqual(libraryOptions('history',''),{mode:'history',limit:null});
@@ -65,4 +65,14 @@ test('notebook components are a subset of failures and missing counts stay hidde
   for (const notebookfailed of [undefined,null,'','0','35','invalid']) {
     assert.equal(failureDetail({failed:'34',notebookfailed}),'')
   }
+})
+
+test('queue distinguishes zero, unavailable and staged work for this job', () => {
+  const job = {phase:'preparing',downloadsample:'1800000000',downloadfiles:'5',downloadready:'12',downloadempty:'120'}
+  assert.match(downloadDetail(job),/meting niet beschikbaar/)
+  assert.match(downloadDetail({...job,downloaddepth:'0'}),/circa 0 berichten .*sinds 2 min .*in downloadfase 5 .*import 12/)
+  assert.doesNotMatch(downloadDetail({...job,downloaddepth:'1'}),/leeg/)
+  assert.match(downloadDetail({...job,importlimit:'3',importactive:'2',importwaiting:'8'}),/in behandeling 2\/3 · wachtend 8/)
+  assert.equal(downloadDetail({...job,phase:'completed'}),'')
+  assert.equal(downloadDetail({phase:'preparing'}),'')
 })

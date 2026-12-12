@@ -180,3 +180,9 @@ The service SHALL pipeline eligible direct copies through download, packaging, i
 #### Scenario: Interrupted or duplicated delivery
 - **WHEN** a message is lost, delivered twice or interrupted after dispatch intent
 - **THEN** recover from durable state, never replay an uncertain submission, and merge each result once without advancing past pending work
+
+#### Scenario: An import backlog builds
+- **WHEN** all import slots are occupied and eligible work remains
+- **THEN** continue bounded download and package preparation, retain prepared work durably, and admit further imports only as capacity becomes available
+- **AND** show the approximate download queue depth separately from file counts, waiting packages and active import slots
+- **AND** probe higher concurrency only after successful verified work under load and reduce admission under shared pressure

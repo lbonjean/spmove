@@ -1,11 +1,12 @@
 """The existing page owner checkpoints membership and merges closed packages."""
 from copy import copy
-from time import time
+from time import time,monotonic
 from uuid import UUID
 
 from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
 
 import library_package
+import pipeline_buffer as buffer
 import pipeline_store as store
 from trial_import import TrialError
 
@@ -84,6 +85,8 @@ def adopt(job,progress):
 
 def refill(job,progress):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
+    from library_sync import ensure_folder
+    prepared=0
     active={key for group in progress["pipeline"] for key in group["ids"]}
     rows=progress["batch"]["documents"]
     paths={row["path"].casefold() for row in rows if row["id"] in active}
@@ -96,7 +99,11 @@ def refill(job,progress):
         name=path.rsplit("/",1)[-1]
         if name in names:
             continue
-        folder=progress["folders"].get(row["path"].rpartition("/")[0])
+        parent=row["path"].rpartition("/")[0]
+        if parent not in progress["folders"] and prepared<12:
+            ensure_folder(job,progress,parent)
+            prepared+=1
+        folder=progress["folders"].get(parent)
         if not folder or folder.get("blocked"):
             continue
         paths.add(path)
@@ -107,7 +114,14 @@ def refill(job,progress):
     planner=copy(job)
     planner.checkpoint=lambda data: None
     scratch=dict(outcomes={},folders=progress["folders"])
-    if not library_package.start(planner,scratch,available,limit=250):
+    for _ in range(12):
+        if not available:
+            return False
+        if library_package.start(planner,scratch,available,limit=100):
+            break
+        # An existing or oversized file stays with the serial owner.
+        available.pop(0)
+    else:
         return False
     progress["pipeline"].append(scratch["package"])
     job.checkpoint(progress)
@@ -122,15 +136,17 @@ def initial(job,progress,group):
                batch=dict(documents=rows),outcomes={},warnings={},
                sync=dict(mode=progress["sync"]["mode"],timing={}))
     library_package.initialize(job,local,rows)
-    if local["package"] != group:
+    if local["package"] != dict(ids=group["ids"],child=group["child"]):
         raise TrialError("PackageIdentityMismatch")
     return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
 
 
-def reconcile(job,progress,save):
+def reconcile(job,progress,save,*,expanded=False,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
     from library_document import retain
+    if deadline is None:
+        deadline=monotonic()+20
     states=[]
     visible=dict(progress,outcomes=dict(progress["outcomes"]))
     for group in progress["pipeline"]:
@@ -152,10 +168,6 @@ def reconcile(job,progress,save):
                 or data["local"]["package"]["ids"]!=group["ids"]):
             raise TrialError("PackageIdentityMismatch")
         states.append(data)
-        if data["step"] in store.STAGES and data["due"]<=time():
-            # Durable membership precedes notification. Timer deliveries can
-            # recover a missing send without resubmitting import work.
-            store.send(job.credential,job.job,key,data["step"])
         if data["step"]!="fallback":
             visible["outcomes"].update(data["local"]["outcomes"])
     stages=",".join(d["step"] for d in states)
@@ -163,20 +175,21 @@ def reconcile(job,progress,save):
     if signals:
         job.state.update(limited=signals[0],parallel="2")
     details=dict(pipelineerrors=",".join(d.get("error","") or "-" for d in states))
-    details["pipelinecheck"]=",".join(d.get("diagnosis","-") for d in states)
+    details["pipelinecheck"]=",".join(d.get("diagnosis","-") for d in states)[:500]
     details["packagepolls"]=",".join(str(d.get("polls",0)) for d in states)
     details["importevent"]=",".join(d["local"]["package"].get("import",{}).get("lastevent","-") for d in states)
     if signals:
         details.update(limited=signals[0],parallel="2")
-    pending=[d for d in states if d["step"] in store.STAGES]
-    if not pending and any(d["step"]=="uncertain" for d in states):
+    pending=[d for d in states if d["step"] in (*store.STAGES,*buffer.WAITING)]
+    if not any(d["step"] in store.STAGES for d in pending) and any(d["step"]=="uncertain" for d in states):
         report(save,visible,"indeterminate",error="ChildImportUncertain",pipelinestages=stages,**details)
         return True
     cursor=progress["sync"]
+    limit=buffer.capacity(job,cursor,states)
     rows={r["id"]:r for r in progress["batch"]["documents"]}
     merged=False
     for data in states:
-        if data["step"] in store.STAGES or data["step"]=="uncertain":
+        if data["step"] in (*store.STAGES,*buffer.WAITING,"uncertain"):
             continue
         merged=True
         local=data["local"]
@@ -198,18 +211,45 @@ def reconcile(job,progress,save):
         cursor["queuedpackages"]=cursor.get("queuedpackages",0)+1
         cursor["queuedpolls"]=cursor.get("queuedpolls",0)+data.get("polls",0)
     if pending:
-        remaining={d["key"] for d in states if d["step"] in store.STAGES or d["step"]=="uncertain"}
+        remaining={d["key"] for d in states if d["step"] in (*store.STAGES,*buffer.WAITING,"uncertain")}
         progress["pipeline"]=[g for g in progress["pipeline"] if g["child"] in remaining]
         if merged:
             job.checkpoint(progress)
-        if (len(remaining)==1 and not signals and not job.state.get("limited")
-                and not progress.get("refillblocked")):
-            if refill(job,progress):
-                return reconcile(job,progress,save)
-            progress["refillblocked"]=True
-            job.checkpoint(progress)
+        if len(remaining)==len(pending):
+            buffer.release(job,pending,limit)
+        # Notify new work before spending time resolving another page.
+        notified=progress.setdefault("notified",{})
+        for data in pending:
+            stage,key=data["step"],data["key"]
+            if stage in store.STAGES and data["due"]<=time():
+                previous=notified.get(key,{})
+                if previous.get("stage")!=stage or time()-previous["at"]>=60:
+                    store.send(job.credential,job.job,key,stage)
+                    notified[key]=dict(stage=stage,at=time())
+        if (len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<2
+                and sum(d["step"]=="package" for d in pending)<3
+                and not signals and not job.state.get("limited") and len(remaining)==len(pending)):
+            if monotonic()>=deadline:
+                # A previous iteration added durable work. Publish a sample and
+                # yield the lease before resolving another page or package.
+                job.pipeline_continue=True
+                job.continue_ready=True
+            elif (not progress.get("refillblocked") or merged) and refill(job,progress):
+                return reconcile(job,progress,save,expanded=expanded,deadline=deadline)
+            elif not expanded and buffer.extend(job,progress):
+                return reconcile(job,progress,save,expanded=True,deadline=deadline)
+            elif not progress.get("refillblocked"):
+                progress["refillblocked"]=True
+                job.checkpoint(progress)
+        batch=progress["batch"]
+        details.update(importactive=str(buffer.occupied(pending)),importlimit=str(limit),
+                       importwaiting=str(sum(d["step"]=="prepared" for d in pending)),
+                       aheadreason=batch.get("aheadreason","end" if "end" in batch else ""),
+                       aheadpages=str(batch.get("ahead",0)))
+        details.update(buffer.sample(job,pending))
         report(save,visible,pipelinestages=",".join(d["step"] for d in pending),**details)
         return True
+    progress.pop("notified",None)
     progress.pop("refillblocked",None)
     progress.pop("adopted",None)
     del progress["pipeline"]

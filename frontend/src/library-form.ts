@@ -25,6 +25,14 @@ export type ProgressJob = {
   skipped?: string
   conflicted?: string
   failed?: string
+  importactive?: string
+  importlimit?: string
+  importwaiting?: string
+  downloaddepth?: string
+  downloadfiles?: string
+  downloadready?: string
+  downloadempty?: string
+  downloadsample?: string
   notebookfailed?: string
   retryafter?: string
   lastchange?: string
@@ -74,4 +82,15 @@ export function failureDetail(job: ProgressJob) {
   const failed = Number(job.failed)
   if (!Number.isSafeInteger(notes) || !Number.isSafeInteger(failed) || notes <= 0 || notes > failed) return ''
   return `Mislukte bestanden · OneNote-onderdelen ${count(job.notebookfailed)} · Overige ${number.format(failed-notes)}`
+}
+
+export function downloadDetail(job: ProgressJob) {
+  if (job.phase !== 'preparing' || !job.downloadsample) return ''
+  const depth = job.downloaddepth
+  const queue = depth === '1' ? 'circa 1 bericht' : depth ? `circa ${count(depth)} berichten` : 'meting niet beschikbaar'
+  const empty = depth === '0' && Number(job.downloadempty) >= 60
+    ? ` · leeg bij metingen sinds ${Math.floor(Number(job.downloadempty)/60)} min` : ''
+  const stamp = new Date(Number(job.downloadsample)*1000).toLocaleTimeString('nl-BE')
+  const imports = job.importlimit ? ` · importpakketten in behandeling ${count(job.importactive)}/${count(job.importlimit)} · wachtend ${count(job.importwaiting)}` : ''
+  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} · klaar voor import ${count(job.downloadready)}${imports}`
 }

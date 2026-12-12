@@ -76,7 +76,7 @@ def advance(job,data,save):
         return "package",0
     if step=="package":
         prepare(package)
-        return "import",0
+        return "prepared",0
     if step=="import":
         if state["phase"]=="preparing":
             package.submit(update)

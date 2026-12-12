@@ -1,6 +1,7 @@
 """Private per-job control records, with a renewable Azure lease for worker delivery."""
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
+import json
 import os
 import urllib.error
 from threading import Event, Thread
@@ -55,6 +56,32 @@ def cleanup(blobs, job):
                 continue
 
 
+def control_properties(blobs,control):
+    """Recover a legacy control whose individual response headers exceed client limits."""
+    if not getattr(control,"container_name",None):
+        return control.get_container_properties()
+    try:
+        return control.get_container_properties(retry_total=0)
+    except ServiceResponseError:
+        for item in blobs.list_containers(name_starts_with=control.container_name,include_metadata=True):
+            if item.name==control.container_name and item.etag:
+                return item
+        raise
+
+
+def compact_metadata(state):
+    if state.get("kind")!="library" or not state.get("sync"):
+        return
+    diagnostics=json.loads(state.get("diagnostics") or "{}")
+    for key in ("pipelineerrors","pipelinecheck","packagepolls","importevent","stagechecks",
+                "pagefolders","blockedfolders","queuedpolls","denieddepth","pathdepth","special",
+                "diffcheck","members","aheadpages","aheadreason","pagedocs","queuedpackages"):
+        if key in state:
+            diagnostics[key]=state.pop(key)
+    if diagnostics:
+        state["diagnostics"]=json.dumps(diagnostics,separators=(",",":"))
+
+
 def run_job(job_id):
     with clients() as (blobs, credential):
         control = blobs.get_container_client("spmove-job-" + str(UUID(job_id)))
@@ -77,7 +104,7 @@ def run_job(job_id):
         thread = Thread(target=renew, daemon=True)
         thread.start()
         try:
-            props = control.get_container_properties()
+            props = control_properties(blobs,control)
             state = props.metadata
             if state.get("kind") == "library":
                 from library_job import LibraryJob
@@ -109,9 +136,10 @@ def run_job(job_id):
                 if delivery is not None:
                     values.update(delivery.snapshot())
                 state = dict(state, phase=phase, **values)
+                compact_metadata(state)
                 control.set_container_metadata(state, lease=lease, etag=props.etag,
                                                match_condition=MatchConditions.IfNotModified)
-                props = control.get_container_properties()
+                props = control_properties(blobs,control)
                 # A rejected cursor has no in-flight import and must not prevent a new full pass.
                 cursor_rejected = (state.get("sync") and phase == "failed" and state.get("error") in
                                    ("FullSyncRequired", "DeltaExpiredFullSyncRequired", "InvalidDeltaLink",
@@ -221,7 +249,8 @@ def run_job(job_id):
                             and state["phase"] == "preparing" and not state.get("packagephase")
                             and not state.get("retryafter") and not state.get("limited")
                             and not pressure.status and not pressure.low and not lost.is_set()
-                            and int(state.get("created") or 0) > initial_count):
+                            and (int(state.get("created") or 0) > initial_count
+                                 or getattr(trial,"pipeline_continue",False) is True)):
                         return True
                 elif phase in ("requested", "preparing"):
                     save("preparing")

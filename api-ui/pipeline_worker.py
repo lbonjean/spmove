@@ -87,7 +87,7 @@ def retry(job,data,error,pressure):
 
 
 def consume(stage,body):
-    from job_worker import clients
+    from job_worker import clients,control_properties
     parent,key=(str(UUID(v)) for v in body.decode().split("/"))
     with clients() as (blobs,credential):
         blob=store.record(blobs,parent,key)
@@ -98,7 +98,7 @@ def consume(stage,body):
             data=store.read(blob)
             if data["step"]!=stage or data["due"]>time():
                 return
-            state=blobs.get_container_client("spmove-job-"+parent).get_container_properties().metadata
+            state=control_properties(blobs,blobs.get_container_client("spmove-job-"+parent)).metadata
             if (state.get("job")!=parent or state.get("phase")!="preparing" or state.get("kind")!="library"
                     or state.get("sync") not in ("current","changes","history")):
                 return
@@ -132,5 +132,5 @@ def consume(stage,body):
             save(data)
         if data["step"] in store.STAGES:
             store.send(credential,parent,key,data["step"],data["due"]-time())
-        else:
+        if data["step"] not in store.STAGES or (stage,data["step"]) in (("download","package"),("status","verify")):
             store.send(credential,parent)

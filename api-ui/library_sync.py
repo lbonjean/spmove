@@ -251,6 +251,8 @@ def report(save, progress, phase="preparing", **extra):
         cursor["issue"] = ",".join(safe) or "Other"
     checks = ",".join(f"{key}={value}" for key,value in sorted(cursor.get("stagechecks",{}).items()))
     extra.setdefault("pipelinestages","")
+    if not extra["pipelinestages"]:
+        extra.update(downloadsample="",downloaddepth="",downloadempty="",downloadfiles="",downloadready="")
     extra.setdefault("importevent",package.get("import",{}).get("lastevent",""))
     extra.update(queuedpackages=str(cursor.get("queuedpackages",0)),queuedpolls=str(cursor.get("queuedpolls",0)))
     save(phase,stage="sync",notebookfailed=failure_index.count(progress,totals["failed"]),stagechecks=checks,timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),

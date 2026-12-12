@@ -118,3 +118,17 @@ def deadline(job):
         return json.loads(shared(job,"pressure").download_blob().readall())["until"]
     except ResourceNotFoundError:
         return 0
+
+
+def download_depth(credential):
+    """Sample once per coordinator report. Telemetry must never fail a copy."""
+    from azure.core.exceptions import AzureError
+    account=os.environ.get("AzureWebJobsStorage__accountName")
+    if account:
+        try:
+            with QueueClient(f"https://{account}.queue.core.windows.net","copy-download",
+                             credential=credential,retry_total=0,connection_timeout=2,read_timeout=3) as client:
+                return client.get_queue_properties().approximate_message_count
+        except (AzureError,OSError,ValueError):
+            pass
+    return None

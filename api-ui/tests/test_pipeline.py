@@ -47,6 +47,10 @@ class PipelineTests(TestCase):
         with patch.object(store,"send") as send:
             for _ in range(2):
                 self.assertTrue(parent.reconcile(self.job,self.progress,self.save))
+            self.assertEqual(send.call_count,2)
+            for notice in self.progress["notified"].values():
+                notice["at"]-=61
+            parent.reconcile(self.job,self.progress,self.save)
             self.assertEqual(send.call_count,4)
         for group in plans:
             blob=store.record(self.blobs,self.uid,group["child"])
@@ -134,7 +138,9 @@ class PipelineTests(TestCase):
             for _ in range(2):
                 worker.consume("download",(self.uid+"/"+key).encode())
             advance.assert_called_once()
-            send.assert_called_once()
+            self.assertEqual(send.call_count,2)
+            self.assertEqual(send.call_args_list[0].args[3],"package")
+            self.assertEqual(send.call_args.args,(self.job.credential,self.uid))
             self.assertEqual(store.read(blob)["step"],"package")
 
     def test_sibling_throttle_interrupts_an_active_stage(self):
@@ -236,3 +242,136 @@ class PipelineTests(TestCase):
         first,second=self.progress["pipeline"]
         self.assertEqual(first["ids"],[str(n) for n in range(0,60,2)])
         self.assertEqual(second["ids"],[str(n) for n in range(1,60,2)])
+
+    def test_queue_sample_distinguishes_empty_from_failure_and_resets_after_gap(self):
+        import pipeline_buffer as buffer
+        from azure.core.exceptions import AzureError
+        with patch.dict("os.environ",AzureWebJobsStorage__accountName="test"),patch.object(store,"QueueClient") as queue:
+            props=queue.return_value.__enter__.return_value.get_queue_properties
+            props.return_value.approximate_message_count=0
+            self.job.state.update(downloaddepth="0",downloadsample="900",downloadempty="60")
+            with patch.object(buffer,"time",return_value=1000):
+                self.assertEqual(buffer.sample(self.job,[])["downloadempty"],"160")
+            with patch.object(buffer,"time",return_value=2000):
+                self.assertEqual(buffer.sample(self.job,[])["downloadempty"],"0")
+            props.side_effect=AzureError("unavailable")
+            self.assertEqual(buffer.sample(self.job,[])["downloaddepth"],"")
+
+    def test_read_ahead_stops_on_repeated_identity_without_moving_cursor(self):
+        import pipeline_buffer as buffer
+        batch=self.progress["batch"]
+        batch["next"]="next"
+        original=self.progress["sync"]["link"]
+        def resolve(job,cursor,progress):
+            self.assertEqual(cursor["link"],"next")
+            progress["batch"]=dict(documents=[],folders=[],removed=["0"],end="end")
+        with patch("library_sync.resolve_page",resolve):
+            self.assertFalse(buffer.extend(self.job,self.progress))
+        self.assertEqual(batch["next"],"next")
+        self.assertEqual(self.progress["sync"]["link"],original)
+        self.assertNotIn("end",batch)
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    @patch.object(store,"send")
+    def test_buffer_keeps_two_import_lanes_and_releases_ready_once(self,send):
+        self.group()
+        parent.reconcile(self.job,self.progress,self.save)
+        def change(group,step):
+            blob=store.record(self.blobs,self.uid,group["child"])
+            data=store.read(blob)
+            data.update(step=step,due=0)
+            if step=="done":
+                for result in data["local"]["outcomes"].values():
+                    result.update(outcome="created",written=3)
+            blob.upload_blob(store.encoded(data),overwrite=True)
+        for group in self.progress["pipeline"]:
+            change(group,"status")
+        self.progress["batch"]["next"]="next"
+        more=[dict(self.rows[0],id=str(n),workid=f"0/{n}",path=f"file-{n}.txt") for n in range(60,300)]
+        def resolve(job,cursor,progress):
+            progress["batch"]=dict(documents=more,folders=[],removed=[],end="end")
+        with patch("library_sync.resolve_page",resolve):
+            parent.reconcile(self.job,self.progress,self.save)
+        first,second,third,fourth=self.progress["pipeline"]
+        self.assertEqual(self.save.call_args.kwargs["downloadfiles"],"200")
+        self.assertNotIn("end",self.progress["sync"])
+        for group in (third,fourth):
+            change(group,"prepared")
+        parent.reconcile(self.job,self.progress,self.save)
+        self.assertEqual(self.save.call_args.kwargs["downloadready"],"200")
+        change(first,"done")
+        send.reset_mock()
+        parent.reconcile(self.job,self.progress,self.save)
+        self.assertEqual(self.save.call_args.kwargs["downloadready"],"100")
+        self.assertEqual(self.save.call_args.kwargs["downloadfiles"],"40")
+        self.assertEqual(sum(call.args[-1]=="import" for call in send.call_args_list),1)
+        self.assertEqual(self.progress["sync"]["page"],0)
+
+    def test_import_window_grows_only_under_load_and_backs_off(self):
+        import pipeline_buffer as buffer
+        cursor=self.progress["sync"]
+        done=dict(step="done",admitted=1,local=dict(outcomes={"1":dict(outcome="created")}))
+        self.assertEqual(buffer.capacity(self.job,cursor,[done]*4),2)
+        done.update(admitted=2)
+        self.assertEqual(buffer.capacity(self.job,cursor,[done]*2),2)
+        self.assertEqual(buffer.capacity(self.job,cursor,[done]),3)
+        self.assertEqual(buffer.capacity(self.job,cursor,[dict(done,limited="HTTP429")]),1)
+        self.assertEqual(buffer.occupied([dict(step="status"),dict(step="prepared"),dict(step="import"),
+            dict(step="verify",local=dict(package={"import":{"phase":"dispatching"}}))]),3)
+
+    def test_preparation_does_not_dispatch_without_admission(self):
+        data=self.group()
+        with patch.object(steps,"download"),patch.object(steps,"prepare"),patch.object(Package,"submit") as submit:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("package",0))
+            data["step"]="package"
+            self.assertEqual(steps.advance(self.job,data,Mock()),("prepared",0))
+            submit.assert_not_called()
+
+    def test_read_ahead_ignores_only_unchanged_repeated_rows(self):
+        import pipeline_buffer as buffer
+        batch=self.progress["batch"]
+        batch.update(next="next",stopahead=True)
+        def resolve(job,cursor,progress):
+            progress["batch"]=dict(documents=[self.rows[0].copy(),dict(self.rows[1],id="extra",path="new.txt")],
+                                    folders=[],removed=[],next="following")
+        with patch("library_sync.resolve_page",resolve):
+            self.assertTrue(buffer.extend(self.job,self.progress))
+            self.assertEqual(len(batch["documents"]),61)
+            self.rows[0]["etag"]="changed"
+            with patch("library_sync.resolve_page",side_effect=lambda j,c,p:p.update(batch=dict(
+                    documents=[dict(self.rows[0],etag="another")],folders=[],removed=[],end="end"))):
+                self.assertFalse(buffer.extend(self.job,self.progress))
+        self.assertEqual(batch["next"],"following")
+
+    @patch.object(store,"send")
+    def test_coordinator_yields_for_statistics_before_further_lookups(self,send):
+        del self.rows[20:]
+        self.group()
+        self.progress["batch"]["next"]="next"
+        with patch("library_sync.resolve_page") as resolve:
+            parent.reconcile(self.job,self.progress,self.save,deadline=0)
+            resolve.assert_not_called()
+        self.assertTrue(self.job.pipeline_continue)
+        self.assertEqual(self.save.call_args.kwargs["downloadfiles"],"20")
+        self.assertNotIn("refillblocked",self.progress)
+
+    def test_control_recovery_keeps_exact_owner_etag_and_compacts_diagnostics(self):
+        import json
+        from azure.core.exceptions import ServiceResponseError
+        from job_worker import control_properties,compact_metadata
+        blobs,control=Mock(),Mock()
+        control.container_name="spmove-job-"+self.uid
+        control.get_container_properties.side_effect=ServiceResponseError("headers")
+        other,item=Mock(),Mock()
+        other.name=control.container_name+"-extra"
+        item.name=control.container_name
+        item.etag="version"
+        blobs.list_containers.return_value=[other,item]
+        self.assertIs(control_properties(blobs,control),item)
+        state=dict(kind="library",sync="current",importactive="2",pipelinecheck="ok",pagefolders="5")
+        compact_metadata(state)
+        state["pagefolders"]="6"
+        compact_metadata(state)
+        self.assertEqual(json.loads(state["diagnostics"]),dict(pipelinecheck="ok",pagefolders="6"))
+        self.assertEqual(state["importactive"],"2")
+        self.assertNotIn("pipelinecheck",state)
