@@ -25,8 +25,9 @@ class Pressure:
         self.status = 0
         self.delay = 0
         self.low = False
+        self.signals = {}
 
-    def observe(self, status, headers):
+    def observe(self, status, headers, category="other"):
         headers = headers or {}
         with self.lock:
             if status in (429,503):
@@ -37,6 +38,14 @@ class Pressure:
             remaining = str(headers.get("RateLimit-Remaining",""))
             if remaining.isdecimal() and limit.isdecimal() and int(limit)>0 and int(remaining)*5<=int(limit):
                 self.low = True
+            elif status not in (429,503):
+                return
+            if category not in ("source-info","source-content","destination-info","destination-content",
+                                "destination-write","destination-sharepoint"):
+                category="other"
+            code=str(status) if status in (429,503) else "low"
+            key=category+"-"+code
+            self.signals[key]=self.signals.get(key,0)+1
 
     def check(self):
         if self.status:

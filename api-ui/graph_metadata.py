@@ -29,7 +29,7 @@ class Reader:
                                headers={"Authorization": "Bearer " + self.source.token})
             with connection.getresponse() as response:
                 if pressure:
-                    pressure.observe(response.status,response.headers)
+                    pressure.observe(response.status,response.headers,getattr(self.source,"side","other")+"-info")
                 if response.status != 200:
                     connection.close()
                     # Never follow redirects or expose response bodies in telemetry.

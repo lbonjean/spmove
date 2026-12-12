@@ -422,6 +422,7 @@ class LibraryJob(Trial):
 
     def revalidate(self, child, item):
         graph = SourceGraph.__new__(SourceGraph)
+        graph.side = "destination"
         graph.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         graph.http, graph.token = self.http, self.credential.get_token("https://graph.microsoft.com/.default").token
         observed = inventory(graph, self.state["destsite"], self.state["destdrive"], item["id"])

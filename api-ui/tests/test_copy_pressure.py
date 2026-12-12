@@ -63,3 +63,14 @@ class PressureTests(TestCase):
                 self.assertEqual(saved["limited"],"HTTP"+str(code))
                 self.assertEqual(saved["throttles"],"1")
                 self.assertGreaterEqual(datetime.fromisoformat(saved["retryafter"]),before+timedelta(seconds=225))
+
+    def test_only_allowlisted_throttle_counts_are_kept(self):
+        pressure=Pressure()
+        pressure.observe(200,{},"source-content")
+        self.assertEqual(pressure.signals,{})
+        pressure.observe(200,{"RateLimit-Limit":"100","RateLimit-Remaining":"4"},"source-info")
+        pressure.observe(429,{"Retry-After":"83"},"destination-write")
+        pressure.observe(429,{},"destination-write")
+        pressure.observe(503,{},"private-document-url")
+        self.assertEqual(pressure.signals,{"source-info-low":1,"destination-write-429":2,"other-503":1})
+        self.assertEqual(pressure.delay,83)

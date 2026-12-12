@@ -67,6 +67,8 @@ class Trial:
             resource = self.origin
         else:
             raise TrialError("InvalidResource")
+        category = ("destination-sharepoint" if resource==self.origin else
+                    "destination-write" if body is not None or method not in (None,"GET") else "destination-info")
         token = self.credential.get_token(resource + "/.default").token
         data = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(url, data=data, method=method, headers={
@@ -78,11 +80,11 @@ class Trial:
         try:
             with self.http.open(request, timeout=60) as response:
                 if pressure:
-                    pressure.observe(response.status,response.headers)
+                    pressure.observe(response.status,response.headers,category)
                 return {} if response.status == 204 else json.load(response)
         except urllib.error.HTTPError as error:
             if pressure:
-                pressure.observe(error.code,error.headers)
+                pressure.observe(error.code,error.headers,category)
             delay = (error.headers or {}).get("Retry-After", "")
             error.close()
             raise TrialError("HTTP" + str(error.code), delay) from None
@@ -471,6 +473,7 @@ class Trial:
                      etag=item["eTag"],revision=observed))
                 return
         graph = SourceGraph.__new__(SourceGraph)
+        graph.side = "destination"
         graph.http = self.http
         graph.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         graph.token = self.credential.get_token("https://graph.microsoft.com/.default").token

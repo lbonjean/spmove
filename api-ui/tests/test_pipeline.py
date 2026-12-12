@@ -899,3 +899,34 @@ class PipelineTests(TestCase):
                 steps.advance(self.job,data,Mock())
         self.assertEqual(work["ids"],ids)
         self.assertNotIn("deferred",work)
+
+    def test_expired_backoff_clears_on_progress_but_preserves_new_pressure(self):
+        data=self.group()
+        data.update(limited="HTTP429",error="HTTP429",attempts=1,due=150)
+        key=data["key"]
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        @contextmanager
+        def clients():
+            yield self.blobs,self.job.credential
+        @contextmanager
+        def lock(blob):
+            yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
+        def advance(job,current,save):
+            self.assertEqual(job.state["parallel"],"1")
+            save(current)
+            self.assertNotIn("limited",store.read(blob))
+            self.assertEqual(store.read(blob)["attempts"],1)
+            job.guard.pressure.observe(429,{"Retry-After":"240"},"source-content")
+            raise TrialError("HTTP429")
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send"),patch.object(
+                steps,"advance",side_effect=advance) as stage,patch("pipeline_worker.time",return_value=180),patch.object(
+                store,"deadline",side_effect=[200,200]),patch.object(store,"throttle",return_value=440) as throttle:
+            worker.consume("download",(self.uid+"/"+key).encode())
+            stage.assert_not_called()
+            self.assertEqual(store.read(blob)["limited"],"HTTP429")
+            with patch("pipeline_worker.time",return_value=201):
+                worker.consume("download",(self.uid+"/"+key).encode())
+            self.assertEqual(throttle.call_args.args[1],240)
+            self.assertEqual(store.read(blob)["pressurecounts"],{"download-source-content-429":1})
+            self.assertEqual(store.read(blob)["limited"],"HTTP429")

@@ -27,6 +27,7 @@ class DownloadRedirect(urllib.request.HTTPRedirectHandler):
 
 class SourceGraph:
     def __init__(self, tenant_id, client_id, secret):
+        self.side = 'source'
         self.http = urllib.request.build_opener(DownloadRedirect())
         form = urllib.parse.urlencode(dict(client_id=str(UUID(client_id)),
             client_secret=secret, grant_type="client_credentials",
@@ -38,6 +39,7 @@ class SourceGraph:
     def independent_reader(self):
         reader = SourceGraph.__new__(SourceGraph)
         reader.http = urllib.request.build_opener(DownloadRedirect())
+        reader.side = getattr(self,'side','source')
         reader.token = self.token
         reader._validated_drive = getattr(self,"_validated_drive",None)
         reader.pressure = getattr(self,"pressure",None)
@@ -50,6 +52,7 @@ class SourceGraph:
         if offset:
             request.add_header("Range", f"bytes={offset}-")
         request.add_unredirected_header("Authorization", "Bearer " + self.token)
+        category=getattr(self,'side','other')+('-content' if url.endswith('/content') else '-info')
         pressure = getattr(self,"pressure",None)
         if pressure:
             pressure.check()
@@ -57,10 +60,10 @@ class SourceGraph:
             response = self.http.open(request, timeout=90)
         except urllib.error.HTTPError as error:
             if pressure:
-                pressure.observe(error.code,error.headers)
+                pressure.observe(error.code,error.headers,category)
             raise
         if pressure:
-            pressure.observe(response.status,response.headers)
+            pressure.observe(response.status,response.headers,category)
         return response
 
     def metadata(self, url):

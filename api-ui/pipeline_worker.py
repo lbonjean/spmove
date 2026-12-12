@@ -124,6 +124,10 @@ def consume(stage,body):
             if until>time():
                 data["due"]=until
             else:
+                # This attempt has waited out the shared deadline. The first
+                # successful checkpoint must not restart cooldown on each poll.
+                if until and data.pop("limited",None):
+                    data["error"]=""
                 if until and time()-until<300:
                     job.state["parallel"]="1"
                 elif stage=="verify":
@@ -139,6 +143,11 @@ def consume(stage,body):
                     raise
                 except Exception as error:
                     retry(job,data,error,pressure)
+            if pressure.signals:
+                counts=data.setdefault("pressurecounts",{})
+                for key_name,count in pressure.signals.items():
+                    label=stage+"-"+key_name
+                    counts[label]=counts.get(label,0)+count
             save(data)
         if data["step"] in store.STAGES:
             store.send(credential,parent,key,data["step"],data["due"]-time())
