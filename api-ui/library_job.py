@@ -1,5 +1,6 @@
 """Durable library preview and new-file copy using verified, isolated document imports."""
 from concurrent.futures import ThreadPoolExecutor
+import gzip
 import hashlib
 import json
 import os
@@ -79,7 +80,8 @@ class LibraryJob(Trial):
         try:
             download = self.blobs.get_blob_client("jobs", self.job + "/library-progress.json").download_blob()
             self._progress_etag = download.properties.etag
-            return json.loads(download.readall())
+            raw = download.readall()
+            return json.loads(gzip.decompress(raw) if raw.startswith(b"\x1f\x8b") else raw)
         except ResourceNotFoundError:
             self._progress_etag = None
             return {"documents":{}, "folders":{}, "warnings":{}}
@@ -91,7 +93,11 @@ class LibraryJob(Trial):
         etag = getattr(self, "_progress_etag", None)
         kwargs = {"overwrite":False} if etag is None else {
             "overwrite":True, "etag":etag, "match_condition":MatchConditions.IfNotModified}
-        result = blob.upload_blob(json.dumps(progress).encode(), **kwargs)
+        raw = json.dumps(progress,separators=(",",":")).encode()
+        # Save CPU on tiny records and retain plain JSON for the preview workflow.
+        if "sync" in progress and len(raw) >= 16384:
+            raw = gzip.compress(raw,compresslevel=1,mtime=0)
+        result = blob.upload_blob(raw, **kwargs)
         self._progress_etag = result["etag"]
 
     def settings(self):

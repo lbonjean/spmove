@@ -380,7 +380,7 @@ class SyncTests(TestCase):
             revisions.assert_not_called()
             self.assertTrue(sync_recovery.refresh_changed(self.job,progress,self.row))
             self.assertEqual(self.row["etag"],"fresh")
-            self.assertEqual(progress["outcomes"]["doc"],{})
+            self.assertTrue(progress["outcomes"]["doc"]["retrying"])
             progress["outcomes"]["doc"]=failed
             self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
             revisions.assert_called_once()
@@ -400,3 +400,36 @@ class SyncTests(TestCase):
         self.assertEqual(cursor["failed"],16)
         sync.report(self.save,progress)
         self.assertEqual(self.save.call_args.kwargs["failed"],"17")
+
+    def test_large_direct_page_roundtrip_legacy_json_and_conditional_writes(self):
+        from azure.core.exceptions import ResourceModifiedError
+        progress=self.job.progress()
+        progress.update(sync=sync.start(self.job),warnings={str(i):dict(attribute="color",path=str(i))
+                                                             for i in range(600)})
+        blob=self.blobs.get_blob_client("jobs",self.job.job+"/library-progress.json")
+        raw=json.dumps(progress).encode()
+        blob.upload_blob(raw)
+        self.assertEqual(self.job.progress(),progress)
+        other=LibraryJob(self.state,self.blobs,Mock())
+        other.progress()
+        self.job.checkpoint(progress)
+        self.assertLess(len(blob.data),len(raw)//2)
+        self.assertEqual(self.job.progress(),progress)
+        with self.assertRaises(ResourceModifiedError):
+            other.checkpoint(progress)
+
+    def test_folder_fields_are_counted_separately_and_status_is_batched(self):
+        progress=dict(sync=sync.start(self.job),folders={"":self.root},outcomes={},
+                      batch=dict(folders=[dict(id=str(i),path=str(i)) for i in range(20)],documents=[]),
+                      warnings={"other":"StagingFolderNotEmpty"})
+        self.job.checkpoint=Mock()
+        self.job.optional_item.return_value={"id":"existing","folder":{}}
+        with patch("folder_metadata.schema",return_value={}),patch("folder_metadata.snapshot",return_value={}),patch("folder_metadata.apply"):
+            self.assertTrue(sync.apply_folders(self.job,progress,float("inf"),self.save))
+        self.job.checkpoint.assert_called_once()
+        self.save.assert_called_once()
+        self.assertEqual(progress["batch"]["processed"],20)
+        progress["warnings"]["attr"]=dict(attribute="color",path="private")
+        sync.report(self.save,progress)
+        self.assertEqual(self.save.call_args.kwargs["fieldwarnings"],"1")
+        self.assertEqual(self.save.call_args.kwargs["warnings"],"2")

@@ -175,7 +175,9 @@ def ensure_folder(job, progress, path):
     if progress["folders"][path].get("blocked"):
         progress["sync"]["blockedfolders"] = progress["sync"].get("blockedfolders",0)+1
         progress["warnings"][path+":folder"] = "DestinationFolderConflict"
-    job.checkpoint(progress)
+    if progress["folders"][path].get("created"):
+        # Persist ownership before any attribute write. Existing folders are read-only.
+        job.checkpoint(progress)
 
 
 def apply_folders(job, progress, deadline, save):
@@ -191,28 +193,44 @@ def apply_folders(job, progress, deadline, save):
             schemas.append({})
             folder_metadata.warning(progress["warnings"], "", "*", side, "FolderSchemaUnavailable")
     last_report = time.monotonic()
-    for folder in batch["folders"][batch.get("processed",0):]:
-        if time.monotonic() >= deadline:
-            report(save,progress)
-            return False
-        path = folder["path"]
-        ensure_folder(job,progress,path)
-        target = progress["folders"][path]
-        if not target.get("blocked"):
-            folder["attributes"] = folder_metadata.snapshot(source,job.state["sourcedrive"],folder,schemas[0],progress["warnings"])
-            folder_metadata.apply(job,job.state["destdrive"],folder,target,schemas[1],progress["warnings"])
-        batch["processed"] = batch.get("processed",0)+1
-        job.checkpoint(progress)
-        if time.monotonic() - last_report >= 20 or batch["processed"] == len(batch["folders"]):
-            report(save,progress)
-            last_report = time.monotonic()
+    def snapshot(folder):
+        warnings = {}
+        values = folder_metadata.snapshot(reader,job.state["sourcedrive"],folder,schemas[0],warnings)
+        return values,warnings
+
+    with graph_metadata.readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
+        for index in range(batch.get("processed",0),len(batch["folders"]),4):
+            if time.monotonic() >= deadline:
+                job.checkpoint(progress)
+                report(save,progress)
+                return False
+            group = batch["folders"][index:index+4]
+            for folder,(values,warnings) in zip(group,pool.map(snapshot,group)):
+                path = folder["path"]
+                ensure_folder(job,progress,path)
+                target = progress["folders"][path]
+                if not target.get("blocked"):
+                    progress["warnings"].update(warnings)
+                    folder["attributes"] = values
+                    folder_metadata.apply(job,job.state["destdrive"],folder,target,schemas[1],progress["warnings"])
+                batch["processed"] = batch.get("processed",0)+1
+            if time.monotonic()-last_report >= 20 or batch["processed"] == len(batch["folders"]):
+                job.checkpoint(progress)
+                report(save,progress)
+                last_report = time.monotonic()
     return True
+
+
+def field_warnings(warnings):
+    return sum(isinstance(entry,dict) and "attribute" in entry for entry in warnings.values())
 
 
 def report(save, progress, phase="preparing", **extra):
     cursor = progress["sync"]
     results = list(progress["outcomes"].values())
     totals = {k:cursor[k]+sum(o.get("outcome")==k for o in results) for k in COUNTS}
+    # A queued retry still represents an unresolved failure until its outcome is durable.
+    totals["failed"] += sum(bool(o.get("retrying")) and not o.get("outcome") for o in results)
     written = cursor["writtenbytes"]+sum(o.get("written",0) for o in results if o.get("outcome") in ("created","updated"))
     batch = progress.get("batch", {})
     processed = batch.get("processed",0)
@@ -227,6 +245,7 @@ def report(save, progress, phase="preparing", **extra):
     save(phase,stage="sync",blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
          pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
          difffields=cursor.get("difffields",""),issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
+         fieldwarnings=str(cursor.get("fieldwarnings",0)+field_warnings(progress["warnings"])),
          writtenbytes=str(written),warnings=str(cursor["warnings"]+len(progress["warnings"])),
          deleted=str(cursor["deleted"]),scannedfolders=str(cursor["folders"]+processed),retries="0",retryafter="",
          **{k:str(v) for k,v in totals.items()},**extra)
@@ -243,6 +262,11 @@ def run(job, save):
         job.checkpoint(progress)
     cursor = progress["sync"]
     job.state["versionmode"] = cursor["mode"]
+    if "fieldwarnings" not in cursor:
+        cursor["fieldwarnings"] = 0
+        if cursor["page"] == 1 and cursor["warnings"]:
+            cursor["fieldwarnings"] = field_warnings(job.saved("sync/results/0.json")["warnings"])
+        job.checkpoint(progress)
     if job.state.get("parserrestore") == "pending":
         from parser_trial import parser
         parser(job, True)
@@ -272,6 +296,7 @@ def run(job, save):
     if not compatible([],settings,cursor["mode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
         raise TrialError("DestinationSettingsInvalid")
     deadline = time.monotonic()+100
+    last_report = time.monotonic()
     while "end" not in cursor:
         if time.monotonic() >= deadline:
             return
@@ -285,6 +310,7 @@ def run(job, save):
             return
         for position, row in enumerate(batch["documents"]):
             if time.monotonic() >= deadline:
+                report(save,progress)
                 return
             identity = row["id"]
             if "package" in progress and not library_package.advance(job,progress):
@@ -312,7 +338,9 @@ def run(job, save):
             if result == "indeterminate":
                 report(save,progress,"indeterminate",error=outcomes[identity].get("reason","ChildImportUncertain"))
                 return
-            report(save,progress)
+            if not result or time.monotonic()-last_report >= 20:
+                report(save,progress)
+                last_report = time.monotonic()
             if not result:
                 return
         if any(o.get("outcome") == "indeterminate" for o in outcomes.values()):
@@ -327,6 +355,7 @@ def run(job, save):
                 cursor["writtenbytes"] += outcome.get("written",0)
         cursor["folders"] += len(batch["folders"])
         cursor["deleted"] += len(batch["removed"])
+        cursor["fieldwarnings"] += field_warnings(progress["warnings"])
         cursor["warnings"] += len(progress["warnings"])
         cursor["page"] += 1
         if "end" in batch:

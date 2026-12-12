@@ -133,7 +133,7 @@ def refresh_changed(job, progress, row):
     retain(job,result)
     job.report(f"sync/changed/{progress['sync']['page']}/{row['id']}.json",dict(row=row,result=result))
     row.update(fresh,refreshed=True,workid=row.get("workid",row["id"])+"/refresh")
-    progress["outcomes"][row["id"]] = {}
+    progress["outcomes"][row["id"]] = {"retrying":True}
     job.checkpoint(progress)
     return True
 

@@ -10,7 +10,7 @@ type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
 type Job=ProgressJob & {job:string,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
- currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,cleaned?:string,
+ currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,fieldwarnings?:string,cleaned?:string,
  revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string}
 const user=ref(''), ready=ref(false), busy=ref(false), error=ref(''), notice=ref('')
 const statusError=ref(''), checked=ref(0)
@@ -181,7 +181,10 @@ onUnmounted(()=>clearInterval(timer))
   <p v-if="j.versioncount!=null && j.phase!=='preview'">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
 
   <p v-if="j.created!==undefined && j.created!==null">Aangemaakt {{j.created}} · Bijgewerkt {{j.updated}} · Overgeslagen {{j.skipped}} · Conflicten {{j.conflicted}} · Mislukt {{j.failed}} · Geschreven {{volume(j.writtenbytes)}}</p>
-  <p v-if="Number(j.warnings)">{{j.warnings}} waarschuwingen. Details staan in het private opdrachtlog.</p>
+  <details v-if="Number(j.warnings)">
+   <summary>{{j.warnings}} waarschuwingen<span v-if="Number(j.fieldwarnings)"> · {{j.fieldwarnings}} over mapvelden</span></summary>
+   <p>Een map kan meerdere waarschuwingen geven. Mislukte documenten worden apart geteld. Details staan in het private opdrachtlog.</p>
+  </details>
   <template v-if="j.phase==='preview'">
    <p>{{j.selected}} documenten · {{j.foldercount}} mappen</p>
    <fieldset v-if="j.versionmode==='history' && j.currentbytes!=null" :disabled="busy">

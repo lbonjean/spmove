@@ -178,7 +178,7 @@ def operator_route(req: func.HttpRequest):
                         item = {k: unquote(m.get(k,"")) if k in ("file", "sourcename", "destname") else m.get(k) for k in (
                             "job","file","phase","kind","sync","deleted","checkpoint","sourcename","destname","versionmode","limit","selected","available",
                             "currentbytes","currentcompatible","selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
-                            "skipped","conflicted","failed","warnings","cleaned","revisions","differences","mapped","fallback","operation","error",
+                            "skipped","conflicted","failed","warnings","fieldwarnings","cleaned","revisions","differences","mapped","fallback","operation","error",
                             "scannedfolders","stage","retryafter","itemhint","sourcedrive")}
                         if (m.get("kind") == "library" and m.get("phase") in (*inventory_cancel.INVENTORY, "preview")
                                 and inventory_cancel.requested(blobs, m["job"])):
