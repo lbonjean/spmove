@@ -69,3 +69,7 @@ The first staged MHT differed in SHA-256 and length by 700 bytes. Its independen
 ## Conflicting identity evidence
 
 An uncapped inventory reached revision enumeration and stopped with RevisionIdentityMismatch. A different list version label still blocks enumeration. When the label matches but the timestamp differs, discard that optional list record entirely, including the editor lookup ID and display fields. Preserve the authoritative drive version, timestamp and content and mark the unavailable identity using the existing substitution policy. Private evidence records why the lookup was rejected. The read-only recovery reuses the saved tree once. It cannot confirm or execute the copy.
+
+## Inventory connections
+
+The full inventory selected 549,467 documents and 10,774 folders. After resuming from the saved tree, the first five minutes yielded about four document histories per second. During paged revision inventory each of the four reader threads can reuse one dedicated HTTPS connection to Graph. The reader accepts only the v1.0 Graph origin and uses GET. Redirects fail closed. HTTP status and Retry-After headers remain available for the worker. Connections are closed when the pool exits. Document downloads use their original transport. The first interval after deployment still included throttling, so there is no reliable speedup estimate.

@@ -4,6 +4,7 @@ import time
 
 from azure.core.exceptions import ResourceNotFoundError
 import folder_metadata
+import graph_metadata
 import library_document
 import library_package
 from library_inventory import revisions, compatible
@@ -102,7 +103,7 @@ def preview(job, source, index, progress, save):
         bytes=0, major=0, minor=False, warnings=0))
     deadline = time.monotonic() + 100
     columns = None
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with graph_metadata.readers(source) as metadata, ThreadPoolExecutor(max_workers=4) as pool:
         for kind in KINDS:
             while totals[kind] < index[kind]:
                 job.check_cancel()
@@ -115,7 +116,7 @@ def preview(job, source, index, progress, save):
                     except (TrialError, ValueError, OSError):
                         columns = {}
                         folder_metadata.warning(progress["warnings"], "", "*", "schema", "SourceFolderSchemaUnavailable")
-                page = read_page(job, source, index, kind, totals[kind], columns, pool)
+                page = read_page(job, metadata, index, kind, totals[kind], columns, pool)
                 if kind == "documents":
                     for row in page["rows"]:
                         versions = row["versions"]
