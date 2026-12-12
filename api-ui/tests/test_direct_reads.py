@@ -169,3 +169,48 @@ class DirectReadTests(TestCase):
                              ["conflicted","conflicted",None,None])
             self.assertNotIn("publishing",progress["outcomes"]["d"])
             self.assertFalse(publish_ready(job,progress,rows[2:]))
+
+    def test_encrypted_staging_preserves_order_identity_and_error_boundary(self):
+        from trial_import import stage_current, TrialError
+        barrier=Barrier(4,timeout=4)
+        def stage(source,rows,container,key,drive,parent,prefix):
+            barrier.wait()
+            self.assertEqual(parent,"package")
+            self.assertEqual(prefix,rows["itemId"]+"-")
+            return prefix
+        members=[Mock(job=str(i)) for i in range(4)]
+        prepared=[(dict(itemId=m.job,revisions=[dict(bytes=3)]),m.job) for m in members]
+        for m in members:
+            m.stage_content.side_effect=stage
+        args=(Mock(job="package"),members,prepared,Mock(),Mock(),b"",{})
+        self.assertEqual([x[1] for x in stage_current(*args)],["0-","1-","2-","3-"])
+        for m in members:
+            m.guard.assert_called_once()
+            m.stage_content.side_effect=None
+        members[1].stage_content.side_effect=TrialError("StagedRevisionMismatch")
+        with self.assertRaisesRegex(TrialError,"StagedRevisionMismatch"):
+            stage_current(*args)
+        members[1].job="0"
+        with self.assertRaisesRegex(TrialError,"InvalidPackageMembers"):
+            stage_current(*args)
+
+    def test_pre_dispatch_check_identifies_the_changed_member(self):
+        from trial_import import verify_before_dispatch,TrialError
+        source=Mock()
+        source.metadata.return_value={"eTag":"same"}
+        members=[Mock(state=dict(sourcedrive="drive",sourceitem=str(i),sourceetag="same")) for i in range(5)]
+        verify_before_dispatch(source,members)
+        self.assertEqual(source.metadata.call_count,5)
+        members[3].state["sourceetag"]="different"
+        with self.assertRaisesRegex(TrialError,"SourceChangedSincePreview") as failed:
+            verify_before_dispatch(source,members)
+        self.assertEqual(failed.exception.member_index,3)
+
+    def test_current_groups_keep_size_and_name_limits(self):
+        from library_package import candidates
+        small=[dict(path=str(i),versions=[dict(bytes=1024)]) for i in range(40)]
+        self.assertEqual(len(candidates(small,32)),32)
+        small[18]["path"]="other/0"
+        self.assertEqual(len(candidates(small,32)),18)
+        small[3]["versions"][0]["bytes"]=100_000_000
+        self.assertEqual(len(candidates(small,32)),3)

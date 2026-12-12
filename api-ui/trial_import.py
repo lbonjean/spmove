@@ -136,11 +136,14 @@ class Trial:
         content = package_container(provision["DataContainerUri"])
         manifests = package_container(provision["MetadataContainerUri"])
         try:
-            payloads = []
-            for child, (source_rows, resolved) in zip(members, prepared):
-                staged = child.stage_content(source, source_rows, content, key, drive,
-                                             self.job, "" if child is self else child.job + "-")
-                payloads.append((source_rows, staged, resolved))
+            if len(members)>1 and mode=="current":
+                payloads = stage_current(self, members, prepared, source, content, key, drive)
+            else:
+                payloads = []
+                for child, (source_rows, resolved) in zip(members, prepared):
+                    staged = child.stage_content(source, source_rows, content, key, drive,
+                                                 self.job, "" if child is self else child.job + "-")
+                    payloads.append((source_rows, staged, resolved))
             folder_name = "spmove-" + self.job
             try:
                 folder = self.saved("folder.json")
@@ -185,11 +188,7 @@ class Trial:
                         raise TrialError("ManifestCheckpointMismatch") from None
                 blob.create_snapshot()
                 upload_encrypted(manifests, name, [xml], key)
-            for member in members:
-                if member.state.get("sourceetag"):
-                    url = GRAPH + "/drives/" + segment(member.state["sourcedrive"]) + "/items/" + segment(member.state["sourceitem"])
-                    if source.metadata(url + "?$select=eTag")["eTag"] != member.state["sourceetag"]:
-                        raise TrialError("SourceChangedSincePreview")
+            verify_before_dispatch(source,members)
             save("dispatching")
             result = self.request("create-migration-job", api + "/site/CreateMigrationJobEncrypted",
                                   {"gWebId": web["Id"], "azureContainerSourceUri": provision["DataContainerUri"],
@@ -496,3 +495,39 @@ def prepare_current(members, source, api, settings):
         groups = list(pool.map(read,[members[i::lanes] for i in range(lanes)]))
     return [child.prepare_source(source,api,settings,lambda *a,**k: None,groups[i%lanes][i//lanes])
             for i,child in enumerate(members)]
+
+def stage_current(package,members,prepared,source,content,key,drive):
+    """Stage independent encrypted blobs with the original per-child evidence."""
+    def stage(index):
+        child = members[index]
+        rows,resolved = prepared[index]
+        if child.guard:
+            child.guard()
+        staged = child.stage_content(source.independent_reader(),rows,content,key,drive,
+                                     package.job,child.job+"-")
+        return rows,staged,resolved
+
+    if len(set(child.job for child in members)) != len(members) or len(members) != len(prepared):
+        raise TrialError("InvalidPackageMembers")
+    large = any(row["bytes"] > 4*1024*1024 for rows,_ in prepared for row in rows["revisions"])
+    with ThreadPoolExecutor(max_workers=2 if large else 4) as pool:
+        return list(pool.map(stage,range(len(members))))
+
+
+def verify_before_dispatch(source,members):
+    """All source versions must still match before recording the dispatch intent."""
+    from graph_metadata import readers
+    def verify(pair):
+        index,member = pair
+        if member.state.get("sourceetag"):
+            url = GRAPH + "/drives/" + segment(member.state["sourcedrive"]) + "/items/" + segment(member.state["sourceitem"])
+            if reader.metadata(url + "?$select=eTag")["eTag"] != member.state["sourceetag"]:
+                error = TrialError("SourceChangedSincePreview")
+                error.member_index = index
+                raise error
+    if len(members)==1:
+        reader = source
+        verify((0,members[0]))
+        return
+    with readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(verify,enumerate(members)))

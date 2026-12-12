@@ -8,14 +8,14 @@ from trial_import import Trial, TrialError
 import library_document
 
 
-def candidates(rows):
+def candidates(rows, limit=16):
     names, chosen = set(), []
     count = size = 0
     for row in rows:
         name = row["path"].split("/")[-1].casefold()
         count += len(row["versions"])
         size += sum(v["bytes"] for v in row["versions"])
-        if name in names or count > 100 or size > 100_000_000 or len(chosen) == 16:
+        if name in names or count > 100 or size > 100_000_000 or len(chosen) == limit:
             break
         chosen.append(row)
         names.add(name)
@@ -89,7 +89,7 @@ def verify_member(child):
 def start(job, progress, rows):
     if len(rows) < 2:
         return False
-    proposed = candidates(rows)
+    proposed = candidates(rows,32 if job.state.get("sync") and job.state.get("versionmode")=="current" else 16)
     if len(proposed) < 2:
         return False
     members = []
