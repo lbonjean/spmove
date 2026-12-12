@@ -126,7 +126,7 @@ def consume(stage,body):
                 if until and time()-until<300:
                     job.state["parallel"]="1"
                 elif stage=="verify":
-                    job.state["parallel"]="2"
+                    job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"
                 try:
                     step,delay=pipeline_steps.advance(job,data,save)
                     data.update(step=step,due=time()+delay,attempts=0,error="")

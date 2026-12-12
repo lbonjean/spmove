@@ -39,6 +39,7 @@ class SourceGraph:
         reader = SourceGraph.__new__(SourceGraph)
         reader.http = urllib.request.build_opener(DownloadRedirect())
         reader.token = self.token
+        reader._validated_drive = getattr(self,"_validated_drive",None)
         reader.pressure = getattr(self,"pressure",None)
         return reader
 
@@ -217,9 +218,7 @@ def revision_identity(graph, item, version):
     return {"authorId":key, "sourceAuthorEvidence":evidence}
 
 
-def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None):
-    if mode not in ("history", "current"):
-        raise ValueError("Invalid revision mode")
+def validate_drive(graph,site_id,drive_id):
     # The Graph client belongs to one identity and one package. Cache only a
     # successful membership check for the exact pair, never file metadata.
     if getattr(graph, "_validated_drive", None) != (site_id, drive_id):
@@ -228,6 +227,12 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
             raise ValueError("Library outside the configured source site")
         if isinstance(graph, SourceGraph):
             graph._validated_drive = (site_id, drive_id)
+
+
+def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None):
+    if mode not in ("history", "current"):
+        raise ValueError("Invalid revision mode")
+    validate_drive(graph,site_id,drive_id)
     item = f"{GRAPH}/drives/{segment(drive_id)}/items/{segment(item_id)}"
     metadata = item + "?$select=id,eTag,file,size"
     before = graph.metadata(metadata)

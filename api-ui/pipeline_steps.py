@@ -4,13 +4,15 @@ from azure.core.exceptions import ResourceNotFoundError
 
 from checkpoint import InventoryBlocks
 from library_package import Package, publish_ready
-from source_inventory import GRAPH,inventory,segment
+from source_inventory import GRAPH,inventory,segment,validate_drive
 from trial_import import TrialError
 
 
 def download(package):
     source=package.job_owner.source()
     mode=package.state["versionmode"]
+    if len(package.members)>1:
+        validate_drive(source,package.state["sourcesite"],package.state["sourcedrive"])
     def fetch(child):
         child.guard()
         state=child.state
@@ -55,7 +57,7 @@ def publish(job,progress):
     for i,row in enumerate(rows):
         if outcomes[row["id"]].get("outcome"):
             continue
-        if not publish_ready(job,progress,rows[i:i+2]):
+        if not publish_ready(job,progress,rows[i:i+3]):
             job.process_document(row,progress)
         job.checkpoint(progress)
 

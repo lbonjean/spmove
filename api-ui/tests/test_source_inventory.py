@@ -104,3 +104,22 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "outside"):
             inventory(client, "different", "foreign", "item")
         self.assertEqual(client.checks, 3)
+
+    def test_package_readers_inherit_only_exact_validated_drive_for_same_identity(self):
+        from unittest.mock import Mock
+        from source_inventory import SourceGraph, validate_drive
+        source=SourceGraph.__new__(SourceGraph)
+        source.token="fixture"
+        source.collection=Mock(return_value=[{"id":"library"}])
+        validate_drive(source,"site","library")
+        for _ in range(249):
+            reader=source.independent_reader()
+            reader.collection=Mock(return_value=[])
+            validate_drive(reader,"site","library")
+            reader.collection.assert_not_called()
+        source.collection.assert_called_once()
+        with self.assertRaisesRegex(ValueError,"outside"):
+            validate_drive(reader,"another","library")
+        with self.assertRaisesRegex(ValueError,"outside"):
+            validate_drive(reader,"site","another")
+        self.assertEqual(reader.collection.call_count,2)

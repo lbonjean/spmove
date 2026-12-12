@@ -552,3 +552,29 @@ class SyncTests(TestCase):
         self.job.revalidate.assert_called_once()
         self.assertEqual(outcome["outcome"],"conflicted")
         self.assertNotIn("previous",outcome)
+
+    def test_metadata_refresh_after_move_rechecks_version_and_stability(self):
+        progress,child,_=self.proof_setup()
+        refreshed=dict(self.new,eTag="refreshed")
+        self.job.optional_item.side_effect=[self.new,refreshed,refreshed]
+        self.job.publish(self.row,progress,child,None)
+        self.job.revalidate.assert_not_called()
+        self.assertEqual(sum(call.args[0]=="published-revisions" for call in self.job.request.call_args_list),2)
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"created")
+
+    def test_refresh_with_changed_content_requires_full_readback(self):
+        progress,child,_=self.proof_setup()
+        refreshed=dict(self.new,eTag="refreshed",cTag="changed")
+        self.job.optional_item.side_effect=[self.new,refreshed,refreshed]
+        self.job.revalidate.return_value=False
+        self.job.publish(self.row,progress,child,None)
+        self.job.revalidate.assert_called_once()
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"failed")
+
+    def test_second_refresh_or_changed_sharepoint_identity_cannot_supply_baseline(self):
+        for change in (dict(eTag="again"),dict(sharepointIds={"listItemUniqueId":"other"})):
+            progress,child,_=self.proof_setup()
+            refreshed=dict(self.new,eTag="refreshed")
+            self.job.optional_item.side_effect=[self.new,refreshed,dict(refreshed,**change)]
+            self.job.publish(self.row,progress,child,None)
+            self.assertEqual(progress["outcomes"]["doc"]["outcome"],"failed")

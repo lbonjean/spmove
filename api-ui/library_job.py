@@ -432,7 +432,7 @@ class LibraryJob(Trial):
         return verified
 
     def unchanged_content(self, child, staged, final):
-        """Reuse only a full staged SHA-256 for the same file across an acknowledged move."""
+        """Check staged evidence against the same file after an acknowledged move."""
         proof = child.state.get("contentproof")
         if (self.state.get("sync")!="current" or self.state.get("versionmode")!="current"
                 or not proof or not staged or not final or not child.state.get("package")
@@ -523,14 +523,30 @@ class LibraryJob(Trial):
         if not existing or existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
             raise TrialError("PublishedIdentityMismatch")
         reused = not previous and self.unchanged_content(child,staged,existing)
+        if not reused and child.state.get("contentproof"):
+            proof=child.state["contentproof"]
+            if not staged:
+                outcome["fullcheck"]="resumed"
+            elif staged.get("eTag")!=proof.get("etag"):
+                outcome["fullcheck"]="staging-etag"
+            elif any(x.get("cTag")!=proof.get("ctag") for x in (staged,existing)):
+                outcome["fullcheck"]="content-tag"
+            else:
+                outcome["fullcheck"]="audit"
         verified = reused or self.revalidate(child, existing)
         after = self.optional_item(row["path"])
         if verified and after and after["id"] == existing["id"] and after["eTag"] != existing["eTag"]:
+            # A post-move metadata update can advance the ETag again. Repeat
+            # the audit check only if content continuity has never been lost.
             existing = after
-            reused = False
-            verified = self.revalidate(child, existing)
+            reused = (reused and existing.get("sharepointIds",{}).get("listItemUniqueId")==wanted
+                      and self.unchanged_content(child,staged,existing))
+            if not reused and child.state.get("contentproof"):
+                outcome["fullcheck"]="refresh"
+            verified = reused or self.revalidate(child, existing)
             after = self.optional_item(row["path"])
-        if not verified or not after or after["id"] != existing["id"] or after["eTag"] != existing["eTag"]:
+        if (not verified or not after or after["id"] != existing["id"] or after["eTag"] != existing["eTag"]
+                or after.get("sharepointIds",{}).get("listItemUniqueId")!=wanted):
             outcome.update(outcome="failed", reason="PublishedVerificationMismatch")
             return
         if reused:
