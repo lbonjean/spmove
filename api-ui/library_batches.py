@@ -24,6 +24,7 @@ def partition(job, selection):
         rows = selection[kind]
         index[kind] = len(rows)
         for offset in range(0, len(rows), block):
+            job.check_cancel()
             if getattr(job, "guard", None):
                 job.guard()
             job.report(f"blocks/{kind}/{offset}.json", rows[offset:offset + block])
@@ -66,6 +67,7 @@ def read_page(job, source, index, kind, offset, columns, pool):
         warnings = {}
         # Limit outstanding calls so a throttle response stops further scheduling.
         for start in range(0, len(rows), 4):
+            job.check_cancel()
             for result in pool.map(read, rows[start:start + 4]):
                 warnings.update(result)
         page = {"rows": rows, "warnings": warnings}
@@ -83,6 +85,7 @@ def preview(job, source, index, progress, save):
     with ThreadPoolExecutor(max_workers=4) as pool:
         for kind in KINDS:
             while totals[kind] < index[kind]:
+                job.check_cancel()
                 if time.monotonic() >= deadline:
                     return
                 job.operation = "source-revisions" if kind == "documents" else "source-folder-fields"

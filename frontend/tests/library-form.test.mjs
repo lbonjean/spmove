@@ -44,3 +44,11 @@ test('folder phases use their own denominator', () => {
     assert.equal(view.detail,'2 van 8 mappen')
   }
 })
+
+test('item hints include folders and stale hints disappear', () => {
+  const job={phase:'inventorying',stage:'tree',scanned:'20',scannedfolders:'5',limit:'10'}
+  assert.equal(libraryProgress({...job,itemhint:'100'}).percent,25)
+  assert.equal(libraryProgress({...job,itemhint:'25'}).percent,99)
+  assert.equal(libraryProgress({...job,itemhint:'19'}).percent,null)
+  assert.equal(libraryProgress({...job,itemhint:'0'}).percent,null)
+})

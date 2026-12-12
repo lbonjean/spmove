@@ -180,3 +180,17 @@ class BatchTests(unittest.TestCase):
         state = self.blobs.get_container_client("spmove-job-"+self.state["job"]).metadata
         self.assertEqual(state["phase"], "preparing")
         self.assertGreaterEqual(datetime.fromisoformat(state["retryafter"]),before+timedelta(seconds=240))
+
+    def test_read_only_item_hint_is_optional(self):
+        from operator_api import library_counts
+        from site_access import AccessError
+        source = Mock()
+        listing = {"id":str(uuid4())}
+        site = {"webUrl":"https://example.sharepoint.com/sites/test"}
+        for responses, expected in (([{"ItemCount":"42"}],{"itemhint":"42"}),
+                                    ([AccessError("source","library-count","HTTP403")],{}),
+                                    ([AccessError("source","library-count","HTTP429")],{}),
+                                    ([{"ItemCount":True}],{})):
+            source.request.side_effect = [listing,*responses]
+            self.assertEqual(library_counts(source,site,"drive"),expected)
+        self.assertTrue(all(len(c.args)==2 for c in source.request.call_args_list))

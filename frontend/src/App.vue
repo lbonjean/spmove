@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {ref,onMounted,onUnmounted} from 'vue'
+import {ref,onMounted,onUnmounted,watch} from 'vue'
 import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
 import Select from 'primevue/select'
@@ -8,7 +8,7 @@ import {libraryOptions,volume,type ProgressJob} from './library-form'
 
 type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
-type Job=ProgressJob & {job:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
+type Job=ProgressJob & {job:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
  compatible?:string,warnings?:string,cleaned?:string,
  revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string}
@@ -20,10 +20,33 @@ const grants=ref<Grant[]>([])
 const source=ref(''),destination=ref(''),file=ref('')
 const sources=ref<Library[]>([]),destinations=ref<Library[]>([])
 const sourceDrive=ref(''),destDrive=ref(''),jobs=ref<Job[]>([])
+const sourceCount=ref('')
+const hints=ref<Pick<ProgressJob,'itemhint'>>({})
+function displayProgress(job:Job){
+ if(job.sourcedrive!==sourceDrive.value || job.itemhint)return job
+ return {...job,...hints.value}
+}
+watch(sourceDrive, async (id, _, invalidate) => {
+ sourceCount.value=''
+ hints.value={}
+ if(!id)return
+ let valid=true
+ invalidate(()=>{valid=false})
+ sourceCount.value='Aantal ophalen…'
+ try{
+  const response=await fetch('/api/operator/counts',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({source:source.value,destination:destination.value,sourcedrive:id})})
+  const data=response.ok?await response.json():{}
+  if(!valid)return
+  hints.value={itemhint:data.itemhint}
+  const format=(value:string)=>Number(value).toLocaleString('nl-BE')
+  sourceCount.value=data.itemhint!=null?'SharePoint meldt '+format(data.itemhint)+' items inclusief mappen.':'Geen snelle telling beschikbaar.'
+ }catch{if(valid)sourceCount.value='Geen snelle telling beschikbaar.'}
+})
 const copyType=ref('library'),versionMode=ref('history'),documentLimit=ref('')
 const copyTypes=[{label:'Volledige bibliotheek',value:'library'},{label:'Eén bestand (PoC)',value:'file'}]
 const revisionModes=[{label:'Alle versies',value:'history'},{label:'Alleen de huidige versie',value:'current'}]
-const labels:Record<string,string>={'inventory-requested':'Inventarisatie aangevraagd',inventorying:'Bezig met inventariseren',preview:'Preview gereed',completed:'Afgerond',requested:'Aangevraagd',preparing:'In uitvoering',dispatching:'Import wordt gecontroleerd',submitted:'In verwerking',verified:'Gecontroleerd',mismatch:'Afwijkingen gevonden',failed:'Mislukt',indeterminate:'Handmatige controle nodig'}
+const labels:Record<string,string>={cancelled:'Inventarisatie afgebroken',cancelling:'Inventarisatie wordt afgebroken','inventory-requested':'Inventarisatie aangevraagd',inventorying:'Bezig met inventariseren',preview:'Preview gereed',completed:'Afgerond',requested:'Aangevraagd',preparing:'In uitvoering',dispatching:'Import wordt gecontroleerd',submitted:'In verwerking',verified:'Gecontroleerd',mismatch:'Afwijkingen gevonden',failed:'Mislukt',indeterminate:'Handmatige controle nodig'}
 async function api(action:string, data?:object) {
  const r=await fetch('/api/operator/'+action,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{})
  const result=await r.json().catch(()=>({}))
@@ -71,6 +94,12 @@ async function submit(){
  const r=await api('submit',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,file:file.value})
  notice.value='Opdracht '+r.job+' is ingediend.';file.value='';await refresh().catch(e=>{statusError.value=e.message})
 }
+async function cancelInventory(job:string){
+ if(!window.confirm('Inventarisatie afbreken? Je moet daarna opnieuw inventariseren. Er worden geen documenten gekopieerd.'))return
+ await api('cancel',{job})
+ notice.value='Stopverzoek ontvangen. De Worker rondt de lopende aanvraag af.'
+ await refresh().catch(e=>{statusError.value=e.message})
+}
 async function confirm(job:string){
  await api('confirm',{job});notice.value='De bevestigde bibliotheekkopie is gestart.'
  await refresh().catch(e=>{statusError.value=e.message})
@@ -99,6 +128,7 @@ onUnmounted(()=>clearInterval(timer))
 <form v-if="sources.length && destinations.length" @submit.prevent="run(submit)">
  <label>Wat wil je kopiëren?<Select v-model="copyType" :options="copyTypes" optionLabel="label" optionValue="value"/></label>
  <label>Bronbibliotheek<Select v-model="sourceDrive" :options="sources" optionLabel="name" optionValue="id"/></label>
+ <small v-if="sourceCount" aria-live="polite">{{sourceCount}}</small>
  <label>Doelbibliotheek<Select v-model="destDrive" :options="destinations" optionLabel="name" optionValue="id"/></label>
  <template v-if="copyType==='library'">
   <label>Versies<Select v-model="versionMode" :options="revisionModes" optionLabel="label" optionValue="value"/></label>
@@ -114,7 +144,9 @@ onUnmounted(()=>clearInterval(timer))
  <strong>{{j.kind==='library'?j.sourcename+' → '+j.destname:j.file}}</strong> · {{labels[j.phase] || j.phase}}<small>{{j.job}}</small>
  <template v-if="j.kind==='library'">
   <p>{{j.versionmode==='current'?'Alleen de huidige versie':'Alle versies'}} · {{j.limit?'maximaal '+j.limit+' documenten':'alle documenten'}}</p>
-  <LibraryProgress :job="j" :checked="checked" />
+  <LibraryProgress :job="displayProgress(j)" :checked="checked" />
+  <Button v-if="['inventory-requested','inventorying'].includes(j.phase)" type="button" severity="danger" outlined
+    label="Inventarisatie afbreken" :disabled="busy" @click="run(()=>cancelInventory(j.job))"/>
   <p v-if="j.versioncount!=null">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
 
   <p v-if="j.created!==undefined && j.created!==null">Aangemaakt {{j.created}} · Bijgewerkt {{j.updated}} · Overgeslagen {{j.skipped}} · Conflicten {{j.conflicted}} · Mislukt {{j.failed}} · Geschreven {{volume(j.writtenbytes)}}</p>

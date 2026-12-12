@@ -10,6 +10,7 @@ import azure.functions as func
 from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
 
 from job_worker import clients
+import inventory_cancel
 from source_inventory import GRAPH, SourceGraph, segment
 from trial_import import Trial, TrialError
 from library_inventory import options
@@ -62,6 +63,21 @@ def selected(libs, site, url, drive_id=None):
     return allowed
 
 
+def library_counts(source, site, drive):
+    """Use optional, read-only SharePoint totals solely as progress hints."""
+    try:
+        listing = source.request("library-count", GRAPH + "/drives/" + segment(drive) + "/list?$select=id")
+        base = site["webUrl"].rstrip("/") + "/_api/web/lists(guid'" + str(UUID(listing["id"])) + "')"
+        # StorageMetrics.TotalFileCount can be lower than the number of files
+        # already enumerated. Only use the list total and count folders with files.
+        value = source.request("library-count", base + "?$select=ItemCount").get("ItemCount")
+        if type(value) in (str, int) and str(value).isascii() and str(value).isdecimal():
+            return {"itemhint":str(int(value))}
+    except (AccessError, OSError, ValueError, TypeError, KeyError, AttributeError):
+        pass
+    return {}
+
+
 class DestinationGraph:
     def __init__(self, trial):
         self.trial = trial
@@ -94,6 +110,8 @@ def confirm_library(blobs, credential, account, policy, data):
             if state["phase"] in ("requested", "preparing", "completed"):
                 return {"job":job}
             raise ValueError("De inventarisatie is nog niet klaar of is mislukt.")
+        if inventory_cancel.requested(blobs, job):
+            raise ValueError("Deze inventarisatie is afgebroken.")
         if state.get("compatible") != "yes":
             raise ValueError("De doelbibliotheek kan de geselecteerde versies niet bewaren.")
         frozen = trial.saved("library-inventory.json")
@@ -122,16 +140,23 @@ def operator_route(req: func.HttpRequest):
                             "job","file","phase","kind","sourcename","destname","versionmode","limit","selected","available",
                             "selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
                             "skipped","conflicted","failed","warnings","cleaned","revisions","differences","mapped","fallback","operation","error",
-                            "scannedfolders","stage","retryafter")}
+                            "scannedfolders","stage","retryafter","itemhint","sourcedrive")}
+                        if (m.get("kind") == "library" and m.get("phase") in (*inventory_cancel.INVENTORY, "preview")
+                                and inventory_cancel.requested(blobs, m["job"])):
+                            item["phase"] = "cancelled" if m["phase"] == "preview" else "cancelling"
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
-            if req.method != "POST" or action not in ("libraries", "grants", "submit", "preview", "confirm"):
+            if req.method != "POST" or action not in ("cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
+            if action == "cancel":
+                return response(inventory_cancel.request_stop(blobs, account, data), 202)
             if action == "confirm":
                 return response(confirm_library(blobs, credential, account, policy, data), 202)
             keys = {"source", "destination"}
+            if action == "counts":
+                keys.add("sourcedrive")
             if action == "submit":
                 keys |= {"sourcedrive", "destdrive", "file"}
             if action == "preview":
@@ -148,6 +173,8 @@ def operator_route(req: func.HttpRequest):
             if action == "grants":
                 return response({"grants":establish_grants(delegated_source, delegated_destination, sites)})
             source_libs = selected(libraries(delegated_source, source_site["id"]), source_site["webUrl"], data["source"], data.get("sourcedrive"))
+            if action == "counts":
+                return response(library_counts(delegated_source, source_site, data["sourcedrive"]))
             dest_libs = selected(libraries(delegated_destination, destination_site["id"]), destination_site["webUrl"], data["destination"], data.get("destdrive"))
             if action == "libraries":
                 return response({"source": source_libs, "destination": dest_libs,
@@ -177,6 +204,7 @@ def operator_route(req: func.HttpRequest):
                 error.site, error.principal = destination_site["webUrl"], state["destclient"]
                 raise error from None
             if action == "preview":
+                state.update(library_counts(delegated_source, source_site, data["sourcedrive"]))
                 state.update(kind="library", phase="inventory-requested", versionmode=data["mode"],
                     limit="" if data["limit"] is None else str(data["limit"]), sourcedrive=data["sourcedrive"], destdrive=data["destdrive"],
                     sourcename=quote(next(row["name"] for row in source_libs if row["id"] == data["sourcedrive"]), safe=""),

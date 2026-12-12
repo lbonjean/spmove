@@ -12,6 +12,7 @@ from azure.identity import ManagedIdentityCredential
 from azure.storage.blob import BlobServiceClient
 
 from trial_import import Trial, TrialError
+from inventory_cancel import INVENTORY, InventoryCancelled, cancellation_check
 
 
 @contextmanager
@@ -85,6 +86,8 @@ def run_job(job_id):
             def save(phase, **values):
                 nonlocal props, state
                 guard()
+                if phase == "preview":
+                    trial.check_cancel(force=True)
                 if phase in TERMINAL and not state.get("ended"):
                     values["ended"] = datetime.now(timezone.utc).isoformat()
                 state = dict(state, phase=phase, **values)
@@ -96,6 +99,15 @@ def run_job(job_id):
                     release_destination(blobs, state)
 
             phase = state["phase"]
+            if phase == "cancelled":
+                return
+            if state.get("kind") == "library" and phase in INVENTORY:
+                trial.check_cancel = cancellation_check(blobs, job_id)
+                try:
+                    trial.check_cancel()
+                except InventoryCancelled:
+                    save("cancelled", retryafter="", ended=datetime.now(timezone.utc).isoformat())
+                    return
             if state.get("kind") == "library" and phase in ACTIVE and state.get("retryafter"):
                 if datetime.now(timezone.utc) < datetime.fromisoformat(state["retryafter"]):
                     return
@@ -126,6 +138,8 @@ def run_job(job_id):
                     trial.verify(save)
                 elif phase == "dispatching":
                     trial.read_back(save, recovering=True)
+            except InventoryCancelled:
+                save("cancelled", retryafter="", ended=datetime.now(timezone.utc).isoformat())
             except ResourceModifiedError:
                 raise
             except Exception as error:

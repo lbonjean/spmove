@@ -16,6 +16,7 @@ export type ProgressJob = {
   phase: string
   stage?: string
   scanned?: string
+  itemhint?: string
   scannedfolders?: string
   foldercount?: string
   selected?: string
@@ -46,8 +47,12 @@ export function libraryProgress(job: ProgressJob) {
   }
   if (inventory && job.stage !== 'versions') {
     const folders = job.scannedfolders == null ? '' : ' · ' + count(job.scannedfolders) + ' mappen'
+    const hint = Number(job.itemhint || 0)
+    const found = Number(job.scanned || 0) + Number(job.scannedfolders || 0)
+    const usable = hint > 0 && found <= hint
+    const suffix = usable ? ' · indicatie ' + number.format(hint) + ' items incl. mappen' : ''
     return {heading: phase === 'inventory-requested' ? 'Wachten op de inventarisatie' : 'Mapstructuur doorzoeken',
-      detail: count(job.scanned) + ' documenten gevonden' + folders, percent: null, active}
+      detail: count(job.scanned) + ' documenten gevonden' + folders + suffix, percent: usable ? Math.min(99, Math.floor(100 * found / hint)) : null, active}
   }
   const done = inventory ? Number(job.scanned || 0) : phase === 'preview' ? total :
     [job.created, job.updated, job.skipped, job.conflicted, job.failed].reduce<number>((n,v) => n + Number(v || 0), 0)

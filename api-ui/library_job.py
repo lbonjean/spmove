@@ -64,6 +64,9 @@ class DestinationReader:
 
 
 class LibraryJob(Trial):
+    def check_cancel(self, force=False):
+        """The leased worker installs a throttled cancellation check during preview."""
+
     def source(self):
         return SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
 
@@ -111,6 +114,7 @@ class LibraryJob(Trial):
             for _ in range(128):
                 if not scan["pending"]:
                     break
+                self.check_cancel()
                 rows.extend(scan_page(source, scan))
                 if time.monotonic() >= deadline or len(rows) >= 10000:
                     break
@@ -130,6 +134,7 @@ class LibraryJob(Trial):
 
         def all_rows():
             for part in scan["parts"]:
+                self.check_cancel()
                 yield from self.saved(part)
 
         limit = int(self.state["limit"]) if self.state.get("limit") else None
@@ -156,6 +161,7 @@ class LibraryJob(Trial):
         # A bounded number of files per delivery avoids an HTTP-bound preview.
         pending = [row for row in selection["documents"] if row["id"] not in progress["documents"]]
         for row in pending[:5]:
+            self.check_cancel()
             progress["documents"][row["id"]] = dict(row, versions=revisions(
                 source, self.state["sourcedrive"], row, self.state["versionmode"]))
             self.checkpoint(progress)
@@ -177,6 +183,7 @@ class LibraryJob(Trial):
             except (TrialError, ValueError, OSError):
                 folder_metadata.warning(warnings, "", "*", "schema", "SourceFolderSchemaUnavailable")
         for folder in result["folders"]:
+            self.check_cancel()
             folder["attributes"] = folder_metadata.snapshot(source, self.state["sourcedrive"], folder, columns, warnings)
         self.checkpoint(progress)
         self.report("library-inventory.json", result)
