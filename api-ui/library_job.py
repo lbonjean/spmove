@@ -14,7 +14,7 @@ from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 
 from library_inventory import start_scan, scan_group, select_tree, revisions, compatible
 from copy_timing import add, timed
-from source_inventory import GRAPH, SourceGraph, inventory, segment, revision_author, utc_instant
+from source_inventory import GRAPH, SourceGraph, inventory, read_revisions, validate_drive, segment, revision_author, utc_instant
 from trial_import import Trial, TrialError
 from version_comparison import compare_selected
 import folder_metadata
@@ -420,16 +420,30 @@ class LibraryJob(Trial):
             with timed(progress.get("sync",{}).get("solo") if not child_state.get("package") else None,"publish"):
                 self.publish(row, progress, child, existing)
 
-    def revalidate(self, child, item):
+    def revalidate(self, child, item, *, publication=False):
         graph = SourceGraph.__new__(SourceGraph)
         graph.side = "destination"
         graph.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         graph.http, graph.token = self.http, self.credential.get_token("https://graph.microsoft.com/.default").token
-        observed = inventory(graph, self.state["destsite"], self.state["destdrive"], item["id"])
-        verified = compare_selected(child.saved("inventory.json")["revisions"], observed["revisions"],
+        site,drive=self.state["destsite"],self.state["destdrive"]
+        guard=getattr(self,"guard",None)
+        if (publication and self.state.get("sync")=="current" and self.state["versionmode"]=="current"
+                and child.state.get("package") and child.state.get("phase")=="verified"
+                and item.get("eTag") and "file" in item and "size" in item and not item.get("remoteItem")
+                and getattr(guard,"verify_credential",None) is self.credential and self.credential is not None):
+            # The final path read in publish() supplies the mandatory second
+            # ETag/identity check. No byte, version or author check is skipped.
+            graph._validated_drive=getattr(guard,"verified_drive",None)
+            validate_drive(graph,site,drive)
+            guard.verified_drive=(site,drive)
+            url=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(item["id"])
+            revisions=read_revisions(graph,url,item,"history")
+        else:
+            revisions=inventory(graph,site,drive,item["id"])["revisions"]
+        verified = compare_selected(child.saved("inventory.json")["revisions"], revisions,
                                     child.saved("resolutions.json"), self.state["versionmode"])["verified"]
-        if verified and self.state["versionmode"] == "current" and len(observed["revisions"]) == 1:
-            child.verified_label = observed["revisions"][0]["label"]
+        if verified and self.state["versionmode"] == "current" and len(revisions) == 1:
+            child.verified_label = revisions[0]["label"]
         return verified
 
     def unchanged_content(self, child, staged, final):
@@ -534,7 +548,7 @@ class LibraryJob(Trial):
                 outcome["fullcheck"]="content-tag"
             else:
                 outcome["fullcheck"]="audit"
-        verified = reused or self.revalidate(child, existing)
+        verified = reused or self.revalidate(child, existing, publication=not previous and staged is not None)
         after = self.optional_item(row["path"])
         if verified and after and after["id"] == existing["id"] and after["eTag"] != existing["eTag"]:
             # A post-move metadata update can advance the ETag again. Repeat
@@ -544,7 +558,7 @@ class LibraryJob(Trial):
                       and self.unchanged_content(child,staged,existing))
             if not reused and child.state.get("contentproof"):
                 outcome["fullcheck"]="refresh"
-            verified = reused or self.revalidate(child, existing)
+            verified = reused or self.revalidate(child, existing, publication=not previous and staged is not None)
             after = self.optional_item(row["path"])
         if (not verified or not after or after["id"] != existing["id"] or after["eTag"] != existing["eTag"]
                 or after.get("sharepointIds",{}).get("listItemUniqueId")!=wanted):

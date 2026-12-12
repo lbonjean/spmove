@@ -232,17 +232,8 @@ def validate_drive(graph,site_id,drive_id):
             graph._validated_drive = (site_id, drive_id)
 
 
-def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None):
-    if mode not in ("history", "current"):
-        raise ValueError("Invalid revision mode")
-    validate_drive(graph,site_id,drive_id)
-    item = f"{GRAPH}/drives/{segment(drive_id)}/items/{segment(item_id)}"
-    metadata = item + "?$select=id,eTag,file,size"
-    before = graph.metadata(metadata)
-    if "file" not in before or not before.get("eTag"):
-        raise ValueError("Expected a versioned source file")
-    if expected_etag and before["eTag"] != expected_etag:
-        raise ValueError("Source file changed during inventory")
+def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None):
+    """Hash every selected byte. The caller validates the drive and brackets reads with ETags."""
     stream = graph.collection(item + "/versions")
     versions = list(islice(stream, 1)) if mode == "current" else list(stream)
     if not versions or len({v["id"] for v in versions}) != len(versions):
@@ -273,6 +264,21 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
             raise ValueError("Revision size changed or transfer was incomplete")
         rows.append(dict(label=label, utc=instant,
                          bytes=size, sha256=digest.hexdigest(), **author))
+    return rows
+
+
+def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None):
+    if mode not in ("history", "current"):
+        raise ValueError("Invalid revision mode")
+    validate_drive(graph,site_id,drive_id)
+    item = f"{GRAPH}/drives/{segment(drive_id)}/items/{segment(item_id)}"
+    metadata = item + "?$select=id,eTag,file,size"
+    before = graph.metadata(metadata)
+    if "file" not in before or not before.get("eTag"):
+        raise ValueError("Expected a versioned source file")
+    if expected_etag and before["eTag"] != expected_etag:
+        raise ValueError("Source file changed during inventory")
+    rows=read_revisions(graph,item,before,mode,buffer=buffer,current_blocks=current_blocks)
     if graph.metadata(metadata)["eTag"] != before["eTag"]:
         raise ValueError("Source file changed during inventory")
     if current_blocks is not None and mode=="current":

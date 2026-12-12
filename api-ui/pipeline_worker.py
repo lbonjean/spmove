@@ -118,6 +118,8 @@ def consume(stage,body):
                 return
             pressure=SharedPressure(job)
             guard.pressure=pressure
+            if stage=="verify":
+                guard.verify_credential=credential
             job.guard=guard
             job.checkpoint=lambda _: save(data)
             until=store.deadline(job)

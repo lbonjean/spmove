@@ -578,3 +578,34 @@ class SyncTests(TestCase):
             self.job.optional_item.side_effect=[self.new,refreshed,dict(refreshed,**change)]
             self.job.publish(self.row,progress,child,None)
             self.assertEqual(progress["outcomes"]["doc"]["outcome"],"failed")
+
+    def test_full_hash_after_changed_ctag_uses_existing_path_reads_and_validates_every_byte(self):
+        import hashlib
+        import io
+        progress,child,_=self.proof_setup()
+        del self.job.revalidate
+        self.job.guard.verify_credential=self.job.credential
+        self.new["file"]={}
+        final=dict(self.new,cTag="changed")
+        self.job.optional_item.return_value=final
+        expected=dict(label="1.0",authorId="source",utc="2026-01-01T00:00:00Z",
+                      bytes=3,sha256=hashlib.sha256(b"abc").hexdigest())
+        evidence={"intent.json":child.saved.return_value,"inventory.json":{"revisions":[expected]},
+                  "resolutions.json":{"1.0":{"destinationAuthorId":"dest"}}}
+        child.saved.side_effect=lambda name:evidence[name]
+        version=dict(id="1.0",size=3,lastModifiedBy={"user":{"id":"dest"}},lastModifiedDateTime=expected["utc"])
+        with patch("source_inventory.SourceGraph.collection",side_effect=[[{"id":"dst"}],[version],[version]]) as pages, \
+             patch("source_inventory.SourceGraph.open",side_effect=[io.BytesIO(b"abc"),io.BytesIO(b"abd")]) as bodies, \
+             patch("source_inventory.SourceGraph.metadata") as details:
+            self.job.publish(self.row,progress,child,None)
+            self.assertEqual(progress["outcomes"]["doc"]["outcome"],"created")
+            self.assertEqual(self.job.optional_item.call_count,2)
+            self.assertNotIn("contentverified",progress["outcomes"]["doc"])
+            self.assertFalse(self.job.revalidate(child,final,publication=True))
+            self.assertEqual(pages.call_count,3)
+            self.assertEqual(bodies.call_count,2)
+            details.assert_not_called()
+            self.job.guard.verify_credential=Mock()
+            with patch("library_job.inventory",return_value={"revisions":[]}) as full:
+                self.assertFalse(self.job.revalidate(child,final,publication=True))
+                full.assert_called_once()
