@@ -135,3 +135,41 @@ def backfill(job,progress):
         cursor["inspected"] = index+1
     if end > start:
         job.checkpoint(progress)
+
+
+def recover_idle(job,progress):
+    """Use one spare verifier for a merged, unpublished failed member.
+
+    Leave a failed early probe eligible for the normal end-of-batch check.
+    A successful probe resumes the original guarded publication, never submit.
+    """
+    if (job.state.get("sync")!="current" or progress["sync"]["mode"]!="current"
+            or "package" in progress or not progress.get("inline")):
+        return
+    outcomes=progress["outcomes"]
+    candidates={key for key,result in outcomes.items() if result.get("reason")=="UnstableStagingRead"
+                and not result.get("earlycheck") and not result.get("publishing")}
+    if not candidates:
+        return
+    active={key for group in progress["pipeline"] for key in group["ids"]}
+    rows=progress["batch"]["documents"]
+    paths={row["path"].casefold() for row in rows if row["id"] in active}
+    for row in rows:
+        key=row["id"]
+        if key not in candidates or key in active or row["path"].casefold() in paths:
+            continue
+        result=outcomes[key]
+        parent=progress["folders"].get(row["path"].rpartition("/")[0],{})
+        if not parent.get("id") or parent.get("blocked") or not eligible(row,result):
+            continue
+        # The single-row view shares the parent's actual outcome and counters.
+        view=dict(progress,batch=dict(documents=[row]))
+        if not revisit(job,view):
+            result["earlycheck"]=result.pop("stagecheck","unavailable")
+            job.checkpoint(progress)
+            return
+        result["earlycheck"]="verified"
+        job.checkpoint(progress)
+        job.process_document(row,progress)
+        job.checkpoint(progress)
+        return key

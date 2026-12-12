@@ -285,6 +285,10 @@ def run_job(job_id):
                     attempts = int(state.get("retries", "0")) + 1
                     if attempts <= 10:
                         seconds = max(int(delay) if delay.isdecimal() else 0, min(900, 30 * 2 ** attempts))
+                        if getattr(trial,"pipeline_enabled",False) is True:
+                            from pipeline_store import throttle
+                            seconds=max(seconds,pressure.delay)
+                            throttle(trial,seconds)
                         resume = datetime.now(timezone.utc) + timedelta(seconds=seconds)
                         limits = {}
                         if state.get("sync")=="current":

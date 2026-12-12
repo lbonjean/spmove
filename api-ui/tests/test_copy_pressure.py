@@ -51,10 +51,13 @@ class PressureTests(TestCase):
                     job.guard.pressure.observe(code,{"Retry-After":"225"})
                     job.guard.pressure.check()
                 before=datetime.now(timezone.utc)
-                with patch("job_worker.clients",clients),patch.object(LibraryJob,"step",autospec=True,side_effect=attempt) as step:
+                with patch.dict("os.environ",AzureWebJobsStorage__accountName="test"),patch(
+                        "pipeline_store.throttle") as throttle,patch("job_worker.clients",clients),patch.object(
+                        LibraryJob,"step",autospec=True,side_effect=attempt) as step:
                     run_job(state["job"])
                     run_job(state["job"])
                     step.assert_called_once()
+                    throttle.assert_called_once_with(step.call_args.args[0],225)
                 saved=blobs.get_container_client("spmove-job-"+state["job"]).metadata
                 self.assertEqual(saved["parallel"],"4")
                 self.assertEqual(saved["limited"],"HTTP"+str(code))

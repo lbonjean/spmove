@@ -538,3 +538,25 @@ class PipelineTests(TestCase):
         self.assertEqual(data["due"],10**11)
         self.assertEqual(buffer.occupied(pending),1)
         self.assertEqual(pending[0]["step"],"prepared")
+
+    @patch.object(store,"send")
+    @patch("staging_recheck.recover_idle",return_value=None)
+    def test_idle_recovery_respects_verification_capacity_and_cooldown(self,recover,send):
+        self.group()
+        parent.reconcile(self.job,self.progress,self.save)
+        recover.reset_mock()
+        for group in self.progress["pipeline"]:
+            blob=store.record(self.blobs,self.uid,group["child"])
+            data=store.read(blob)
+            data.update(step="verify",due=10**11)
+            blob.upload_blob(store.encoded(data),overwrite=True)
+        parent.reconcile(self.job,self.progress,self.save)
+        recover.assert_not_called()
+        data["step"]="status"
+        blob.upload_blob(store.encoded(data),overwrite=True)
+        with patch.object(store,"deadline",return_value=10**11):
+            parent.reconcile(self.job,self.progress,self.save)
+        recover.assert_not_called()
+        with patch.object(store,"deadline",return_value=1):
+            parent.reconcile(self.job,self.progress,self.save)
+        recover.assert_called_once_with(self.job,self.progress)

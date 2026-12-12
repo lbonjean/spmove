@@ -106,3 +106,49 @@ class RecheckTests(TestCase):
         library_sync.report(save,self.progress)
         self.assertEqual(save.call_args.kwargs["conflicted"],"0")
         self.assertEqual(save.call_args.kwargs["created"],"1")
+
+    def prepare_idle(self):
+        self.job.state["sync"]="current"
+        self.progress.update(inline=True,pipeline=[dict(ids=["other"])],folders={"folder":{"id":"dest"}})
+        self.progress["batch"]["documents"]=[self.row]
+        self.progress["outcomes"]={"file":self.record}
+
+    def test_idle_check_persists_verified_member_before_guarded_publication(self):
+        self.prepare_idle()
+        def publish(row,progress):
+            self.job.checkpoint.assert_called_once_with(self.progress)
+            self.assertIs(progress,self.progress)
+            self.assertEqual(self.record["import"]["phase"],"verified")
+            self.assertEqual(self.record["retrying"],"failed")
+            self.record["outcome"]="created"
+        self.job.process_document.side_effect=publish
+        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]),patch.object(Trial,"submit") as submit:
+            self.assertEqual(staging_recheck.recover_idle(self.job,self.progress),"file")
+            self.assertIsNone(staging_recheck.recover_idle(self.job,self.progress))
+            submit.assert_not_called()
+        self.job.process_document.assert_called_once()
+        self.assertEqual(self.record["outcome"],"created")
+        self.assertEqual(self.job.checkpoint.call_count,2)
+
+    def test_idle_mismatch_keeps_normal_retry_and_does_not_repeat(self):
+        self.prepare_idle()
+        self.job.revalidate.return_value=False
+        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]*2):
+            for _ in range(2):
+                staging_recheck.recover_idle(self.job,self.progress)
+            self.job.revalidate.assert_called_once()
+            self.job.process_document.assert_not_called()
+            self.assertEqual(self.record["outcome"],"failed")
+            self.assertEqual(self.record["earlycheck"],"different")
+            self.job.revalidate.return_value=True
+            self.assertTrue(staging_recheck.revisit(self.job,self.progress))
+
+    def test_idle_check_avoids_active_paths_and_publication_attempts(self):
+        self.prepare_idle()
+        self.progress["batch"]["documents"].append(dict(id="other",path="FOLDER/A.JPG"))
+        staging_recheck.recover_idle(self.job,self.progress)
+        self.progress["batch"]["documents"].pop()
+        self.record["publishing"]=True
+        staging_recheck.recover_idle(self.job,self.progress)
+        self.job.optional_item.assert_not_called()
+        self.job.process_document.assert_not_called()

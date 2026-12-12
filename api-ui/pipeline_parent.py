@@ -161,7 +161,8 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
     from library_document import retain
-    if deadline is None:
+    first_pass=deadline is None
+    if first_pass:
         deadline=monotonic()+20
     states=[]
     visible=dict(progress,outcomes=dict(progress["outcomes"]))
@@ -249,6 +250,13 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
                 if previous.get("stage")!=stage or time()-previous["at"]>=60:
                     store.send(job.credential,job.job,key,stage)
                     notified[key]=dict(stage=stage,at=time())
+        if (first_pass and not cooling and not job.state.get("limited") and len(remaining)==len(pending)
+                and sum(d["step"] in ("readback","verify") for d in pending)<buffer.MAX_VERIFY
+                and monotonic()<deadline):
+            from staging_recheck import recover_idle
+            recovered=recover_idle(job,progress)
+            if recovered is not None:
+                visible["outcomes"][recovered]=progress["outcomes"][recovered]
         if (len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<2
                 and sum(d["step"]=="package" for d in pending)<3
                 and not cooling and not job.state.get("limited") and len(remaining)==len(pending)):
