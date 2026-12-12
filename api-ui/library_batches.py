@@ -5,6 +5,7 @@ import time
 from azure.core.exceptions import ResourceNotFoundError
 import folder_metadata
 import library_document
+import library_package
 from library_inventory import revisions, compatible
 from trial_import import TrialError
 
@@ -15,14 +16,17 @@ KINDS = ("documents", "folders")
 def partition(job, selection):
     if sum(len(selection[k]) for k in KINDS) <= SIZE:
         return selection
-    index = {"pageSize": SIZE, "available": selection["available"]}
+    # Store many source pages per selection blob. The immutable revision evidence
+    # stays separate so a retry needs to recover only one small transaction.
+    block = SIZE * 64
+    index = {"pageSize": SIZE, "blockSize": block, "available": selection["available"]}
     for kind in KINDS:
         rows = selection[kind]
         index[kind] = len(rows)
-        for offset in range(0, len(rows), SIZE):
+        for offset in range(0, len(rows), block):
             if getattr(job, "guard", None):
                 job.guard()
-            job.report(f"selection/{kind}/{offset}.json", rows[offset:offset + SIZE])
+            job.report(f"blocks/{kind}/{offset}.json", rows[offset:offset + block])
     return index
 
 
@@ -40,7 +44,16 @@ def read_page(job, source, index, kind, offset, columns, pool):
         page = job.saved(name)
     except ResourceNotFoundError:
         drive = job.state["sourcedrive"]
-        rows = job.saved(f"selection/{kind}/{offset}.json")
+        block = index.get("blockSize")
+        if block:
+            base = offset - offset % block
+            key = f"blocks/{kind}/{base}.json"
+            if getattr(job, "_block_key", None) != key:
+                job._block = job.saved(key)
+                job._block_key = key
+            rows = job._block[offset - base:offset - base + index["pageSize"]]
+        else:
+            rows = job.saved(f"selection/{kind}/{offset}.json")
 
         def read(row):
             warnings = {}
@@ -197,7 +210,11 @@ def copy(job, frozen, progress, save, reader):
         rows = job.saved(f"inventory/documents/{offset}.json")["rows"]
         if len(rows) != min(frozen["pageSize"], frozen["documents"] - offset):
             raise TrialError("IncompleteEnumeration")
-        for row in rows:
+        for position, row in enumerate(rows):
+            if "package" in progress:
+                if not library_package.advance(job, progress):
+                    job.summary(save, frozen, progress)
+                    return
             if outcomes.get(row["id"], {}).get("outcome") == "indeterminate":
                 job.summary(save, frozen, progress)
                 return
@@ -206,12 +223,18 @@ def copy(job, frozen, progress, save, reader):
             if time.monotonic() >= deadline:
                 return
             parent_target(job, progress, row["path"])
+            if row["id"] not in outcomes and library_package.start(job, progress, rows[position:]):
+                if not library_package.advance(job, progress):
+                    job.summary(save, frozen, progress)
+                    return
+                if outcomes[row["id"]].get("outcome"):
+                    continue
             job.process_document(row, progress)
             job.checkpoint(progress)
             if not outcomes[row["id"]].get("outcome") or outcomes[row["id"]]["outcome"] == "indeterminate":
                 job.summary(save, frozen, progress)
                 return
-            if offset + len(outcomes) < frozen["documents"]:
+            if offset + position + 1 < frozen["documents"]:
                 job.summary(save, frozen, progress)
         cursor["documents"] += len(rows)
         archive(job, progress, "documents", offset)

@@ -290,9 +290,10 @@ class LibraryJob(Trial):
                 outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=error.code)
             except urllib.error.HTTPError as error:
                 code = "HTTP" + str(error.code)
+                delay = (error.headers or {}).get("Retry-After", "")
                 error.close()
                 if code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
-                    raise TrialError(code) from None
+                    raise TrialError(code, delay) from None
                 outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=code)
 
     def baseline_blob(self, row):
@@ -405,6 +406,8 @@ class LibraryJob(Trial):
         self.baseline_blob(row).upload_blob(json.dumps({"sourceetag":row["etag"], "destinationid":existing["id"],
             "destinationetag":existing["eTag"]}).encode(), overwrite=True)
         outcome.update(outcome="created", written=sum(v["bytes"] for v in row["versions"]))
+        if not child.state.get("lastInPackage", True):
+            return
         # Delete only our own empty import folder, with its current ETag.
         folder_url = base + "/items/" + segment(intent["folderId"])
         try:
@@ -433,7 +436,7 @@ class LibraryJob(Trial):
                 if child["phase"] == "indeterminate":
                     uncertain = True
         phase = "indeterminate" if uncertain else "completed" if done else "preparing"
-        save(phase, stage="copy", retries="0", **{key:str(value) for key,value in counts.items()}, updated="0",
+        save(phase, stage="copy", retries="0", retryafter="", **{key:str(value) for key,value in counts.items()}, updated="0",
              writtenbytes=str(cursor.get("writtenbytes", 0) + sum(row.get("written", 0) for row in outcomes.values())),
              warnings=str(cursor.get("warnings", 0) + len(progress["warnings"])), error="ChildImportUncertain" if uncertain else "")
         if done and not uncertain:

@@ -9,6 +9,67 @@ from source_inventory import utc_instant
 
 def file_manifests(target, inventory, staged, resolutions, mode="history"):
     """Use a stable file ID and an existing trial folder from the import intent."""
+    return package_manifests([(target, inventory, staged, resolutions)], mode)
+
+
+def package_manifests(documents, mode="history"):
+    """Build one package for a single isolated staging folder and shared user table."""
+    target = documents[0][0]
+    web, library, parent, root_id = (str(UUID(target[key])) for key in
+                                   ("webId", "listId", "folderId", "rootFolderId"))
+    folder = PurePosixPath(target["relativeFolder"])
+    folder_url = str(folder)
+    objects = ET.Element("SPObjects", xmlns="urn:deployment-manifest-schema")
+    folder_object = ET.SubElement(objects, "SPObject", Id=parent, ObjectType="SPFolder", ParentId=root_id,
+                                  ParentWebId=web, ParentWebUrl=target["webPath"], Url=folder_url)
+    ET.SubElement(folder_object, "Folder", Id=parent, Name=folder.name, Url=folder_url,
+                  ParentFolderId=root_id, ParentWebId=web, ParentWebUrl=target["webPath"],
+                  ContainingDocumentLibrary=library)
+    users = ET.Element("UserGroupMap", xmlns="urn:deployment-usergroupmap-schema")
+    entries = ET.SubElement(users, "Users")
+    ET.SubElement(users, "Groups")
+    references = {}
+    names, ids, numbers, blobs = set(), set(), set(), set()
+    for destination, inventory, staged, resolutions in documents:
+        if any(destination[key] != target[key] for key in target if key not in ("name", "fileId", "itemNumber")):
+            raise ValueError("Mixed staging folders")
+        for keys, identity in ((names, destination["name"].casefold()), (ids, UUID(destination["fileId"])),
+                               (numbers, int(destination["itemNumber"]))):
+            if identity in keys:
+                raise ValueError("Duplicate package identity")
+            keys.add(identity)
+        for blob in staged.values():
+            if blob["name"] in blobs:
+                raise ValueError("Duplicate package content name")
+            blobs.add(blob["name"])
+        _append_document(objects, entries, references, destination, inventory, staged, resolutions, mode)
+    export = ET.Element("ExportSettings", xmlns="urn:deployment-exportsettings-schema",
+                        SiteUrl=target["siteUrl"], IncludeSecurity="None", SourceType="SharePointOnline")
+    exported = ET.SubElement(export, "ExportObjects")
+    ET.SubElement(exported, "DeploymentObject", Id=library, Type="List", ParentId=web)
+    system = ET.Element("SystemData", xmlns="urn:deployment-systemdata-schema")
+    ET.SubElement(system, "SchemaVersion", Version="15.0.0.0", Build=target["buildVersion"],
+                  DatabaseVersion=target["databaseVersion"], SiteVersion=target["siteVersion"])
+    ET.SubElement(ET.SubElement(system, "ManifestFiles"), "ManifestFile", Name="Manifest.xml")
+    dependencies = ET.SubElement(system, "SystemObjects")
+    for kind, object_id, path in (("Web", web, target["webPath"]),
+                                  ("List", library, target["listPath"]),
+                                  ("Folder", root_id, target["listPath"])):
+        ET.SubElement(dependencies, "SystemObject", Id=object_id, Type=kind, Url=path)
+    ET.SubElement(system, "RootWebOnlyLists")
+    root_map = ET.Element("RootObjects", xmlns="urn:deployment-rootobjectmap-schema")
+    ET.SubElement(root_map, "RootObject", Id=library, Type="List", ParentId=web,
+                  WebUrl=target["webPath"], Url=target["listPath"], IsDependency="false")
+    documents = {"Manifest.xml": objects, "UserGroup.xml": users, "RootObjectMap.xml": root_map,
+                 "LookupListMap.xml": ET.Element("LookupLists", xmlns="urn:deployment-lookuplistmap-schema"),
+                 "ViewFormsList.xml": ET.Element("ViewFormsList", xmlns="urn:deployment-viewformlist-schema"),
+                 "ExportSettings.xml": export, "SystemData.xml": system,
+                 "Requirements.xml": ET.Element("Requirements", xmlns="urn:deployment-requirements-schema")}
+    return {name: ET.tostring(xml, encoding="utf-8", xml_declaration=True)
+            for name, xml in documents.items()}
+
+
+def _append_document(objects, entries, references, target, inventory, staged, resolutions, mode):
     if mode == "current":
         if len(inventory["revisions"]) != 1:
             raise ValueError("Current-only requires exactly one selected revision")
@@ -26,23 +87,12 @@ def file_manifests(target, inventory, staged, resolutions, mode="history"):
     web, library, parent, file_id = (str(UUID(target[key])) for key in
                                       ("webId", "listId", "folderId", "fileId"))
     item_number = str(int(target["itemNumber"]))
-    root_id = str(UUID(target["rootFolderId"]))
     folder_url = str(folder)
     file_url = folder_url + "/" + name
     common = dict(Name=name, Id=file_id, Url=file_url, ListItemIntId=item_number, ParentWebId=web,
                   ParentWebUrl=target["webPath"], ParentId=parent, ListId=library)
-    objects = ET.Element("SPObjects", xmlns="urn:deployment-manifest-schema")
-    folder_object = ET.SubElement(objects, "SPObject", Id=parent, ObjectType="SPFolder", ParentId=root_id,
-                                  ParentWebId=web, ParentWebUrl=target["webPath"], Url=folder_url)
-    ET.SubElement(folder_object, "Folder", Id=parent, Name=folder.name, Url=folder_url,
-                  ParentFolderId=root_id, ParentWebId=web, ParentWebUrl=target["webPath"],
-                  ContainingDocumentLibrary=library)
     obj = ET.SubElement(objects, "SPObject", Id=file_id, ObjectType="SPFile",
                         ParentId=parent, ParentWebId=web, ParentWebUrl=target["webPath"], Url=file_url)
-    users = ET.Element("UserGroupMap", xmlns="urn:deployment-usergroupmap-schema")
-    entries = ET.SubElement(users, "Users")
-    ET.SubElement(users, "Groups")
-    references = {}
     versions = inventory["revisions"]
     labels = [r["label"] for r in versions]
     if not labels or any(not re.fullmatch(r"[0-9]+\.[0-9]+", label) for label in labels):
@@ -62,6 +112,8 @@ def file_manifests(target, inventory, staged, resolutions, mode="history"):
         if user["sourceAuthorId"] != row["authorId"] or not user["destinationLogin"]:
             raise ValueError(f"Missing destination author for {label}")
         login = user["destinationLogin"]
+        if login in references and entries[int(references[login]) - 1].get("SystemId") != user["systemId"]:
+            raise ValueError("Inconsistent package user")
         if login not in references:
             references[login] = str(len(references) + 1)
             ET.SubElement(entries, "User", Id=references[login], Login=login,
@@ -99,27 +151,3 @@ def file_manifests(target, inventory, staged, resolutions, mode="history"):
             version = ET.SubElement(item_versions, "ListItem", item_attrs)
             fields = ET.SubElement(version, "Fields")
             ET.SubElement(fields, "Field", Name="Modified", Type="DateTime", Value=attrs["TimeLastModified"] + "Z")
-    export = ET.Element("ExportSettings", xmlns="urn:deployment-exportsettings-schema",
-                        SiteUrl=target["siteUrl"], IncludeSecurity="None", SourceType="SharePointOnline")
-    exported = ET.SubElement(export, "ExportObjects")
-    ET.SubElement(exported, "DeploymentObject", Id=library, Type="List", ParentId=web)
-    system = ET.Element("SystemData", xmlns="urn:deployment-systemdata-schema")
-    ET.SubElement(system, "SchemaVersion", Version="15.0.0.0", Build=target["buildVersion"],
-                  DatabaseVersion=target["databaseVersion"], SiteVersion=target["siteVersion"])
-    ET.SubElement(ET.SubElement(system, "ManifestFiles"), "ManifestFile", Name="Manifest.xml")
-    dependencies = ET.SubElement(system, "SystemObjects")
-    for kind, object_id, path in (("Web", web, target["webPath"]),
-                                  ("List", library, target["listPath"]),
-                                  ("Folder", root_id, target["listPath"])):
-        ET.SubElement(dependencies, "SystemObject", Id=object_id, Type=kind, Url=path)
-    ET.SubElement(system, "RootWebOnlyLists")
-    root_map = ET.Element("RootObjects", xmlns="urn:deployment-rootobjectmap-schema")
-    ET.SubElement(root_map, "RootObject", Id=library, Type="List", ParentId=web,
-                  WebUrl=target["webPath"], Url=target["listPath"], IsDependency="false")
-    documents = {"Manifest.xml": objects, "UserGroup.xml": users, "RootObjectMap.xml": root_map,
-                 "LookupListMap.xml": ET.Element("LookupLists", xmlns="urn:deployment-lookuplistmap-schema"),
-                 "ViewFormsList.xml": ET.Element("ViewFormsList", xmlns="urn:deployment-viewformlist-schema"),
-                 "ExportSettings.xml": export, "SystemData.xml": system,
-                 "Requirements.xml": ET.Element("Requirements", xmlns="urn:deployment-requirements-schema")}
-    return {name: ET.tostring(xml, encoding="utf-8", xml_declaration=True)
-            for name, xml in documents.items()}

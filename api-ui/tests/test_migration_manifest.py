@@ -60,3 +60,25 @@ class ManifestTests(unittest.TestCase):
         self.assertEqual(files[0].get("TimeLastModified"),"2026-01-03T12:00:00")
         self.assertEqual(files[0].get("ModifiedBy"),"1")
         self.assertEqual(row["label"],"5.1")
+
+    def test_package_keeps_document_versions_and_user_references_separate(self):
+        from migration_manifest import package_manifests
+        other = dict(self.target, name="second.docx", itemNumber=7, fileId=str(uuid4()))
+        staged = {k:dict(v, name="second-" + v["name"]) for k,v in self.staged.items()}
+        users = {k:dict(v, destinationLogin="another") for k,v in self.users.items()}
+        first = (self.target, {"revisions":self.rows}, self.staged, self.users)
+        second = (other, {"revisions":self.rows}, staged, users)
+        result = package_manifests([first,second])
+        manifest = ET.fromstring(result["Manifest.xml"])
+        self.assertEqual(len(manifest.findall(".//{*}Folder")), 1)
+        files = manifest.findall("./{*}SPObject/{*}File")
+        self.assertEqual([(e.get("Name"),e.get("ModifiedBy")) for e in files],
+                         [("a&b.md","1"),("second.docx","3")])
+        self.assertEqual(len(manifest.findall(".//{*}File")),8)
+        self.assertEqual(len(ET.fromstring(result["UserGroup.xml"]).findall(".//{*}User")),3)
+        for changes in (dict(name="A&B.MD"),dict(folderId=str(uuid4())),dict(itemNumber=6),
+                        dict(fileId=self.target["fileId"])):
+            with self.assertRaises(ValueError):
+                package_manifests([first,(dict(other,**changes),*second[1:])])
+        with self.assertRaises(ValueError):
+            package_manifests([first,(other,second[1],self.staged,users)])

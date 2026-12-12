@@ -96,7 +96,7 @@ def run_job(job_id):
                     release_destination(blobs, state)
 
             phase = state["phase"]
-            if phase in ("inventory-requested", "inventorying") and state.get("retryafter"):
+            if state.get("kind") == "library" and phase in ACTIVE and state.get("retryafter"):
                 if datetime.now(timezone.utc) < datetime.fromisoformat(state["retryafter"]):
                     return
             if cleanup_due(state, datetime.now(timezone.utc)):
@@ -134,18 +134,19 @@ def run_job(job_id):
                     "IncompleteEnumeration", "InvalidLibraryPath", "AmbiguousLibraryContents",
                     "UnsupportedLibraryItem", "IncompleteRevisionInventory", "SourceChanged"}:
                     code = str(error)
-                if isinstance(error, urllib.error.HTTPError) and state["phase"] in ("inventory-requested", "inventorying"):
+                delay = getattr(error, "retry_after", "")
+                if isinstance(error, urllib.error.HTTPError) and state.get("kind") == "library":
                     code = "HTTP" + str(error.code)
                     delay = (error.headers or {}).get("Retry-After", "")
                     error.close()
-                    if code in ("HTTP429", "HTTP503"):
-                        attempts = int(state.get("retries", "0")) + 1
-                        if attempts <= 10:
-                            seconds = max(int(delay) if delay.isdecimal() else 0, min(900, 30 * 2 ** attempts))
-                            resume = datetime.now(timezone.utc) + timedelta(seconds=seconds)
-                            save(state["phase"], retries=str(attempts), retryafter=resume.isoformat(),
-                                 operation=trial.operation)
-                            return
+                if state.get("kind") == "library" and code in ("HTTP429", "HTTP503"):
+                    attempts = int(state.get("retries", "0")) + 1
+                    if attempts <= 10:
+                        seconds = max(int(delay) if delay.isdecimal() else 0, min(900, 30 * 2 ** attempts))
+                        resume = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+                        save(state["phase"], retries=str(attempts), retryafter=resume.isoformat(),
+                             operation=trial.operation)
+                        return
                 if state["phase"] in ("dispatching", "submitted"):
                     attempts = int(state.get("checks", "0")) + 1
                     save("indeterminate" if attempts >= 10 else state["phase"], checks=str(attempts),

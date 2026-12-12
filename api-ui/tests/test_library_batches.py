@@ -76,3 +76,107 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(job.progress()["outcomes"],{})
         self.assertEqual(job.saved("results/documents/2.json")["outcomes"]["2"]["outcome"],"conflicted")
         self.assertEqual(sum(call.args==("A/B/a",) for call in job.optional_item.call_args_list),1)
+
+    def test_small_group_excludes_same_names_heavy_histories_and_existing_targets(self):
+        import library_package
+        rows = [dict(id=str(i),path=f"{i}.txt",etag="source-etag",versions=[{"bytes":1}]) for i in range(20)]
+        self.assertEqual(len(library_package.candidates(rows)),16)
+        self.assertEqual(library_package.candidates([rows[0],dict(rows[1],path="A/0.TXT")]),rows[:1])
+        self.assertEqual(library_package.candidates([dict(rows[0],versions=[{"bytes":100000001}])]),[])
+        self.assertEqual(library_package.candidates([dict(rows[0],versions=[{"bytes":1}]*101)]),[])
+        progress = dict(outcomes={}, folders={"":{"id":"root"}})
+        self.job.optional_item.side_effect = lambda path: {"id":"existing"} if path == "1.txt" else None
+        self.assertFalse(library_package.start(self.job,progress,rows))
+        self.assertFalse(progress["outcomes"])
+
+    def test_package_lost_ack_recovers_members_before_any_publish_and_does_not_repeat_submit(self):
+        import library_package
+        rows = [dict(id=str(i),path=f"{i}.txt",etag="source-etag",versions=[{"bytes":1}]) for i in range(2)]
+        progress = self.job.progress()
+        progress.update(outcomes={},folders={"":{"id":"root"}})
+        self.assertTrue(library_package.start(self.job,progress,rows))
+        def submit(save):
+            save("dispatching")
+            raise TimeoutError
+        def readback(trial,save,recovering):
+            self.assertTrue(recovering)
+            if trial.state["sourceitem"] == "1" and calls[0] == 0:
+                calls[0] += 1
+                raise TrialError("HTTP404")
+            save("verified",destinationetag="etag")
+        calls = [0]
+        with patch.object(Trial,"submit",side_effect=submit) as post, patch.object(
+                Trial,"read_back",autospec=True,side_effect=readback) as verify, patch("job_worker.cleanup"):
+            self.assertFalse(library_package.advance(self.job,progress))
+            self.assertFalse(library_package.advance(self.job,self.job.progress()))
+            self.assertTrue(library_package.advance(self.job,self.job.progress()))
+            self.assertEqual(verify.call_count,3)
+            post.assert_called_once()
+        progress = self.job.progress()
+        self.assertNotIn("package",progress)
+        self.assertEqual([x["import"]["lastInPackage"] for x in progress["outcomes"].values()],[False,True])
+        self.assertTrue(all(x["import"]["phase"]=="verified" for x in progress["outcomes"].values()))
+
+    def test_one_encrypted_dispatch_for_two_distinct_verified_intents(self):
+        import base64
+        import os
+        from xml.etree import ElementTree as ET
+        import library_package
+        from test_library_copy import Blob
+        rows = [dict(id=str(i),path=f"{i}.txt",etag="source-etag",versions=[{"bytes":1}]) for i in range(2)]
+        progress = self.job.progress()
+        progress.update(outcomes={},folders={"":{"id":"root"}})
+        self.job.state.update(submitter=str(uuid4()),upn="user@example.test")
+        self.assertTrue(library_package.start(self.job,progress,rows))
+        package_id = progress["package"]["child"]
+        site = self.state["site"]
+        replies = {"graph-site":dict(id="target",webUrl=site),
+            "destination-libraries":{"value":[{"id":"dst"}]},
+            "graph-library":dict(id="dst",webUrl=site+"/docs"),"graph-list":dict(id=str(uuid4())),
+            "sharepoint-web":dict(Id=str(uuid4()),UIVersion=15),"library-settings":settings(),
+            "resolve-submitter":dict(LoginName="i:0#.f|membership|user@example.test",UserId={"NameId":"1234567890abcdef"}),
+            "provision-import-containers":dict(EncryptionKey=base64.b64encode(bytes(32)),DataContainerUri="data",
+                                                MetadataContainerUri="xml"),
+            "create-trial-folder":dict(id="folder",webUrl=site+"/docs/spmove-"+package_id),
+            "resolve-trial-folder":{"sharepointIds":{"listItemUniqueId":str(uuid4())}},
+            "destination-item-number":{"value":[{"Id":4}]},"library-root":{"UniqueId":str(uuid4())},
+            "create-migration-job":{"value":str(uuid4())}}
+        def request(operation,*args,**kwargs):
+            return replies[operation]
+        def stage(child,source,source_rows,content,key,drive,package_id,prefix):
+            return {"1.0":dict(name=prefix+"r.dat",snapshot="snapshot",sha256="a"*64,bytes=1)}
+        revision = dict(label="1.0",authorId="author",utc="2026-01-01T00:00:00Z",sha256="a"*64,bytes=1)
+        with patch.dict(os.environ,SOURCE_TENANT_ID=str(uuid4()),SOURCE_CLIENT_ID="client",SOURCE_CLIENT_SECRET="fake"), \
+                patch("trial_import.SourceGraph",return_value=Graph()),patch("trial_import.inventory",return_value={"revisions":[revision]}), \
+                patch("trial_import.package_container"),patch("trial_import.upload_encrypted"), \
+                patch.object(Blob,"create_snapshot",create=True),patch.object(Trial,"stage_content",autospec=True,side_effect=stage), \
+                patch.object(Trial,"request",side_effect=request) as calls,patch.object(Trial,"verify",side_effect=TrialError("HTTP503")):
+            with self.assertRaisesRegex(TrialError, "HTTP503"):
+                library_package.advance(self.job,progress)
+        self.assertEqual(sum(call.args[0]=="create-migration-job" for call in calls.call_args_list),1)
+        manifest = ET.fromstring(self.blobs.blobs[("manifest",package_id+"/Manifest.xml")].data)
+        files = manifest.findall("./{*}SPObject/{*}File")
+        self.assertEqual([f.get("ListItemIntId") for f in files],["5","6"])
+        self.assertEqual(len({f.get("FileValue") for f in files}),2)
+        for i,entry in enumerate(files):
+            child = Trial(progress["outcomes"][str(i)]["import"],self.blobs,Mock())
+            self.assertEqual(child.saved("intent.json")["target"]["fileId"],entry.get("Id"))
+        self.assertEqual(self.job.progress()["package"]["import"]["phase"],"submitted")
+
+    def test_target_throttle_during_copy_honours_retry_after(self):
+        from contextlib import contextmanager
+        from datetime import datetime, timezone, timedelta
+        from job_worker import run_job
+        self.state["kind"] = "library"
+        self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
+        @contextmanager
+        def clients():
+            yield self.blobs, self.job.credential
+        before = datetime.now(timezone.utc)
+        with patch("job_worker.clients",clients),patch.object(LibraryJob,"copy",side_effect=TrialError("HTTP429","240")) as copy:
+            run_job(self.state["job"])
+            run_job(self.state["job"])
+            copy.assert_called_once()
+        state = self.blobs.get_container_client("spmove-job-"+self.state["job"]).metadata
+        self.assertEqual(state["phase"], "preparing")
+        self.assertGreaterEqual(datetime.fromisoformat(state["retryafter"]),before+timedelta(seconds=240))

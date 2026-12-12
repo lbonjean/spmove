@@ -6,7 +6,7 @@ from azure.core.exceptions import ResourceModifiedError
 from trial_import import Trial, TrialError
 
 
-def advance(job, progress, outcome, initial):
+def advance(job, progress, outcome, initial, factory=None):
     from job_worker import cleanup
     state = outcome.setdefault("import", initial)
     outcome["child"] = state["job"]
@@ -16,6 +16,8 @@ def advance(job, progress, outcome, initial):
         job.checkpoint(progress)
 
     def trial():
+        if factory:
+            return factory(state)
         child = Trial(state, job.blobs, job.credential)
         child.guard = getattr(job, "guard", None)
         return child
@@ -36,6 +38,8 @@ def advance(job, progress, outcome, initial):
         try:
             trial().read_back(save, recovering=True)
         except TrialError as error:
+            if error.code in ("HTTP429", "HTTP503"):
+                raise
             checks = state.get("checks", 0) + 1
             save("indeterminate" if checks >= 10 else "dispatching", checks=checks, error=error.code)
     if state["phase"] == "submitted":
@@ -45,6 +49,8 @@ def advance(job, progress, outcome, initial):
             try:
                 trial().verify(save)
             except TrialError as error:
+                if error.code in ("HTTP429", "HTTP503"):
+                    raise
                 checks = state.get("checks", 0) + 1
                 save("indeterminate" if checks >= 10 else "submitted", checks=checks, error=error.code)
                 break
@@ -64,6 +70,8 @@ def retain(job, outcome):
 
 def cleanup_retained(job, progress):
     from job_worker import cleanup
+    if progress.get("package"):
+        retain(job, progress["package"])
     for outcome in progress.get("outcomes", {}).values():
         retain(job, outcome)
     prefix = job.job + "/retained/"
