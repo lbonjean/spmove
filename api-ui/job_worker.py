@@ -90,6 +90,10 @@ def run_job(job_id):
                     raise ResourceModifiedError("Job lease lost")
 
             trial.guard = guard
+            from copy_pressure import Pressure, choose, width
+            pressure = Pressure()
+            if state.get("sync") == "current":
+                guard.pressure = pressure
 
             def save(phase, **values):
                 nonlocal props, state
@@ -98,6 +102,8 @@ def run_job(job_id):
                     trial.check_cancel(force=True)
                 if phase in TERMINAL and not state.get("ended"):
                     values["ended"] = datetime.now(timezone.utc).isoformat()
+                if pressure.low and not state.get("limited"):
+                    values.update(limited="quota",parallel=str(max(1,width(state)//2)))
                 state = dict(state, phase=phase, **values)
                 control.set_container_metadata(state, lease=lease, etag=props.etag,
                                                match_condition=MatchConditions.IfNotModified)
@@ -196,6 +202,11 @@ def run_job(job_id):
                 return
             try:
                 if state.get("kind") == "library":
+                    if phase in ACTIVE and state.get("sync") == "current":
+                        changes = choose(state)
+                        if changes:
+                            save(phase,**changes)
+                            trial.state.update(changes)
                     trial.step(save)
                 elif phase in ("requested", "preparing"):
                     save("preparing")
@@ -223,13 +234,20 @@ def run_job(job_id):
                     code = "HTTP" + str(error.code)
                     delay = (error.headers or {}).get("Retry-After", "")
                     error.close()
+                if pressure.status:
+                    code = "HTTP"+str(pressure.status)
+                    delay = str(pressure.delay)
                 if state.get("kind") == "library" and code in ("HTTP429", "HTTP503"):
                     attempts = int(state.get("retries", "0")) + 1
                     if attempts <= 10:
                         seconds = max(int(delay) if delay.isdecimal() else 0, min(900, 30 * 2 ** attempts))
                         resume = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+                        limits = {}
+                        if state.get("sync")=="current":
+                            limits = dict(limited=code,parallel=str(max(1,width(state)//2)),
+                                          throttles=str(int(state.get("throttles","0"))+1))
                         save(state["phase"], retries=str(attempts), retryafter=resume.isoformat(),
-                             operation=trial.operation)
+                             operation=trial.operation,**limits)
                         return
                 if state["phase"] in ("dispatching", "submitted"):
                     attempts = int(state.get("checks", "0")) + 1

@@ -75,6 +75,7 @@ class LibraryJob(Trial):
         # A LibraryJob belongs to a single leased worker invocation.
         if not hasattr(self, "_source"):
             self._source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
+        self._source.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         return self._source
 
     def progress(self):
@@ -421,6 +422,7 @@ class LibraryJob(Trial):
 
     def revalidate(self, child, item):
         graph = SourceGraph.__new__(SourceGraph)
+        graph.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         graph.http, graph.token = self.http, self.credential.get_token("https://graph.microsoft.com/.default").token
         observed = inventory(graph, self.state["destsite"], self.state["destdrive"], item["id"])
         return compare_selected(child.saved("inventory.json")["revisions"], observed["revisions"],

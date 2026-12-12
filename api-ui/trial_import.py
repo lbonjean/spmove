@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from checkpoint import stage_revision
 from copy_timing import timed, add
+from copy_pressure import width
 from author_resolution import DirectoryUnavailable, resolve_revisions
 from migration_manifest import package_manifests
 from source_inventory import DownloadRedirect, GRAPH, SourceGraph, find_acceptance_fixture, find_document, inventory, segment
@@ -51,6 +52,9 @@ class Trial:
 
     def request(self, operation, url, body=None, *, method=None, etag=None):
         self.operation = operation
+        pressure = getattr(getattr(self,"guard",None),"pressure",None)
+        if pressure:
+            pressure.check()
         if (body is not None or method not in (None, "GET")) and getattr(self, "guard", None):
             self.guard()
         for field, setting in (("sourcetenant", "SOURCE_TENANT_ID"), ("desttenant", "DESTINATION_TENANT_ID"),
@@ -73,8 +77,12 @@ class Trial:
             request.add_header("If-Match", etag)
         try:
             with self.http.open(request, timeout=60) as response:
+                if pressure:
+                    pressure.observe(response.status,response.headers)
                 return {} if response.status == 204 else json.load(response)
         except urllib.error.HTTPError as error:
+            if pressure:
+                pressure.observe(error.code,error.headers)
             delay = (error.headers or {}).get("Retry-After", "")
             error.close()
             raise TrialError("HTTP" + str(error.code), delay) from None
@@ -117,6 +125,7 @@ class Trial:
             source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"],
                                  os.environ["SOURCE_CLIENT_SECRET"])
         mode = self.state.get("versionmode", "history")
+        source.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         members = getattr(self, "members", [self])
         if self.state.get("kind") == "library-document":
             buffer = {"remaining":16*1024*1024, "payloads":{}}
@@ -430,6 +439,7 @@ class Trial:
             raise TrialError("DestinationIdentityMismatch")
         graph = SourceGraph.__new__(SourceGraph)
         graph.http = self.http
+        graph.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         graph.token = self.credential.get_token("https://graph.microsoft.com/.default").token
         self.operation = "destination-readback"
         dest = inventory(graph, intent["siteId"], intent["driveId"], item["id"])
@@ -504,12 +514,12 @@ def upload_encrypted(container, name, chunks, key, digest=None):
 
 def prepare_current(members, source, api, settings, stats=None):
     """Parallelize only source reads, retaining ordered evidence and serial destination writes."""
-    lanes = min(4,len(members))
+    lanes = min(width(members[0].state),len(members))
     if stats is not None:
         stats["reused"] = stats.get("reused",0)+sum(bool(vars(m).get("prefetched")) for m in members)
     def read(group):
         reader = source.independent_reader()
-        buffer = {"remaining":4*1024*1024, "payloads":{}}
+        buffer = {"remaining":16*1024*1024//max(4,lanes), "payloads":{}}
         results = []
         for child in group:
             cached = vars(child).pop("prefetched",None)

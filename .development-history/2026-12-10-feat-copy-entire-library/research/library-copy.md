@@ -152,3 +152,7 @@ The local HTTP test used a separate loopback server process with 60 ms simulated
 | 32 | 0.291 | 0.276 | 0.285 | 0.252 |
 
 Throughput gain is Python elapsed time divided by C# elapsed time minus one. Against threaded urllib this gives 3.1%, 6.3% and 15.5% at 4, 16 and 32 requests. Against aiohttp it gives 1.0%, 5.4% and 13.1%. These figures do not predict end-to-end migration speed. No language migration was deployed.
+
+## Concurrency trial
+
+The four-lane reference on page five advanced from 624 at 15:52:02 UTC to 794 created at 16:03:35 UTC (170 files in 693 seconds, 14.72 per minute) with the folder count unchanged at 608. These are elapsed-time samples, not controlled comparisons on identical files. Use at least 96 additional created files per setting and change concurrency only at invocation boundaries. Start at six, then try eight, ten and twelve. Source preparation, grouped destination readback and publication use the trial width. The staging byte and concurrency limits remain independent. [Microsoft guidance on throttling](https://learn.microsoft.com/en-us/sharepoint/dev/general-development/how-to-avoid-getting-throttled-or-blocked-in-sharepoint-online) describes Retry-After and rate limit signals. Stop further increases if remaining quota is at most 20 percent or a request is throttled. Preserve a delayed retry and halve the setting. The tests include both 429 and 503, reading the longest active delay and a simulated low quota.

@@ -7,6 +7,7 @@ from uuid import UUID, uuid5
 from trial_import import Trial, TrialError
 import library_document
 from copy_timing import timed
+from copy_pressure import width
 
 
 def candidates(rows, limit=16):
@@ -28,6 +29,7 @@ class Package(Trial):
         super().__init__(state, job.blobs, job.credential)
         self.guard = getattr(job, "guard", None)
         self.progress = progress
+        self.lanes = width(job.state)
         self.timing = progress.get("sync",{}).get("timing")
         self.job_owner = job
         self.members = []
@@ -54,9 +56,10 @@ class Package(Trial):
         elif pending:
             # Only after JobEnd. Each child has its own HTTP opener and evidence
             # prefix. The lease owner alone updates the durable checkpoint.
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                for index in range(0,len(pending),4):
-                    group = pending[index:index+4]
+            lanes = vars(self).get("lanes",4)
+            with ThreadPoolExecutor(max_workers=lanes) as pool:
+                for index in range(0,len(pending),lanes):
+                    group = pending[index:index+lanes]
                     futures = [(state,pool.submit(verify_member,child)) for state,child in group]
                     errors = []
                     for state,future in futures:
@@ -197,7 +200,7 @@ def publish_ready(job,progress,rows):
     outcomes = progress["outcomes"]
     chosen = []
     paths = set()
-    for row in rows[:4]:
+    for row in rows[:width(job.state)]:
         result = outcomes.get(row["id"],{})
         state = result.get("import",{})
         parent = progress["folders"].get(row["path"].rpartition("/")[0],{})
@@ -238,7 +241,7 @@ def publish_ready(job,progress,rows):
         if result.get("reason") == "SourceChangedSincePreview":
             result.pop("publishing",None)
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=width(job.state)) as pool:
         futures = [pool.submit(publish,row) for row in chosen]
     # The caller checkpoints a successful group after recording elapsed time.
     # On error, save completed peers here before propagating a retry.

@@ -1,0 +1,61 @@
+from contextlib import contextmanager
+from datetime import datetime, timezone, timedelta
+from unittest import TestCase
+from unittest.mock import patch, Mock
+from urllib.error import HTTPError
+from uuid import uuid4
+
+from copy_pressure import choose, width, Pressure
+from job_worker import run_job
+from library_job import LibraryJob
+from test_library_copy import Blobs
+from trial_import import TrialError
+
+
+class PressureTests(TestCase):
+    def test_only_raise_after_a_complete_sample_and_never_raise_after_backoff(self):
+        state=dict(sync="current",created="500")
+        state.update(choose(state))
+        for n in (6,8,10,12):
+            self.assertEqual(width(state),n)
+            state["created"]=str(int(state["created"])+95)
+            self.assertFalse(choose(state))
+            state["created"]=str(int(state["created"])+1)
+            self.assertFalse(choose(dict(state,limited="quota")))
+            state.update(choose(state))
+        self.assertEqual(width(state),12)
+        self.assertEqual(width(dict(state,sync="history")),4)
+
+    def test_stop_new_calls_and_take_longest_delay(self):
+        limit=Pressure()
+        limit.observe(200,{"RateLimit-Limit":"100","RateLimit-Remaining":"20"})
+        self.assertTrue(limit.low)
+        limit.observe(429,{"Retry-After":"125"})
+        limit.observe(503,{"Retry-After":"61"})
+        with self.assertRaises(HTTPError) as error:
+            limit.check()
+        self.assertEqual(error.exception.headers["Retry-After"],"125")
+
+    def test_job_backs_off_and_stops_promotion_for_both_sides(self):
+        for code in (429,503):
+            with self.subTest(code=code):
+                state=dict(sync="current",phase="preparing",kind="library",job=str(uuid4()),
+                           site="https://target.sharepoint.com/sites/test",parallel="8",created="7")
+                blobs=Blobs()
+                blobs.create_container("spmove-job-"+state["job"],metadata=state)
+                @contextmanager
+                def clients():
+                    yield blobs,Mock()
+                def attempt(job,save):
+                    job.guard.pressure.observe(code,{"Retry-After":"225"})
+                    job.guard.pressure.check()
+                before=datetime.now(timezone.utc)
+                with patch("job_worker.clients",clients),patch.object(LibraryJob,"step",autospec=True,side_effect=attempt) as step:
+                    run_job(state["job"])
+                    run_job(state["job"])
+                    step.assert_called_once()
+                saved=blobs.get_container_client("spmove-job-"+state["job"]).metadata
+                self.assertEqual(saved["parallel"],"4")
+                self.assertEqual(saved["limited"],"HTTP"+str(code))
+                self.assertEqual(saved["throttles"],"1")
+                self.assertGreaterEqual(datetime.fromisoformat(saved["retryafter"]),before+timedelta(seconds=225))

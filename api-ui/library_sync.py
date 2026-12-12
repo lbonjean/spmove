@@ -10,6 +10,7 @@ from azure.core import MatchConditions
 from azure.core.exceptions import ResourceNotFoundError
 
 import copy_timing
+from copy_pressure import width
 import folder_metadata
 import graph_metadata
 import library_document
@@ -338,7 +339,7 @@ def run(job, save):
                     return
             grouped = outcomes.get(identity,{}).get("import",{}).get("package")
             with copy_timing.timed(stats,"publish" if grouped else "single"):
-                if not library_package.publish_ready(job,progress,batch["documents"][position:position+4]):
+                if not library_package.publish_ready(job,progress,batch["documents"][position:position+width(job.state)]):
                     if not outcomes.get(identity,{}).get("outcome"):
                         job.process_document(row,progress)
             job.checkpoint(progress)

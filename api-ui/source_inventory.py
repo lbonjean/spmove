@@ -39,6 +39,7 @@ class SourceGraph:
         reader = SourceGraph.__new__(SourceGraph)
         reader.http = urllib.request.build_opener(DownloadRedirect())
         reader.token = self.token
+        reader.pressure = getattr(self,"pressure",None)
         return reader
 
     def open(self, url, offset=0):
@@ -48,7 +49,18 @@ class SourceGraph:
         if offset:
             request.add_header("Range", f"bytes={offset}-")
         request.add_unredirected_header("Authorization", "Bearer " + self.token)
-        return self.http.open(request, timeout=90)
+        pressure = getattr(self,"pressure",None)
+        if pressure:
+            pressure.check()
+        try:
+            response = self.http.open(request, timeout=90)
+        except urllib.error.HTTPError as error:
+            if pressure:
+                pressure.observe(error.code,error.headers)
+            raise
+        if pressure:
+            pressure.observe(response.status,response.headers)
+        return response
 
     def metadata(self, url):
         with self.open(url) as response:

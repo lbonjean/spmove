@@ -21,10 +21,15 @@ class Reader:
             self.thread.connection = HTTPSConnection("graph.microsoft.com", timeout=90)
             self.connections.append(self.thread.connection)
         connection = self.thread.connection
+        pressure = getattr(self.source,"pressure",None)
+        if pressure:
+            pressure.check()
         try:
             connection.request("GET", url.removeprefix("https://graph.microsoft.com"),
                                headers={"Authorization": "Bearer " + self.source.token})
             with connection.getresponse() as response:
+                if pressure:
+                    pressure.observe(response.status,response.headers)
                 if response.status != 200:
                     connection.close()
                     # Never follow redirects or expose response bodies in telemetry.
