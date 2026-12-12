@@ -6,6 +6,30 @@ from azure.storage.blob import BlobBlock
 BLOCK = 4 * 1024 * 1024
 
 
+class InventoryBlocks:
+    """Stage private blocks during hashing. Only stage_revision can commit them."""
+    def __init__(self,blob,guard):
+        self.blob=blob
+        self.guard=guard
+        self.pending=bytearray()
+        self.offset=0
+
+    def write(self,chunk):
+        self.pending.extend(chunk)
+        while len(self.pending)>=BLOCK:
+            self._stage(BLOCK)
+
+    def finish(self):
+        if self.pending:
+            self._stage(len(self.pending))
+
+    def _stage(self,length):
+        self.guard()
+        self.blob.stage_block(block_id=f"{self.offset:016x}",data=bytes(self.pending[:length]))
+        self.offset+=length
+        del self.pending[:length]
+
+
 def stage_revision(blob, source, url, row, metadata, payload=None):
     expected = dict(metadata, sha256=row["sha256"])
     if payload is not None:

@@ -560,3 +560,19 @@ class PipelineTests(TestCase):
         with patch.object(store,"deadline",return_value=1):
             parent.reconcile(self.job,self.progress,self.save)
         recover.assert_called_once_with(self.job,self.progress)
+
+    def test_large_current_files_get_disjoint_singletons_and_existing_target_stays_serial(self):
+        for row in self.rows[:4]:
+            row["versions"]=[dict(bytes=300_000_000)]
+        self.job.optional_item.side_effect=lambda path: {"id":"existing"} if path=="file-2.txt" else None
+        self.group()
+        self.assertEqual([g["ids"] for g in self.progress["pipeline"]],[["0"],["1"]])
+        self.assertTrue(parent.refill(self.job,self.progress))
+        self.assertEqual(self.progress["pipeline"][2]["ids"][0],"4")
+        self.progress["pipeline"].pop(0)
+        self.progress["outcomes"]["0"]={"outcome":"created"}
+        self.assertFalse(parent.refill(self.job,self.progress))
+        self.assertTrue(self.rows[2]["serial"])
+        self.assertTrue(parent.refill(self.job,self.progress))
+        self.assertEqual(self.progress["pipeline"][-1]["ids"],["3"])
+        self.assertNotIn("2",[key for g in self.progress["pipeline"] for key in g["ids"]])

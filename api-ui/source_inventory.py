@@ -217,7 +217,7 @@ def revision_identity(graph, item, version):
     return {"authorId":key, "sourceAuthorEvidence":evidence}
 
 
-def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None):
+def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None):
     if mode not in ("history", "current"):
         raise ValueError("Invalid revision mode")
     # The Graph client belongs to one identity and one package. Cache only a
@@ -252,6 +252,10 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
             while chunk := content.read(1024 * 1024):
                 digest.update(chunk)
                 size += len(chunk)
+                if current_blocks is not None and mode=="current" and cached is None:
+                    if size>version["size"]:
+                        raise ValueError("Revision size changed or transfer was incomplete")
+                    current_blocks.write(chunk)
                 if cached is not None and size <= version["size"]:
                     cached.extend(chunk)
         if cached is not None and size == version["size"]:
@@ -263,6 +267,8 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
                          bytes=size, sha256=digest.hexdigest(), **author))
     if graph.metadata(metadata)["eTag"] != before["eTag"]:
         raise ValueError("Source file changed during inventory")
+    if current_blocks is not None and mode=="current":
+        current_blocks.finish()
     return dict(siteId=site_id, driveId=drive_id, itemId=item_id, revisions=rows)
 
 

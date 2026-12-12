@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from azure.core.exceptions import ResourceNotFoundError
 
+from checkpoint import InventoryBlocks
 from library_package import Package, publish_ready
 from source_inventory import GRAPH,inventory,segment
 from trial_import import TrialError
@@ -16,18 +17,23 @@ def download(package):
         site,drive,item=(state[k] for k in ("sourcesite","sourcedrive","sourceitem"))
         reader=source.independent_reader()
         child.buffer={"remaining":3*1024*1024,"payloads":{}}
+        def revision_blob(index):
+            return child.blobs.get_blob_client("content",child.job+"/"+child.job+f"-revision-{index}.dat")
         try:
             rows=child.saved("inventory.json")
         except ResourceNotFoundError:
-            rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,expected_etag=state["sourceetag"])
+            blocks=InventoryBlocks(revision_blob(0),child.guard) if mode=="current" else None
+            rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
+                           expected_etag=state["sourceetag"],current_blocks=blocks)
+            child.guard()
             child.report("inventory.json",rows)
         if (rows["siteId"],rows["driveId"],rows["itemId"])!=(site,drive,item):
             raise TrialError("PackageIdentityMismatch")
         base=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(item)
         for i,row in enumerate(rows["revisions"]):
             url=base+("/content" if not i else "/versions/"+segment(row["label"])+"/content")
-            name=child.job+f"-revision-{i}.dat"
-            blob=child.blobs.get_blob_client("content",child.job+"/"+name)
+            child.guard()
+            blob=revision_blob(i)
             child.stage_private(blob,reader,url,row,site,drive,item,state["destdrive"],package.job)
         child.buffer.clear()
     with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:

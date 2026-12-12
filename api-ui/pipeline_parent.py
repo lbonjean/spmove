@@ -41,8 +41,6 @@ def plan(job,progress,rows):
             available.append(row)
             if not current and len(available)>=limit:
                 break
-        if current and available and library_package.volume(available[0])>library_package.CURRENT_BYTES:
-            break
         if not library_package.start(planner,scratch,available,limit=limit,skip_existing=current):
             break
         group=scratch.pop("package")
@@ -96,6 +94,8 @@ def refill(job,progress,*,look_ahead=False):
     active={key for group in progress["pipeline"] for key in group["ids"]}
     rows=progress["batch"]["documents"]
     paths={row["path"].casefold() for row in rows if row["id"] in active}
+    large_active=sum(row["id"] in active and library_package.volume(row)>library_package.CURRENT_BYTES
+                     for row in rows)
     available=[]
     names=set()
     for row in rows:
@@ -108,7 +108,8 @@ def refill(job,progress,*,look_ahead=False):
             continue
         if library_package.volume(row)>library_package.CURRENT_BYTES:
             oversize+=1
-            continue
+            if job.state.get("sync")!="current" or large_active>=2 or available:
+                continue
         parent=row["path"].rpartition("/")[0]
         if parent not in progress["folders"] and prepared<12:
             ensure_folder(job,progress,parent)

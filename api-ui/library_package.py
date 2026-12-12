@@ -186,7 +186,12 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
         return False
 
     if limit and current and job.state.get("sync")=="current":
-        members=current_candidates(rows,absent,limit)
+        first=rows[0]
+        if volume(first)>CURRENT_BYTES:
+            # Large current files travel alone, with the same absence check.
+            members=[first] if len(first["versions"])==1 and absent(first) else []
+        else:
+            members=current_candidates(rows,absent,limit)
     else:
         proposed=candidates(rows,limit or (32 if current else 16))
         if len(proposed)<minimum:
