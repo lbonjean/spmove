@@ -9,6 +9,18 @@ from test_library_copy import Graph, LibraryJob, Blobs, settings
 
 
 class RecoveryTests(unittest.TestCase):
+    def test_conflicting_list_timestamp_cannot_supply_an_author_or_editor(self):
+        from source_inventory import revision_identity
+        graph = Mock()
+        graph.metadata.return_value = dict(id="1.0",lastModifiedDateTime="2026-01-01T11:00:00Z",
+            lastModifiedBy={"user":{"id":"wrong","displayName":"wrong"}},fields={"EditorLookupId":"4"})
+        result = revision_identity(graph,"item",dict(id="1.0",lastModifiedDateTime="2026-01-01T10:00:00Z"))
+        self.assertTrue(result["authorId"].startswith("unresolved:"))
+        self.assertEqual(result["sourceAuthorEvidence"], {"rejectedFallback":"list-version-time"})
+        state = dict(kind="library",phase="failed",operation="source-revisions",error="RevisionIdentityMismatch")
+        self.assertTrue(recheck_inventory(state))
+        self.assertFalse(recheck_inventory(dict(state,revisionrecheck="list-version")))
+
     def test_only_stable_source_author_keys_can_reach_resolution(self):
         for kind in ("application","siteUser"):
             self.assertEqual(revision_author({"lastModifiedBy":{kind:{"id":"123"}}}),kind+":123")

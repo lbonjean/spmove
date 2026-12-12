@@ -31,7 +31,7 @@ def recheck_inventory(state):
     """Retry the old undifferentiated metadata error once, without restarting a transfer."""
     return (state.get("kind") == "library" and state.get("phase") == "failed"
             and state.get("operation") == "source-revisions"
-            and state.get("error") in ("IncompleteRevisionInventory", "RevisionAuthorUnavailable")
+            and state.get("error") in ("IncompleteRevisionInventory", "RevisionAuthorUnavailable", "RevisionIdentityMismatch")
             and state.get("revisionrecheck") != "list-version" and not state.get("cleaned"))
 
 

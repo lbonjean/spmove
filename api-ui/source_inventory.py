@@ -170,18 +170,22 @@ def revision_identity(graph, item, version):
             raise
         error.close()
         details = {}
+    evidence = {}
     if details:
         if details.get("id") != label:
             raise ValueError("RevisionIdentityMismatch")
         if details.get("lastModifiedDateTime") and (utc_instant(details["lastModifiedDateTime"]) !=
                                                      utc_instant(version["lastModifiedDateTime"])):
-            raise ValueError("RevisionIdentityMismatch")
+            # Never borrow an editor from a list record at another instant.
+            # Retain only the drive revision and its unresolved author evidence.
+            evidence["rejectedFallback"] = "list-version-time"
+            details = {}
+    if details:
         try:
             return {"authorId": revision_author(details)}
         except ValueError:
             pass
     editor = (details.get("fields") or {}).get("EditorLookupId")
-    evidence = {}
     for record in (details, version):
         for kind in ("user", "siteUser", "application"):
             identity = (record.get("lastModifiedBy") or {}).get(kind) or {}

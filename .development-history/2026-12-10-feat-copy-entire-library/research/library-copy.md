@@ -65,3 +65,7 @@ A large inventory may be hours old when a revision page is read. If the ETag dif
 ## Destination property parsing
 
 The first staged MHT differed in SHA-256 and length by 700 bytes. Its independently reread source matched the original evidence. A single operator-confirmed repeat used a new staging folder and import ID while the dedicated destination library's ParserDisabled property was true. The worker restored the previous false value and checked the readback. The ten published files then passed independent verification including the MHT. This is evidence from one file. It does not establish that all file types will be preserved. The temporary retry route was removed. Disposal of a superseded temporary file requires verified final results, a matching prior import, folder and file identities, matching full revision evidence, conditional ETags and an empty folder check.
+
+## Conflicting identity evidence
+
+An uncapped inventory reached revision enumeration and stopped with RevisionIdentityMismatch. A different list version label still blocks enumeration. When the label matches but the timestamp differs, discard that optional list record entirely, including the editor lookup ID and display fields. Preserve the authoritative drive version, timestamp and content and mark the unavailable identity using the existing substitution policy. Private evidence records why the lookup was rejected. The read-only recovery reuses the saved tree once. It cannot confirm or execute the copy.
