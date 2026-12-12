@@ -704,3 +704,65 @@ class PipelineTests(TestCase):
         self.job.state["sync"]="history"
         self.assertEqual(buffer.capacity(self.job,cursor,[done]*4),2)
         self.assertEqual(cursor["verifywindow"]["limit"],2)
+
+    def test_refill_retries_pre_dispatch_fallback_once_in_isolated_small_groups(self):
+        for row in self.rows[:13]:
+            row.update(serial=True,workid=row["workid"]+"/serial")
+        self.rows[0]["workid"]="0/0"
+        self.rows[1]["workid"]="0/1/serial/split/1/serial"
+        self.job.optional_item.side_effect=lambda path: path=="file-2.txt"
+        self.progress["pipeline"]=[]
+        self.progress["refillblocked"]=True
+        self.assertTrue(parent.refill(self.job,self.progress))
+        self.assertNotIn("refillblocked",self.progress)
+        group=self.progress["pipeline"][0]
+        self.assertEqual(len(group["ids"]),7)
+        self.assertTrue(self.rows[2]["serial"])
+        self.assertTrue(all(k not in group["ids"] for k in ("0","1","2","13")))
+        self.assertTrue(all(self.rows[int(k)]["workid"].endswith("/split/1") for k in group["ids"]))
+        data=parent.initial(self.job,self.progress,group)
+        self.assertTrue(worker.bound(self.job,data,group["child"]))
+
+    def test_large_admission_grows_only_after_success_and_within_import_limit(self):
+        for row in self.rows:
+            row["versions"]=[dict(bytes=300_000_000)]
+        self.group()
+        self.progress["sync"].update(importwindow=dict(limit=4,success=0),largesuccess=1)
+        self.assertFalse(parent.refill(self.job,self.progress))
+        self.progress["sync"]["largesuccess"]=2
+        self.assertTrue(parent.refill(self.job,self.progress))
+        self.assertFalse(parent.refill(self.job,self.progress))
+        self.progress["sync"]["largesuccess"]=20
+        self.assertTrue(parent.refill(self.job,self.progress))
+        self.assertFalse(parent.refill(self.job,self.progress))
+        self.assertEqual(len(self.progress["pipeline"]),4)
+
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_acknowledged_imports_can_grow_without_counting_a_publication(self,clock):
+        import pipeline_buffer as buffer
+        def accepted():
+            return dict(step="status",local=dict(package={"import":dict(phase="submitted",importid=str(uuid4()))}))
+        waiting=dict(step="prepared")
+        jobs=[accepted() for _ in range(10)]
+        cursor=dict(importwindow=dict(limit=4,success=0))
+        for states in (jobs[:4], jobs[:3]+[jobs[0],waiting], jobs[:4]+[waiting,dict(step="readback")],
+                       jobs[:3]+[dict(jobs[3],polls=4),waiting], jobs[:4]+[waiting,dict(step="uncertain")],
+                       jobs[:3]+[dict(step="import"),waiting]):
+            self.assertEqual(buffer.capacity(self.job,cursor,states),4)
+        self.assertEqual(buffer.capacity(self.job,cursor,jobs[:4]+[waiting]),6)
+        self.assertEqual(buffer.capacity(self.job,cursor,jobs[:6]+[waiting]),6)
+        clock.return_value+=60
+        self.assertEqual(buffer.capacity(self.job,cursor,jobs[:6]+[waiting]),8)
+        self.assertEqual(cursor["verifywindow"],dict(limit=2,success=0))
+        self.assertNotIn("created",cursor)
+        self.assertEqual(buffer.capacity(self.job,cursor,[dict(jobs[0],limited="HTTP429")]),1)
+
+    def test_pre_dispatch_split_can_restart_empty_pipeline_without_claiming_submitted_rows(self):
+        for row in self.rows:
+            row.update(serial=True,workid=row["workid"]+"/serial")
+        self.progress["outcomes"]["0"]={"import":dict(phase="submitted")}
+        self.assertFalse(parent.plan(self.job,self.progress,self.rows))
+        self.assertTrue(parent.plan(self.job,self.progress,self.rows[1:]))
+        self.assertEqual(self.progress["pipeline"][0]["ids"],[str(i) for i in range(1,9)])
+        self.assertEqual(self.rows[0]["workid"],"0/0/serial")
+        self.assertEqual(self.progress["outcomes"]["0"]["import"]["phase"],"submitted")

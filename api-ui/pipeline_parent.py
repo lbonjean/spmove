@@ -11,10 +11,27 @@ import pipeline_store as store
 from trial_import import TrialError
 
 
+def can_split(job,row):
+    # Only a pre-dispatch fallback writes this suffix. Existing target paths
+    # marked serial by the planner never receive it.
+    return (row.get("serial") and row.get("workid","").endswith("/serial")
+            and "/split/" not in row["workid"] and job.state.get("sync")=="current")
+
+
 def plan(job,progress,rows):
     """Choose disjoint chunks before any worker can publish. Existing targets stay serial."""
     if (not getattr(job,"pipeline_enabled",False) or "package" in progress or "pipeline" in progress
-            or not rows or job.state.get("limited") or rows[0].get("serial")):
+            or not rows or job.state.get("limited")):
+        return False
+    if rows[0].get("serial"):
+        if not can_split(job,rows[0]) or rows[0]["id"] in progress["outcomes"]:
+            return False
+        # The last sibling may have finished while the abandoned group was
+        # waiting. Restart the queue from unclaimed members only.
+        progress["pipeline"]=[]
+        if refill(job,progress):
+            return True
+        del progress["pipeline"]
         return False
     planner=copy(job)
     planner.checkpoint=lambda data: None
@@ -96,11 +113,18 @@ def refill(job,progress,*,look_ahead=False):
     paths={row["path"].casefold() for row in rows if row["id"] in active}
     large_active=sum(row["id"] in active and library_package.volume(row)>library_package.CURRENT_BYTES
                      for row in rows)
+    # Grow singleton preparation only after confirmed large-file publications.
+    large_limit=min(progress["sync"].get("importwindow",{}).get("limit",2),
+                    2+progress["sync"].get("largesuccess",0)//2)
     available=[]
     names=set()
+    splitting=False
     for row in rows:
         path=row["path"].casefold()
-        if row["id"] in active or row["id"] in progress["outcomes"] or row.get("serial") or path in paths:
+        if row["id"] in active or row["id"] in progress["outcomes"] or path in paths:
+            continue
+        split=bool(can_split(job,row))
+        if (row.get("serial") and not split) or (available and splitting!=split):
             continue
         name=path.rsplit("/",1)[-1]
         if name in names:
@@ -108,7 +132,7 @@ def refill(job,progress,*,look_ahead=False):
             continue
         if library_package.volume(row)>library_package.CURRENT_BYTES:
             oversize+=1
-            if job.state.get("sync")!="current" or large_active>=2 or available:
+            if job.state.get("sync")!="current" or large_active>=large_limit or available:
                 continue
         parent=row["path"].rpartition("/")[0]
         if parent not in progress["folders"] and prepared<12:
@@ -120,7 +144,10 @@ def refill(job,progress,*,look_ahead=False):
             continue
         paths.add(path)
         names.add(name)
+        splitting=split
         available.append(row)
+        if splitting and len(available)>=8:
+            break
     progress["batch"]["selection"]=dict(eligible=len(available),duplicates=duplicates,
                                         unprepared=unprepared,oversize=oversize)
     if not available:
@@ -131,15 +158,31 @@ def refill(job,progress,*,look_ahead=False):
     # Keep protected paths with the serial owner without cutting a package
     # short or probing the same existing file on every refill.
     limit=library_package.CURRENT_ITEMS if job.state.get("sync")=="current" else 100
-    if not library_package.start(planner,scratch,available,limit=limit,skip_existing=True):
+    if splitting:
+        # A fresh work ID cannot reopen an abandoned package, even after a crash.
+        # Mark the attempt before the normal absence check. Existing targets
+        # remain serial. Never mix these rows with fresh work.
+        for row in available:
+            row["workid"]+="/split/1"
+            row.pop("serial")
+    started=library_package.start(planner,scratch,available,limit=limit,skip_existing=True)
+    if splitting:
+        for row in available:
+            if row["id"] not in scratch["outcomes"] and not row.get("serial"):
+                row["workid"]=row["workid"].removesuffix("/split/1")
+                row["serial"]=True
+    if not started:
         return False
-    if look_ahead and job.state.get("sync")=="current":
+    if look_ahead and not splitting and job.state.get("sync")=="current":
         selected=set(scratch["package"]["ids"])
         used=sum(library_package.volume(row) for row in available if row["id"] in selected)
         if len(selected)<limit and used<library_package.FILL_TARGET and buffer.extend(job,progress):
             # The scratch plan has no durable ID or notification yet. Replan
             # against the enlarged batch and recheck all destination paths.
             return True
+    # A previous scan may have been empty while singletons were in flight.
+    # A successful selection invalidates that result for the next refill.
+    progress.pop("refillblocked",None)
     progress["pipeline"].append(scratch["package"])
     job.checkpoint(progress)
     return True
@@ -210,6 +253,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
         report(save,visible,"indeterminate",error="ChildImportUncertain",pipelinestages=stages,**details)
         return True
     cursor=progress["sync"]
+    previous_limit=cursor.get("importwindow",{}).get("limit",2)
     limit=buffer.capacity(job,cursor,states)
     verify_limit=cursor["verifywindow"]["limit"]
     rows={r["id"]:r for r in progress["batch"]["documents"]}
@@ -230,6 +274,10 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
         elif data["step"]=="done":
             if any(not item.get("outcome") for item in local["outcomes"].values()):
                 raise TrialError("IncompletePackage")
+            if len(local["outcomes"])==1:
+                result=next(iter(local["outcomes"].values()))
+                if result.get("outcome")=="created" and result.get("written",0)>library_package.CURRENT_BYTES:
+                    cursor["largesuccess"]=cursor.get("largesuccess",0)+1
             progress["outcomes"].update(local["outcomes"])
             progress["warnings"].update(local["warnings"])
         else:
@@ -239,7 +287,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
     if pending:
         remaining={d["key"] for d in states if d["step"] in (*store.STAGES,*buffer.WAITING,"uncertain")}
         progress["pipeline"]=[g for g in progress["pipeline"] if g["child"] in remaining]
-        if merged:
+        if merged or limit!=previous_limit:
             job.checkpoint(progress)
         if not cooling and len(remaining)==len(pending):
             buffer.release(job,pending,limit,verify_limit)

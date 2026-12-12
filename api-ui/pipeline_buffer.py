@@ -19,7 +19,7 @@ def occupied(pending):
 
 
 def capacity(job,cursor,states):
-    """Change one saturated stage at a time, counting only merged publications."""
+    """Probe acknowledged imports separately from verified publications."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
     verify=cursor.setdefault("verifywindow",dict(limit=2,success=0))
     now=int(time())
@@ -34,8 +34,6 @@ def capacity(job,cursor,states):
         verify.update(limit=2,success=0)
         return min(2,window["limit"])
     done=[d for d in states if d["step"]=="done"]
-    if not done:
-        return window["limit"]
     for data in done:
         local=data["local"]
         if (not local["outcomes"] or any(o.get("outcome")!="created" for o in local["outcomes"].values())
@@ -51,6 +49,28 @@ def capacity(job,cursor,states):
     if now<cursor.get("probeafter",0) or window["limit"]+verify["limit"]>=MAX_PACKAGES-2:
         return window["limit"]
     waiting=any(d["step"]=="readback" for d in states)
+    # A full set of independently acknowledged jobs is evidence of admission
+    # only. Never count them as completed or infer additional Graph capacity.
+    if (not waiting and 2<=window["limit"]<MAX_IMPORTS
+            and any(d["step"]=="prepared" for d in states)
+            and not any(d.get("error") or d["step"] in ("uncertain","fallback") or
+                        d.get("local",{}).get("package",{}).get("import",{}).get("partial")
+                        for d in states)):
+        accepted=set()
+        for d in states:
+            if d["step"]!="status":
+                continue
+            state=d["local"]["package"].get("import",{})
+            if (state.get("phase")=="submitted" and state.get("importid")
+                    and state.get("lastevent")!="JobError" and d.get("polls",0)<4):
+                accepted.add(state["importid"])
+        if len(accepted)>=window["limit"]:
+            window.update(limit=min(MAX_IMPORTS,MAX_PACKAGES-2-verify["limit"],window["limit"]+2),
+                          success=0)
+            cursor["probeafter"]=now+60
+            return window["limit"]
+    if not done:
+        return window["limit"]
     slot=verify if waiting else window
     ceiling=MAX_VERIFY if waiting else MAX_IMPORTS
     if slot["success"]>=3 and slot["limit"]<ceiling:
