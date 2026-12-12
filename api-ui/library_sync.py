@@ -240,6 +240,10 @@ def report(save, progress, phase="preparing", **extra):
         if o.get("retrying") and not o.get("outcome"):
             totals["conflicted" if o["retrying"]=="conflicted" else "failed"] += 1
     written = cursor["writtenbytes"]+sum(o.get("written",0) for o in results if o.get("outcome") in ("created","updated"))
+    metadata=[o for o in results if o.get("outcome")=="created" and o.get("contentverified")=="metadata"]
+    extra.update(sampledstopped=cursor.get("sampledstopped",""),metadataonly=str(cursor.get("metadataonly",0)+len(metadata)),
+                 metadatabytes=str(cursor.get("metadatabytes",0)+sum(o.get("written",0) for o in metadata)),
+                 sampled=str(cursor.get("sampled",0)+sum(bool(o.get("sampled")) and o.get("outcome")=="created" for o in results)))
     batch = progress.get("batch", {})
     processed = batch.get("processed",0)
     package = progress.get("package", {})
@@ -424,6 +428,12 @@ def run(job, save):
         for outcome in outcomes.values():
             library_document.retain(job,outcome)
             cursor[outcome["outcome"]] += 1
+            if outcome["outcome"]=="created":
+                if outcome.get("contentverified")=="metadata":
+                    cursor["metadataonly"]=cursor.get("metadataonly",0)+1
+                    cursor["metadatabytes"]=cursor.get("metadatabytes",0)+outcome["written"]
+                if outcome.get("sampled"):
+                    cursor["sampled"]=cursor.get("sampled",0)+1
             if outcome["outcome"] in ("created","updated"):
                 cursor["writtenbytes"] += outcome.get("written",0)
         cursor["folders"] += len(batch["folders"])

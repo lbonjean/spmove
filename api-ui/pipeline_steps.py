@@ -120,6 +120,10 @@ def advance(job,data,save):
         return "readback",0
     if step!="verify":
         raise TrialError("InvalidPackageStage")
+    if state["phase"]=="imported":
+        import sample_check
+        if sample_check.prepare(job,package,data,save)=="retry":
+            return "verify",30
     if state.get("partial"):
         for member in package.members:
             member.partial_import=True

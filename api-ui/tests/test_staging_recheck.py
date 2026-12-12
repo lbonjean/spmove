@@ -187,3 +187,11 @@ class RecheckTests(TestCase):
         self.job.process_document.assert_not_called()
         self.assertEqual(self.record["outcome"],"failed")
         self.assertEqual(self.record["earlycheck"],"different")
+
+    def test_idle_check_prioritises_a_failed_random_draw(self):
+        self.prepare_idle()
+        self.record["import"]["sampled"]=True
+        self.progress["batch"]["documents"].insert(0,dict(self.row,id="earlier"))
+        self.progress["outcomes"]["earlier"]=dict(self.record,**{"import":dict(self.record["import"],sampled=False)})
+        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+            self.assertEqual(staging_recheck.recover_idle(self.job,self.progress),"file")

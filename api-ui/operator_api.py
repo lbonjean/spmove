@@ -180,7 +180,7 @@ def operator_route(req: func.HttpRequest):
                             "job","file","phase","kind","sync","deleted","checkpoint","sourcename","destname","versionmode","limit","selected","available",
                             "currentbytes","currentcompatible","selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
                             "skipped","conflicted","failed","notebookfailed","warnings","fieldwarnings","cleaned","revisions","differences","mapped","fallback","operation","error",
-                            "importactive","importlimit","importwaiting","downloaddepth","downloadfiles","downloadready","downloadempty","downloadsample",
+                            "metadataonly","metadatabytes","sampledstopped","sampled","importactive","importlimit","importwaiting","downloaddepth","downloadfiles","downloadready","downloadempty","downloadsample",
                             "scannedfolders","stage","retryafter","itemhint","sourcedrive")}
                         if (m.get("kind") == "library" and m.get("phase") in (*inventory_cancel.INVENTORY, "preview")
                                 and inventory_cancel.requested(blobs, m["job"])):
@@ -209,6 +209,8 @@ def operator_route(req: func.HttpRequest):
             limits = None
             if action == "sync" and isinstance(data,dict) and "limits" in data:
                 limits = transfer_limits.validate(data.pop("limits"))
+                if limits.get("sampling") and data.get("sync")!="current":
+                    raise ValueError("Steekproeven zijn alleen beschikbaar bij de eerste kopie van huidige versies.")
             keys = {"source", "destination"}
             if action == "counts":
                 keys.add("sourcedrive")

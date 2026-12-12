@@ -279,6 +279,8 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
             continue
         merged=True
         local=data["local"]
+        if local["package"].get("sampleFailure"):
+            cursor["sampledstopped"]="yes"
         retain(job,local["package"])
         if data["step"]=="fallback":
             for result in local["outcomes"].values():

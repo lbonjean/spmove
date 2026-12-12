@@ -494,3 +494,61 @@ class SyncTests(TestCase):
             other=Mock(saved=child.saved)
             self.assertFalse(self.job.revalidate(other,self.new))
             self.assertNotIn("verified_label",vars(other))
+
+    def proof_setup(self):
+        progress,child=self.publish_setup()
+        self.job.state.update(sync="current",versionmode="current")
+        del progress["outcomes"]["doc"]["previous"]
+        self.new.update(cTag="content",size=3)
+        revision=dict(label="1.0",authorId="author",utc="2026-01-01T00:00:00+00:00",sha256="a"*64,bytes=3)
+        child.state.update(package="pkg",phase="verified",
+                           contentproof=dict(id="new",etag="new-tag",ctag="content",revision=revision))
+        version=dict(id="1.0",lastModifiedBy={"user":{"id":"author"}},size=3,
+                     lastModifiedDateTime="2026-01-01T00:00:00Z")
+        request=self.job.request.side_effect
+        self.job.request.side_effect=lambda op,*args,**kw: (dict(value=[version]) if op=="published-revisions"
+                                                            else request(op,*args,**kw))
+        return progress,child,version
+
+    def test_confirmed_move_can_reuse_full_content_hash_with_stable_identity_and_version(self):
+        progress,child,_=self.proof_setup()
+        self.job.publish(self.row,progress,child,None)
+        self.job.revalidate.assert_not_called()
+        self.assertEqual(progress["outcomes"]["doc"]["contentverified"],"staged-sha256-and-ctag")
+        self.assertEqual(child.verified_label,"1.0")
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"created")
+
+    def test_changed_marker_metadata_or_history_requires_full_readback(self):
+        progress,child,version=self.proof_setup()
+        for change in (dict(cTag="different"),dict(cTag=None),dict(size=4),dict(id="other")):
+            self.assertFalse(self.job.unchanged_content(child,self.new,dict(self.new,**change)))
+        for page in ({"value":[version],"@odata.nextLink":"next"},{"value":[version,version]},
+                     {"value":[dict(version,lastModifiedBy={"user":{"id":"other"}})]},
+                     {"value":[dict(version,lastModifiedDateTime="2025-01-01T00:00:00Z")]}):
+            self.job.request.side_effect=None
+            self.job.request.return_value=page
+            self.assertFalse(self.job.unchanged_content(child,self.new,self.new))
+        self.job.state["sync"]="history"
+        self.assertFalse(self.job.unchanged_content(child,self.new,self.new))
+
+    def test_uncertain_move_cannot_reuse_content_evidence(self):
+        progress,child,_=self.proof_setup()
+        self.job.publish(self.row,progress,child,self.new)
+        self.job.revalidate.assert_called_once()
+        self.assertNotIn("contentverified",progress["outcomes"]["doc"])
+
+    def test_metadata_only_publication_cannot_authorize_unchecked_replacement(self):
+        progress,child,_=self.proof_setup()
+        child.job=str(uuid4())
+        child.state.update(assurance="metadata")
+        del child.state["contentproof"]["revision"]["sha256"]
+        self.job.publish(self.row,progress,child,None)
+        self.assertEqual(progress["outcomes"]["doc"]["contentverified"],"metadata")
+        self.job.revalidate.assert_not_called()
+        self.job.state.update(sync="history",versionmode="history")
+        self.job.revalidate.return_value=False
+        outcome={}
+        replacement.classify(self.job,self.row,self.new,outcome)
+        self.job.revalidate.assert_called_once()
+        self.assertEqual(outcome["outcome"],"conflicted")
+        self.assertNotIn("previous",outcome)

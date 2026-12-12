@@ -454,9 +454,18 @@ class Trial:
         resolved = self.saved("resolutions.json")
         item = self.request("destination-item", GRAPH + "/drives/" + segment(intent["driveId"]) +
                             "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
-                            "?$select=id,eTag,sharepointIds")
+                            "?$select=id,eTag,cTag,size,sharepointIds")
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
             raise TrialError("DestinationIdentityMismatch")
+        if getattr(self,"metadata_only",False) is True and not recovering:
+            from sample_check import metadata
+            observed=metadata(self,intent,item,source,resolved)
+            if observed is not None:
+                self.report("metadata-comparison.json",dict(metadataVerified=True,observed=[observed]))
+                save("verified",revisions="1",differences="0",destinationetag=item["eTag"],
+                     assurance="metadata",contentproof=dict(id=item["id"],ctag=item["cTag"],
+                     etag=item["eTag"],revision=observed))
+                return
         graph = SourceGraph.__new__(SourceGraph)
         graph.http = self.http
         graph.pressure = getattr(getattr(self,"guard",None),"pressure",None)
@@ -466,9 +475,15 @@ class Trial:
         result = compare_selected(source["revisions"], dest["revisions"], resolved, self.state.get("versionmode", "history"))
         self.report("recovery-comparison.json" if recovering else "comparison.json", dict(result, observed=dest["revisions"]))
         fields = ",".join(sorted({d["field"] for d in result["differences"]}))
+        proof = {}
+        if (result["verified"] and not recovering and self.state.get("package")
+                and self.state.get("versionmode") == "current" and len(dest["revisions"]) == 1
+                and item.get("cTag") and item.get("eTag")):
+            proof["contentproof"] = dict(id=item["id"],ctag=item["cTag"],etag=item["eTag"],
+                                         revision=dest["revisions"][0])
         save("verified" if result["verified"] else "mismatch", revisions=str(len(dest["revisions"])),
              differences=str(len(result["differences"])), fields=fields, recovered="yes" if recovering else "no",
-             destinationetag=item.get("eTag", ""))
+             destinationetag=item.get("eTag", ""), **proof)
 
 
 def migration_trace(container, key):

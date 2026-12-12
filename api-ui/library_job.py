@@ -14,7 +14,7 @@ from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 
 from library_inventory import start_scan, scan_group, select_tree, revisions, compatible
 from copy_timing import add, timed
-from source_inventory import GRAPH, SourceGraph, inventory, segment
+from source_inventory import GRAPH, SourceGraph, inventory, segment, revision_author, utc_instant
 from trial_import import Trial, TrialError
 from version_comparison import compare_selected
 import folder_metadata
@@ -219,7 +219,7 @@ class LibraryJob(Trial):
     def optional_item(self, path):
         base = GRAPH + "/drives/" + segment(self.state["destdrive"])
         url = base + ("/root:/" + "/".join(segment(p) for p in path.split("/")) if path else "/root")
-        fields = "?$select=id,eTag,file,folder,sharepointIds,parentReference"
+        fields = "?$select=id,eTag,cTag,size,file,folder,sharepointIds,parentReference"
         try:
             try:
                 return self.request("destination-path", url + fields)
@@ -431,6 +431,41 @@ class LibraryJob(Trial):
             child.verified_label = observed["revisions"][0]["label"]
         return verified
 
+    def unchanged_content(self, child, staged, final):
+        """Reuse only a full staged SHA-256 for the same file across an acknowledged move."""
+        proof = child.state.get("contentproof")
+        if (self.state.get("sync")!="current" or self.state.get("versionmode")!="current"
+                or not proof or not staged or not final or not child.state.get("package")
+                or child.state.get("phase")!="verified" or not proof.get("ctag")
+                or not proof.get("etag") or proof["etag"]!=staged.get("eTag")
+                or not final.get("eTag") or not proof.get("id")
+                or any(item.get("id")!=proof["id"] or item.get("cTag")!=proof["ctag"]
+                       for item in (staged,final))):
+            return False
+        observed=proof["revision"]
+        if final.get("size")!=observed["bytes"] or (child.state.get("assurance")!="metadata"
+                and len(observed.get("sha256",""))!=64):
+            return False
+        url=GRAPH+"/drives/"+segment(self.state["destdrive"])+"/items/"+segment(final["id"])+"/versions?$top=2"
+        try:
+            page=self.request("published-revisions",url)
+        except TrialError as error:
+            if error.code not in ("HTTP400","HTTP404"):
+                raise
+            return False
+        if page.get("@odata.nextLink") or len(page.get("value",[]))!=1:
+            return False
+        version=page["value"][0]
+        try:
+            if (version["id"]!=observed["label"] or version["size"]!=observed["bytes"]
+                    or revision_author(version)!=observed["authorId"]
+                    or utc_instant(version["lastModifiedDateTime"])!=observed["utc"]):
+                return False
+        except (ValueError, KeyError, TypeError):
+            return False
+        child.verified_label=observed["label"]
+        return True
+
     def publish(self, row, progress, child, existing):
         outcome = progress["outcomes"][row["id"]]
         intent = child.saved("intent.json")
@@ -447,9 +482,10 @@ class LibraryJob(Trial):
             outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
             return
         base = GRAPH + "/drives/" + segment(self.state["destdrive"])
+        staged = None
         if not existing:
             staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
-                                  "?$select=id,eTag,sharepointIds")
+                                  "?$select=id,eTag,cTag,sharepointIds")
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
                 raise TrialError("StagedIdentityMismatch")
             if not child.state.get("destinationetag") or not staged.get("eTag"):
@@ -486,18 +522,30 @@ class LibraryJob(Trial):
             existing = self.optional_item(row["path"])
         if not existing or existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
             raise TrialError("PublishedIdentityMismatch")
-        verified = self.revalidate(child, existing)
+        reused = not previous and self.unchanged_content(child,staged,existing)
+        verified = reused or self.revalidate(child, existing)
         after = self.optional_item(row["path"])
         if verified and after and after["id"] == existing["id"] and after["eTag"] != existing["eTag"]:
             existing = after
+            reused = False
             verified = self.revalidate(child, existing)
             after = self.optional_item(row["path"])
         if not verified or not after or after["id"] != existing["id"] or after["eTag"] != existing["eTag"]:
             outcome.update(outcome="failed", reason="PublishedVerificationMismatch")
             return
+        if reused:
+            if after.get("cTag")!=existing["cTag"] or after.get("size")!=existing["size"]:
+                outcome.update(outcome="failed",reason="PublishedVerificationMismatch")
+                return
+            outcome["contentverified"]=("metadata" if child.state.get("assurance")=="metadata"
+                                        else "staged-sha256-and-ctag")
         proof = dict(sourceetag=row["etag"],destinationid=existing["id"],destinationetag=existing["eTag"])
         if self.state["versionmode"] == "current" and isinstance(getattr(child,"verified_label",None),str):
             proof["destinationlabel"] = child.verified_label
+        if outcome.get("contentverified")=="metadata":
+            proof["metadataChild"]=child.job
+        if child.state.get("sampled") is True:
+            outcome["sampled"]=True
         self.baseline_blob(row).upload_blob(json.dumps(proof).encode(), overwrite=True)
         outcome.update(written=sum(v["bytes"] for v in row["versions"]))
         if previous:

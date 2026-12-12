@@ -83,3 +83,8 @@ test('transfer settings have separate integer ceilings and no extra fields',()=>
   for(const [download,upload] of [[9,1],[1,11],[1.5,2],[true,1],[0,2],[2,-1],['',2]])
     assert.throws(()=>transferLimits({download,upload}))
 })
+
+test('sampling must be explicitly opted in',()=>{
+  assert.deepEqual(transferLimits({download:4,upload:10,sampling:true}),{download:4,upload:10,sampling:true})
+  assert.deepEqual(transferLimits({download:4,upload:10,sampling:'false'}),{download:4,upload:10})
+})

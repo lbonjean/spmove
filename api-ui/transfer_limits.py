@@ -10,7 +10,8 @@ MAXIMUM = {"download": 8, "upload": 10}
 
 
 def validate(values):
-    if (not isinstance(values, dict) or set(values) != set(MAXIMUM)
+    if (not isinstance(values, dict) or set(values)-{"sampling"} != set(MAXIMUM)
+            or type(values.get("sampling",False)) is not bool
             or any(type(values[k]) is not int or not 1 <= values[k] <= cap for k, cap in MAXIMUM.items())):
         raise ValueError("Kies 1 tot 8 downloadpakketten en 1 tot 10 uploadpakketten.")
     return dict(values)
@@ -50,6 +51,8 @@ def update(blobs, account, data):
         raise PermissionError
     if state.get("phase") not in ("requested","preparing"):
         raise ValueError("Deze opdracht is niet meer actief.")
+    if validate(data["limits"]).get("sampling") and state["sync"]!="current":
+        raise ValueError("Steekproeven zijn alleen beschikbaar bij de eerste kopie van huidige versies.")
     previous, etag = load(blobs, key)
     if previous["revision"] != data["revision"]:
         raise ResourceModifiedError("Stale settings")

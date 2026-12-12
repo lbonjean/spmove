@@ -3,7 +3,7 @@ import {ref,watch} from 'vue'
 import Button from 'primevue/button'
 import {transferLimits,type Limits} from './library-form'
 
-const props=defineProps<{value:Limits,save?:(value:Limits)=>Promise<void>}>()
+const props=defineProps<{value:Limits,allowSampling?:boolean,save?:(value:Limits)=>Promise<void>}>()
 const emit=defineEmits<{change:[value:Limits]}>()
 const draft=ref({...props.value})
 const dirty=ref(false),saving=ref(false),message=ref(''),problem=ref('')
@@ -42,6 +42,11 @@ async function apply(){
    <label>Upload en import in SharePoint (1–10)
     <input required type="number" min="1" max="10" step="1" v-model.number="draft.upload" @input="edit"/>
    </label>
+   <label v-if="allowSampling" class="sampling">
+    <input type="checkbox" v-model="draft.sampling" @change="edit"/>
+    Steekproef bij nieuwe bestanden
+    <small>Per importpakket één willekeurige SHA-256-controle per begonnen groep van 100. Overige bestanden worden op identiteit, grootte, versie, auteur en tijdstip gecontroleerd.</small>
+   </label>
   </fieldset>
   <template v-if="save">
    <small>Lopende pakketten worden afgewerkt. De verificatie blijft actief.</small>
@@ -57,6 +62,6 @@ async function apply(){
 <style scoped>
 .limits{margin:1rem 0}summary{cursor:pointer;color:#006852;font-weight:600}
 fieldset{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15rem),1fr));gap:1rem;padding:1rem;margin:0 0 .6rem}
-label{margin:0}input{font:inherit;padding:.45rem;border:1px solid #98acb3;border-radius:.35rem;width:100%}
+label{margin:0}.sampling{grid-column:1/-1;display:block}.sampling input{width:auto;accent-color:#047857}input{font:inherit;padding:.45rem;border:1px solid #98acb3;border-radius:.35rem;width:100%}
 .buttons{display:flex;flex-wrap:wrap;gap:.6rem;margin-top:.7rem}
 </style>

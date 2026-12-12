@@ -158,6 +158,9 @@ def recover_idle(job,progress):
     active={key for group in progress["pipeline"] for key in group["ids"]}
     rows=progress["batch"]["documents"]
     paths={row["path"].casefold() for row in rows if row["id"] in active}
+    priority={k for k in candidates if outcomes[k].get("import",{}).get("sampled")}
+    if priority:
+        rows=sorted(rows,key=lambda row: row["id"] not in priority)
     for row in rows:
         key=row["id"]
         if key not in candidates or key in active or row["path"].casefold() in paths:

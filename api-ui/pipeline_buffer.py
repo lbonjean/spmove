@@ -93,6 +93,11 @@ def digest(records):
     return sha256(json.dumps(records,sort_keys=True,separators=(",",":")).encode()).hexdigest()
 
 
+def stub(value,fingerprint):
+    keys=("outcome","written","contentverified","sampled")
+    return dict({k:value[k] for k in keys if k in value},evidence=fingerprint)
+
+
 def compact(job,progress):
     """Keep row identity and counters live. Archive only verified, cleaned new files."""
     outcomes=progress["outcomes"]
@@ -106,7 +111,7 @@ def compact(job,progress):
     fingerprint=digest(records)
     job.report("sync/completed/"+fingerprint+".json",records)
     for key,value in records.items():
-        outcomes[key]=dict(outcome="created",written=value["written"],evidence=fingerprint)
+        outcomes[key]=stub(value,fingerprint)
 
 
 def complete_results(job,outcomes):
@@ -119,7 +124,7 @@ def complete_results(job,outcomes):
         if digest(records)!=fingerprint:
             raise TrialError("JobEvidenceChanged")
         for key,value in records.items():
-            if result.get(key)!=dict(outcome="created",written=value["written"],evidence=fingerprint):
+            if result.get(key)!=stub(value,fingerprint):
                 raise TrialError("JobEvidenceChanged")
             result[key]=value
     if any("evidence" in r for r in result.values()):

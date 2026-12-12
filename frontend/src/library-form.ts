@@ -95,9 +95,9 @@ export function downloadDetail(job: ProgressJob) {
   return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten · klaar voor import ${count(job.downloadready)} documenten${imports}`
 }
 
-export type Limits = {download:number,upload:number,revision?:string}
-export function transferLimits({download,upload}:Limits){
+export type Limits = {download:number,upload:number,revision?:string,sampling?:boolean}
+export function transferLimits({download,upload,sampling}:Limits){
   if(!Number.isInteger(download)||download<1||download>8||!Number.isInteger(upload)||upload<1||upload>10)
     throw Error('Kies 1 tot 8 downloadpakketten en 1 tot 10 uploadpakketten.')
-  return {download,upload}
+  return sampling===true?{download,upload,sampling}:{download,upload}
 }

@@ -34,6 +34,24 @@ def classify(job, row, existing, outcome):
                 and proof.get("destinationid") == existing["id"]
                 and proof.get("destinationetag") == existing["eTag"]):
             continue
+        if proof.get("metadataChild"):
+            # A sampled run never supplies unconditional replacement evidence.
+            # Compare the live target to its original source digest first.
+            from copy import copy
+            from uuid import UUID
+            from trial_import import Trial
+            reader=copy(job)
+            reader.state=dict(job.state,versionmode="current")
+            child=Trial(dict(reader.state,job=str(UUID(proof["metadataChild"]))),job.blobs,job.credential)
+            try:
+                match=reader.revalidate(child,existing)
+            except ResourceNotFoundError:
+                match=False
+            after=job.optional_item(row["path"])
+            if (not match or not after or after.get("id")!=existing["id"]
+                    or after.get("eTag")!=existing["eTag"]):
+                outcome.update(outcome="conflicted",reason="ExistingDestinationUnverified")
+                return
         same = proof["sourceetag"] == row["etag"]
         if same and (scope == mode or scope == "history"):
             outcome.update(outcome="skipped", reason="")

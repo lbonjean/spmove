@@ -195,3 +195,20 @@ The SWA SHALL let the submitting operator choose independent limits for concurre
 - **WHEN** the owner saves a smaller limit than the current number of active packages
 - **THEN** let active work finish and admit no new packages in that stage until capacity is available
 - **AND** reject edits from other users, stale revisions and invalid limits without changing the saved settings
+
+### Requirement: Explicit current-only spot checks
+
+The job owner MAY opt into random SHA-256 spot checks for new current-only files following a successful SharePoint import. The default SHALL remain full verification. For each import package the worker SHALL draw one member at random per started group of 100 before verification, persist the draw and run full checks on these members first. Partial, unacknowledged, historical and replacement imports SHALL require full checks.
+
+#### Scenario: An independent sample fails
+- **WHEN** a selected member fails verification
+- **THEN** disable further sampling and require full checks of the rest of the affected package
+
+#### Scenario: An eligible new document is outside the sample
+- **WHEN** the sample passes and the worker verifies the identity, size, revision count, author and timestamp of an unselected document
+- **THEN** allow conditional publication and verify stable identity, content marker and audit metadata at the final path
+- **AND** report metadata-only publications separately from hashed publications and require full original hash verification before a later skip or replacement
+
+#### Scenario: Content continuity cannot be established
+- **WHEN** the content marker is missing or changes during publication, or the move acknowledgement was lost
+- **THEN** require full destination readback before recording success
