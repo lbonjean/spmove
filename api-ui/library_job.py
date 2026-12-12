@@ -18,6 +18,7 @@ from version_comparison import compare_selected
 import folder_metadata
 import library_batches
 import library_document
+import replacement
 
 SCAN_BATCHES = 4
 
@@ -104,7 +105,11 @@ class LibraryJob(Trial):
         if self.state["phase"] in ("inventory-requested", "inventorying"):
             self.preview(save)
         elif self.state["phase"] in ("requested", "preparing"):
-            self.copy(save)
+            if self.state.get("sync"):
+                from library_sync import run
+                run(self, save)
+            else:
+                self.copy(save)
 
     def scan_tree(self, source, progress, save):
         self.operation = "source-tree"
@@ -310,9 +315,9 @@ class LibraryJob(Trial):
                     raise TrialError(code, delay) from None
                 outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=code)
 
-    def baseline_blob(self, row):
+    def baseline_blob(self, row, mode=None):
         key = ":".join((self.state["sourcetenant"], self.state["sourcedrive"], row["id"],
-                        self.state["desttenant"], self.state["destdrive"], self.state["versionmode"], row["path"]))
+                        self.state["desttenant"], self.state["destdrive"], mode or self.state["versionmode"], row["path"]))
         return self.blobs.get_blob_client("jobs", "library-baselines/" + hashlib.sha256(key.encode()).hexdigest() + ".json")
 
     def document(self, row, progress):
@@ -328,6 +333,8 @@ class LibraryJob(Trial):
         current = self.source().metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
                                        "/items/" + segment(row["id"]) + "?$select=eTag")
         if current["eTag"] != row["etag"]:
+            if outcome.get("previous", {}).get("parked"):
+                replacement.restore(self, progress, row)
             if outcome.get("child"):
                 child = outcome.get("import") or self.blobs.get_container_client("spmove-job-" + outcome["child"]).get_container_properties().metadata
                 if child["phase"] in ("dispatching", "submitted") or ("import" not in outcome and child["phase"] in ("requested", "preparing")):
@@ -339,15 +346,10 @@ class LibraryJob(Trial):
             return
         existing = self.optional_item(row["path"])
         if not outcome.get("child") and existing:
-            try:
-                baseline = json.loads(self.baseline_blob(row).download_blob().readall())
-            except ResourceNotFoundError:
-                baseline = {}
-            same = (baseline.get("sourceetag") == row["etag"] and baseline.get("destinationid") == existing["id"]
-                    and baseline.get("destinationetag") == existing.get("eTag"))
-            outcome.update(outcome="skipped" if same else "conflicted", reason="" if same else "ExistingDestinationUnverified")
-            return
-        child_id = str(uuid5(UUID(self.job), row["id"]))
+            replacement.classify(self, row, existing, outcome)
+            if outcome.get("outcome"):
+                return
+        child_id = str(uuid5(UUID(self.job), row.get("workid", row["id"])))
         initial = dict(self.state, job=child_id, kind="library-document", parent=self.job, phase="requested",
             sourceitem=row["id"], sourceetag=row["etag"], file=quote(row["path"].rsplit("/", 1)[-1], safe=""), encodedfile="yes")
         for key in ("ended", "selected", "selectedbytes", "compatible", "scanned", "cleaned"):
@@ -390,6 +392,14 @@ class LibraryJob(Trial):
         outcome = progress["outcomes"][row["id"]]
         intent = child.saved("intent.json")
         wanted = intent["target"]["fileId"]
+        previous = outcome.get("previous")
+        if previous and existing and existing["id"] == previous["id"]:
+            if existing.get("eTag") != previous["etag"] or previous.get("parked"):
+                outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
+                return
+            old, existing = existing, None
+        else:
+            old = None
         if existing and existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
             outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
             return
@@ -406,6 +416,17 @@ class LibraryJob(Trial):
                     raise TrialError("VerifiedStagingChanged")
                 # The conditional move still requires this exact rechecked ETag.
                 outcome["rechecked"] = True
+            if previous:
+                try:
+                    replacement.park(self, progress, row, old, intent)
+                except TrialError as error:
+                    if error.code in ("HTTP409", "HTTP412", "DestinationChangedBeforePublish"):
+                        outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
+                        return
+                    if error.code == "BackupMoveUncertain":
+                        outcome.update(outcome="indeterminate", reason=error.code)
+                        return
+                    raise
             # Move only the verified new file; conflict=fail protects an external creation.
             parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
             try:
@@ -414,6 +435,8 @@ class LibraryJob(Trial):
                     "name":row["path"].rsplit("/", 1)[-1]}, method="PATCH", etag=staged["eTag"])
             except TrialError as error:
                 if error.code in ("HTTP409", "HTTP412"):
+                    if previous:
+                        replacement.restore(self, progress, row)
                     outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
                     return
                 raise
@@ -431,7 +454,11 @@ class LibraryJob(Trial):
             return
         self.baseline_blob(row).upload_blob(json.dumps({"sourceetag":row["etag"], "destinationid":existing["id"],
             "destinationetag":existing["eTag"]}).encode(), overwrite=True)
-        outcome.update(outcome="created", written=sum(v["bytes"] for v in row["versions"]))
+        outcome.update(written=sum(v["bytes"] for v in row["versions"]))
+        if previous:
+            replacement.finish(self, progress, row, existing)
+        else:
+            outcome["outcome"] = "created"
         if not child.state.get("lastInPackage", True):
             return
         # Delete only our own empty import folder, with its current ETag.

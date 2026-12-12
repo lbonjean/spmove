@@ -102,7 +102,13 @@ def run_job(job_id):
                 control.set_container_metadata(state, lease=lease, etag=props.etag,
                                                match_condition=MatchConditions.IfNotModified)
                 props = control.get_container_properties()
-                if state.get("parserrestore") != "pending" and "audit" not in values and phase in ("verified", "mismatch", "completed") and state.get("destdrive") and state.get("kind") != "library-document":
+                # A rejected cursor has no in-flight import and must not prevent a new full pass.
+                cursor_rejected = (state.get("sync") and phase == "failed" and state.get("error") in
+                                   ("FullSyncRequired", "DeltaExpiredFullSyncRequired", "InvalidDeltaLink",
+                                    "IncompleteDelta", "DeltaCheckpointChanged"))
+                if (state.get("parserrestore") != "pending" and "audit" not in values
+                        and (phase in ("verified", "mismatch", "completed") or cursor_rejected)
+                        and state.get("destdrive") and state.get("kind") != "library-document"):
                     from library_job import release_destination
                     release_destination(blobs, state)
 

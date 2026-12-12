@@ -70,3 +70,15 @@ Selecting the source library requests SharePoint ItemCount using the delegated s
 The submitting operator can choose **Inventarisatie afbreken** and confirm the prompt while an inventory is queued or running. The worker checks for a stop before starting work, between read batches and before preview publication. A pending request can take time to finish. A stopped inventory cannot be confirmed. Start a new inventory to try again. This control does not cancel imports.
 
 A document cap applies after sorting the full tree. Revision inventory and copy show progress against selected documents. The copy counts all processed outcomes, including conflicts and failures. Check those counts and the written volume separately before treating a completed job as successful.
+
+## Direct library synchronization
+
+In **Wat wil je kopiëren?**, select the source and destination and confirm the operation. The existing **Bibliotheek met preview** option still supports a document limit and read-only inventory. The following direct operations are unlimited.
+
+- **Direct kopiëren · huidige versies** reads a page of the source and transfers current revisions before fetching the next page. There is no separate inventory confirmation.
+- **Wijzigingen sinds de vorige kopie** requires a successful direct run for this exact source and destination pair. The worker follows its private Graph delta link and retains the previous run's version policy. Deletions are reported and destination files remain in place. A move can leave the prior path intact. For a folder rename, run a full pass to include descendants.
+- **Volledige historie in dezelfde bibliotheek** reads the source again, including documents that have not changed. The worker imports all available versions where needed. A later changes-only pass uses full history. A current-only pass cannot downgrade a changed full-history file.
+
+A direct job that encounters conflicts or failures does not advance the shared change checkpoint. A missing or expired checkpoint requires a full direct pass. Jobs and credentials remain separate. Only the worker accesses the saved continuation links.
+
+Only a matching SPMove baseline with the exact source identity, path, destination item and ETag permits replacement. The worker checks the staged import first, moves the unchanged old copy into temporary storage in the same library and verifies the new final file before conditionally recycling the backup. This is a sequence of moves. The path may be briefly unavailable and links tied to the old item ID may stop working. An uncertain move or a failed verification can leave the previous file in the job's temporary folder. Preserve that folder for reconciliation. Never clear a destination reservation without checking the recorded import and move status.

@@ -1,6 +1,7 @@
 """Read one trial file using app-only Graph access. Output only version metadata."""
 import argparse
 import hashlib
+from itertools import islice
 import json
 import os
 import re
@@ -211,11 +212,10 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
         raise ValueError("Expected a versioned source file")
     if expected_etag and before["eTag"] != expected_etag:
         raise ValueError("Source file changed during inventory")
-    versions = list(graph.collection(item + "/versions"))
+    stream = graph.collection(item + "/versions")
+    versions = list(islice(stream, 1)) if mode == "current" else list(stream)
     if not versions or len({v["id"] for v in versions}) != len(versions):
         raise ValueError("Missing or duplicate source revisions")
-    if mode == "current":
-        versions = versions[:1]
     rows = []
     for index, version in enumerate(versions):
         label = version["id"]

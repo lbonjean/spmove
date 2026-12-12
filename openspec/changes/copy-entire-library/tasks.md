@@ -17,7 +17,10 @@
 - [ ] 3.2 Adapt version staging, author resolution, import and verification to document-scoped records. Test draft histories, unmapped authors and duplicate deliveries on separate same-name files.
 - [ ] 3.3 Resume after interrupted staging and lost import acknowledgements. Verify completed documents are skipped, uncertain outcomes are reported and destination version counts stay exact.
 
-- [ ] 3.4 Prove safe append on SharePoint with a matching prefix and divergent histories. Test current-only initialization, identical-content newer revisions, a repeated no-op, concurrent destination edits and a retry after partial append. Verify old versions remain intact.
+- [ ] 3.4 Verify conditional replacement on live SharePoint, including concurrent edits, interrupted swaps, identity changes and full history readback in the same library.
+- [x] 3.4a Implement and test direct current-only page processing and private delta checkpoints.
+- [x] 3.4b Implement and test complete staged history replacement for verified unchanged SPMove copies.
+- [x] 3.4c Expose the three direct operations in the SWA and retain preview mode.
 
 - [ ] 3.5 Test with a write-capable source identity that all source file operations are reads in both copy modes, including conflict, retry and cleanup paths. Compare source content hashes, paths, metadata, permissions, checkout state and versions before and after the pilot; verify external edits are never reverted.
 

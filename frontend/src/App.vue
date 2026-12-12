@@ -8,7 +8,7 @@ import {libraryOptions,volume,type ProgressJob} from './library-form'
 
 type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
-type Job=ProgressJob & {job:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
+type Job=ProgressJob & {job:string,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
  currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,cleaned?:string,
  revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string}
@@ -44,7 +44,12 @@ watch(sourceDrive, async (id, _, invalidate) => {
  }catch{if(valid)sourceCount.value='Geen snelle telling beschikbaar.'}
 })
 const copyType=ref('library'),versionMode=ref('history'),documentLimit=ref('')
-const copyTypes=[{label:'Volledige bibliotheek',value:'library'},{label:'Eén bestand (PoC)',value:'file'}]
+const syncLabels: Record<string,string>={
+ current:'Direct kopiëren · huidige versies',
+ changes:'Wijzigingen sinds de vorige kopie',
+ history:'Volledige historie in dezelfde bibliotheek'
+}
+const copyTypes=[...Object.entries(syncLabels).map(([value,label])=>({label,value})),{label:'Bibliotheek met preview',value:'library'},{label:'Eén bestand (PoC)',value:'file'}]
 const revisionModes=[{label:'Alle versies',value:'history'},{label:'Alleen de huidige versie',value:'current'}]
 const labels:Record<string,string>={cancelled:'Inventarisatie afgebroken',cancelling:'Inventarisatie wordt afgebroken','inventory-requested':'Inventarisatie aangevraagd',inventorying:'Bezig met inventariseren',preview:'Preview gereed',completed:'Afgerond',requested:'Aangevraagd',preparing:'In uitvoering',dispatching:'Import wordt gecontroleerd',submitted:'In verwerking',verified:'Gecontroleerd',mismatch:'Afwijkingen gevonden',failed:'Mislukt',indeterminate:'Handmatige controle nodig'}
 async function api(action:string, data?:object) {
@@ -85,6 +90,14 @@ async function setupAccess(){
  grants.value=r.grants;notice.value='De sitegrants zijn teruggelezen. Uitvoeringstoegang wordt bij indiening gecontroleerd.'
 }
 async function submit(){
+ if(syncLabels[copyType.value]){
+  const names=[sources.value.find(l=>l.id===sourceDrive.value)?.name,destinations.value.find(l=>l.id===destDrive.value)?.name]
+  if(!names.every(Boolean) || !window.confirm(syncLabels[copyType.value]+'\n'+names.join(' → ')+'\nStart nu zonder preview? Alleen ongewijzigde SPMove-kopieën mogen worden vervangen. Deellinks kunnen wijzigen.'))return
+  const r=await api('sync',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,sync:copyType.value})
+  notice.value='Synchronisatie '+r.job+' gestart.'
+  await refresh()
+  return
+ }
  if(copyType.value==='library'){
   const options=libraryOptions(versionMode.value,documentLimit.value)
   const r=await api('preview',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,...options})
@@ -143,14 +156,24 @@ onUnmounted(()=>clearInterval(timer))
   <label>Maximum aantal documenten (leeg = alle documenten)<InputText type="number" min="1" step="1" v-model="documentLimit" placeholder="Alle documenten"/></label>
   <p>De mapstructuur blijft behouden. Nieuwe bestanden worden gekopieerd. Bestaande bestanden worden alleen bij bewezen gelijkheid overgeslagen; andere bestaande bestanden blijven behouden en tellen als conflict.</p>
  </template>
+ <div v-else-if="syncLabels[copyType]">
+  <p v-if="copyType==='current'">Kopieer per groep de huidige bestanden, zonder voorafgaande volledige inventarisatie.</p>
+  <p v-else-if="copyType==='changes'">Gebruik het laatste geslaagde wijzigingspunt van dit bibliotheekpaar. Verwijderde bronbestanden blijven op het doel staan.</p>
+  <p v-else>Lees de volledige bron opnieuw en vervang waar nodig eerder geverifieerde kopieën door alle actuele bronversies in dezelfde doelbibliotheek.</p>
+  <p>Onafhankelijk gewijzigde en onbekende doelbestanden blijven behouden. Vervanging kan deellinks wijzigen.</p>
+ </div>
  <label v-else>Bestandsnaam of pad binnen de bronbibliotheek<InputText required v-model="file"/></label>
- <Button type="submit" :label="copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
+ <Button type="submit" :label="syncLabels[copyType]?'Synchronisatie starten':copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
 </form>
 <section><h2>Mijn opdrachten</h2>
 <small v-if="checked">Gecontroleerd om {{new Date(checked).toLocaleTimeString('nl-BE')}} · automatische controle elke 15 seconden</small><p v-if="statusError" role="alert">Status ophalen mislukt. {{statusError}} De ingediende opdracht loopt verder.</p><p v-if="!jobs.length && !statusError">Je hebt nog geen kopieopdrachten ingediend.</p>
 <article v-for="j in jobs" :key="j.job">
  <strong>{{j.kind==='library'?j.sourcename+' → '+j.destname:j.file}}</strong> · {{labels[j.phase] || j.phase}}<small>{{j.job}}</small>
  <template v-if="j.kind==='library'">
+  <p v-if="j.sync">{{syncLabels[j.sync]}} · {{j.scannedfolders || 0}} mappen · {{j.deleted || 0}} verwijderingen aan de bron</p>
+  <p v-if="j.checkpoint==='retained'" role="alert">Wijzigingspunt niet bijgewerkt. Controleer conflicten en fouten.</p>
+  <p v-if="j.checkpoint==='saved'">Wijzigingspunt opgeslagen.</p>
+  <p v-if="j.error==='FullSyncRequired'||j.error==='DeltaExpiredFullSyncRequired'">Start een volledige ronde voor een nieuw wijzigingspunt.</p>
   <p>{{j.versionmode==='current'?'Alleen de huidige versie':'Alle versies'}} · {{j.limit?'maximaal '+j.limit+' documenten':'alle documenten'}}</p>
   <LibraryProgress :job="displayProgress(j)" :checked="checked" />
   <Button v-if="['inventory-requested','inventorying'].includes(j.phase)" type="button" severity="danger" outlined

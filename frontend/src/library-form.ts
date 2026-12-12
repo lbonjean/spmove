@@ -56,6 +56,10 @@ export function libraryProgress(job: ProgressJob) {
   }
   const done = inventory ? Number(job.scanned || 0) : phase === 'preview' ? total :
     [job.created, job.updated, job.skipped, job.conflicted, job.failed].reduce<number>((n,v) => n + Number(v || 0), 0)
+  if (job.stage === 'sync') {
+    return {heading: terminal ? 'Synchronisatie verwerkt' : 'Synchronisatie in uitvoering',
+      detail: number.format(done) + ' documenten verwerkt', percent: terminal ? 100 : null, active}
+  }
   const heading = inventory ? 'Versies inventariseren' : phase === 'preview' ? 'Inventarisatie voltooid' :
     phase === 'requested' ? 'Kopie in wachtrij' : phase === 'completed' ? 'Verwerking voltooid' : 'Kopie in uitvoering'
   const percent = terminal ? 100 : total > 0 ? Math.min(99, Math.floor(100 * done / total)) : null

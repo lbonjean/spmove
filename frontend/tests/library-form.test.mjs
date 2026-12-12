@@ -52,3 +52,10 @@ test('item hints include folders and stale hints disappear', () => {
   assert.equal(libraryProgress({...job,itemhint:'19'}).percent,null)
   assert.equal(libraryProgress({...job,itemhint:'0'}).percent,null)
 })
+
+test('direct synchronization reports completed outcomes without a fabricated total', () => {
+  const running=libraryProgress({phase:'preparing',stage:'sync',created:'2',updated:'3',skipped:'4',conflicted:'1'})
+  assert.equal(running.percent,null)
+  assert.equal(running.detail,'10 documenten verwerkt')
+  assert.equal(libraryProgress({phase:'completed',stage:'sync'}).percent,100)
+})

@@ -1,0 +1,245 @@
+import json
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from urllib.error import HTTPError
+from uuid import uuid4
+
+import library_sync as sync
+import replacement
+from library_job import LibraryJob
+from test_library_copy import Blobs, settings
+from trial_import import TrialError
+
+
+class SyncTests(TestCase):
+    def setUp(self):
+        self.blobs = Blobs()
+        self.state = dict(job=str(uuid4()), phase="requested", site="https://target.sharepoint.com/sites/test",
+            sourcetenant="source", desttenant="target", sourcedrive="src", destdrive="dst", sync="current",
+            sourcesite="site", destsite="target", versionmode="current", kind="library")
+        self.job = LibraryJob(self.state,self.blobs,Mock())
+        self.job.guard = Mock()
+        self.job.settings = Mock(return_value=settings())
+        self.root = {"id":"root","folder":{},"root":{}}
+        self.job.optional_item = Mock(return_value=self.root)
+        self.source = Mock()
+        self.job.source = Mock(return_value=self.source)
+        self.save = Mock()
+        self.url = "https://graph.microsoft.com/v1.0/drives/src/root/delta"
+        self.row = dict(path="file.docx",id="doc",etag="source-tag",versions=[{"bytes":3,"label":"2.0"},{"bytes":4,"label":"1.0"}])
+        self.old = {"id":"old","eTag":"old-tag"}
+        self.new = {"id":"new","eTag":"new-tag","sharepointIds":{"listItemUniqueId":"new-guid"}}
+
+    def baseline(self, mode="current"):
+        self.job.baseline_blob(self.row,mode).upload_blob(json.dumps(dict(sourceetag="source-tag",
+            destinationid="old",destinationetag="old-tag")).encode())
+
+    def test_direct_pass_copies_first_page_before_next_then_delta_only_resume(self):
+        copied=[]
+        def fetch(url):
+            if url == self.url:
+                return {"value":[{"id":"doc"},{"id":"doc"}],"@odata.nextLink":self.url+"?page=2"}
+            if url.endswith("?page=2"):
+                self.assertEqual(copied,["folder/file.docx"])
+                return {"value":[{"id":"gone","deleted":{}}],"@odata.deltaLink":self.url+"?token=verified"}
+            if "/items/doc?" in url:
+                return dict(id="doc",name="file.docx",file={},size=3,eTag="source-tag",parentReference={"id":"dir"})
+            if "/items/dir?" in url:
+                return dict(id="dir",name="folder",folder={},parentReference={"id":"root"})
+            if "/items/root?" in url:
+                return self.root
+            raise AssertionError(url)
+        def process(row,progress):
+            copied.append(row["path"])
+            progress["outcomes"][row["id"]] = dict(outcome="created",written=3)
+        self.source.metadata.side_effect=fetch
+        self.job.process_document=process
+        self.job.step(self.save)
+        self.assertEqual(self.save.call_args.args,("completed",))
+        self.assertEqual(self.save.call_args.kwargs["created"],"1")
+        self.assertEqual(self.save.call_args.kwargs["deleted"],"1")
+        self.assertEqual(self.save.call_args.kwargs["checkpoint"],"saved")
+        self.assertNotIn("token",str(self.save.call_args))
+        self.job.state["sync"]="changes"
+        self.assertEqual(sync.start(self.job)["link"],self.url+"?token=verified")
+        self.job.state["sync"]="history"
+        self.assertEqual(sync.start(self.job)["link"],self.url)
+        self.job.state.update(sync="changes",destdrive="other")
+        with self.assertRaisesRegex(TrialError,"FullSyncRequired"):
+            sync.start(self.job)
+
+    def test_protect_cursor_on_conflict_expiration_and_foreign_link(self):
+        state=sync.start(self.job)
+        state["end"]=self.url+"?token=ok"
+        self.assertTrue(sync.promote(self.job,state))
+        self.assertTrue(sync.promote(self.job,state))
+        self.job.state["sync"]="changes"
+        cursor=sync.start(self.job)
+        for key in ("failed","conflicted"):
+            self.assertFalse(sync.promote(self.job,dict(cursor,**{key:1})))
+            self.assertEqual(sync.start(self.job)["link"],state["end"])
+        self.source.metadata.side_effect=HTTPError(self.url,410,"",{},None)
+        with self.assertRaisesRegex(TrialError,"DeltaExpired"):
+            sync.read_delta(self.source,"src",cursor)
+        for url in ("https://other.invalid",self.url.replace("src","other"),self.url+"/../../delta"):
+            with self.assertRaisesRegex(TrialError,"InvalidDeltaLink"):
+                sync.checked_link("src",url)
+        self.assertEqual(sync.start(self.job)["link"],state["end"])
+
+    def test_existing_history_replacement_requires_exact_verified_destination(self):
+        self.baseline()
+        self.job.state.update(versionmode="history")
+        for old in (dict(self.old,id="other"),dict(self.old,eTag="edited")):
+            result={}
+            replacement.classify(self.job,self.row,old,result)
+            self.assertEqual(result["outcome"],"conflicted")
+        result={}
+        replacement.classify(self.job,self.row,self.old,result)
+        self.assertEqual(result["previous"]["etag"],"old-tag")
+        self.baseline("history")
+        result={}
+        replacement.classify(self.job,self.row,self.old,result)
+        self.assertEqual(result["outcome"],"skipped")
+
+    def publish_setup(self):
+        self.job.state.update(versionmode="history")
+        progress = self.job.progress()
+        progress.update(inline=True, folders={"":{"id":"root"}},outcomes={"doc":{"child":"child",
+            "previous":{"id":"old","etag":"old-tag"}}})
+        child = Mock(state={"destinationetag":"new-tag","lastInPackage":False})
+        child.saved.return_value = {"target":{"fileId":"new-guid"},"folderId":"staging","name":"file.docx"}
+        self.job.revalidate = Mock(return_value=True)
+        self.job.optional_item = Mock(return_value=self.new)
+        def request(operation,url,body=None,**kwargs):
+            if operation=="read-staged-file":
+                return self.new
+            if operation=="park-verified-copy":
+                self.assertEqual(kwargs["etag"],"old-tag")
+                return dict(body,id="old",eTag="backup-tag")
+            if operation=="publish-new-file":
+                self.assertEqual(kwargs["etag"],"new-tag")
+            if operation=="recycle-verified-backup":
+                self.job.revalidate.assert_called_once()
+                self.assertEqual(kwargs["etag"],"backup-tag")
+                self.assertTrue(url.endswith("/items/old"))
+        self.job.request=Mock(side_effect=request)
+        return progress,child
+
+    def test_conditional_swap_with_post_verification_and_unchanged_repeat(self):
+        progress,child=self.publish_setup()
+        self.job.publish(self.row,progress,child,self.old)
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"updated")
+        self.assertEqual(progress["outcomes"]["doc"]["written"],7)
+        self.assertEqual([c.args[0] for c in self.job.request.call_args_list],
+            ["read-staged-file","park-verified-copy","publish-new-file","recycle-verified-backup"])
+        result={}
+        replacement.classify(self.job,self.row,self.new,result)
+        self.assertEqual(result["outcome"],"skipped")
+
+    def test_edited_destination_or_failed_verification_preserves_old_copy(self):
+        progress,child=self.publish_setup()
+        self.job.publish(self.row,progress,child,dict(self.old,eTag="edited"))
+        self.job.request.assert_not_called()
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
+        progress,child=self.publish_setup()
+        self.job.revalidate.return_value=False
+        self.job.publish(self.row,progress,child,self.old)
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"failed")
+        self.assertFalse(any(c.kwargs.get("method")=="DELETE" for c in self.job.request.call_args_list))
+
+    def test_retry_after_new_move_does_not_repeat_the_swap(self):
+        progress,child=self.publish_setup()
+        progress["outcomes"]["doc"]["previous"]["parked"]="backup-tag"
+        self.job.publish(self.row,progress,child,self.new)
+        self.assertEqual([c.args[0] for c in self.job.request.call_args_list],["recycle-verified-backup"])
+
+    def test_current_incremental_edit_requires_proven_copy_and_does_not_downgrade_history(self):
+        self.baseline()
+        changed=dict(self.row,etag="new-source")
+        outcome={}
+        replacement.classify(self.job,changed,self.old,outcome)
+        self.assertIn("previous",outcome)
+        self.job.state["sourcedrive"]="new-drive"
+        self.baseline("history")
+        outcome={}
+        replacement.classify(self.job,changed,self.old,outcome)
+        self.assertEqual(outcome["outcome"],"conflicted")
+
+    def test_interrupted_move_without_acknowledgement_never_discards_backup(self):
+        progress,child=self.publish_setup()
+        progress["outcomes"]["doc"]["previous"]["moving"]=True
+        self.job.publish(self.row,progress,child,None)
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"indeterminate")
+        self.assertEqual([c.args[0] for c in self.job.request.call_args_list],["read-staged-file"])
+
+    def test_precondition_failure_when_parking_is_a_conflict(self):
+        progress,child=self.publish_setup()
+        self.job.request.side_effect=[self.new,TrialError("HTTP412")]
+        self.job.publish(self.row,progress,child,self.old)
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
+        self.assertEqual(self.job.request.call_count,2)
+
+    def test_failed_publication_restores_an_empty_path_conditionally(self):
+        progress,child=self.publish_setup()
+        self.job.request.side_effect=[self.new,dict(id="old",eTag="saved",parentReference={"id":"staging"},
+            name="previous-child.docx"),TrialError("HTTP412"),{}]
+        self.job.optional_item.return_value=None
+        self.job.publish(self.row,progress,child,self.old)
+        self.assertEqual(self.job.request.call_args.args[0],"restore-verified-copy")
+        self.assertEqual(self.job.request.call_args.kwargs["etag"],"saved")
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
+
+    def test_delta_preserves_history_mode_and_requires_valid_link(self):
+        self.job.state["sync"]="history"
+        initial=sync.start(self.job)
+        initial["end"]=self.url+"?token=verified"
+        sync.promote(self.job,initial)
+        self.job.state["sync"]="changes"
+        self.assertEqual(sync.start(self.job)["mode"],"history")
+        self.source.metadata.return_value={"value":[],"@odata.nextLink":self.url}
+        with self.assertRaisesRegex(TrialError,"IncompleteDelta"):
+            sync.read_delta(self.source,"src",initial)
+
+    def test_api_checks_operator_origin_grants_and_checkpoint_before_queueing(self):
+        import base64
+        import os
+        from contextlib import contextmanager
+        import operator_api
+        origin="https://operator.test"
+        operator={"tenant":"target","upn":"user@example.test","id":"operator"}
+        policy={"origin":origin,"operators":{"operator":operator}}
+        self.blobs.create_container("spmove-ui",{"policy":json.dumps(policy)})
+        principal=dict(identityProvider="aad",userId="operator",userDetails=operator["upn"],userRoles=["authenticated"])
+        req=Mock(method="POST",route_params={"action":"sync"},headers={
+            "Origin":"https://other.invalid","X-MS-CLIENT-PRINCIPAL":base64.b64encode(json.dumps(principal).encode()).decode()})
+        data=dict(source="https://source.sharepoint.com/sites/test",destination=self.state["site"],
+                  sourcedrive="src",destdrive="dst",sync="changes")
+        req.get_json.return_value=data
+        sites=[dict(id="site",webUrl=data["source"]),dict(id="target",webUrl=data["destination"])]
+        def libraries(graph,site):
+            return [dict(id="src" if site=="site" else "dst",name="Library",webUrl=sites[site=="target"]["webUrl"]+"/library")]
+        @contextmanager
+        def clients():
+            yield self.blobs,Mock()
+        with patch.dict(os.environ,DESTINATION_TENANT_ID="target",SOURCE_TENANT_ID="source",SOURCE_CLIENT_ID="reader",
+                        AZURE_CLIENT_ID="writer",SOURCE_CLIENT_SECRET="fixture"), patch("operator_api.clients",clients), \
+                patch("operator_api.verified_sites",return_value=(Mock(),Mock(),sites)) as verify, \
+                patch("operator_api.grant_plans",return_value=[{"ready":False}]) as grants, \
+                patch("operator_api.libraries",side_effect=libraries), patch("operator_api.SourceGraph"), \
+                patch.object(LibraryJob,"settings",return_value=settings()),patch("operator_api.establish_grants") as grant:
+            self.assertEqual(operator_api.operator_route(req).status_code,403)
+            verify.assert_not_called()
+            req.headers["Origin"]=origin
+            self.assertEqual(operator_api.operator_route(req).status_code,400)
+            grants.return_value=[{"ready":True},{"ready":True}]
+            self.assertEqual(operator_api.operator_route(req).status_code,409)
+            self.assertEqual(list(self.blobs.controls),["spmove-ui"])
+            req.get_json.return_value=dict(data,sync="current",token="injected")
+            self.assertEqual(operator_api.operator_route(req).status_code,400)
+            req.get_json.return_value=dict(data,sync="current")
+            response=operator_api.operator_route(req)
+            self.assertEqual(response.status_code,202)
+            job=json.loads(response.get_body())["job"]
+            state=self.blobs.controls["spmove-job-"+job].metadata
+            self.assertEqual((state["phase"],state["sync"],state["submitter"]),("requested","current","operator"))
+            grant.assert_not_called()

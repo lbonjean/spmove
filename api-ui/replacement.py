@@ -1,0 +1,87 @@
+"""Conditional replacement of a verified SPMove copy in its original library."""
+import json
+from azure.core.exceptions import ResourceNotFoundError
+
+from source_inventory import GRAPH, segment
+from trial_import import TrialError
+
+
+def classify(job, row, existing, outcome):
+    """Only direct synchronization can replace a baseline. No matches by name alone."""
+    mode = job.state["versionmode"]
+    direct = bool(job.state.get("sync"))
+    for scope in ([mode, "history" if mode == "current" else "current"] if direct else [mode]):
+        try:
+            blob = job.baseline_blob(row) if scope == mode else job.baseline_blob(row, scope)
+            proof = json.loads(blob.download_blob().readall())
+        except ResourceNotFoundError:
+            continue
+        if not (existing.get("id") and existing.get("eTag") and proof.get("sourceetag")
+                and proof.get("destinationid") == existing["id"]
+                and proof.get("destinationetag") == existing["eTag"]):
+            continue
+        same = proof["sourceetag"] == row["etag"]
+        if same and (scope == mode or scope == "history" or
+                     (len(row["versions"]) == 1 and row["versions"][0].get("label") == "1.0")):
+            outcome.update(outcome="skipped", reason="")
+            return
+        if direct and not (scope == "history" and mode == "current"):
+            outcome["previous"] = {"id":existing["id"], "etag":existing["eTag"]}
+            return
+    outcome.update(outcome="conflicted", reason="ExistingDestinationUnverified")
+
+
+def item_url(job, previous):
+    return GRAPH + "/drives/" + segment(job.state["destdrive"]) + "/items/" + segment(previous["id"])
+
+
+def park(job, progress, row, existing, intent):
+    """Record intent first. Only the exact returned backup ETag permits disposal."""
+    outcome = progress["outcomes"][row["id"]]
+    previous = outcome["previous"]
+    if previous.get("parked"):
+        return
+    if existing is None and previous.get("moving"):
+        # Lost acknowledgement. Do not infer the ETag from a possibly edited backup.
+        raise TrialError("BackupMoveUncertain")
+    if not existing or (existing["id"], existing.get("eTag")) != (previous["id"], previous["etag"]):
+        raise TrialError("DestinationChangedBeforePublish")
+    previous["moving"] = True
+    job.checkpoint(progress)
+    name = "previous-" + outcome["child"]
+    extension = row["path"].split("/")[-1].rpartition(".")[2]
+    if "." in row["path"].split("/")[-1]:
+        name += "." + extension
+    moved = job.request("park-verified-copy", item_url(job, previous) + "?@microsoft.graph.conflictBehavior=fail",
+                        {"parentReference":{"id":intent["folderId"]}, "name":name},
+                        method="PATCH", etag=previous["etag"])
+    if (moved.get("id") != previous["id"] or not moved.get("eTag") or moved.get("name") != name
+            or moved.get("parentReference", {}).get("id") != intent["folderId"]):
+        raise TrialError("BackupMoveUncertain")
+    previous["parked"] = moved["eTag"]
+    job.checkpoint(progress)
+
+
+def restore(job, progress, row):
+    previous = progress["outcomes"][row["id"]]["previous"]
+    if not previous.get("parked") or job.optional_item(row["path"]) is not None:
+        return
+    parent, _, name = row["path"].rpartition("/")
+    job.request("restore-verified-copy", item_url(job, previous) + "?@microsoft.graph.conflictBehavior=fail",
+                {"parentReference":{"id":progress["folders"][parent]["id"]}, "name":name},
+                method="PATCH", etag=previous["parked"])
+    previous["restored"] = True
+    job.checkpoint(progress)
+
+
+def finish(job, progress, row, existing):
+    outcome = progress["outcomes"][row["id"]]
+    previous = outcome["previous"]
+    if not previous.get("parked") or previous["id"] == existing["id"]:
+        raise TrialError("BackupMoveUncertain")
+    try:
+        job.request("recycle-verified-backup", item_url(job, previous), method="DELETE", etag=previous["parked"])
+    except TrialError as error:
+        if error.code != "HTTP404":
+            raise
+    outcome["outcome"] = "updated"

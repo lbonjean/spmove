@@ -55,7 +55,7 @@ The system SHALL treat source files as read-only during setup, inventory, copyin
 
 ### Requirement: Read-only selection and preview
 
-The system SHALL offer unlimited documents or a positive document limit and full history or current version only. It SHALL preserve a deterministic selection across preview, confirmation and recovery. The preview SHALL identify the selected libraries, document count and volume of selected revisions. Incomplete enumeration of selected contents SHALL block confirmation. An unreadable folder attribute alone SHALL allow confirmation with a warning.
+The system SHALL offer unlimited documents or a positive document limit and full history or current version only. It SHALL preserve a deterministic selection across preview, confirmation and recovery. The preview SHALL identify the selected libraries, document count and volume of selected revisions. Incomplete enumeration SHALL block the optional preview-based confirmation. An unreadable folder attribute alone SHALL allow confirmation with a warning.
 
 #### Scenario: A trial is limited to ten documents
 
@@ -97,28 +97,41 @@ For each selected folder, the system SHALL inventory its source attributes read-
 - **THEN** the job logs the folder path, attribute, failed operation and reason, processes the remaining attributes, folders and documents, and finishes as completed with warnings if all other work succeeds
 - **AND** the UI shows an aggregate warning count while the details remain in the job log
 
-### Requirement: Incremental writes to existing files
+### Requirement: Direct current copy
 
-The system SHALL compare existing files before writing. It SHALL skip equivalent revisions, write only newer source revisions selected by the mode and protect divergent or unverified destination content. A retry SHALL avoid duplicating a previously written revision.
+The operator SHALL be able to start an unlimited current-only copy after confirming both libraries, without waiting for a full inventory or revision preview. The worker SHALL process and checkpoint a bounded page before reading the next, preserve empty folders and relative paths, and verify each published document. Existing preview and trial flows SHALL remain available.
 
-Until preservation-safe append is verified, the first release SHALL skip only proven unchanged copies and preserve other existing files as conflicts.
+#### Scenario: First page
 
-#### Scenario: Full history is extended
+- **WHEN** the operator starts the direct copy and the source has multiple pages
+- **THEN** the first page can publish verified current files before later pages are enumerated and earlier revision payloads are never requested
 
-- **GIVEN** preservation-safe append has been verified and enabled
-- **WHEN** the destination has matching 1.0 and 2.0 and the source adds 2.1 and 3.0
-- **THEN** full-history mode appends only 2.1 and 3.0, preserves the existing versions and skips all writes on an unchanged rerun
+### Requirement: Incremental synchronization
 
-#### Scenario: Current-only copy runs again
+The service SHALL persist a private Graph delta link bound to both tenants, sites and libraries only after a successful pass. A changes-only pass SHALL use this link, resolve changes against current source identities and protect unverified destination files. It SHALL retain the previous link on incomplete enumeration, conflict, failed verification or ambiguous import. It SHALL report deletions without mirroring them. Missing or expired links SHALL require a fresh full pass.
 
-- **GIVEN** preservation-safe append has been verified and enabled
-- **WHEN** the last verified source revision was 2.0, the destination is unchanged, and the source now has 2.1 and 3.0
-- **THEN** current-only mode adds just 3.0 and a subsequent run with the same revision skips the file
+#### Scenario: Edits between passes
 
-#### Scenario: Existing content cannot be reconciled
+- **WHEN** a source file changes after the previous checkpoint and another file is added
+- **THEN** the next changes-only pass copies the new file and refreshes the proven unchanged SPMove copy without a full source inventory
 
-- **WHEN** histories diverge, the destination was independently edited, or a newer source revision cannot be established
-- **THEN** the job records a conflict and leaves that file intact
+### Requirement: Replace verified copies in the same library
+
+An explicit history pass SHALL revisit the entire source, including files unchanged since the current-only copy. It SHALL import the complete then-current source history for applicable documents into the same selected destination library. A later delta SHALL preserve established history mode. The service SHALL skip proven matches and SHALL only replace an unchanged, verified SPMove copy bound to that source item and path.
+
+#### Scenario: Upgrade unchanged content
+
+- **WHEN** only the latest revision was copied and the source still has three versions
+- **THEN** a history pass imports all three versions at that same path and an unchanged repeat performs no document writes
+
+### Requirement: Conditional publication
+
+The worker SHALL verify a separate staged import before moving any proven old copy aside. It SHALL preserve the old contents through final readback, use conditional writes and record recovery evidence. A failed or uncertain swap SHALL preserve the previous contents and block checkpoint promotion.
+
+#### Scenario: Concurrent destination edit
+
+- **WHEN** the destination identity or change marker differs from the verified baseline
+- **THEN** preserve that document and report a conflict without promoting the checkpoint
 
 ### Requirement: Aggregate reporting
 

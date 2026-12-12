@@ -65,10 +65,10 @@ def start(job, progress, rows):
     if len(members) < 2:
         return False
     ids = [row["id"] for row in members]
-    key = str(uuid5(UUID(job.job), "package/" + ids[0]))
+    key = str(uuid5(UUID(job.job), "package/" + members[0].get("workid", ids[0])))
     for row in members:
         identity = row["id"]
-        child = str(uuid5(UUID(job.job), identity))
+        child = str(uuid5(UUID(job.job), row.get("workid", identity)))
         state = dict(job.state, job=child, parent=job.job, kind="library-document", phase="preparing",
                      sourceitem=identity, sourceetag=row["etag"], encodedfile="yes",
                      file=quote(row["path"].split("/")[-1],safe=""), package=key)

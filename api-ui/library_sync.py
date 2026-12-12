@@ -1,0 +1,283 @@
+"""One-pass library processing. Graph continuations stay in private storage."""
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+import json
+import time
+from urllib.error import HTTPError
+from urllib.parse import urlsplit, unquote
+
+from azure.core import MatchConditions
+from azure.core.exceptions import ResourceNotFoundError
+
+import folder_metadata
+import graph_metadata
+import library_document
+import library_package
+from library_inventory import component, compatible, revisions
+from library_job import DestinationReader, claim_destination
+from source_inventory import GRAPH, segment
+from trial_import import TrialError
+
+MODES = ("current", "changes", "history")
+COUNTS = ("created", "updated", "skipped", "conflicted", "failed")
+
+
+def cursor_blob(job):
+    pair = [job.state[k] for k in ("sourcetenant","sourcesite","sourcedrive","desttenant","destsite","destdrive")]
+    key = sha256(json.dumps(pair).encode()).hexdigest()
+    return job.blobs.get_blob_client("jobs", "library-delta/" + key + ".json")
+
+
+def checked_link(drive, link):
+    if not isinstance(link, str) or not link.startswith(GRAPH + "/") or "#" in link:
+        raise TrialError("InvalidDeltaLink")
+    path = unquote(urlsplit(link).path)
+    prefix = "/v1.0/drives/" + drive + "/"
+    route = path.removeprefix(prefix).split("(", 1)[0].lower()
+    if not path.startswith(prefix) or route not in ("root/delta", "root/microsoft.graph.delta") or "/../" in path:
+        raise TrialError("InvalidDeltaLink")
+    return link
+
+
+def start(job):
+    state = job.state
+    if state["sync"] not in MODES:
+        raise TrialError("InvalidSyncMode")
+    drive = state["sourcedrive"]
+    try:
+        snapshot = cursor_blob(job).download_blob()
+        checkpoint = json.loads(snapshot.readall())
+        etag = snapshot.properties.etag
+    except ResourceNotFoundError:
+        checkpoint, etag = {}, None
+    if state["sync"] == "changes":
+        if not checkpoint:
+            raise TrialError("FullSyncRequired")
+        link = checked_link(drive, checkpoint["link"])
+        mode = checkpoint["mode"]
+    else:
+        mode = state["sync"]
+        link = GRAPH + "/drives/" + segment(drive) + "/root/delta"
+    if mode not in ("current","history"):
+        raise TrialError("InvalidSyncMode")
+    return dict(link=link, mode=mode, prior=etag, page=0, deleted=0, folders=0, warnings=0,
+                writtenbytes=0, **dict.fromkeys(COUNTS, 0))
+
+
+def promote(job, cursor):
+    if cursor["failed"] or cursor["conflicted"]:
+        return False
+    job.guard()
+    value = {"link":checked_link(job.state["sourcedrive"],cursor["end"]), "mode":cursor["mode"], "job":job.job}
+    blob = cursor_blob(job)
+    try:
+        current = blob.download_blob()
+        if json.loads(current.readall()) == value:
+            return True
+        if current.properties.etag != cursor["prior"]:
+            raise TrialError("DeltaCheckpointChanged")
+    except ResourceNotFoundError:
+        if cursor["prior"] is not None:
+            raise TrialError("DeltaCheckpointChanged") from None
+    kwargs = (dict(overwrite=True,etag=cursor["prior"],match_condition=MatchConditions.IfNotModified)
+              if cursor["prior"] is not None else dict(overwrite=False))
+    blob.upload_blob(json.dumps(value).encode(), **kwargs)
+    return True
+
+
+def read_delta(source, drive, cursor):
+    try:
+        page = source.metadata(checked_link(drive,cursor["link"]))
+    except HTTPError as error:
+        if error.code != 410:
+            raise
+        error.close()
+        raise TrialError("DeltaExpiredFullSyncRequired") from None
+    keys = [k for k in ("@odata.nextLink","@odata.deltaLink") if k in page]
+    if len(keys) != 1 or not isinstance(page.get("value"),list):
+        raise TrialError("IncompleteDelta")
+    link = checked_link(drive,page[keys[0]])
+    if keys[0] == "@odata.nextLink" and link == cursor["link"]:
+        raise TrialError("IncompleteDelta")
+    # Keep the last event per ID in this page. Re-resolve the live item for
+    # every occurrence across pages, where the verified baseline handles repeats.
+    events = {}
+    for item in page["value"]:
+        if not item.get("id"):
+            raise TrialError("IncompleteDelta")
+        events[item["id"]] = "deleted" in item
+    return events, ("next" if keys[0]=="@odata.nextLink" else "end"), link
+
+
+def resolve_page(job, cursor, progress):
+    source, drive = job.source(), job.state["sourcedrive"]
+    events, key, link = read_delta(source, drive, cursor)
+    base = GRAPH + "/drives/" + segment(drive) + "/items/"
+    parents = {}
+
+    def fetch(reader, identity):
+        item = reader.metadata(base + segment(identity) + "?$select=id,name,parentReference,eTag,file,folder,remoteItem,root,size")
+        if (item.get("id") != identity or item.get("remoteItem") or
+                item.get("parentReference",{}).get("driveId",drive) != drive):
+            raise TrialError("UnexpectedSourceIdentity")
+        return item
+
+    def parent_path(identity, seen):
+        if not identity or identity in seen:
+            raise TrialError("InvalidSourceParent")
+        if identity not in parents:
+            folder = fetch(source,identity)
+            if "folder" not in folder:
+                raise TrialError("InvalidSourceParent")
+            parents[identity] = "" if "root" in folder else (
+                parent_path(folder["parentReference"]["id"],seen | {identity}) + component(folder["name"]) + "/")
+        return parents[identity]
+
+    items = [i for i,deleted in events.items() if not deleted]
+    documents, folders = [], []
+    with graph_metadata.readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
+        for index in range(0,len(items),4):
+            for item in pool.map(lambda identity: fetch(reader,identity),items[index:index+4]):
+                if "root" in item:
+                    continue
+                path = parent_path(item["parentReference"]["id"],set()) + component(item["name"])
+                row = dict(id=item["id"],path=path,etag=item.get("eTag"),workid=str(cursor["page"])+"/"+item["id"])
+                if "folder" in item:
+                    folders.append(row)
+                elif "file" in item and row["etag"] and type(item.get("size")) is int and item["size"] >= 0:
+                    row["versions"] = [{"bytes":item["size"]}]
+                    documents.append(row)
+                else:
+                    raise TrialError("UnsupportedLibraryItem")
+    if cursor["mode"] == "history":
+        for row in documents:
+            row["versions"] = revisions(source, drive, row, "history")
+    progress["batch"] = {"documents":documents,"folders":folders,"removed":[i for i in events if events[i]],key:link}
+    job.checkpoint(progress)
+
+
+def ensure_folder(job, progress, path):
+    if path in progress["folders"]:
+        return
+    ensure_folder(job,progress,path.rpartition("/")[0])
+    if not job.prepare_folder(progress,path):
+        raise TrialError("HTTP503")
+    job.checkpoint(progress)
+
+
+def apply_folders(job, progress, deadline):
+    batch = progress["batch"]
+    if batch.get("processed",0) == len(batch["folders"]):
+        return True
+    source = job.source()
+    schemas = []
+    for graph, side in ((source,"source"),(DestinationReader(job),"dest")):
+        try:
+            schemas.append(folder_metadata.schema(graph,job.state[side+"site"],job.state[side+"drive"]))
+        except (TrialError, ValueError, OSError):
+            schemas.append({})
+            folder_metadata.warning(progress["warnings"], "", "*", side, "FolderSchemaUnavailable")
+    for folder in batch["folders"][batch.get("processed",0):]:
+        if time.monotonic() >= deadline:
+            return False
+        path = folder["path"]
+        ensure_folder(job,progress,path)
+        target = progress["folders"][path]
+        if target.get("blocked"):
+            raise TrialError("DestinationFolderConflict")
+        folder["attributes"] = folder_metadata.snapshot(source,job.state["sourcedrive"],folder,schemas[0],progress["warnings"])
+        folder_metadata.apply(job,job.state["destdrive"],folder,target,schemas[1],progress["warnings"])
+        batch["processed"] = batch.get("processed",0)+1
+        job.checkpoint(progress)
+    return True
+
+
+def report(save, progress, phase="preparing", **extra):
+    cursor = progress["sync"]
+    results = list(progress["outcomes"].values())
+    totals = {k:cursor[k]+sum(o.get("outcome")==k for o in results) for k in COUNTS}
+    written = cursor["writtenbytes"]+sum(o.get("written",0) for o in results if o.get("outcome") in ("created","updated"))
+    save(phase,stage="sync",versionmode=cursor["mode"], scanned=str(sum(totals.values())),
+         writtenbytes=str(written),warnings=str(cursor["warnings"]+len(progress["warnings"])),
+         deleted=str(cursor["deleted"]),scannedfolders=str(cursor["folders"]),retries="0",retryafter="",
+         **{k:str(v) for k,v in totals.items()},**extra)
+
+
+def run(job, save):
+    claim_destination(job.blobs,job.state)
+    progress = job.progress()
+    if "sync" not in progress:
+        root = job.optional_item("")
+        if not root or "folder" not in root:
+            raise TrialError("DestinationRootUnavailable")
+        progress.update(sync=start(job), inline=True, outcomes={}, folders={"":{"id":root["id"],"created":False}})
+        job.checkpoint(progress)
+    cursor = progress["sync"]
+    job.state["versionmode"] = cursor["mode"]
+    settings = job.settings()
+    if not compatible([],settings,cursor["mode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
+        raise TrialError("DestinationSettingsInvalid")
+    deadline = time.monotonic()+100
+    while "end" not in cursor:
+        if time.monotonic() >= deadline:
+            return
+        if "batch" not in progress:
+            job.operation = "read-delta"
+            resolve_page(job,cursor,progress)
+            report(save,progress)
+        batch, outcomes = progress["batch"], progress["outcomes"]
+        if not apply_folders(job,progress,deadline):
+            return
+        for position, row in enumerate(batch["documents"]):
+            if time.monotonic() >= deadline:
+                return
+            identity = row["id"]
+            if "package" in progress and not library_package.advance(job,progress):
+                report(save,progress)
+                return
+            if outcomes.get(identity,{}).get("outcome") == "indeterminate":
+                report(save,progress,"indeterminate",error=outcomes[identity].get("reason","ChildImportUncertain"))
+                return
+            if outcomes.get(identity,{}).get("outcome"):
+                continue
+            ensure_folder(job,progress,row["path"].rpartition("/")[0])
+            if not compatible([row],settings,cursor["mode"]):
+                outcomes[identity] = dict(outcome="failed",reason="VersionSettingsIncompatible")
+            elif identity not in outcomes and library_package.start(job,progress,batch["documents"][position:]):
+                if not library_package.advance(job,progress):
+                    report(save,progress)
+                    return
+            if not outcomes.get(identity,{}).get("outcome"):
+                job.process_document(row,progress)
+            job.checkpoint(progress)
+            result = outcomes[identity].get("outcome")
+            if result == "indeterminate":
+                report(save,progress,"indeterminate",error=outcomes[identity].get("reason","ChildImportUncertain"))
+                return
+            report(save,progress)
+            if not result:
+                return
+        if any(o.get("outcome") == "indeterminate" for o in outcomes.values()):
+            report(save, progress, "indeterminate", error="ChildImportUncertain")
+            return
+        job.report(f"sync/results/{cursor['page']}.json",dict(outcomes=outcomes, warnings=progress["warnings"],
+                    removed=batch["removed"], documents=batch["documents"], folders=batch["folders"]))
+        for outcome in outcomes.values():
+            library_document.retain(job,outcome)
+            cursor[outcome["outcome"]] += 1
+            if outcome["outcome"] in ("created","updated"):
+                cursor["writtenbytes"] += outcome.get("written",0)
+        cursor["folders"] += len(batch["folders"])
+        cursor["deleted"] += len(batch["removed"])
+        cursor["warnings"] += len(progress["warnings"])
+        cursor["page"] += 1
+        if "end" in batch:
+            cursor["end"] = batch["end"]
+        else:
+            cursor["link"] = batch["next"]
+        del progress["batch"]
+        progress.update(outcomes={}, warnings={}, folders={"":progress["folders"][""]})
+        job.checkpoint(progress)
+        report(save,progress)
+    advanced = promote(job,cursor)
+    report(save,progress,"completed",checkpoint="saved" if advanced else "retained")

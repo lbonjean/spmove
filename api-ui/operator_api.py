@@ -176,7 +176,7 @@ def operator_route(req: func.HttpRequest):
                     m = row.metadata
                     if m.get("submitter") == account["id"] and m.get("kind") != "library-document":
                         item = {k: unquote(m.get(k,"")) if k in ("file", "sourcename", "destname") else m.get(k) for k in (
-                            "job","file","phase","kind","sourcename","destname","versionmode","limit","selected","available",
+                            "job","file","phase","kind","sync","deleted","checkpoint","sourcename","destname","versionmode","limit","selected","available",
                             "currentbytes","currentcompatible","selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
                             "skipped","conflicted","failed","warnings","cleaned","revisions","differences","mapped","fallback","operation","error",
                             "scannedfolders","stage","retryafter","itemhint","sourcedrive")}
@@ -186,7 +186,7 @@ def operator_route(req: func.HttpRequest):
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
-            if req.method != "POST" or action not in ("pilot-issue", "cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
+            if req.method != "POST" or action not in ("sync", "pilot-issue", "cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
             if action == "pilot-issue":
@@ -200,11 +200,17 @@ def operator_route(req: func.HttpRequest):
                 keys.add("sourcedrive")
             if action == "submit":
                 keys |= {"sourcedrive", "destdrive", "file"}
+            if action == "sync":
+                keys |= {"sourcedrive","destdrive","sync"}
             if action == "preview":
                 keys |= {"sourcedrive", "destdrive", "mode", "limit"}
             if (not isinstance(data, dict) or set(data) != keys
                     or not all(isinstance(data[k], str) and data[k] for k in keys - {"limit"})):
                 raise ValueError("Ongeldige invoer.")
+            if action == "sync":
+                from library_sync import MODES
+                if data["sync"] not in MODES or data["sourcedrive"] == data["destdrive"]:
+                    raise ValueError("Ongeldige synchronisatie.")
             if action == "preview":
                 options(data["mode"], data["limit"])
                 if data["sourcedrive"] == data["destdrive"]:
@@ -244,15 +250,29 @@ def operator_route(req: func.HttpRequest):
                 error = AccessError("destination", "runtime-read", cause.code)
                 error.site, error.principal = destination_site["webUrl"], state["destclient"]
                 raise error from None
-            if action == "preview":
-                state.update(library_counts(delegated_source, source_site, data["sourcedrive"]))
+            if action in ("sync","preview"):
+                if action == "preview":
+                    state.update(library_counts(delegated_source, source_site, data["sourcedrive"]))
+                else:
+                    data = dict(data,mode="current",limit=None)
                 state.update(kind="library", phase="inventory-requested", versionmode=data["mode"],
                     limit="" if data["limit"] is None else str(data["limit"]), sourcedrive=data["sourcedrive"], destdrive=data["destdrive"],
                     sourcename=quote(next(row["name"] for row in source_libs if row["id"] == data["sourcedrive"]), safe=""),
                     destname=quote(next(row["name"] for row in dest_libs if row["id"] == data["destdrive"]), safe=""))
                 if policy.get("authorMapJob"):
                     state["authormapjob"] = str(UUID(policy["authorMapJob"]))
+                if action == "sync":
+                    from library_sync import start
+                    state.update(sync=data["sync"],phase="requested",stage="sync")
+                    direct = LibraryJob(state,blobs,credential)
+                    state["versionmode"] = start(direct)["mode"]
+                    from library_inventory import compatible
+                    settings = direct.settings()
+                    if not compatible([],settings,state["versionmode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
+                        raise ValueError("De doelbibliotheek moet versiebeheer en volledige toegang toestaan.")
                 trial.report("selection.json", {key:data[key] for key in ("source", "destination")})
+                if action == "sync":
+                    claim_destination(blobs,state)
                 blobs.create_container("spmove-job-" + state["job"], metadata=state)
                 return response({"job":state["job"]}, 202)
             name = data["file"].strip()
@@ -297,6 +317,8 @@ def operator_route(req: func.HttpRequest):
     except (ResourceNotFoundError, KeyError):
         return response({"message":"De configuratie of koppeling ontbreekt."}, 503)
     except TrialError as error:
+        if error.code == "FullSyncRequired":
+            return response({"message":"Voer voor deze bibliotheken eerst een volledige synchronisatie uit."}, 409)
         return response({"message":"SharePoint-controle mislukt: " + error.code}, 409)
     except Exception:
         return response({"message":"De aanvraag kon niet worden verwerkt. Controleer het bronbestand en de sitekoppeling."}, 409)
