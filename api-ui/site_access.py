@@ -191,7 +191,7 @@ class DelegatedSite:
         owners = self.request("owner-check", api + "/AssociatedOwnerGroup?$select=Id")
 
         if type(owners.get("Id")) is not int or owners["Id"] <= 0:
-            raise AccessError(self.side, "owner-check", "SiteOwnerRequired")
+            raise AccessError(self.side, "owner-check", "OwnerGroupUnavailable")
 
         def verify_effective_permissions():
             # Only AddAndCustomizePages may be absent on sites blocking custom scripts.
@@ -201,7 +201,7 @@ class DelegatedSite:
             allowed_low = (str(full_low), str(full_low ^ add_and_customize_pages))
             if (not isinstance(mask, dict) or str(mask.get("High")) != str(0x7FFFFFFF)
                     or str(mask.get("Low")) not in allowed_low):
-                raise AccessError(self.side, "owner-check", "SiteOwnerRequired")
+                raise AccessError(self.side, "owner-check", "EffectiveFullControlRequired", True)
 
         # Use the caller's effective SharePoint group membership, never an app-only permission mask.
         url = api + "/currentuser/groups?$select=Id"

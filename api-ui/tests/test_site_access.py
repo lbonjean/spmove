@@ -115,14 +115,20 @@ class SiteAccessTests(unittest.TestCase):
                      AccessError("source","owner-check","HTTP403")):
             site = self.site()
             site.request.side_effect = [{"IsSiteAdmin":False},{"Id":1},{"value":[{"Id":1}]},mask]
-            with self.subTest(mask=mask), self.assertRaises(AccessError):
+            with self.subTest(mask=mask), self.assertRaises(AccessError) as error:
                 site.require_owner({"webUrl":self.selection["source"]})
+            if isinstance(mask, AccessError):
+                self.assertEqual(error.exception.code, "HTTP403")
+            else:
+                self.assertEqual(error.exception.code, "EffectiveFullControlRequired")
+                self.assertTrue(error.exception.sign_in)
 
     def test_missing_group_identity_cannot_match_missing_membership_id(self):
         site = self.site()
         site.request.side_effect = [{"IsSiteAdmin":False},{},{"value":[{}]}]
-        with self.assertRaises(AccessError):
+        with self.assertRaises(AccessError) as error:
             site.require_owner({"webUrl":self.selection["source"]})
+        self.assertEqual(error.exception.code, "OwnerGroupUnavailable")
 
     def test_nested_directory_membership_and_microsoft_365_ownership_are_supported(self):
         group_id=str(uuid4())
