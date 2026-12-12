@@ -275,6 +275,16 @@ def run(job, save):
         job.checkpoint(progress)
     cursor = progress["sync"]
     job.state["versionmode"] = cursor["mode"]
+    if (getattr(job,"pipeline_enabled",False) is True and "pipeline" not in progress
+            and job.state.get("limited") and not job.state.get("retryafter")):
+        from pipeline_store import deadline as shared_deadline
+        until=shared_deadline(job)
+        if until>time.time():
+            return
+        if until:
+            cursor["importwindow"]=dict(limit=1,success=0)
+            job.state.update(limited="",parallel="2")
+            save("preparing",limited="",parallel="2")
     pipeline_parent.adopt(job,progress)
     if "pipeline" in progress and pipeline_parent.reconcile(job,progress,save):
         return

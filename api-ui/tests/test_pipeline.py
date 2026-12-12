@@ -287,22 +287,22 @@ class PipelineTests(TestCase):
         for group in self.progress["pipeline"]:
             change(group,"status")
         self.progress["batch"]["next"]="next"
-        more=[dict(self.rows[0],id=str(n),workid=f"0/{n}",path=f"file-{n}.txt") for n in range(60,300)]
+        more=[dict(self.rows[0],id=str(n),workid=f"0/{n}",path=f"file-{n}.txt") for n in range(60,580)]
         def resolve(job,cursor,progress):
             progress["batch"]=dict(documents=more,folders=[],removed=[],end="end")
         with patch("library_sync.resolve_page",resolve):
             parent.reconcile(self.job,self.progress,self.save)
         first,second,third,fourth=self.progress["pipeline"]
-        self.assertEqual(self.save.call_args.kwargs["downloadfiles"],"200")
+        self.assertEqual(self.save.call_args.kwargs["downloadfiles"],"480")
         self.assertNotIn("end",self.progress["sync"])
         for group in (third,fourth):
             change(group,"prepared")
         parent.reconcile(self.job,self.progress,self.save)
-        self.assertEqual(self.save.call_args.kwargs["downloadready"],"200")
+        self.assertEqual(self.save.call_args.kwargs["downloadready"],"480")
         change(first,"done")
         send.reset_mock()
         parent.reconcile(self.job,self.progress,self.save)
-        self.assertEqual(self.save.call_args.kwargs["downloadready"],"100")
+        self.assertEqual(self.save.call_args.kwargs["downloadready"],"240")
         self.assertEqual(self.save.call_args.kwargs["downloadfiles"],"40")
         self.assertEqual(sum(call.args[-1]=="import" for call in send.call_args_list),1)
         self.assertEqual(self.progress["sync"]["page"],0)
@@ -375,3 +375,83 @@ class PipelineTests(TestCase):
         self.assertEqual(json.loads(state["diagnostics"]),dict(pipelinecheck="ok",pagefolders="6"))
         self.assertEqual(state["importactive"],"2")
         self.assertNotIn("pipelinecheck",state)
+
+    def test_sibling_pause_does_not_extend_throttle_or_count_as_remote_error(self):
+        from urllib.error import HTTPError
+        data=self.group()
+        pressure=worker.SharedPressure(self.job)
+        with patch.object(store,"deadline",return_value=220),patch("pipeline_worker.time",return_value=105):
+            pressure.refresh=103
+            with self.assertRaises(HTTPError) as raised:
+                pressure.check()
+            with patch.object(store,"throttle") as throttle:
+                worker.retry(self.job,data,raised.exception,pressure)
+                throttle.assert_not_called()
+        self.assertEqual((data["error"],data["due"]),("SharedBackoff",220))
+        self.assertNotIn("attempts",data)
+
+    def test_remote_backoff_records_stage_and_honors_long_retry_after(self):
+        from urllib.error import HTTPError
+        data=self.group()
+        data["step"]="verify"
+        with patch.object(store,"throttle",return_value=400) as throttle:
+            worker.retry(self.job,data,HTTPError("",429,"Too Many Requests",{"Retry-After":"300"},None),Pressure())
+            throttle.assert_called_once_with(self.job,300)
+        self.assertEqual(data["pressurestage"],"verify")
+        self.assertEqual(data["limited"],"HTTP429")
+
+    @patch.object(store,"send")
+    def test_recover_from_old_pressure_and_refill_without_overwriting_existing(self,send):
+        self.group()
+        self.job.state["limited"]="HTTP429"
+        self.progress["refillblocked"]=True
+        with patch.object(store,"deadline",return_value=10**11):
+            parent.reconcile(self.job,self.progress,self.save)
+        for group in self.progress["pipeline"]:
+            blob=store.record(self.blobs,self.uid,group["child"])
+            data=store.read(blob)
+            data.update(step="status",due=10**11)
+            blob.upload_blob(store.encoded(data),overwrite=True)
+        for i in range(60,78):
+            self.rows.append(dict(self.rows[0],id=str(i),path=f"extra-{i}",workid=f"0/{i}"))
+        self.job.optional_item.side_effect=lambda path: path!="extra-77"
+        with patch.object(store,"deadline",return_value=1):
+            parent.reconcile(self.job,self.progress,self.save)
+        self.assertEqual(self.progress["pipeline"][-1]["ids"],["77"])
+        self.assertEqual(self.save.call_args.kwargs["limited"],"")
+        self.assertEqual(self.save.call_args.kwargs["importlimit"],"1")
+        self.assertTrue(all(r["serial"] for r in self.rows[60:77]))
+
+    def test_queue_publication_waits_for_closed_package_and_preserves_last_cleanup(self):
+        from threading import Barrier, get_ident
+        data=self.group()
+        local=data["local"]
+        package=local["package"]
+        rows=local["batch"]["documents"][:3]
+        local["batch"]["documents"]=rows
+        package["ids"]=[r["id"] for r in rows]
+        for index,row in enumerate(rows):
+            local["outcomes"][row["id"]]["import"].update(phase="verified",cleaned="yes",lastInPackage=index==2)
+        package["import"]=dict(job=package["child"],parent=self.uid,phase="submitted",cleaned="yes")
+        self.assertFalse(steps.publish_ready(self.job,local,rows))
+        package["import"]["phase"]="verified"
+        package["import"]["parent"]="foreign"
+        self.assertFalse(steps.publish_ready(self.job,local,rows))
+        package["import"]["parent"]=self.uid
+        self.job.source=Mock(return_value=Mock())
+        owner=get_ident()
+        barrier=Barrier(2,timeout=4)
+        self.job.checkpoint=Mock()
+        def process(worker,row,progress):
+            if row==rows[-1]:
+                self.assertEqual(get_ident(),owner)
+                self.assertTrue(all(progress["outcomes"][r["id"]].get("outcome") for r in rows[:2]))
+            else:
+                self.assertNotEqual(get_ident(),owner)
+                self.assertTrue(all(progress["outcomes"][r["id"]].get("publishing") for r in rows[:2]))
+                self.job.checkpoint.assert_called_once()
+                barrier.wait()
+            progress["outcomes"][row["id"]]["outcome"]="created"
+        with patch.object(LibraryJob,"process_document",autospec=True,side_effect=process):
+            steps.publish(self.job,local)
+        self.assertTrue(all(local["outcomes"][r["id"]]["outcome"]=="created" for r in rows))

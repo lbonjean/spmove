@@ -49,7 +49,7 @@ def publish(job,progress):
     for i,row in enumerate(rows):
         if outcomes[row["id"]].get("outcome"):
             continue
-        if not publish_ready(job,progress,rows[i:i+3]):
+        if not publish_ready(job,progress,rows[i:i+2]):
             job.process_document(row,progress)
         job.checkpoint(progress)
 

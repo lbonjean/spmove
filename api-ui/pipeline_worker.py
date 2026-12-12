@@ -18,6 +18,7 @@ class SharedPressure(Pressure):
     def __init__(self,job):
         super().__init__()
         self.job=job
+        self.shared_until=0
         self.refresh=time()+2
 
     def check(self):
@@ -29,6 +30,7 @@ class SharedPressure(Pressure):
                     until=store.deadline(self.job)
                     self.refresh=now+2
                     if until>now:
+                        self.shared_until=until
                         self.status=429
                         self.delay=int(until-now)+1
             super().check()
@@ -63,6 +65,9 @@ def retry(job,data,error,pressure):
         code="HTTP"+str(error.code)
         delay=(error.headers or {}).get("Retry-After","")
         error.close()
+    if getattr(pressure,"shared_until",0) and code=="HTTP429" and isinstance(error,HTTPError) and error.reason=="Backoff":
+        data.update(due=pressure.shared_until,error="SharedBackoff")
+        return
     if pressure.status:
         code="HTTP"+str(pressure.status)
         delay=str(pressure.delay)
@@ -73,6 +78,7 @@ def retry(job,data,error,pressure):
     if code in ("HTTP429","HTTP503"):
         seconds=max(int(delay) if str(delay).isdecimal() else 0,min(900,30*2**min(5,data["attempts"])))
         data["limited"]=code
+        data["pressurestage"]=data["step"]
         data["due"]=store.throttle(job,seconds)
         if data["attempts"]<=10:
             return
@@ -117,11 +123,14 @@ def consume(stage,body):
             if until>time():
                 data["due"]=until
             else:
-                if until:
+                if until and time()-until<300:
                     job.state["parallel"]="1"
+                elif stage=="verify":
+                    job.state["parallel"]="2"
                 try:
                     step,delay=pipeline_steps.advance(job,data,save)
                     data.update(step=step,due=time()+delay,attempts=0,error="")
+                    data.pop("limited",None)
                     if pressure.low or pressure.status:
                         data["limited"]="quota"
                         data["due"]=max(data["due"],store.throttle(job,max(60,pressure.delay)))

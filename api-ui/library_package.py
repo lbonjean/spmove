@@ -10,14 +10,14 @@ from copy_timing import timed
 from copy_pressure import width
 
 
-def candidates(rows, limit=16):
+def candidates(rows, limit=16, *, max_bytes=100_000_000):
     names, chosen = set(), []
     count = size = 0
     for row in rows:
         name = row["path"].split("/")[-1].casefold()
         count += len(row["versions"])
         size += sum(v["bytes"] for v in row["versions"])
-        if name in names or count > max(100,limit) or size > 100_000_000 or len(chosen) == limit:
+        if name in names or count > max(100,limit) or size > max_bytes or len(chosen) == limit:
             break
         chosen.append(row)
         names.add(name)
@@ -95,11 +95,13 @@ def verify_member(child):
     return result
 
 
-def start(job, progress, rows, *, limit=None):
+def start(job, progress, rows, *, limit=None,skip_existing=False):
     minimum=1 if limit is not None else 2
     if len(rows) < minimum:
         return False
-    proposed = candidates(rows,limit or (32 if job.state.get("sync") and job.state.get("versionmode")=="current" else 16))
+    current=job.state.get("sync") and job.state.get("versionmode")=="current"
+    proposed = candidates(rows,limit or (32 if current else 16),
+                          max_bytes=200_000_000 if limit and current else 100_000_000)
     if len(proposed) < minimum:
         return False
     members = []
@@ -111,10 +113,16 @@ def start(job, progress, rows, *, limit=None):
             break
         try:
             if job.optional_item(row["path"]):
+                if skip_existing:
+                    row["serial"]=True
+                    continue
                 break
         except TrialError as error:
             if error.code not in ("HTTP400","HTTP403","DestinationParentMismatch"):
                 raise
+            if skip_existing:
+                row["serial"]=True
+                continue
             break  # Process individually, recording the failure without a write.
         members.append(row)
     if len(members) < minimum:
@@ -199,8 +207,15 @@ def advance(job, progress):
 
 def publish_ready(job,progress,rows):
     """Publish distinct, already verified new files. Keep replacements and cleanup serial."""
-    if not progress.get("inline") or progress["sync"]["mode"] != "current" or "package" in progress:
+    if not progress.get("inline") or progress["sync"]["mode"] != "current":
         return False
+    package=progress.get("package")
+    if package is not None:
+        # Only the leased queue verifier has a closed package at publication.
+        state=package.get("import",{})
+        if (state.get("phase")!="verified" or state.get("cleaned")!="yes"
+                or state.get("job")!=package.get("child") or state.get("parent")!=job.job):
+            return False
     from library_job import LibraryJob
     outcomes = progress["outcomes"]
     chosen = []
@@ -209,6 +224,8 @@ def publish_ready(job,progress,rows):
         result = outcomes.get(row["id"],{})
         state = result.get("import",{})
         parent = progress["folders"].get(row["path"].rpartition("/")[0],{})
+        if package is not None and (state.get("package")!=package["child"] or row["id"] not in package["ids"]):
+            return False
         if (state.get("phase") != "verified" or not state.get("package") or state.get("lastInPackage",True)
                 or state.get("sourceitem") != row["id"] or state.get("sourceetag") != row["etag"]
                 or state.get("parent") != job.job or result.get("child") != state.get("job")

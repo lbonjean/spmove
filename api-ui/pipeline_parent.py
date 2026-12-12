@@ -86,7 +86,7 @@ def adopt(job,progress):
 def refill(job,progress):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
     from library_sync import ensure_folder
-    prepared=0
+    prepared=duplicates=unprepared=oversize=0
     active={key for group in progress["pipeline"] for key in group["ids"]}
     rows=progress["batch"]["documents"]
     paths={row["path"].casefold() for row in rows if row["id"] in active}
@@ -98,6 +98,10 @@ def refill(job,progress):
             continue
         name=path.rsplit("/",1)[-1]
         if name in names:
+            duplicates+=1
+            continue
+        if sum(v["bytes"] for v in row["versions"])>200_000_000:
+            oversize+=1
             continue
         parent=row["path"].rpartition("/")[0]
         if parent not in progress["folders"] and prepared<12:
@@ -105,23 +109,22 @@ def refill(job,progress):
             prepared+=1
         folder=progress["folders"].get(parent)
         if not folder or folder.get("blocked"):
+            unprepared+=1
             continue
         paths.add(path)
         names.add(name)
         available.append(row)
+    progress["batch"]["selection"]=dict(eligible=len(available),duplicates=duplicates,
+                                        unprepared=unprepared,oversize=oversize)
     if not available:
         return False
     planner=copy(job)
     planner.checkpoint=lambda data: None
     scratch=dict(outcomes={},folders=progress["folders"])
-    for _ in range(12):
-        if not available:
-            return False
-        if library_package.start(planner,scratch,available,limit=100):
-            break
-        # An existing or oversized file stays with the serial owner.
-        available.pop(0)
-    else:
+    # Keep protected paths with the serial owner without cutting a package
+    # short or probing the same existing file on every refill.
+    limit=240 if job.state.get("sync")=="current" else 100
+    if not library_package.start(planner,scratch,available,limit=limit,skip_existing=True):
         return False
     progress["pipeline"].append(scratch["package"])
     job.checkpoint(progress)
@@ -172,14 +175,21 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
             visible["outcomes"].update(data["local"]["outcomes"])
     stages=",".join(d["step"] for d in states)
     signals=[d["limited"] for d in states if d.get("limited")]
-    if signals:
-        job.state.update(limited=signals[0],parallel="2")
+    until=store.deadline(job)
+    cooling=until>time()
+    if cooling:
+        job.state.update(limited=next(iter(signals),"quota"),parallel="2")
+    elif until and job.state.get("limited"):
+        job.state.update(limited="",parallel="2")
+        progress["sync"]["importwindow"]=dict(limit=1,success=0)
+        progress.pop("refillblocked",None)
     details=dict(pipelineerrors=",".join(d.get("error","") or "-" for d in states))
     details["pipelinecheck"]=",".join(d.get("diagnosis","-") for d in states)[:500]
     details["packagepolls"]=",".join(str(d.get("polls",0)) for d in states)
     details["importevent"]=",".join(d["local"]["package"].get("import",{}).get("lastevent","-") for d in states)
-    if signals:
-        details.update(limited=signals[0],parallel="2")
+    if until:
+        details.update(limited=job.state.get("limited",""),parallel=job.state.get("parallel","2"))
+    details["pressurestage"]=",".join(sorted({d["pressurestage"] for d in states if d.get("pressurestage")}))
     pending=[d for d in states if d["step"] in (*store.STAGES,*buffer.WAITING)]
     if not any(d["step"] in store.STAGES for d in pending) and any(d["step"]=="uncertain" for d in states):
         report(save,visible,"indeterminate",error="ChildImportUncertain",pipelinestages=stages,**details)
@@ -215,7 +225,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
         progress["pipeline"]=[g for g in progress["pipeline"] if g["child"] in remaining]
         if merged:
             job.checkpoint(progress)
-        if len(remaining)==len(pending):
+        if not cooling and len(remaining)==len(pending):
             buffer.release(job,pending,limit)
         # Notify new work before spending time resolving another page.
         notified=progress.setdefault("notified",{})
@@ -228,7 +238,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
                     notified[key]=dict(stage=stage,at=time())
         if (len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<2
                 and sum(d["step"]=="package" for d in pending)<3
-                and not signals and not job.state.get("limited") and len(remaining)==len(pending)):
+                and not cooling and not job.state.get("limited") and len(remaining)==len(pending)):
             if monotonic()>=deadline:
                 # A previous iteration added durable work. Publish a sample and
                 # yield the lease before resolving another page or package.
@@ -242,6 +252,10 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
                 progress["refillblocked"]=True
                 job.checkpoint(progress)
         batch=progress["batch"]
+        details.update(selection=batch.get("selection",{}),
+                       packagefiles=[len(d["local"]["package"]["ids"]) for d in pending],
+                       packagebytes=[sum(v["bytes"] for r in d["local"]["batch"]["documents"]
+                                         for v in r["versions"]) for d in pending])
         details.update(importactive=str(buffer.occupied(pending)),importlimit=str(limit),
                        importwaiting=str(sum(d["step"]=="prepared" for d in pending)),
                        aheadreason=batch.get("aheadreason","end" if "end" in batch else ""),

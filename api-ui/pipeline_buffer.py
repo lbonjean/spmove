@@ -5,7 +5,7 @@ from time import time
 import pipeline_store as store
 
 MAX_PACKAGES=16
-MAX_IMPORTS=6
+MAX_IMPORTS=3
 WAITING=("ready","prepared")
 IN_FLIGHT=("import","status")
 
@@ -18,6 +18,7 @@ def occupied(pending):
 def capacity(job,cursor,states):
     """Probe one more slot only after verified work at a saturated limit."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
+    window["limit"]=min(MAX_IMPORTS,window["limit"])
     if job.state.get("limited") or any(d.get("limited") for d in states):
         window.update(limit=1,success=0)
     elif job.state.get("sync")=="current":
@@ -73,6 +74,8 @@ def extend(job,progress):
 def release(job,pending,limit):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     used=occupied(pending)
+    if sum(d["step"]=="verify" for d in pending)>=2:
+        return
     for data in pending:
         stage=data["step"]
         if stage not in WAITING or (stage=="prepared" and used>=limit):
