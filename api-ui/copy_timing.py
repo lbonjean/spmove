@@ -18,6 +18,6 @@ def timed(stats,key):
 
 
 def summary(cursor,section="timing"):
-    # All counters are cumulative milliseconds. crypto measures thread CPU
+    # Durations are cumulative milliseconds. reused counts files. crypto measures thread CPU
     # inside stage/manifest. checkpoint time overlaps the business operations.
-    return ",".join(f"{key}={value//1_000_000}" for key,value in sorted(cursor.get(section,{}).items()))
+    return ",".join(f"{key}={value if key == 'reused' else value//1_000_000}" for key,value in sorted(cursor.get(section,{}).items()))

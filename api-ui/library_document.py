@@ -47,8 +47,15 @@ def advance(job, progress, outcome, initial, factory=None):
     if state["phase"] == "submitted":
         for pause in (0, 4, 8, 12):
             if pause:
-                with timed(progress.get("sync",{}).get("timing" if factory else "solo"),"wait"):
-                    time.sleep(pause)
+                delay = pause
+                if factory and progress.get("sync",{}).get("mode") == "current":
+                    from next_reads import read_ahead
+                    started = time.monotonic()
+                    read_ahead(job,progress,pause)
+                    delay = max(0,pause-(time.monotonic()-started))
+                if delay:
+                    with timed(progress.get("sync",{}).get("timing" if factory else "solo"),"wait"):
+                        time.sleep(delay)
             try:
                 trial().verify(save)
             except TrialError as error:

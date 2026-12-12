@@ -231,3 +231,39 @@ class DirectReadTests(TestCase):
         with patch("trial_import.time.thread_time_ns",side_effect=clock):
             cost=upload_encrypted(container,"private",chunks(),bytes(32))
         self.assertEqual(summary({"timing":{"crypto":cost}}),"crypto=4")
+
+    def test_prefetch_only_in_wait_and_reuse_only_the_bound_source_revision(self):
+        import next_reads
+        from library_package import Package
+        from uuid import uuid4
+        job=Mock(state={"sourcesite":"s","sourcedrive":"d"},read_deadline=float("inf"),job=str(uuid4()))
+        job.next_for=None
+        rows=[dict(path=i,id=i,etag="t",versions=[{"bytes":3}]) for i in "abc"]
+        progress=dict(inline=True,sync=dict(mode="current",timing={}),folders={"":{"id":"root"}},
+                      batch={"documents":rows},outcomes={"a":{}},package=dict(child="k",ids=["a"]))
+        def read(source,site,drive,item,mode,buffer,expected_etag):
+            buffer["payloads"]["url"]=b"abc"
+            return {"itemId":item}
+        with patch("next_reads.inventory",side_effect=read) as fetch:
+            next_reads.read_ahead(job,progress,4)
+            fetch.assert_not_called()
+            progress["package"]["import"]=dict(phase="submitted",importid="ok")
+            next_reads.read_ahead(job,progress,4)
+            next_reads.read_ahead(job,progress,4)
+            self.assertEqual(fetch.call_count,2)
+        self.assertNotIn("payloads",str(progress))
+        progress["package"]["ids"]=["b","c"]
+        state=dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",phase="preparing",
+                   versionmode="current",**job.state)
+        for key in "bc":
+            progress["outcomes"][key]={"import":dict(state,sourceitem=key,sourceetag="t" if key=="b" else "new")}
+        package=Package(state,job,progress)
+        for child in package.members:
+            child.prepare_source=Mock(side_effect=lambda *a:a[-1])
+        with patch("trial_import.inventory",return_value={"itemId":"fresh"}) as read_now:
+            result=prepare_current(package.members,Mock(),"api",{},progress["sync"]["timing"])
+            read_now.assert_called_once()
+            self.assertEqual(read_now.call_args.kwargs["expected_etag"],"new")
+        self.assertEqual(result,[{"itemId":"b"},{"itemId":"fresh"}])
+        self.assertEqual(progress["sync"]["timing"]["reused"],1)
+        self.assertEqual(package.members[0].buffer["payloads"]["url"],b"abc")

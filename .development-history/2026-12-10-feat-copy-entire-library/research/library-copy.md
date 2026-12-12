@@ -137,3 +137,18 @@ Azure Monitor reported a mean of 0.94% across 20 one-minute Function App CPU ave
 The first timers were captured after the final checkpoint of an invocation. A large standalone transfer produced a transient cumulative duration that decreased after restart. Persist the publication result after adding elapsed time, preserving immediate checkpoints on errors. Report separate single-file phase counters. The observed 574,421,350 byte jump between 15:34:54 and 15:37:33 UTC preceded these separate counters. Do not infer stage proportions for large files from the earlier small files.
 
 Between the last standalone result at 15:39:09 and the 15:44:03 report, 68 more files passed verification. The corresponding measured group counters increased by 31.893 s for initial source reads, 5.108 s for source ETag checks, 0.530 s of source authentication, 13.107 s for destination path lookups, 19.113 s for mixed staging I/O, 48.001 s of deliberate polling delays, 2.582 s for progress requests, 31.471 s for temporary destination readback and 73.948 s for publication and final checks. Publication includes a source ETag check. Thread CPU for AES and padding was 0.092 s and is included in staging and manifest elapsed time. Checkpoint elapsed time increased by about 1.4 s, overlapping some phases. Treat these as phase samples, not a sum of the entire wall time. Package processing crossed reporting boundaries. The aggregate package timer can omit interrupted work and is not used for attribution. Azure Monitor app CPU minute averages ranged from 0.50% to 1.00% in the 15:34 through 15:43 UTC sample. The app has no Application Insights resource in this resource group. No telemetry service was added.
+
+## Python and .NET HTTP comparison
+
+On 12 December the Azure configuration showed Python 3.12 with 2,048 MB per instance and a maximum of 40 instances. Job delivery currently passes one job ID and takes a renewable lease on its control container. Extra instances cannot process the same job while its lease is held. During polling delays the Worker may now read up to 16 MiB of small source files ahead in memory. Reuse requires matching site, drive, item and ETag. Seven reused reads were confirmed by 15:56:40 UTC. The live job also registered a DestinationChangedBeforePublish conflict. No change to the publication guard.
+
+The local HTTP test used a separate loopback server process with 60 ms simulated latency, 128 requests of 32 KiB and SHA-256 comparison on each response. Python 3.12 and .NET 10 ran sequentially against the same server. Results below are median elapsed seconds of three runs. No customer data, Azure services, TLS or throttling were involved. The first exploratory run with an in-process server was excluded due to potential interpreter contention.
+
+| Concurrent requests | Python urllib threads | Python persistent connections | Python aiohttp | C# HttpClient |
+| --- | ---: | ---: | ---: | ---: |
+| 1 | 7.882 | 7.823 | 7.824 | 7.832 |
+| 4 | 2.024 | 2.006 | 1.982 | 1.963 |
+| 16 | 0.527 | 0.518 | 0.523 | 0.496 |
+| 32 | 0.291 | 0.276 | 0.285 | 0.252 |
+
+Throughput gain is Python elapsed time divided by C# elapsed time minus one. Against threaded urllib this gives 3.1%, 6.3% and 15.5% at 4, 16 and 32 requests. Against aiohttp it gives 1.0%, 5.4% and 13.1%. These figures do not predict end-to-end migration speed. No language migration was deployed.

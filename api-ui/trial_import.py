@@ -505,11 +505,18 @@ def upload_encrypted(container, name, chunks, key, digest=None):
 def prepare_current(members, source, api, settings, stats=None):
     """Parallelize only source reads, retaining ordered evidence and serial destination writes."""
     lanes = min(4,len(members))
+    if stats is not None:
+        stats["reused"] = stats.get("reused",0)+sum(bool(vars(m).get("prefetched")) for m in members)
     def read(group):
         reader = source.independent_reader()
         buffer = {"remaining":4*1024*1024, "payloads":{}}
         results = []
         for child in group:
+            cached = vars(child).pop("prefetched",None)
+            if cached:
+                _,rows,child.buffer = cached
+                results.append(rows)
+                continue
             child.buffer = buffer
             state = child.state
             try:

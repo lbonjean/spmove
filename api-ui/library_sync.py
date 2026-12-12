@@ -299,6 +299,7 @@ def run(job, save):
     if not compatible([],settings,cursor["mode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
         raise TrialError("DestinationSettingsInvalid")
     deadline = time.monotonic()+100
+    job.read_deadline = deadline
     last_report = time.monotonic()
     while "end" not in cursor:
         if time.monotonic() >= deadline:

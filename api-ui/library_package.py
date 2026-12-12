@@ -34,6 +34,10 @@ class Package(Trial):
         for identity in progress["package"]["ids"]:
             child = Trial(progress["outcomes"][identity]["import"], job.blobs, job.credential)
             child.guard = self.guard
+            if (state["phase"] == "preparing" and state.get("versionmode") == "current"
+                    and getattr(job,"next_files",None)):
+                from next_reads import key
+                child.prefetched = job.next_files.pop(key(child.state),None)
             self.members.append(child)
 
     def read_back(self, save, recovering=False):
