@@ -72,6 +72,33 @@ def scan_page(graph, scan):
     return rows
 
 
+def scan_group(graph, scan, pool):
+    """Advance up to four independent folder cursors as one transaction."""
+    pending = scan["pending"]
+    if scan["next"] or (len(pending) == 1 and len(pending[-1]) == 3):
+        return scan_page(graph, scan)
+    group = pending[-4:]
+
+    def read(entry):
+        cursor = dict(base=scan["base"], pending=[entry[:3]], documents=0,
+                      next=entry[3] if len(entry) == 5 else None,
+                      seen=list(entry[4]) if len(entry) == 5 else [])
+        rows = scan_page(graph, cursor)
+        if cursor["next"]:
+            cursor["pending"][-1].extend([cursor["next"], cursor["seen"]])
+        return rows, cursor["pending"], cursor["documents"]
+
+    # No shared progress changes until every response has passed validation.
+    results = list(pool.map(read, group))
+    del pending[-len(group):]
+    rows = []
+    for page, children, count in results:
+        pending.extend(children)
+        scan["documents"] += count
+        rows.extend(page)
+    return rows
+
+
 def select_tree(rows, limit):
     """Validate identities across all pages before applying a deterministic cap."""
     documents, folders, ids, paths = [], [], set(), set()

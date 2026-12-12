@@ -1,4 +1,5 @@
 """Durable library preview and new-file copy using verified, isolated document imports."""
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ from uuid import UUID, uuid4, uuid5
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 
-from library_inventory import start_scan, scan_page, select_tree, revisions, compatible
+from library_inventory import start_scan, scan_group, select_tree, revisions, compatible
 from source_inventory import GRAPH, SourceGraph, inventory, segment
 from trial_import import Trial, TrialError
 from version_comparison import compare_selected
@@ -111,13 +112,14 @@ class LibraryJob(Trial):
         for _ in range(SCAN_BATCHES):
             deadline = time.monotonic() + 25
             rows = []
-            for _ in range(128):
-                if not scan["pending"]:
-                    break
-                self.check_cancel()
-                rows.extend(scan_page(source, scan))
-                if time.monotonic() >= deadline or len(rows) >= 10000:
-                    break
+            with ThreadPoolExecutor(max_workers=4) as readers:
+                for _ in range(128):
+                    if not scan["pending"]:
+                        break
+                    self.check_cancel()
+                    rows.extend(scan_group(source, scan, readers))
+                    if time.monotonic() >= deadline or len(rows) >= 10000:
+                        break
             if rows or scan["pending"]:
                 # An interrupted upload cannot replace a part referenced by a newer cursor.
                 part = "tree/" + str(uuid4()) + ".json"
