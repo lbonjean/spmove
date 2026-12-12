@@ -16,6 +16,8 @@ from trial_import import Trial, TrialError
 from version_comparison import compare_selected
 import folder_metadata
 
+SCAN_BATCHES = 4
+
 
 def claim_key(state):
     binding = state["desttenant"] + ":" + state["destdrive"]
@@ -98,22 +100,30 @@ class LibraryJob(Trial):
     def scan_tree(self, source, progress, save):
         self.operation = "source-tree"
         scan = progress.setdefault("scan", start_scan(self.state["sourcedrive"]))
-        deadline = time.monotonic() + 40
-        rows = []
-        for _ in range(64):
+        # Older scans have no folder counter. Recover it once from the committed parts.
+        if "folders" not in scan:
+            scan["folders"] = sum(len(self.saved(part)) for part in scan["parts"]) - scan["documents"]
+        for _ in range(SCAN_BATCHES):
+            deadline = time.monotonic() + 25
+            rows = []
+            for _ in range(128):
+                if not scan["pending"]:
+                    break
+                rows.extend(scan_page(source, scan))
+                if time.monotonic() >= deadline or len(rows) >= 10000:
+                    break
+            if rows or scan["pending"]:
+                # An interrupted upload cannot replace a part referenced by a newer cursor.
+                part = "tree/" + str(uuid4()) + ".json"
+                self.report(part, rows)
+                scan["parts"].append(part)
+                scan["folders"] += sum(row[3] for row in rows)
+                self.checkpoint(progress)
             if not scan["pending"]:
                 break
-            rows.extend(scan_page(source, scan))
-            if time.monotonic() >= deadline or len(rows) >= 10000:
-                break
-        if rows or scan["pending"]:
-            # An interrupted upload cannot replace a part referenced by a newer cursor.
-            part = "tree/" + str(uuid4()) + ".json"
-            self.report(part, rows)
-            scan["parts"].append(part)
-            self.checkpoint(progress)
+            save("inventorying", stage="tree", scanned=str(scan["documents"]),
+                 scannedfolders=str(scan["folders"]), retries="0", retryafter="")
         if scan["pending"]:
-            save("inventorying", scanned=str(scan["documents"]), retries="0")
             return None
 
         def all_rows():
@@ -145,7 +155,9 @@ class LibraryJob(Trial):
                 source, self.state["sourcedrive"], row, self.state["versionmode"]))
             self.checkpoint(progress)
         if len(pending) > 5:
-            save("inventorying", scanned=str(len(progress["documents"])), retries="0")
+            save("inventorying", stage="versions", scanned=str(len(progress["documents"])),
+                 selected=str(len(selection["documents"])), available=str(selection["available"]),
+                 retries="0", retryafter="")
             return
         documents = [progress["documents"][row["id"]] for row in selection["documents"]]
         settings = self.settings()
@@ -163,7 +175,7 @@ class LibraryJob(Trial):
             folder["attributes"] = folder_metadata.snapshot(source, self.state["sourcedrive"], folder, columns, warnings)
         self.checkpoint(progress)
         self.report("library-inventory.json", result)
-        save("preview", selected=str(len(documents)), available=str(selection["available"]),
+        save("preview", stage="preview", scanned=str(len(documents)), selected=str(len(documents)), available=str(selection["available"]),
              foldercount=str(len(selection["folders"])),
              selectedbytes=str(sum(v["bytes"] for row in documents for v in row["versions"])),
              versioncount=str(sum(len(row["versions"]) for row in documents)),
@@ -378,7 +390,7 @@ class LibraryJob(Trial):
                 if child["phase"] == "indeterminate":
                     uncertain = True
         phase = "indeterminate" if uncertain else "completed" if done else "preparing"
-        save(phase, **{key:str(value) for key,value in counts.items()}, updated="0",
+        save(phase, stage="copy", **{key:str(value) for key,value in counts.items()}, updated="0",
              writtenbytes=str(sum(row.get("written", 0) for row in outcomes.values())),
              warnings=str(len(progress["warnings"])), error="ChildImportUncertain" if uncertain else "")
         if done and not uncertain:

@@ -3,16 +3,18 @@ import {ref,onMounted,onUnmounted} from 'vue'
 import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
 import Select from 'primevue/select'
-import {libraryOptions,volume} from './library-form'
+import LibraryProgress from './LibraryProgress.vue'
+import {libraryOptions,volume,type ProgressJob} from './library-form'
 
 type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
-type Job={job:string,file:string,phase:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
- selected?:string,available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
- compatible?:string,scanned?:string,created?:string,updated?:string,skipped?:string,conflicted?:string,failed?:string,warnings?:string,cleaned?:string,
+type Job=ProgressJob & {job:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
+ available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
+ compatible?:string,warnings?:string,cleaned?:string,
  revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string}
 const user=ref(''), ready=ref(false), busy=ref(false), error=ref(''), notice=ref('')
-const statusError=ref('')
+const statusError=ref(''), checked=ref(0)
+let refreshId=0, lastShown=0
 const signInSide=ref('')
 const grants=ref<Grant[]>([])
 const source=ref(''),destination=ref(''),file=ref('')
@@ -29,8 +31,15 @@ async function api(action:string, data?:object) {
  return result
 }
 async function refresh(first=false){
- const r=await api('jobs'); jobs.value=r.jobs;statusError.value=''
- if(first){const saved=new URLSearchParams(location.search);source.value=saved.get('source') || r.source; destination.value=saved.get('destination') || r.destination}
+ const id=++refreshId
+ const r=await api('jobs').catch(e=>{if(id>lastShown)throw e})
+ if(id<=lastShown)return
+ lastShown=id
+ const rank=(j:Job)=>['inventory-requested','inventorying','requested','preparing','submitted','dispatching'].includes(j.phase)?0:j.phase==='preview'?1:2
+ jobs.value=r.jobs.sort((a:Job,b:Job)=>rank(a)-rank(b)||(b.lastchange||'').localeCompare(a.lastchange||''))
+ checked.value=Date.now()
+ statusError.value=''
+ if(first && !source.value){const saved=new URLSearchParams(location.search);source.value=saved.get('source') || r.source; destination.value=saved.get('destination') || r.destination}
 }
 async function run(fn:()=>Promise<void>){
  busy.value=true;error.value='';notice.value=''
@@ -69,7 +78,10 @@ async function confirm(job:string){
 let timer:ReturnType<typeof setInterval>
 onMounted(async()=>{await run(async()=>{
  const r=await fetch('/.auth/me');user.value=(await r.json()).clientPrincipal?.userDetails || ''
- if(user.value){await refresh(true);timer=setInterval(()=>refresh().catch(e=>{statusError.value=e.message}),15000)}
+ if(user.value){
+  timer=setInterval(()=>refresh(!checked.value).catch(e=>{statusError.value=e.message}),15000)
+  await refresh(true).catch(e=>{statusError.value=e.message})
+ }
 });ready.value=true})
 onUnmounted(()=>clearInterval(timer))
 </script>
@@ -79,7 +91,9 @@ onUnmounted(()=>clearInterval(timer))
 <p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
 <Button v-if="signInSide" :label="signInSide==='source'?'Aanmelden bij brontenant':'Aanmelden bij doeltenant'" @click="run(signIn)" :disabled="busy"/>
 <a v-if="ready && !user" href="/.auth/login/aad?post_login_redirect_uri=/">Aanmelden met Microsoft</a>
-<template v-if="user && source">
+<template v-if="user">
+<p v-if="!source && statusError" role="alert">{{statusError}}</p>
+<template v-if="source">
 <form @submit.prevent="run(choose)"><label>Bronlink<InputText required type="url" v-model="source" @update:model-value="reset"/></label><label>Doellink<InputText required type="url" v-model="destination" @update:model-value="reset"/></label><Button type="submit" label="Bibliotheken ophalen" :disabled="busy"/></form>
 <section v-if="grants.some(g=>!g.ready)"><h2>Sitetoegang instellen</h2><p v-for="g in grants" :key="g.side">{{g.site}} · {{g.principal}} · {{g.role}} · {{g.ready?'Aanwezig':'Ontbreekt'}}</p><Button label="Ontbrekende sitegrants toestaan" @click="run(setupAccess)" :disabled="busy"/></section>
 <form v-if="sources.length && destinations.length" @submit.prevent="run(submit)">
@@ -94,15 +108,17 @@ onUnmounted(()=>clearInterval(timer))
  <label v-else>Bestandsnaam of pad binnen de bronbibliotheek<InputText required v-model="file"/></label>
  <Button type="submit" :label="copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
 </form>
-<section><h2>Mijn opdrachten</h2><p v-if="statusError" role="alert">Status ophalen mislukt. {{statusError}} De ingediende opdracht loopt verder.</p><p v-if="!jobs.length && !statusError">Je hebt nog geen kopieopdrachten ingediend.</p>
+<section><h2>Mijn opdrachten</h2>
+<small v-if="checked">Gecontroleerd om {{new Date(checked).toLocaleTimeString('nl-BE')}} · automatische controle elke 15 seconden</small><p v-if="statusError" role="alert">Status ophalen mislukt. {{statusError}} De ingediende opdracht loopt verder.</p><p v-if="!jobs.length && !statusError">Je hebt nog geen kopieopdrachten ingediend.</p>
 <article v-for="j in jobs" :key="j.job">
  <strong>{{j.kind==='library'?j.sourcename+' → '+j.destname:j.file}}</strong> · {{labels[j.phase] || j.phase}}<small>{{j.job}}</small>
  <template v-if="j.kind==='library'">
   <p>{{j.versionmode==='current'?'Alleen de huidige versie':'Alle versies'}} · {{j.limit?'maximaal '+j.limit+' documenten':'alle documenten'}}</p>
-  <p v-if="j.selected!==undefined && j.selected!==null">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
-  <p v-else-if="j.scanned">{{j.scanned}} documenten geïnventariseerd</p>
+  <LibraryProgress :job="j" :checked="checked" />
+  <p v-if="j.versioncount!=null">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
+
   <p v-if="j.created!==undefined && j.created!==null">Aangemaakt {{j.created}} · Bijgewerkt {{j.updated}} · Overgeslagen {{j.skipped}} · Conflicten {{j.conflicted}} · Mislukt {{j.failed}} · Geschreven {{volume(j.writtenbytes)}}</p>
-  <p v-if="Number(j.warnings)">{{j.warnings}} waarschuwingen; details staan in het private opdrachtlog.</p>
+  <p v-if="Number(j.warnings)">{{j.warnings}} waarschuwingen. Details staan in het private opdrachtlog.</p>
   <template v-if="j.phase==='preview'">
    <p v-if="j.compatible!=='yes'" role="alert">De versie-instellingen van de doelbibliotheek zijn niet geschikt. Deze kopie kan niet worden gestart.</p>
    <p v-else>Deze preview wijzigt niets in SharePoint. Controleer de bibliotheken en selectie voordat je start.</p>
@@ -113,7 +129,7 @@ onUnmounted(()=>clearInterval(timer))
  <template v-else><p v-if="j.revisions">{{j.revisions}} versies gecontroleerd · {{j.differences}} afwijkingen</p><p v-if="j.mapped">Gemapte auteur: {{j.mapped}}</p><p v-if="j.fallback">Indiener als auteur: {{j.fallback}}</p></template>
  <p v-if="j.error">{{j.error}}</p>
 </article></section>
-</template></main></template>
+</template></template></main></template>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#18323c;font:16px/1.5 'Segoe UI',sans-serif}header,main{padding:1.2rem max(5vw,1.2rem)}header{display:flex;justify-content:space-between;align-items:center;background:#173944;color:white}header a{color:white}main{max-width:980px;margin:2rem auto}h1{font-size:clamp(2rem,4vw,3rem);margin:.5rem 0 1.5rem}form,article{padding:1.25rem;background:white;border:1px solid #d3dee0;border-radius:.5rem;margin:1rem 0}label{display:grid;gap:.3rem;margin-bottom:.8rem}section{margin-top:2rem}small{display:block;color:#546a75;overflow-wrap:anywhere}[role=alert]{color:#8e322d}
 </style>

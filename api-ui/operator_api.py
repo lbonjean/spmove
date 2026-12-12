@@ -118,10 +118,13 @@ def operator_route(req: func.HttpRequest):
                 for row in blobs.list_containers(name_starts_with="spmove-job-", include_metadata=True):
                     m = row.metadata
                     if m.get("submitter") == account["id"] and m.get("kind") != "library-document":
-                        out.append({k: unquote(m.get(k,"")) if k in ("file", "sourcename", "destname") else m.get(k) for k in (
+                        item = {k: unquote(m.get(k,"")) if k in ("file", "sourcename", "destname") else m.get(k) for k in (
                             "job","file","phase","kind","sourcename","destname","versionmode","limit","selected","available",
                             "selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
-                            "skipped","conflicted","failed","warnings","cleaned","revisions","differences","mapped","fallback","operation","error")})
+                            "skipped","conflicted","failed","warnings","cleaned","revisions","differences","mapped","fallback","operation","error",
+                            "scannedfolders","stage","retryafter")}
+                        item["lastchange"] = row.last_modified.isoformat()
+                        out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
             if req.method != "POST" or action not in ("libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)

@@ -167,7 +167,7 @@ class JobTests(unittest.TestCase):
         save = Mock()
         with patch.object(LibraryJob,"source",return_value=graph), patch.object(
                 LibraryJob,"settings",return_value=settings()) as read_settings:
-            with patch("library_job.time") as clock:
+            with patch("library_job.time") as clock, patch("library_job.SCAN_BATCHES", 1):
                 clock.monotonic.side_effect = [0,41]
                 self.job().preview(save)
             self.assertEqual(save.call_args.args, ("inventorying",))
@@ -188,13 +188,34 @@ class JobTests(unittest.TestCase):
             graph = Mock()
             graph.metadata.side_effect = [{"value":[item],"@odata.nextLink":next_url},page]
             with self.subTest(page=page), patch.object(LibraryJob,"source",return_value=graph):
-                with patch("library_job.time") as clock:
+                with patch("library_job.time") as clock, patch("library_job.SCAN_BATCHES", 1):
                     clock.monotonic.side_effect = [0,41]
                     self.job().preview(Mock())
                 with self.assertRaises(ValueError):
                     self.job().preview(Mock())
                 with self.assertRaises(ResourceNotFoundError):
                     self.job().saved("library-inventory.json")
+
+    def test_existing_tree_checkpoint_reports_folder_count_and_more_than_one_update(self):
+        from library_inventory import start_scan
+        job = self.job()
+        progress = job.progress()
+        job.report("tree/old.json", [["folder","A","e",True]])
+        progress["scan"] = dict(start_scan("src"), parts=["tree/old.json"],
+                                pending=[["items/folder","A/",["folder"]]])
+        job.checkpoint(progress)
+        graph, save = Mock(), Mock()
+        graph.metadata.side_effect = [
+            {"value":[{"id":"one","name":"one","file":{},"eTag":"e"}],
+             "@odata.nextLink":"https://graph.microsoft.com/v1.0/next"},
+            {"value":[{"id":"two","name":"two","file":{},"eTag":"e"}],
+             "@odata.nextLink":"https://graph.microsoft.com/v1.0/last"}]
+        with patch("library_job.SCAN_BATCHES",2), patch("library_job.time") as clock:
+            clock.monotonic.side_effect=[0,26,27,53]
+            job.scan_tree(graph,progress,save)
+        self.assertEqual([call.kwargs["scanned"] for call in save.call_args_list],["1","2"])
+        self.assertEqual(save.call_args.kwargs["scannedfolders"],"1")
+        self.assertEqual(save.call_args.kwargs["stage"],"tree")
 
     def test_preview_resumes_in_batches_and_makes_no_destination_writes(self):
         def save(phase, **data):
@@ -205,6 +226,8 @@ class JobTests(unittest.TestCase):
             self.job().preview(save)
             self.assertEqual(self.state["phase"], "inventorying")
             self.assertEqual(self.state["scanned"], "5")
+            self.assertEqual(self.state["stage"], "versions")
+            self.assertEqual(self.state["selected"], "6")
             self.job().preview(save)
         self.assertEqual(self.state["phase"], "preview")
         self.assertEqual(self.state["selectedbytes"], "78")

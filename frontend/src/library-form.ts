@@ -11,3 +11,42 @@ export function volume(bytes: string | number | undefined) {
   const count = Number(bytes || 0);
   return count >= 1_000_000_000 ? (count / 1_000_000_000).toFixed(2) + ' GB' : (count / 1_000_000).toFixed(2) + ' MB';
 }
+
+export type ProgressJob = {
+  phase: string
+  stage?: string
+  scanned?: string
+  scannedfolders?: string
+  selected?: string
+  created?: string
+  updated?: string
+  skipped?: string
+  conflicted?: string
+  failed?: string
+  retryafter?: string
+  lastchange?: string
+}
+
+const number = new Intl.NumberFormat('nl-BE')
+const count = (value?: string) => number.format(Number(value || 0))
+export function libraryProgress(job: ProgressJob) {
+  const {phase} = job
+  const total = Number(job.selected || 0)
+  const terminal = phase === 'completed' || phase === 'preview'
+  const inventory = phase === 'inventorying' || phase === 'inventory-requested'
+  const active = inventory || phase === 'requested' || phase === 'preparing'
+  if (!terminal && !active) return null
+  if (inventory && job.stage !== 'versions') {
+    const folders = job.scannedfolders == null ? '' : ' · ' + count(job.scannedfolders) + ' mappen'
+    return {heading: phase === 'inventory-requested' ? 'Wachten op de inventarisatie' : 'Mapstructuur doorzoeken',
+      detail: count(job.scanned) + ' documenten gevonden' + folders, percent: null, active}
+  }
+  const done = inventory ? Number(job.scanned || 0) : phase === 'preview' ? total :
+    [job.created, job.updated, job.skipped, job.conflicted, job.failed].reduce<number>((n,v) => n + Number(v || 0), 0)
+  const heading = inventory ? 'Versies inventariseren' : phase === 'preview' ? 'Inventarisatie voltooid' :
+    phase === 'requested' ? 'Kopie in wachtrij' : phase === 'completed' ? 'Verwerking voltooid' : 'Kopie in uitvoering'
+  const percent = terminal ? 100 : total > 0 ? Math.min(99, Math.floor(100 * done / total)) : null
+  const detail = number.format(done) + ' van ' + number.format(total) + ' documenten ' +
+    (inventory || phase === 'preview' ? 'geïnventariseerd' : 'verwerkt')
+  return {heading, detail, percent, active}
+}

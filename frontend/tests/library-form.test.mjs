@@ -5,7 +5,7 @@ import ts from 'typescript';
 
 const source = readFileSync(new URL('../src/library-form.ts',import.meta.url),'utf8');
 const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ES2022}}).outputText;
-const {libraryOptions,volume} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
+const {libraryOptions,volume,libraryProgress} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
 
 test('whole-library defaults, a positive cap and current-only mode produce explicit preview options', () => {
   assert.deepEqual(libraryOptions('history',''),{mode:'history',limit:null});
@@ -19,3 +19,20 @@ test('selected and written bytes are displayed as decimal MB or GB without count
   assert.equal(volume('1250000'),'1.25 MB');
   assert.equal(volume('1250000000'),'1.25 GB');
 });
+
+test('tree scan never uses the document limit as a percentage denominator', () => {
+  const view=libraryProgress({phase:'inventorying',stage:'tree',scanned:'305',scannedfolders:'96',limit:'10'})
+  assert.equal(view.percent,null)
+  assert.match(view.detail,/305 documenten gevonden · 96 mappen/)
+  assert.equal(libraryProgress({phase:'inventorying',stage:'versions',selected:'10',scanned:'5'}).percent,50)
+  assert.equal(libraryProgress({phase:'preview',selected:'0'}).percent,100)
+})
+
+test('copy progress counts terminal outcomes, not attempts or written bytes', () => {
+  const job={phase:'preparing',selected:'10',created:'2',updated:'1',skipped:'2',conflicted:'1',failed:'1'}
+  assert.equal(libraryProgress(job).percent,70)
+  assert.equal(libraryProgress({...job,phase:'completed',created:'5'}).percent,100)
+  assert.equal(libraryProgress({phase:'requested',selected:'10',scanned:'10'}).percent,0)
+  assert.equal(libraryProgress({phase:'preparing',selected:'0'}).percent,null)
+  for(const phase of ['failed','indeterminate']) assert.equal(libraryProgress({phase}),null)
+})
