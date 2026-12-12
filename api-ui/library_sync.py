@@ -16,6 +16,7 @@ import graph_metadata
 import library_document
 import library_package
 import sync_recovery
+import staging_recheck
 from library_inventory import component, compatible, revisions
 from library_job import DestinationReader, claim_destination
 from source_inventory import GRAPH, segment
@@ -232,7 +233,9 @@ def report(save, progress, phase="preparing", **extra):
     results = list(progress["outcomes"].values())
     totals = {k:cursor[k]+sum(o.get("outcome")==k for o in results) for k in COUNTS}
     # A queued retry still represents an unresolved failure until its outcome is durable.
-    totals["failed"] += sum(bool(o.get("retrying")) and not o.get("outcome") for o in results)
+    for o in results:
+        if o.get("retrying") and not o.get("outcome"):
+            totals["conflicted" if o["retrying"]=="conflicted" else "failed"] += 1
     written = cursor["writtenbytes"]+sum(o.get("written",0) for o in results if o.get("outcome") in ("created","updated"))
     batch = progress.get("batch", {})
     processed = batch.get("processed",0)
@@ -244,7 +247,8 @@ def report(save, progress, phase="preparing", **extra):
     if errors:
         cursor["difffields"] = sync_recovery.differences(progress)
         cursor["issue"] = ",".join(safe) or "Other"
-    save(phase,stage="sync",timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
+    checks = ",".join(f"{key}={value}" for key,value in sorted(cursor.get("stagechecks",{}).items()))
+    save(phase,stage="sync",stagechecks=checks,timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
          pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
          difffields=cursor.get("difffields",""),issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
          fieldwarnings=str(cursor.get("fieldwarnings",0)+field_warnings(progress["warnings"])),
@@ -311,6 +315,7 @@ def run(job, save):
                 resolve_page(job,cursor,progress)
             report(save,progress)
         sync_recovery.recover_first_page_edits(job,progress)
+        staging_recheck.backfill(job,progress)
         batch, outcomes = progress["batch"], progress["outcomes"]
         with copy_timing.timed(stats,"folders"):
             if not apply_folders(job,progress,deadline,save):
@@ -357,6 +362,10 @@ def run(job, save):
                 return
         if any(o.get("outcome") == "indeterminate" for o in outcomes.values()):
             report(save, progress, "indeterminate", error="ChildImportUncertain")
+            return
+        if staging_recheck.revisit(job,progress):
+            job.checkpoint(progress)
+            report(save,progress)
             return
         job.report(f"sync/results/{cursor['page']}.json",dict(outcomes=outcomes, warnings=progress["warnings"],
                     removed=batch["removed"], documents=batch["documents"], folders=batch["folders"]))

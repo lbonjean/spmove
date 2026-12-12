@@ -16,14 +16,15 @@ class PressureTests(TestCase):
     def test_only_raise_after_a_complete_sample_and_never_raise_after_backoff(self):
         state=dict(sync="current",created="500")
         state.update(choose(state))
-        for n in (6,8,10,12):
+        for n in (6,8,10):
             self.assertEqual(width(state),n)
             state["created"]=str(int(state["created"])+95)
             self.assertFalse(choose(state))
             state["created"]=str(int(state["created"])+1)
             self.assertFalse(choose(dict(state,limited="quota")))
             state.update(choose(state))
-        self.assertEqual(width(state),12)
+        self.assertEqual(width(state),10)
+        self.assertEqual(choose(dict(state,parallel="12"))["parallel"],"10")
         self.assertEqual(width(dict(state,sync="history")),4)
 
     def test_stop_new_calls_and_take_longest_delay(self):

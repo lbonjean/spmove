@@ -6,16 +6,16 @@ from urllib.error import HTTPError
 def width(state):
     if state.get("sync") != "current":
         return 4
-    return max(1,min(12,int(state.get("parallel","4"))))
+    return max(1,min(10,int(state.get("parallel","4"))))
 
 
 def choose(state):
     n = width(state)
     done = int(state.get("created","0"))
-    if not state.get("parallel"):
+    if not state.get("parallel") and not state.get("limited"):
         n = 6
     elif not state.get("limited") and done-int(state.get("windowstart","0")) >= 96:
-        n = min(12,n+2)
+        n = min(10,n+2)
     return dict(parallel=str(n),windowstart=str(done)) if str(n)!=state.get("parallel") else {}
 
 

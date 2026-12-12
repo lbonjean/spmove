@@ -156,3 +156,23 @@ Throughput gain is Python elapsed time divided by C# elapsed time minus one. Aga
 ## Concurrency trial
 
 The four-lane reference on page five advanced from 624 at 15:52:02 UTC to 794 created at 16:03:35 UTC (170 files in 693 seconds, 14.72 per minute) with the folder count unchanged at 608. These are elapsed-time samples, not controlled comparisons on identical files. Use at least 96 additional created files per setting and change concurrency only at invocation boundaries. Start at six, then try eight, ten and twelve. Source preparation, grouped destination readback and publication use the trial width. The staging byte and concurrency limits remain independent. [Microsoft guidance on throttling](https://learn.microsoft.com/en-us/sharepoint/dev/general-development/how-to-avoid-getting-throttled-or-blocked-in-sharepoint-online) describes Retry-After and rate limit signals. Stop further increases if remaining quota is at most 20 percent or a request is throttled. Preserve a delayed retry and halve the setting. The tests include both 429 and 503, reading the longest active delay and a simulated low quota.
+
+### Live sample on 12 December 2026
+
+Only the existing direct job ran. UTC wall time includes delays, retries and page transitions. Count only newly verified files. Use decimal MB and consecutive cumulative counters. Samples have different file sizes and folder counts. The six-lane sample starts at the last four-lane observation before the switch at 826, so four files belong to the transition.
+
+| Concurrent operations | UTC window | Created | Files/min | MB/min | Group publication ms per created file |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 4 | 15:52:02–16:05:31 | 198 | 14.68 | 6.76 | 1107 |
+| 6 | 16:06:02–16:14:13 | 100 | 12.22 | 57.82 | 1003 |
+| 8 | 16:14:13–16:24:14 | 112 | 11.18 | 22.21 | 804 |
+| 10 | 16:24:14–16:29:37 | 107 | 19.88 | 15.80 | 800 |
+| 12 | 16:29:37–16:38:39 | 118 | 13.06 | 44.06 | 670 |
+
+At twelve, excluding the initial page transition and 367 MB file, 98 new files took 396 seconds (14.85/min). No recorded quota warning or HTTP 429 or 503. The trial does not establish a service limit. Ten gave the highest observed document rate (+35.4% over four). At ten, source preparation averaged 219 ms per created file, publication 800 ms, waiting 354 ms, staged readback 213 ms, destination lookup 156 ms and encryption about 1 ms. These counters overlap and include different proportions of grouped work. Real throughput varies by workload.
+
+Cap subsequent current copies at ten. A separate test after deployment used up to four readers for candidate destination paths. The first 32 files took 81 seconds. Over 118 files (16:41:57–16:50:39 UTC) including a page transition and retry, throughput fell to 13.56 files/min and lookup averaged 229 ms per created file versus 156 ms in the original ten-lane sample. The workload differs but there is no evidence for keeping the extra parallel requests. Restore serial lookup.
+
+An unpublished unstable read or pre-publication conflict can be rechecked once using the same staged identity and full revision comparison. Never resubmit or overwrite an occupied path during this recovery. Exclude notebook components and replacements.
+
+The SWA confirmed both previously unresolved non-notebook items were recovered. At 16:50:39 UTC the job reported 1,421 created, 16 failed, four skipped and no conflicts. Keep the delta checkpoint withheld while unresolved failures remain.
