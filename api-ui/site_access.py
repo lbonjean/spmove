@@ -189,19 +189,26 @@ class DelegatedSite:
         if user.get("IsSiteAdmin") is True:
             return
         owners = self.request("owner-check", api + "/AssociatedOwnerGroup?$select=Id")
-        def verify_owner_role():
-            roles = self.request("owner-check", api + "/roleassignments/getbyprincipalid(" +
-                str(int(owners["Id"])) + ")/roledefinitionbindings?$select=RoleTypeKind,BasePermissions")
-            if not any(r.get("RoleTypeKind") == 5 or
-                       (int(r.get("BasePermissions", {}).get("High", 0)) == 2147483647 and
-                        int(r.get("BasePermissions", {}).get("Low", 0)) == 4294967295) for r in roles["value"]):
+
+        if type(owners.get("Id")) is not int or owners["Id"] <= 0:
+            raise AccessError(self.side, "owner-check", "SiteOwnerRequired")
+
+        def verify_effective_permissions():
+            # Only AddAndCustomizePages may be absent on sites blocking custom scripts.
+            mask = self.request("owner-check", api + "/effectivebasepermissions")
+            full_low = 0xFFFFFFFF
+            add_and_customize_pages = 0x40000
+            allowed_low = (str(full_low), str(full_low ^ add_and_customize_pages))
+            if (not isinstance(mask, dict) or str(mask.get("High")) != str(0x7FFFFFFF)
+                    or str(mask.get("Low")) not in allowed_low):
                 raise AccessError(self.side, "owner-check", "SiteOwnerRequired")
+
         # Use the caller's effective SharePoint group membership, never an app-only permission mask.
         url = api + "/currentuser/groups?$select=Id"
         while url:
             groups = self.request("owner-check", url)
             if owners.get("Id") in [g["Id"] for g in groups["value"]]:
-                verify_owner_role()
+                verify_effective_permissions()
                 return
             url = groups.get("odata.nextLink") or groups.get("@odata.nextLink")
         # SharePoint's Groups property omits membership inherited through Entra groups.
@@ -219,14 +226,14 @@ class DelegatedSite:
                     owned = {o["id"].casefold() for o in self.collection(GRAPH + "/me/ownedObjects")
                              if o.get("@odata.type") == "#microsoft.graph.group"}
                 if group_id in owned:
-                    verify_owner_role()
+                    verify_effective_permissions()
                     return
             else:
                 if memberships is None:
                     memberships = {g["id"].casefold() for g in self.collection(GRAPH + "/me/transitiveMemberOf")
                                    if g.get("@odata.type") == "#microsoft.graph.group"}
                 if group_id in memberships:
-                    verify_owner_role()
+                    verify_effective_permissions()
                     return
         raise AccessError(self.side, "owner-check", "SiteOwnerRequired")
 

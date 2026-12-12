@@ -2,9 +2,9 @@
 
 ## Resume here
 
-The user is upgrading their environment and requested this document for another session. Work in `/spmove`, branch `feat/copy-entire-library`. The latest implementation commit is **`f6213ce` — Add whole-library previews and safe new-file execution**. The working tree was clean before this documentation change. Do not restart implementation or tenant setup from scratch.
+The user is upgrading their environment and requested this document for another session. Work in `/spmove`, branch `feat/copy-entire-library`. The original library implementation commit was **`f6213ce` — Add whole-library previews and safe new-file execution**. The working tree was clean before this documentation change. Do not restart implementation or tenant setup from scratch.
 
-**Immediate next step:** the user was given the Worker publication command for `f6213ce`, but has not returned its output. Establish whether they already ran it, then continue with Frontend publication and a small read-only preview. Publication of this library implementation and its live SharePoint acceptance are **not confirmed**. The earlier callback repair was published successfully.
+**Update after resuming:** Both library components were published by the operator. The revised Worker was published on 2026-12-12 at 08:54 UTC. See [effective site permissions](prompts/conversations/2026-12-12-owner-check.md). Resume with authenticated library lookup, then review a capped preview. The target library already has three root items. Do not republish based on the historical commands below.
 
 The active OpenSpec change is `copy-entire-library`: **4/13 tasks checked** (1.1, 1.2, 2.1, 2.2). Execution code exists for an approved first release, but broader execution, append, source-immutability, folder-fidelity and live-pilot tasks remain open. Do not mark the change complete or archive it.
 
@@ -105,9 +105,9 @@ PSScriptAnalyzer was unavailable; its reproducible environment follow-up is [env
 
 Next acceptance: confirm publication, refresh the browser, choose **Volledige bibliotheek**, inspect a small capped preview in the agreed test libraries, then explicitly confirm that job. Verify new-file path/history/audit fidelity after the move, conflicts without replacement, current-only behavior, unchanged-repeat skips, interruption/reconciliation and cleanup. Do not enable incremental append or broad runs on the strength of mocked tests. Failed/indeterminate reservations require investigation; do not delete locks, reset phases or resubmit uncertain imports to make a retry proceed.
 
-## Next operator commands (separate steps)
+## Historical operator commands (already completed)
 
-Use the existing Azure CLI session in destination tenant/subscription. `publish.ps1` verifies context; do not automatically log in or switch it. The user owns execution. First establish whether they already ran the last Worker command; no output for this implementation has yet been reported.
+Use the existing Azure CLI session in destination tenant/subscription. `publish.ps1` verifies context; do not automatically log in or switch it. The user owns execution. Both commands have since succeeded.
 
 ```powershell
 ./infra/scripts/publish.ps1 `

@@ -94,7 +94,7 @@ class SiteAccessTests(unittest.TestCase):
     def test_site_admin_and_owner_group_members_are_accepted(self):
         for replies in ([{"Id":10,"IsSiteAdmin":True}],
                         [{"Id":10,"IsSiteAdmin":False},{"Id":1},{"value":[{"Id":1}]},
-                         {"value":[{"RoleTypeKind":5}]}]):
+                         {"High":2147483647,"Low":4294967295}]):
             site = self.site()
             site.request.side_effect = replies
             site.require_owner({"webUrl":self.selection["source"]})
@@ -103,13 +103,24 @@ class SiteAccessTests(unittest.TestCase):
         site = self.site()
         site.request.side_effect = [{"Id":10,"IsSiteAdmin":False},{"Id":1},
             {"value":[{"Id":2}],"odata.nextLink":self.selection["source"]+"/_api/next"}, {"value":[{"Id":1}]},
-            {"value":[{"RoleTypeKind":5}]}]
+            {"High":2147483647,"Low":4294967295}]
         site.require_owner({"webUrl":self.selection["source"]})
 
-    def test_owner_group_with_only_edit_permissions_is_rejected(self):
-        site=self.site()
-        site.request.side_effect=[{"Id":10,"IsSiteAdmin":False},{"Id":1},{"value":[{"Id":1}]},
-                                 {"value":[{"RoleTypeKind":6,"BasePermissions":{"High":432,"Low":1011030767}}]}]
+    def test_owner_requires_complete_mask_except_custom_pages(self):
+        full = 0xFFFFFFFF
+        for mask in ({"High":432,"Low":1011030767}, {"High":2147483646,"Low":full},
+                     {"High":2147483647,"Low":full ^ 0x02000000},
+                     {"High":2147483647,"Low":4294705150},
+                     {"High":2147483647,"Low":full + 1}, {"Low":full}, {}, None,
+                     AccessError("source","owner-check","HTTP403")):
+            site = self.site()
+            site.request.side_effect = [{"IsSiteAdmin":False},{"Id":1},{"value":[{"Id":1}]},mask]
+            with self.subTest(mask=mask), self.assertRaises(AccessError):
+                site.require_owner({"webUrl":self.selection["source"]})
+
+    def test_missing_group_identity_cannot_match_missing_membership_id(self):
+        site = self.site()
+        site.request.side_effect = [{"IsSiteAdmin":False},{},{"value":[{}]}]
         with self.assertRaises(AccessError):
             site.require_owner({"webUrl":self.selection["source"]})
 
@@ -123,9 +134,11 @@ class SiteAccessTests(unittest.TestCase):
                 {"value":[{"LoginName":claim}]},
                 {"value":[],"@odata.nextLink":"https://graph.microsoft.com/v1.0/me/"+endpoint+"?$skiptoken=next"},
                 {"value":[{"id":group_id,"@odata.type":"#microsoft.graph.group"}]},
-                {"value":[{"RoleTypeKind":5}]}]
+                {"High":"2147483647","Low":"4294705151"}]
             with self.subTest(claim=claim):
                 site.require_owner({"webUrl":self.selection["source"]})
+                self.assertEqual(site.request.call_args.args, ("owner-check",
+                    self.selection["source"] + "/_api/web/effectivebasepermissions"))
                 self.assertTrue(any("/me/"+endpoint in c.args[1] for c in site.request.call_args_list))
 
     def test_unrelated_group_and_directory_read_failure_do_not_establish_ownership(self):
