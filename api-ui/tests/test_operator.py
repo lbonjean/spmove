@@ -214,6 +214,7 @@ class LookupAccessTests(unittest.TestCase):
                     result=operator_route.build().get_user_function()(req)
                 self.assertEqual(result.status_code,403)
                 self.assertEqual(json.loads(result.get_body())["operation"],"owner-check")
+                self.assertEqual(json.loads(result.get_body())["signInSide"], ("source", "destination")[failed_side])
                 libs.assert_not_called()
                 grants.assert_not_called()
                 blobs.create_container.assert_not_called()

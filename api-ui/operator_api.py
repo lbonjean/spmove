@@ -213,10 +213,11 @@ def operator_route(req: func.HttpRequest):
             blobs.create_container("spmove-job-" + state["job"], metadata=state)
             return response({"job":state["job"]}, 202)
     except AccessError as error:
+        retry_sign_in = error.sign_in or (error.operation == "owner-check" and error.code == "SiteOwnerRequired")
         detail = " · ".join(str(v) for v in (str(error), error.site, error.principal) if v)
         return response({"message":detail, "side":error.side, "operation":error.operation,
                          "site":error.site, "principal":error.principal,
-                         "signInSide":error.side if error.sign_in else None}, 403)
+                         "signInSide":error.side if retry_sign_in else None}, 403)
     except PermissionError:
         return response({"message":"Dit account heeft geen toegang tot deze proef."}, 403)
     except ValueError as error:
