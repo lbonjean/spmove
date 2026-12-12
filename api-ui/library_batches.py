@@ -1,13 +1,14 @@
 """Bound the working set of large inventories and keep their evidence immutable."""
 from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import time
+import urllib.error
 
 from azure.core.exceptions import ResourceNotFoundError
 import folder_metadata
 import graph_metadata
 import library_document
 import library_package
-from library_inventory import revisions, compatible
+from library_inventory import revisions, revision_metadata, compatible
 from source_inventory import GRAPH, segment
 from trial_import import TrialError
 
@@ -48,6 +49,10 @@ def preview_versions(source, drive, row, mode):
     except ValueError as error:
         if str(error) != "SourceChanged":
             raise
+    return refreshed_versions(source, drive, row, mode)
+
+
+def refreshed_versions(source, drive, row, mode):
     path = "/".join(segment(part) for part in row["path"].split("/"))
     url = GRAPH + "/drives/" + segment(drive) + "/root:/" + path + "?$select=id,eTag,file,remoteItem"
     item = source.metadata(url)
@@ -58,6 +63,53 @@ def preview_versions(source, drive, row, mode):
     versions = revisions(source, drive, current, mode)
     row["etag"] = current["etag"]
     return versions
+
+
+def dense_folders(rows):
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["path"].rpartition("/")[0], []).append(row)
+    return {path:group for path, group in groups.items() if len(group) >= 8}
+
+
+def verify_group(source, drive, parent, group, mode, check_cancel):
+    """Match post-read ETags by exact ID and name. Never infer absence from a partial list."""
+    root = GRAPH + "/drives/" + segment(drive) + "/root"
+    if parent:
+        root += ":/" + "/".join(segment(part) for part in parent.split("/")) + ":"
+    url = root + "/children?$select=id,name,eTag,file,remoteItem"
+    remaining = {row["id"]:row for row in group}
+    # A very large folder can cost more to enumerate than direct checks.
+    for _ in range(3):
+        check_cancel()
+        try:
+            page = source.metadata(url)
+        except urllib.error.HTTPError as error:
+            if error.code not in (400, 404, 414):
+                raise
+            error.close()
+            break
+        for item in page["value"]:
+            row = remaining.get(item.get("id"))
+            if not row:
+                continue
+            if (item.get("name") != row["path"].rsplit("/", 1)[-1] or "file" not in item
+                    or item.get("remoteItem") or not item.get("eTag")):
+                raise ValueError("SourceChanged")
+            if item["eTag"] != row["etag"]:
+                row["versions"] = refreshed_versions(source, drive, row, mode)
+            del remaining[row["id"]]
+        url = page.get("@odata.nextLink")
+        if not remaining or not url or not url.startswith(GRAPH + "/"):
+            break
+    return list(remaining.values())
+
+
+def verify_single(source, drive, row, mode):
+    url = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(row["id"]) + "?$select=eTag"
+    if source.metadata(url)["eTag"] != row["etag"]:
+        row["versions"] = refreshed_versions(source, drive, row, mode)
+    return {}
 
 
 def read_page(job, source, index, kind, offset, columns, pool, progress):
@@ -77,14 +129,6 @@ def read_page(job, source, index, kind, offset, columns, pool, progress):
         else:
             rows = job.saved(f"selection/{kind}/{offset}.json")
 
-        def read(row):
-            warnings = {}
-            if kind == "documents":
-                row["versions"] = preview_versions(source, drive, row, job.state["versionmode"])
-            else:
-                row["attributes"] = folder_metadata.snapshot(source, drive, row, columns, warnings)
-            return warnings
-
         warnings = {}
         partial = progress.get("partial", {})
         if partial.get("name") == name:
@@ -92,21 +136,48 @@ def read_page(job, source, index, kind, offset, columns, pool, progress):
                 previous = partial["rows"].get(row["id"])
                 if previous and previous["path"] == row["path"]:
                     rows[i] = previous
+        groups = dense_folders(rows) if kind == "documents" else {}
+        mode = job.state["versionmode"]
+
+        def read(row):
+            warnings = {}
+            if kind == "documents":
+                if row["path"].rpartition("/")[0] in groups:
+                    row["versions"] = revision_metadata(source, drive, row, mode)
+                else:
+                    row["versions"] = preview_versions(source, drive, row, mode)
+            else:
+                row["attributes"] = folder_metadata.snapshot(source, drive, row, columns, warnings)
+            return warnings
+
         pending = iter(row for row in rows if kind != "documents" or not row.get("versions"))
         running = set()
-        try:
+        def process(pending, action):
+            nonlocal running
             while True:
                 job.check_cancel()
                 while len(running) < 4:
                     row = next(pending, None)
                     if row is None:
                         break
-                    running.add(pool.submit(read, row))
+                    running.add(pool.submit(action, row))
                 if not running:
                     break
                 finished, running = wait(running, return_when=FIRST_COMPLETED)
                 for task in finished:
                     warnings.update(task.result())
+        try:
+            process(pending, read)
+            missing = []
+            for parent, group in groups.items():
+                missing.extend(verify_group(source, drive, parent, group, mode, job.check_cancel))
+            if missing:
+                process(iter(missing), lambda row: verify_single(source, drive, row, mode))
+            if groups:
+                group_count = sum(len(group) for group in groups.values())
+                grouped = group_count - len(missing)
+                progress["groupverified"] = progress.get("groupverified", 0) + grouped
+                progress["groupdirect"] = progress.get("groupdirect", 0) + len(missing)
         except (OSError, TrialError):
             if running:
                 wait(running)
@@ -171,6 +242,7 @@ def preview(job, source, index, progress, save):
                      scanned=str(totals["documents"]), scannedfolders=str(totals["folders"]),
                      selected=str(index["documents"]), available=str(index["available"]),
                      foldercount=str(index["folders"]), versioncount=str(totals["versions"]),
+                     groupverified=str(progress.get("groupverified", 0)), groupdirect=str(progress.get("groupdirect", 0)),
                      currentbytes=str(totals["currentbytes"]), selectedbytes=str(totals["bytes"]), retries="0", retryafter="")
     settings = job.settings()
     if not int(settings["EffectiveBasePermissions"]["Low"]) & (1 << 30):

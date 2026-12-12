@@ -240,3 +240,48 @@ class BatchTests(unittest.TestCase):
             retry.assert_called_once()
             self.assertNotIn("partial",progress)
             self.assertEqual([r["versions"][0]["bytes"] for r in page["rows"]],[1,1,1,2])
+
+    def test_dense_page_validates_64_versions_with_one_post_read_listing(self):
+        from concurrent.futures import ThreadPoolExecutor
+        source = Graph(64)
+        rows = [dict(id="i"+str(i),path=f"{i:02}.md",etag="source-etag") for i in range(64)]
+        self.job.report("selection/documents/0.json",rows)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            result = library_batches.read_page(self.job,source,dict(documents=64,pageSize=64),
+                "documents",0,None,pool,self.job.progress())
+        self.assertEqual(len(result["rows"]),64)
+        self.assertEqual(len(source.urls),65)
+        self.assertIn("/root/children?",source.urls[-1])
+        self.assertTrue(all("/versions" in url for url in source.urls[:-1]))
+
+    def test_partial_group_with_retry_still_requires_each_etag(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from urllib.error import HTTPError
+        source = Graph(7)
+        meta = source.metadata
+        def throttle(url):
+            if "/children" in url:
+                raise HTTPError(url,429,"",{},None)
+            return meta(url)
+        rows = [dict(id="i"+str(i),path=f"{i:02}.md",etag="source-etag") for i in range(8)]
+        self.job.report("selection/documents/0.json",rows)
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            args = (self.job,source,dict(documents=8,pageSize=8),"documents",0,None,pool)
+            with patch.object(source,"metadata",side_effect=throttle), self.assertRaises(HTTPError):
+                library_batches.read_page(*args,self.job.progress())
+            source.urls.clear()
+            progress = self.job.progress()
+            progress["partial"]["rows"]["i0"]["etag"]="old"
+            with patch("library_batches.refreshed_versions",return_value=[{"bytes":42}]) as changed:
+                result = library_batches.read_page(*args,progress)
+            changed.assert_called_once()
+            self.assertEqual(result["rows"][0]["versions"],[{"bytes":42}])
+            self.assertEqual(len(source.urls),2)
+            self.assertTrue(source.urls[-1].endswith("/items/i7?$select=eTag"))
+
+    def test_group_rejects_renames_and_uses_encoded_folder(self):
+        source=Mock()
+        source.metadata.return_value={"value":[dict(id="file",name="renamed",file={},eTag="same")]}
+        with self.assertRaisesRegex(ValueError,"SourceChanged"):
+            library_batches.verify_group(source,"drive","A #/B",[dict(id="file",path="A #/B/a",etag="same")],"history",Mock())
+        self.assertIn("/root:/A%20%23/B:/children?",source.metadata.call_args.args[0])

@@ -135,7 +135,7 @@ def tree(graph, drive, limit=None):
     return select_tree(rows(), limit)
 
 
-def revisions(graph, drive, row, mode):
+def revision_metadata(graph, drive, row, mode):
     base = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(row["id"])
     versions = list(pages(graph, base + "/versions"))
     if not versions:
@@ -152,6 +152,12 @@ def revisions(graph, drive, row, mode):
             raise ValueError("RevisionSizeUnavailable")
         selected.append({"label":version["id"], "bytes":version["size"], **author,
                          "utc":utc_instant(version["lastModifiedDateTime"])})
+    return selected
+
+
+def revisions(graph, drive, row, mode):
+    selected = revision_metadata(graph, drive, row, mode)
+    base = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(row["id"])
     if graph.metadata(base + "?$select=eTag")["eTag"] != row["etag"]:
         raise ValueError("SourceChanged")
     return selected

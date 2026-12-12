@@ -81,3 +81,7 @@ The first 5,568 documents had 6,657 revisions. This path-ordered sample is not r
 A four-reader pool fills a free slot immediately. Completed rows in a throttled page are saved privately until the whole page can be frozen. Current-only volumes for already inventoried pages come from private evidence. The final confirmation rechecks eligibility and records the selected mode and bytes. A full history selection can narrow to the first revision per document. The frozen pages remain unchanged.
 
 Source authentication is reused within one library invocation. A transfer package buffers at most 16 MiB of revision data, up to 4 MiB per revision. Small payloads use a create-only blob upload. Larger revisions retain range checkpoints. Uploaded snapshot digests are verified before import and the source ETag is checked again immediately before dispatch. Destination staging and final checks remain independent.
+
+## Grouped post-read validation
+
+For eight or more files sharing a parent on a page, the inventory now checks their ETags together after reading the revision metadata. A match requires the same source ID and exact name, file type and ETag. A changed item is rechecked at the original path. Files beyond three folder responses fall back to individual checks. Interrupted pages still require post-read validation on resume. The 64-file unit fixture required 65 requests instead of 128. The first 256 live checks were all satisfied by grouped responses. This reduces calls without assuming any specific service quota or time saving.
