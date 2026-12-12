@@ -17,7 +17,7 @@ def candidates(rows, limit=16):
         name = row["path"].split("/")[-1].casefold()
         count += len(row["versions"])
         size += sum(v["bytes"] for v in row["versions"])
-        if name in names or count > 100 or size > 100_000_000 or len(chosen) == limit:
+        if name in names or count > max(100,limit) or size > 100_000_000 or len(chosen) == limit:
             break
         chosen.append(row)
         names.add(name)
@@ -95,11 +95,12 @@ def verify_member(child):
     return result
 
 
-def start(job, progress, rows):
-    if len(rows) < 2:
+def start(job, progress, rows, *, limit=None):
+    minimum=1 if limit is not None else 2
+    if len(rows) < minimum:
         return False
-    proposed = candidates(rows,32 if job.state.get("sync") and job.state.get("versionmode")=="current" else 16)
-    if len(proposed) < 2:
+    proposed = candidates(rows,limit or (32 if job.state.get("sync") and job.state.get("versionmode")=="current" else 16))
+    if len(proposed) < minimum:
         return False
     members = []
     for row in proposed:
@@ -116,8 +117,14 @@ def start(job, progress, rows):
                 raise
             break  # Process individually, recording the failure without a write.
         members.append(row)
-    if len(members) < 2:
+    if len(members) < minimum:
         return False
+    initialize(job,progress,members)
+    job.checkpoint(progress)
+    return True
+
+
+def initialize(job,progress,members):
     ids = [row["id"] for row in members]
     key = str(uuid5(UUID(job.job), "package/" + members[0].get("workid", ids[0])))
     for row in members:
@@ -129,8 +136,6 @@ def start(job, progress, rows):
         state.pop("cleaned",None)
         progress["outcomes"][identity] = {"child":child, "import":state}
     progress["package"] = {"ids":ids, "child":key}
-    job.checkpoint(progress)
-    return True
 
 
 def advance(job, progress):

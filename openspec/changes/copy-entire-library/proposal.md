@@ -5,6 +5,7 @@
 The current trial can verify one document and its revisions between two configured sites. An operator choosing another site, such as ITCE, needs to know whether their account owns each selected site and the runtime identities can access it before committing to a whole-library copy.
 
 ## What Changes
+- Pipeline direct transfers through private queues for download, package preparation, submission, delayed status and verification. Preserve the active cursor and the independent history decision.
 
 - Let a migration operator choose any source site in cxnhub.be and destination site in cxndev.be. At library lookup, verify delegated sign-in and site ownership on both sides. Let the verified owner establish missing site grants for the source app and destination managed identity.
 - Treat every source folder, document and revision as read-only throughout the job, including recovery and cleanup, regardless of granted privileges.

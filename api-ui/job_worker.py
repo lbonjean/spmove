@@ -213,6 +213,7 @@ def run_job(job_id):
                         if changes:
                             save(phase,**changes)
                             trial.state.update(changes)
+                    trial.pipeline_enabled = bool(state.get("sync") and os.environ.get("AzureWebJobsStorage__accountName"))
                     trial.step(save)
                     # The output binding sends one UUID only after the finally block
                     # releases the lease. The timer still recovers lost deliveries.

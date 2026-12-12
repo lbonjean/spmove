@@ -82,3 +82,17 @@ In **Wat wil je kopiëren?**, select the source and destination and confirm the 
 A direct job that encounters conflicts or failures does not advance the shared change checkpoint. A missing or expired checkpoint requires a full direct pass. Jobs and credentials remain separate. Only the worker accesses the saved continuation links.
 
 Only a matching SPMove baseline with the exact source identity, path, destination item and ETag permits replacement. The worker checks the staged import first, moves the unchanged old copy into temporary storage in the same library and verifies the new final file before conditionally recycling the backup. This is a sequence of moves. The path may be briefly unavailable and links tied to the old item ID may stop working. An uncertain move or a failed verification can leave the previous file in the job's temporary folder. Preserve that folder for reconciliation. Never clear a destination reservation without checking the recorded import and move status.
+
+## Direct copy queues
+
+The SWA remains the submission boundary. The work queue owns the parent cursor, selected libraries and aggregate counts. Deploy the queues defined in infra/main.bicep before publishing the Worker. Use the existing managed identity and private storage endpoint. A running job finishes any previously recorded import before handing new files to the pipeline. Never run an older worker against a parent checkpoint containing a pipeline.
+
+| Queue | Responsibility |
+| --- | --- |
+| copy-download | Read source revisions and persist per-file inventory and private block staging |
+| copy-package | Validate settings and resolve authors against the recorded inventory |
+| copy-import | Produce encrypted manifests, persist dispatch intent and submit once |
+| copy-status | Poll once after 15 seconds, then at 60 second intervals while pending |
+| copy-verify | Verify staged files, conditionally publish and verify final contents |
+
+Messages identify the parent and package by UUID only. Two packages can overlap within one page. They own disjoint files and each has a renewable lease. The parent timer reissues missing notifications from the durable stage and deadline. Duplicate messages must acquire the same lease and match the current stage. Keep the queue trigger's base64 encoding aligned with the Python SDK sender. A lost submission acknowledgement triggers readback of the original staged identities. Do not manually replay an uncertain POST. A throttling response records a shared cooldown and reduces concurrency. Review any indeterminate result before resuming the job. Guarded replacements use the existing serial owner. Quotas, retries and document checks still apply.

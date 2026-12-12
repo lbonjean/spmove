@@ -1,0 +1,120 @@
+"""Private package records and delayed notifications. Only UUIDs cross queues."""
+from contextlib import contextmanager
+import gzip
+import json
+import math
+import os
+from threading import Event, Thread
+from time import time
+from uuid import UUID
+
+from azure.core import MatchConditions
+from azure.core.exceptions import HttpResponseError, ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
+from azure.storage.queue import QueueClient, TextBase64EncodePolicy
+
+STAGES = ("download","package","import","status","verify")
+
+
+def send(credential,parent,key=None,stage=None,delay=0):
+    message = str(UUID(parent))
+    queue = "work"
+    if key is not None:
+        if stage not in STAGES:
+            raise ValueError("Invalid pipeline stage")
+        queue = "copy-"+stage
+        message += "/"+str(UUID(key))
+    account = os.environ["AzureWebJobsStorage__accountName"]
+    with QueueClient(f"https://{account}.queue.core.windows.net",queue,credential=credential,
+                     message_encode_policy=TextBase64EncodePolicy()) as client:
+        client.send_message(message,visibility_timeout=max(0,math.ceil(delay)))
+
+
+def record(blobs,parent,key):
+    return blobs.get_blob_client("jobs",f"{UUID(parent)}/pipeline/{UUID(key)}.json.gz")
+
+
+def encoded(data):
+    return gzip.compress(json.dumps(data,separators=(",",":")).encode(),compresslevel=1,mtime=0)
+
+
+def read(blob):
+    return json.loads(gzip.decompress(blob.download_blob().readall()))
+
+
+@contextmanager
+def locked(blob):
+    try:
+        lease = blob.acquire_lease(lease_duration=60)
+    except HttpResponseError as error:
+        if error.error_code != "LeaseAlreadyPresent":
+            raise
+        yield None
+        return
+    done,lost = Event(),Event()
+    def renew():
+        while not done.wait(20):
+            try:
+                lease.renew()
+            except Exception:
+                lost.set()
+                return
+    def guard():
+        if lost.is_set():
+            raise ResourceModifiedError("Package lease lost")
+    def save(data):
+        guard()
+        blob.upload_blob(encoded(data),overwrite=True,lease=lease)
+    thread=Thread(target=renew,daemon=True)
+    thread.start()
+    try:
+        yield guard,save
+    finally:
+        done.set()
+        thread.join()
+        if not lost.is_set():
+            lease.release()
+
+
+def shared(job,name):
+    return job.blobs.get_blob_client("jobs",f"{UUID(job.job)}/pipeline/{name}.json")
+
+
+def change(blob,update):
+    """CAS shared counters across independently leased packages."""
+    for _ in range(12):
+        try:
+            previous=blob.download_blob()
+            data=json.loads(previous.readall())
+            options=dict(overwrite=True,etag=previous.properties.etag,match_condition=MatchConditions.IfNotModified)
+        except ResourceNotFoundError:
+            data={}
+            options=dict(overwrite=False)
+        result=update(data)
+        try:
+            blob.upload_blob(json.dumps(data).encode(),**options)
+            return result
+        except (ResourceExistsError,ResourceModifiedError):
+            continue
+    raise ResourceModifiedError("Pipeline counter busy")
+
+
+def reserve(job,minimum,count):
+    def allocate(data):
+        start=max(data.get("next",0),minimum)
+        data["next"]=start+count
+        return start
+    return change(shared(job,"numbers"),allocate)
+
+
+def throttle(job,seconds):
+    def extend(data):
+        data["until"]=max(data.get("until",0),time()+seconds)
+        return data["until"]
+    return change(shared(job,"pressure"),extend)
+
+
+def deadline(job):
+    try:
+        return json.loads(shared(job,"pressure").download_blob().readall())["until"]
+    except ResourceNotFoundError:
+        return 0

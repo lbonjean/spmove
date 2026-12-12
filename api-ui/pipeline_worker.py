@@ -1,0 +1,136 @@
+"""Consume a single durable package stage under its own renewable lease."""
+import json
+from time import time
+from urllib.error import HTTPError
+from uuid import UUID,uuid5
+
+from azure.core.exceptions import ResourceModifiedError
+
+from copy_pressure import Pressure
+from library_job import LibraryJob,claim_key
+import pipeline_store as store
+import pipeline_steps
+from trial_import import TrialError
+
+
+class SharedPressure(Pressure):
+    """Refresh a sibling's backoff at most once every two seconds per active package."""
+    def __init__(self,job):
+        super().__init__()
+        self.job=job
+        self.refresh=time()+2
+
+    def check(self):
+        super().check()
+        now=time()
+        if now>=self.refresh:
+            with self.lock:
+                if now>=self.refresh:
+                    until=store.deadline(self.job)
+                    self.refresh=now+2
+                    if until>now:
+                        self.status=429
+                        self.delay=int(until-now)+1
+            super().check()
+
+
+def bound(job,data,key):
+    local=data["local"]
+    work=local["package"]
+    rows=local["batch"]["documents"]
+    if (data["key"]!=key or data["parent"]!=job.job or work["child"]!=key
+            or work["ids"]!=[r["id"] for r in rows] or len(set(work["ids"]))!=len(rows)
+            or set(work["ids"])!=set(local["outcomes"])
+            or key!=str(uuid5(UUID(job.job),"package/"+rows[0]["workid"]))):
+        return False
+    for row in rows:
+        result=local["outcomes"][row["id"]]
+        state=result["import"]
+        if (state["job"]!=str(uuid5(UUID(job.job),row["workid"])) or state["job"]!=result["child"]
+                or state["parent"]!=job.job or state["package"]!=key or state["sourceitem"]!=row["id"]
+                or state["sourceetag"]!=row["etag"] or result.get("previous")
+                or any(state.get(k)!=job.state.get(k) for k in ("site","destdrive","sourcedrive","sourcesite",
+                        "destsite","sourcetenant","desttenant","submitter","versionmode"))):
+            return False
+    return True
+
+
+def retry(job,data,error,pressure):
+    phase=data["local"]["package"].get("import",{}).get("phase","preparing")
+    code=error.code if isinstance(error,TrialError) else type(error).__name__
+    delay=getattr(error,"retry_after","")
+    if isinstance(error,HTTPError):
+        code="HTTP"+str(error.code)
+        delay=(error.headers or {}).get("Retry-After","")
+        error.close()
+    if pressure.status:
+        code="HTTP"+str(pressure.status)
+        delay=str(pressure.delay)
+    data["error"]=code if code in ("HTTP429","HTTP503","HTTP403","HTTP404","HTTP409","TimeoutError",
+        "ValueError","SourceChangedSincePreview","TrialError","ResourceNotFoundError","KeyError",
+        "AttributeError","TypeError","JobEvidenceChanged","MissingImportId") else "StageError"
+    data["attempts"]=data.get("attempts",0)+1
+    if code in ("HTTP429","HTTP503"):
+        seconds=max(int(delay) if str(delay).isdecimal() else 0,min(900,30*2**min(5,data["attempts"])))
+        data["limited"]=code
+        data["due"]=store.throttle(job,seconds)
+        if data["attempts"]<=10:
+            return
+    if phase=="dispatching" and data["step"]=="import":
+        data.update(step="verify",due=max(data["due"],time()+60),attempts=0)
+        return
+    if data["attempts"]<4 and code not in ("ValueError","SourceChangedSincePreview","HTTP403","HTTP404"):
+        data["due"]=time()+15*data["attempts"]
+        return
+    # Fallback is permitted only with proof that no dispatch intent was ever saved.
+    data["step"]="fallback" if phase=="preparing" and data["step"] in ("download","package","import") else "uncertain"
+
+
+def consume(stage,body):
+    from job_worker import clients
+    parent,key=(str(UUID(v)) for v in body.decode().split("/"))
+    with clients() as (blobs,credential):
+        blob=store.record(blobs,parent,key)
+        with store.locked(blob) as lock:
+            if not lock:
+                return
+            guard,save=lock
+            data=store.read(blob)
+            if data["step"]!=stage or data["due"]>time():
+                return
+            state=blobs.get_container_client("spmove-job-"+parent).get_container_properties().metadata
+            if (state.get("job")!=parent or state.get("phase")!="preparing" or state.get("kind")!="library"
+                    or state.get("sync") not in ("current","changes","history")):
+                return
+            state=dict(state,versionmode=data["local"]["sync"]["mode"],parallel="6")
+            job=LibraryJob(state,blobs,credential)
+            if not bound(job,data,key):
+                raise TrialError("PackageIdentityMismatch")
+            owner=json.loads(blobs.get_blob_client("jobs",claim_key(state)).download_blob().readall())
+            if owner.get("job")!=parent:
+                return
+            pressure=SharedPressure(job)
+            guard.pressure=pressure
+            job.guard=guard
+            job.checkpoint=lambda _: save(data)
+            until=store.deadline(job)
+            if until>time():
+                data["due"]=until
+            else:
+                if until:
+                    job.state["parallel"]="1"
+                try:
+                    step,delay=pipeline_steps.advance(job,data,save)
+                    data.update(step=step,due=time()+delay,attempts=0,error="")
+                    if pressure.low or pressure.status:
+                        data["limited"]="quota"
+                        data["due"]=max(data["due"],store.throttle(job,max(60,pressure.delay)))
+                except ResourceModifiedError:
+                    raise
+                except Exception as error:
+                    retry(job,data,error,pressure)
+            save(data)
+        if data["step"] in store.STAGES:
+            store.send(credential,parent,key,data["step"],data["due"]-time())
+        else:
+            store.send(credential,parent)

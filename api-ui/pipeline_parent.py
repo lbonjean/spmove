@@ -1,0 +1,218 @@
+"""The existing page owner checkpoints membership and merges closed packages."""
+from copy import copy
+from time import time
+from uuid import UUID
+
+from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
+
+import library_package
+import pipeline_store as store
+from trial_import import TrialError
+
+
+def plan(job,progress,rows):
+    """Choose disjoint chunks before any worker can publish. Existing targets stay serial."""
+    if (not getattr(job,"pipeline_enabled",False) or "package" in progress or "pipeline" in progress
+            or not rows or job.state.get("limited") or rows[0].get("serial")):
+        return False
+    planner=copy(job)
+    planner.checkpoint=lambda data: None
+    scratch=dict(outcomes=dict(progress["outcomes"]),folders=progress["folders"])
+    selected=[]
+    used=set()
+    # Keep both stages fed when a page has enough documents. Do not split tiny tails.
+    limit=min(250,(len(rows)+1)//2) if len(rows)>=48 else min(len(rows),250)
+    for _ in range(2):
+        available=[]
+        names=set()
+        for row in rows:
+            path=row["path"].casefold()
+            name=path.rsplit("/",1)[-1]
+            if row.get("serial") or path in used or name in names or row["id"] in scratch["outcomes"]:
+                continue
+            names.add(name)
+            if row["path"].rpartition("/")[0] not in progress["folders"]:
+                break
+            available.append(row)
+            if len(available)>=limit:
+                break
+        if not library_package.start(planner,scratch,available,limit=limit):
+            break
+        group=scratch.pop("package")
+        selected.append(group)
+        used.update(row["path"].casefold() for row in available[:len(group["ids"])])
+        rows=[r for r in rows if r["id"] not in scratch["outcomes"]]
+        if not rows:
+            break
+    if not selected:
+        return False
+    progress["pipeline"]=selected
+    job.checkpoint(progress)
+    return True
+
+
+def adopt(job,progress):
+    """Move a previously acknowledged import to status without submitting it again."""
+    work=progress.get("package",{})
+    state=work.get("import",{})
+    if (getattr(job,"pipeline_enabled",False) is not True or "pipeline" in progress
+            or state.get("phase")!="submitted" or not state.get("importid")
+            or job.state.get("limited")):
+        return
+    from trial_import import Trial
+    from pipeline_worker import bound
+    UUID(state["importid"])
+    group=dict(ids=work["ids"],child=work["child"])
+    if state["job"]!=group["child"] or state.get("parent")!=job.job:
+        raise TrialError("PackageIdentityMismatch")
+    data=initial(job,progress,group)
+    data["step"]="status"
+    data["local"]["package"]=work
+    data["local"]["outcomes"]={k:progress["outcomes"][k] for k in group["ids"]}
+    if not bound(job,data,group["child"]):
+        raise TrialError("PackageIdentityMismatch")
+    target=Trial(state,job.blobs,job.credential).saved("target.json")
+    store.reserve(job,int(target["itemNumber"])+len(group["ids"]),0)
+    # The existing page is the outbox until the status record has been created.
+    progress["adopted"]=data
+    progress["pipeline"]=[group]
+    del progress["package"]
+    for key in group["ids"]:
+        del progress["outcomes"][key]
+    job.checkpoint(progress)
+
+
+def refill(job,progress):
+    """Fill a free slot without touching the parent cursor or a peer's staging."""
+    active={key for group in progress["pipeline"] for key in group["ids"]}
+    rows=progress["batch"]["documents"]
+    paths={row["path"].casefold() for row in rows if row["id"] in active}
+    available=[]
+    names=set()
+    for row in rows:
+        path=row["path"].casefold()
+        if row["id"] in active or row["id"] in progress["outcomes"] or row.get("serial") or path in paths:
+            continue
+        name=path.rsplit("/",1)[-1]
+        if name in names:
+            continue
+        folder=progress["folders"].get(row["path"].rpartition("/")[0])
+        if not folder or folder.get("blocked"):
+            continue
+        paths.add(path)
+        names.add(name)
+        available.append(row)
+    if not available:
+        return False
+    planner=copy(job)
+    planner.checkpoint=lambda data: None
+    scratch=dict(outcomes={},folders=progress["folders"])
+    if not library_package.start(planner,scratch,available,limit=250):
+        return False
+    progress["pipeline"].append(scratch["package"])
+    job.checkpoint(progress)
+    return True
+
+
+def initial(job,progress,group):
+    by_id={row["id"]:row for row in progress["batch"]["documents"]}
+    rows=[by_id[key] for key in group["ids"]]
+    parents={row["path"].rpartition("/")[0] for row in rows}
+    local=dict(inline=True,folders={p:progress["folders"][p] for p in parents},
+               batch=dict(documents=rows),outcomes={},warnings={},
+               sync=dict(mode=progress["sync"]["mode"],timing={}))
+    library_package.initialize(job,local,rows)
+    if local["package"] != group:
+        raise TrialError("PackageIdentityMismatch")
+    return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
+
+
+def reconcile(job,progress,save):
+    """Only the coordinator writes the parent. A missed send is retried by the timer."""
+    from library_sync import report
+    from library_document import retain
+    states=[]
+    visible=dict(progress,outcomes=dict(progress["outcomes"]))
+    for group in progress["pipeline"]:
+        key=group["child"]
+        blob=store.record(job.blobs,job.job,key)
+        try:
+            data=store.read(blob)
+        except ResourceNotFoundError:
+            adopted=progress.get("adopted")
+            if adopted and adopted["key"]==key:
+                data=adopted
+            else:
+                data=initial(job,progress,group)
+            try:
+                blob.upload_blob(store.encoded(data),overwrite=False)
+            except ResourceExistsError:
+                data=store.read(blob)
+        if (data["parent"]!=job.job or data["key"]!=key
+                or data["local"]["package"]["ids"]!=group["ids"]):
+            raise TrialError("PackageIdentityMismatch")
+        states.append(data)
+        if data["step"] in store.STAGES and data["due"]<=time():
+            # Durable membership precedes notification. Timer deliveries can
+            # recover a missing send without resubmitting import work.
+            store.send(job.credential,job.job,key,data["step"])
+        if data["step"]!="fallback":
+            visible["outcomes"].update(data["local"]["outcomes"])
+    stages=",".join(d["step"] for d in states)
+    signals=[d["limited"] for d in states if d.get("limited")]
+    if signals:
+        job.state.update(limited=signals[0],parallel="2")
+    details=dict(pipelineerrors=",".join(d.get("error","") or "-" for d in states))
+    details["pipelinecheck"]=",".join(d.get("diagnosis","-") for d in states)
+    details["packagepolls"]=",".join(str(d.get("polls",0)) for d in states)
+    details["importevent"]=",".join(d["local"]["package"].get("import",{}).get("lastevent","-") for d in states)
+    if signals:
+        details.update(limited=signals[0],parallel="2")
+    pending=[d for d in states if d["step"] in store.STAGES]
+    if not pending and any(d["step"]=="uncertain" for d in states):
+        report(save,visible,"indeterminate",error="ChildImportUncertain",pipelinestages=stages,**details)
+        return True
+    cursor=progress["sync"]
+    rows={r["id"]:r for r in progress["batch"]["documents"]}
+    merged=False
+    for data in states:
+        if data["step"] in store.STAGES or data["step"]=="uncertain":
+            continue
+        merged=True
+        local=data["local"]
+        retain(job,local["package"])
+        if data["step"]=="fallback":
+            for result in local["outcomes"].values():
+                retain(job,result)
+            # Never reuse an abandoned staging identity or submit a partially prepared manifest.
+            for key in local["package"]["ids"]:
+                row=rows[key]
+                row.update(serial=True,workid=row["workid"]+"/serial")
+        elif data["step"]=="done":
+            if any(not item.get("outcome") for item in local["outcomes"].values()):
+                raise TrialError("IncompletePackage")
+            progress["outcomes"].update(local["outcomes"])
+            progress["warnings"].update(local["warnings"])
+        else:
+            raise TrialError("UnexpectedPackageState")
+        cursor["queuedpackages"]=cursor.get("queuedpackages",0)+1
+        cursor["queuedpolls"]=cursor.get("queuedpolls",0)+data.get("polls",0)
+    if pending:
+        remaining={d["key"] for d in states if d["step"] in store.STAGES or d["step"]=="uncertain"}
+        progress["pipeline"]=[g for g in progress["pipeline"] if g["child"] in remaining]
+        if merged:
+            job.checkpoint(progress)
+        if (len(remaining)==1 and not signals and not job.state.get("limited")
+                and not progress.get("refillblocked")):
+            if refill(job,progress):
+                return reconcile(job,progress,save)
+            progress["refillblocked"]=True
+            job.checkpoint(progress)
+        report(save,visible,pipelinestages=",".join(d["step"] for d in pending),**details)
+        return True
+    progress.pop("refillblocked",None)
+    progress.pop("adopted",None)
+    del progress["pipeline"]
+    job.checkpoint(progress)
+    report(save,progress,pipelinestages="",**details)
+    return False

@@ -135,7 +135,9 @@ class Trial:
         submitters = {}
         for member in members:
             member.submitters = submitters
-        if len(members) > 1 and mode == "current":
+        if getattr(self,"prepared_package",False):
+            prepared = [(child.saved("inventory.json"),child.saved("resolutions.json")) for child in members]
+        elif len(members) > 1 and mode == "current":
             prepared = prepare_current(members, source, api, settings,stats)
         else:
             prepared = [child.prepare_source(source, api, settings, save if child is self else lambda *a, **k: None)
@@ -183,7 +185,11 @@ class Trial:
                                           "')/items?$select=Id&$orderby=Id%20desc&$top=1")["value"]
                     root = self.request("library-root", api + "/web/lists(guid'" + str(UUID(library["id"])) +
                                         "')/RootFolder?$select=UniqueId")
-                    target = dict(rootFolderId=root["UniqueId"], itemNumber=max(int(entry["Id"]) for entry in newest) + 1, siteUrl=self.site, webPath=self.web_path, webId=web["Id"], listId=library["id"],
+                    first = max(int(entry["Id"]) for entry in newest) + 1
+                    if getattr(self,"prepared_package",False):
+                        from pipeline_store import reserve
+                        first = reserve(self.job_owner,first,len(members))
+                    target = dict(rootFolderId=root["UniqueId"], itemNumber=first, siteUrl=self.site, webPath=self.web_path, webId=web["Id"], listId=library["id"],
                                   folderId=ids["listItemUniqueId"], fileId=str(uuid5(UUID(self.job), self.state["file"])),
                                   folderPath=folder_path, listPath=list_path, relativeFolder=folder_path[len(self.web_path)+1:],
                                   name=self.state["file"], buildVersion="16.0.0.0", databaseVersion="11552",
@@ -320,6 +326,13 @@ class Trial:
              fallback=",".join(v for v,r in resolved.items() if r["substitution"]))
         return source_rows, resolved
 
+    def stage_private(self,blob,source,url,row,site_id,drive_id,item_id,destination,package_id):
+        stage_revision(blob, source, url, row, {
+                "job": self.job, "revision": row["label"], "item": item_id, "library": drive_id,
+                "sourcetenant": os.environ["SOURCE_TENANT_ID"], "sourcesite": site_id,
+                "destinationlibrary": destination, "destinationfolder": "spmove-" + package_id},
+                payload=getattr(self,"buffer",{}).get("payloads",{}).pop(url,None))
+
     def stage_content(self, source, source_rows, content, key, drive, package_id, prefix):
         site_id, drive_id, item_id = (source_rows[k] for k in ("siteId", "driveId", "itemId"))
         mode = self.state.get("versionmode", "history")
@@ -333,11 +346,7 @@ class Trial:
             blob = self.blobs.get_blob_client("content", self.job + "/" + name)
             stats = getattr(self,"timing",None)
             started = time.perf_counter_ns()
-            stage_revision(blob, source, item + path, row, {
-                "job": self.job, "revision": row["label"], "item": item_id, "library": drive_id,
-                "sourcetenant": os.environ["SOURCE_TENANT_ID"], "sourcesite": site_id,
-                "destinationlibrary": drive["id"], "destinationfolder": "spmove-" + package_id},
-                payload=getattr(self,"buffer",{}).get("payloads",{}).pop(item + path,None))
+            self.stage_private(blob,source,item+path,row,site_id,drive_id,item_id,drive["id"],package_id)
             add(stats,"restage",time.perf_counter_ns()-started)
             snapshot = blob.create_snapshot()["snapshot"]
             data = self.blobs.get_blob_client("content", self.job + "/" + name, snapshot=snapshot)
@@ -394,6 +403,10 @@ class Trial:
     def verify(self, save):
         job_id = str(UUID(self.state["importid"]))
         cursor = int(self.state.get("cursor", "0"))
+        # A legacy checkpoint may predate event tracking. Replay its event
+        # stream once, never the submission, to recover the last known state.
+        if cursor and self.state.get("lastevent")=="pending" and not self.state.get("eventreplay"):
+            cursor = 0
         with timed(getattr(self,"timing",None),"poll"):
             progress = self.request("migration-progress", self.site + f"/_api/site/GetMigrationJobProgress(jobId='{job_id}',nextToken={cursor})")
         # The service returns a list of serialized migration event records.
@@ -414,11 +427,18 @@ class Trial:
             if any(e.get("Event") == "JobFatalError" for e in issues):
                 save("failed", operation="migration-service", error="FatalError", detail=notes)
                 return
-            save("submitted", cursor=str(int(payload["NextToken"])), detail=notes)
+            names = [e.get("Event") for e in events if e.get("Event") in
+                     ("JobQueued","JobStart","JobProgress","JobWarning","JobError")]
+            save("submitted", cursor=str(int(payload["NextToken"])), detail=notes,
+                 eventreplay=self.state.get("eventreplay") or ("yes" if not cursor else ""),
+                 lastevent=names[-1] if names else self.state.get("lastevent","pending"))
             return
         if int(end.get("TotalErrors", 0)):
             save("failed", operation="migration-service", error="ImportErrors", detail=notes,
                  errors=str(end["TotalErrors"]), files=str(end.get("FilesCreated", "")))
+            return
+        if getattr(self,"status_only",False):
+            save("imported")
             return
         with timed(getattr(self,"timing",None),"readback"):
             self.read_back(save)

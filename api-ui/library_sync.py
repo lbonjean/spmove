@@ -18,6 +18,7 @@ import library_document
 import library_package
 import sync_recovery
 import staging_recheck
+import pipeline_parent
 from library_inventory import component, compatible, revisions
 from library_job import DestinationReader, claim_destination
 from source_inventory import GRAPH, segment
@@ -249,6 +250,9 @@ def report(save, progress, phase="preparing", **extra):
         cursor["difffields"] = sync_recovery.differences(progress)
         cursor["issue"] = ",".join(safe) or "Other"
     checks = ",".join(f"{key}={value}" for key,value in sorted(cursor.get("stagechecks",{}).items()))
+    extra.setdefault("pipelinestages","")
+    extra.setdefault("importevent",package.get("import",{}).get("lastevent",""))
+    extra.update(queuedpackages=str(cursor.get("queuedpackages",0)),queuedpolls=str(cursor.get("queuedpolls",0)))
     save(phase,stage="sync",notebookfailed=failure_index.count(progress,totals["failed"]),stagechecks=checks,timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
          pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
          difffields=cursor.get("difffields",""),issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
@@ -268,6 +272,10 @@ def run(job, save):
         progress.update(sync=start(job), inline=True, outcomes={}, folders={"":{"id":root["id"],"created":False}})
         job.checkpoint(progress)
     cursor = progress["sync"]
+    job.state["versionmode"] = cursor["mode"]
+    pipeline_parent.adopt(job,progress)
+    if "pipeline" in progress and pipeline_parent.reconcile(job,progress,save):
+        return
     failure_index.catch_up(job,cursor)
     stats = cursor.setdefault("timing",{})
     cursor.setdefault("solo",{})
@@ -351,7 +359,11 @@ def run(job, save):
                 outcomes[identity] = dict(outcome="failed",reason="VersionSettingsIncompatible")
             elif identity not in outcomes:
                 with copy_timing.timed(stats,"targetlookup"):
-                    started = library_package.start(job,progress,batch["documents"][position:])
+                    remaining = batch["documents"][position:]
+                    if pipeline_parent.plan(job,progress,remaining):
+                        pipeline_parent.reconcile(job,progress,save)
+                        return
+                    started = library_package.start(job,progress,remaining)
                 if started and not library_package.advance(job,progress):
                     report(save,progress)
                     return

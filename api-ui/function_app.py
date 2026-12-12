@@ -86,3 +86,15 @@ def process_job(message: func.QueueMessage, continuation: func.Out[str]):
     job = str(UUID(message.get_body().decode()))
     if run_job(job) is True:
         continuation.set(job)
+
+
+def register_stage(stage):
+    @app.function_name(name="copy_"+stage)
+    @app.queue_trigger(arg_name="message",queue_name="copy-"+stage,connection="AzureWebJobsStorage")
+    def handle(message: func.QueueMessage):
+        from pipeline_worker import consume
+        consume(stage,message.get_body())
+
+
+for stage in ("download","package","import","status","verify"):
+    register_stage(stage)

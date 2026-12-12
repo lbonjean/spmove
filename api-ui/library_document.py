@@ -45,7 +45,12 @@ def advance(job, progress, outcome, initial, factory=None):
             checks = state.get("checks", 0) + 1
             save("indeterminate" if checks >= 10 else "dispatching", checks=checks, error=error.code)
     if state["phase"] == "submitted":
-        for pause in (0, 4, 8, 12):
+        # Legacy imports and guarded replacements remain under the parent.
+        # Its existing timer handles the next poll without holding the lease.
+        asynchronous = getattr(job,"pipeline_enabled",False) is True
+        if asynchronous and phase!="submitted":
+            return state
+        for pause in ((0,) if asynchronous else (0, 4, 8, 12)):
             if pause:
                 delay = pause
                 if factory and progress.get("sync",{}).get("mode") == "current":

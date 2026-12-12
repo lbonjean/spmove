@@ -1,0 +1,170 @@
+"""One bounded queue stage per delivery. No sleeps or credentials in queue payloads."""
+from concurrent.futures import ThreadPoolExecutor
+from azure.core.exceptions import ResourceNotFoundError
+
+from library_package import Package, publish_ready
+from source_inventory import GRAPH,inventory,segment
+from trial_import import TrialError
+
+
+def download(package):
+    source=package.job_owner.source()
+    mode=package.state["versionmode"]
+    def fetch(child):
+        child.guard()
+        state=child.state
+        site,drive,item=(state[k] for k in ("sourcesite","sourcedrive","sourceitem"))
+        reader=source.independent_reader()
+        child.buffer={"remaining":3*1024*1024,"payloads":{}}
+        try:
+            rows=child.saved("inventory.json")
+        except ResourceNotFoundError:
+            rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,expected_etag=state["sourceetag"])
+            child.report("inventory.json",rows)
+        if (rows["siteId"],rows["driveId"],rows["itemId"])!=(site,drive,item):
+            raise TrialError("PackageIdentityMismatch")
+        base=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(item)
+        for i,row in enumerate(rows["revisions"]):
+            url=base+("/content" if not i else "/versions/"+segment(row["label"])+"/content")
+            name=child.job+f"-revision-{i}.dat"
+            blob=child.blobs.get_blob_client("content",child.job+"/"+name)
+            child.stage_private(blob,reader,url,row,site,drive,item,state["destdrive"],package.job)
+        child.buffer.clear()
+    with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
+        list(pool.map(fetch,package.members))
+
+
+def prepare(package):
+    settings=package.job_owner.settings()
+    submitters={}
+    for child in package.members:
+        child.guard()
+        child.submitters=submitters
+        child.prepare_source(None,child.site+"/_api",settings,lambda *_a,**_k:None,child.saved("inventory.json"))
+
+
+def publish(job,progress):
+    rows=progress["batch"]["documents"]
+    outcomes=progress["outcomes"]
+    for i,row in enumerate(rows):
+        if outcomes[row["id"]].get("outcome"):
+            continue
+        if not publish_ready(job,progress,rows[i:i+3]):
+            job.process_document(row,progress)
+        job.checkpoint(progress)
+
+
+def advance(job,data,save):
+    from job_worker import cleanup
+    progress=data["local"]
+    work=progress["package"]
+    outcomes=progress["outcomes"]
+    initial=outcomes[work["ids"][0]]["import"]
+    state=work.setdefault("import",dict(initial,job=work["child"],phase="preparing"))
+    package=Package(state,job,progress)
+    package.prepared_package=True
+    package.lanes=min(3,package.lanes) if data["step"]=="verify" else min(5,package.lanes)
+
+    def update(phase,**fields):
+        fields.pop("detail",None)
+        state.update(fields,phase=phase)
+        save(data)
+
+    step=data["step"]
+    if step=="download":
+        download(package)
+        return "package",0
+    if step=="package":
+        prepare(package)
+        return "import",0
+    if step=="import":
+        if state["phase"]=="preparing":
+            package.submit(update)
+        if state["phase"]=="dispatching":
+            # Never repeat a POST with an unknown acknowledgement.
+            return "verify",60
+        if state["phase"]=="submitted" and state.get("importid"):
+            return "status",15
+        raise TrialError("MissingImportId")
+    if step=="status":
+        if state["phase"]=="submitted":
+            package.status_only=True
+            data["polls"]=data.get("polls",0)+1
+            package.verify(update)
+        if state["phase"]=="submitted":
+            if data["polls"]>=4 and not data.get("diagnosis"):
+                data["diagnosis"]=diagnose_wait(package)
+            return "status",60
+        if state["phase"]=="failed":
+            for result in outcomes.values():
+                result["import"].update(phase="failed")
+                result.update(outcome="failed",reason=state.get("error","PackageImportFailed"))
+            return "done",0
+        if state["phase"]!="imported":
+            raise TrialError("UnexpectedPackageState")
+        return "verify",0
+    if step!="verify":
+        raise TrialError("InvalidPackageStage")
+    if state["phase"] in ("imported","dispatching"):
+        package.read_back(update,recovering=state["phase"]=="dispatching")
+    if state["phase"]!="verified":
+        raise TrialError("IncompletePackageReadback")
+    for pos,key in enumerate(work["ids"]):
+        child=outcomes[key]["import"]
+        if child["phase"] not in ("failed","mismatch","verified"):
+            raise TrialError("IncompletePackageReadback")
+        child["lastInPackage"]=pos==len(work["ids"])-1
+    if not state.get("cleaned"):
+        job.guard()
+        cleanup(job.blobs,state["job"])
+        update("verified",cleaned="yes")
+    publish(job,progress)
+    return "done",0
+
+
+def diagnose_wait(package):
+    """Classify a long-running import. Never publish from observations alone."""
+    import json
+    from uuid import UUID,uuid5
+    import re
+    from urllib.error import HTTPError
+    job_id=str(UUID(package.state["importid"]))
+    flags=set()
+    try:
+        result=package.request("import-events",package.site+
+            f"/_api/site/GetMigrationJobProgress(jobId='{job_id}',nextToken=0)")
+        payload=result.get("GetMigrationJobProgress",result)
+        logs=payload["Logs"]
+        if isinstance(logs,dict):
+            logs=logs["results"]
+        for raw in logs:
+            event=json.loads(raw) if isinstance(raw,str) else raw
+            kind=event.get("Event")
+            if kind in ("JobQueued","JobStart","JobProgress","JobEnd","JobWarning","JobError","JobFatalError"):
+                flags.add(kind)
+            if kind in ("JobWarning","JobError","JobFatalError"):
+                message=str(event.get("Message") or event.get("ErrorMessage") or "").lower()
+                message=re.sub(r"https?://\S+|\S+@\S+"," ",message)
+                for word in ("version","author","permission","duplicate","already exists","throttl",
+                             "timeout","retry","content type","user","field","onenote","locked","checkout",
+                             "schema","conflict","not found","size","metadata","virus","invalid","mapping"):
+                    if word in message:
+                        flags.add(word.replace(" ","-"))
+                code=str(event.get("ErrorCode",""))
+                if re.fullmatch(r"-?\d{1,10}",code):
+                    flags.add("code"+code)
+        folder=package.saved("folder.json")
+        url=GRAPH+"/drives/"+segment(package.state["destdrive"])+"/items/"+segment(folder["id"])+"/children?$select=id,sharepointIds"
+        children=package.request("import-members",url)
+        expected={str(uuid5(UUID(child.job),child.state["file"])) for child in package.members}
+        found={item.get("sharepointIds",{}).get("listItemUniqueId") for item in children["value"]}
+        flags.add(f"present{len(expected & found)}of{len(expected)}")
+    except (TrialError,HTTPError) as error:
+        if error.code in (429,503,"HTTP429","HTTP503"):
+            raise
+        if isinstance(error,HTTPError):
+            error.close()
+        flags.add("unavailable")
+    except (ValueError,TypeError,KeyError,OSError,ResourceNotFoundError):
+        flags.add("unknown")
+    return "+".join(sorted(flags))[:240]

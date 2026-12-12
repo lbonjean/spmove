@@ -30,3 +30,9 @@
 
 - [ ] 4.1 Show aggregate counts, selected and written volume in MB/GB, progress and cleanup status to the job owner. Test snapshot removal, retryable cleanup and seven-day failure retention while preserving private reports.
 - [ ] 4.2 Confirm the selected ITCE source library and empty test destination with the operator. Run a capped inventory first, then verify both modes, an unchanged rerun, an incremental update and an interrupted repeat against the populated destination. Record counts, bytes, folder paths, version comparisons, grants and cleanup evidence.
+
+## 5. Queue pipeline
+
+- [x] 5.1 Add private queue infrastructure, bounded scheduling, durable stage claims and shared backoff. Test stale delivery, missing messages and failed submissions.
+- [x] 5.2 Pipeline downloads, packaging and submission, schedule delayed status checks and verify content before publication. Retain active page checkpoints and history safeguards.
+- [x] 5.3 Publish in the test group and observe overlapping packages, progress and errors on the existing SWA job.

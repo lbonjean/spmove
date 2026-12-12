@@ -3,3 +3,4 @@ azure-identity>=1.20,<2
 azure-storage-blob>=12.24,<13
 cryptography>=44
 msal>=1.40,<2
+azure-storage-queue>=12.12,<13

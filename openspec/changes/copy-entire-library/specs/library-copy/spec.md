@@ -168,3 +168,15 @@ A full-history preview SHALL offer both full history and current-only at confirm
 
 - **WHEN** the operator selects current-only at confirmation of a full-history preview
 - **THEN** the worker transfers only the latest inventoried revision of each selected file, verifies its content and reports the current-only totals without repeating the source scan
+
+### Requirement: Bounded asynchronous direct copy
+
+The service SHALL pipeline eligible direct copies through download, packaging, import, delayed status and verification queues. It SHALL preserve the source read-only rule, existing target protections, version selection, private checkpoints and verified-only publication. Messages SHALL contain only opaque identifiers. Concurrent packages SHALL have disjoint members, isolated staging, bounded concurrency and shared throttling.
+
+#### Scenario: An accepted import continues asynchronously
+- **WHEN** SharePoint returns a migration job ID
+- **THEN** persist it and release the worker, poll once per due message, preserve the continuation token, and schedule verification only after successful completion
+
+#### Scenario: Interrupted or duplicated delivery
+- **WHEN** a message is lost, delivered twice or interrupted after dispatch intent
+- **THEN** recover from durable state, never replay an uncertain submission, and merge each result once without advancing past pending work

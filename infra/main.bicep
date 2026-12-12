@@ -71,6 +71,10 @@ resource work 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01
   parent: queues
   name: 'work'
 }
+resource pipelineQueues 'Microsoft.Storage/storageAccounts/queueServices/queues@2023-05-01' = [for stage in ['download', 'package', 'import', 'status', 'verify']: {
+  parent: queues
+  name: 'copy-${stage}'
+}]
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   name: 'kv-${trial}'
   location: location
