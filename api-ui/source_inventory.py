@@ -202,9 +202,14 @@ def revision_identity(graph, item, version):
 def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None):
     if mode not in ("history", "current"):
         raise ValueError("Invalid revision mode")
-    drives = graph.collection(f"{GRAPH}/sites/{segment(site_id)}/drives?$select=id")
-    if not any(drive["id"] == drive_id for drive in drives):
-        raise ValueError("Library outside the configured source site")
+    # The Graph client belongs to one identity and one package. Cache only a
+    # successful membership check for the exact pair, never file metadata.
+    if getattr(graph, "_validated_drive", None) != (site_id, drive_id):
+        drives = graph.collection(f"{GRAPH}/sites/{segment(site_id)}/drives?$select=id")
+        if not any(drive["id"] == drive_id for drive in drives):
+            raise ValueError("Library outside the configured source site")
+        if isinstance(graph, SourceGraph):
+            graph._validated_drive = (site_id, drive_id)
     item = f"{GRAPH}/drives/{segment(drive_id)}/items/{segment(item_id)}"
     metadata = item + "?$select=id,eTag,file,size"
     before = graph.metadata(metadata)

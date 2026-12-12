@@ -13,6 +13,7 @@ import folder_metadata
 import graph_metadata
 import library_document
 import library_package
+import sync_recovery
 from library_inventory import component, compatible, revisions
 from library_job import DestinationReader, claim_destination
 from source_inventory import GRAPH, segment
@@ -221,10 +222,11 @@ def report(save, progress, phase="preparing", **extra):
             "SourceChangedSincePreview","PublishedVerificationMismatch","DestinationChangedBeforePublish",
             "VersionSettingsIncompatible","DestinationFolderConflict","HTTP403","HTTP404","HTTP409","HTTP412"}]
     if errors:
+        cursor["difffields"] = sync_recovery.differences(progress)
         cursor["issue"] = ",".join(safe) or "Other"
     save(phase,stage="sync",blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
          pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
-         issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
+         difffields=cursor.get("difffields",""),issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
          writtenbytes=str(written),warnings=str(cursor["warnings"]+len(progress["warnings"])),
          deleted=str(cursor["deleted"]),scannedfolders=str(cursor["folders"]+processed),retries="0",retryafter="",
          **{k:str(v) for k,v in totals.items()},**extra)
@@ -241,6 +243,16 @@ def run(job, save):
         job.checkpoint(progress)
     cursor = progress["sync"]
     job.state["versionmode"] = cursor["mode"]
+    if job.state.get("parserrestore") == "pending":
+        from parser_trial import parser
+        parser(job, True)
+        if job.state.get("parserretry") == "waiting":
+            from sync_recovery import retry_mismatches
+            if "package" in progress and not library_package.advance(job,progress):
+                report(save,progress)
+                return
+            retry_mismatches(job,progress)
+            report(save,progress,parserretry="done")
     settings = job.settings()
     if not compatible([],settings,cursor["mode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
         raise TrialError("DestinationSettingsInvalid")

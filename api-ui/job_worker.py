@@ -242,7 +242,7 @@ def run_job(job_id):
                                  or code in ("UnstableRevisionRead","HTTP408","HTTP429","HTTP500","HTTP502","HTTP503","HTTP504","DirectoryUnavailable"))
                     attempts = int(state.get("retries","0")) + 1
                     if transient and attempts <= 3:
-                        save(state["phase"], retries=str(attempts), operation=trial.operation)
+                        save(state["phase"], retries=str(attempts), operation=trial.operation, lastretry=code)
                     else:
                         save("failed", operation=trial.operation, error=str(code))
         finally:

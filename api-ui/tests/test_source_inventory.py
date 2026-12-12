@@ -85,3 +85,22 @@ class InventoryTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "Multiple source"):
             find_document(Tree(), "site", "testfile001.md")
+
+    def test_drive_membership_is_scoped_to_one_client_site_and_drive(self):
+        from source_inventory import SourceGraph
+        class Client(Source, SourceGraph):
+            checks = 0
+
+            def collection(self, url):
+                if "/drives?" in url:
+                    self.checks += 1
+                return super().collection(url)
+
+        client = Client()
+        client.etags = iter(["same"] * 6)
+        for site in ("site", "site", "different"):
+            inventory(client, site, "library", "item", mode="current")
+        self.assertEqual(client.checks, 2)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            inventory(client, "different", "foreign", "item")
+        self.assertEqual(client.checks, 3)

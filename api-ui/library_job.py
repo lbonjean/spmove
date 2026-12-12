@@ -325,6 +325,14 @@ class LibraryJob(Trial):
                 if error.code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
                     raise
                 outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=error.code)
+            except ValueError as error:
+                result = outcomes.get(row["id"],{})
+                if (not row.get("workid","").endswith("/individual")
+                        or result.get("import",{}).get("phase") != "preparing"
+                        or str(error) not in ("Revision size changed or transfer was incomplete",
+                                              "Source file changed during inventory")):
+                    raise
+                result.update(outcome="failed",reason="UnstableRevisionRead")
             except urllib.error.HTTPError as error:
                 code = "HTTP" + str(error.code)
                 delay = (error.headers or {}).get("Retry-After", "")
@@ -348,6 +356,7 @@ class LibraryJob(Trial):
             if child["phase"] == "indeterminate":
                 outcome.update(outcome="indeterminate", reason="ChildImportUncertain")
                 return
+        already_verified = progress.get("inline") and outcome.get("import",{}).get("phase") == "verified"
         current = self.source().metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
                                        "/items/" + segment(row["id"]) + "?$select=eTag")
         if current["eTag"] != row["etag"]:
@@ -374,7 +383,7 @@ class LibraryJob(Trial):
             initial.pop(key, None)
         if progress.get("inline"):
             child_state = library_document.advance(self, progress, outcome, initial)
-            if child_state["phase"] == "verified":
+            if child_state["phase"] == "verified" and not already_verified:
                 fresh = self.source().metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
                                                "/items/" + segment(row["id"]) + "?$select=eTag")
                 if fresh["eTag"] != row["etag"]:

@@ -50,3 +50,53 @@ def probe(job):
         report.update(pathcheck="readable")
         return report
     return report
+
+
+def differences(progress):
+    """Count failed file types and known fields without exposing filenames."""
+    from collections import Counter
+    counts = Counter()
+    types = ("docx","xlsx","pptx","ppt","xls","doc","mht","aspx","html","pdf","txt","url",
+             "one","onetoc2","onepkg","msg","eml","zip","jpg","png")
+    for row in progress.get("batch",{}).get("documents",[]):
+        result = progress["outcomes"].get(row.get("id"),{})
+        state = result.get("import",{})
+        if state.get("phase") != "mismatch" and result.get("outcome") != "failed":
+            continue
+        extension = row["path"].split(".")[-1].lower()
+        counts[extension if extension in types else "other"] += 1
+        for field in state.get("fields","").split(","):
+            if field in ("sha256","bytes","authorId","utc","missing","unexpected","count","duplicate"):
+                counts[field] += 1
+        if result.get("reason") in ("HTTP409","UnstableStagingRead","HTTP403","ImportErrors"):
+            counts[result["reason"]] += 1
+    return ",".join(f"{k}={v}" for k,v in sorted(counts.items()))
+
+
+def retry_mismatches(job, progress):
+    """Retry only closed, unpublished imports, retaining the original evidence."""
+    from library_document import retain
+    if "package" in progress:
+        raise TrialError("PendingPackage")
+    changed = False
+    for row in progress["batch"]["documents"]:
+        identity = row["id"]
+        result = progress["outcomes"].get(identity,{})
+        state = result.get("import",{})
+        mismatch = (state.get("phase") == "mismatch" and
+                    set(state.get("fields","").split(",")) <= {"bytes","sha256"})
+        unreadable = (state.get("phase") == "failed" and state.get("package")
+                      and state.get("error") in ("UnstableStagingRead","HTTP409"))
+        if (not (mismatch or unreadable) or result.get("publishing") or result.get("previous")
+                or result.get("outcome") not in (None,"failed")
+                or row.get("retried")):
+            continue
+        retain(job,result)
+        job.report("sync/rejected/"+state["job"]+".json", result)
+        row["workid"] = row.get("workid",identity)+"/parser-retry"
+        row["retried"] = True
+        del progress["outcomes"][identity]
+        changed = True
+    if changed:
+        progress["sync"].pop("issue",None)
+        job.checkpoint(progress)

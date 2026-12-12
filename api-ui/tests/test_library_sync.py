@@ -289,3 +289,75 @@ class SyncTests(TestCase):
         self.job.prepare_folder.assert_called_once()
         self.assertTrue(progress["folders"]["denied/sub"]["blocked"])
         self.assertFalse(sync.promote(self.job,progress["sync"]))
+
+    def test_difference_report_omits_file_names_and_unknown_fields(self):
+        import sync_recovery
+        self.job.progress=Mock(return_value=dict(batch={"documents":[self.row]},outcomes={
+            "doc":{"import":{"phase":"mismatch","fields":"bytes,sha256,private"}}}))
+        self.assertEqual(sync_recovery.differences(self.job.progress()),"bytes=1,docx=1,sha256=1")
+
+    def test_completed_package_isolates_locked_readback_and_preserves_verified_members(self):
+        from library_package import Package
+        member = Mock(operation="destination-readback")
+        member.read_back.side_effect = HTTPError("private",409,"locked",{},None)
+        package = Mock(members=[Mock(),member],progress={"package":{"ids":["ok","locked"]},
+            "outcomes":{"ok":{"import":{"phase":"verified"}},"locked":{"import":{"phase":"preparing"}}}})
+        Package.read_back(package,self.save)
+        self.assertEqual(package.progress["outcomes"]["locked"]["import"],dict(phase="failed",error="HTTP409"))
+        package.members[0].read_back.assert_not_called()
+        self.save.assert_called_once_with("verified")
+        package.progress["outcomes"]["locked"]["import"]["phase"]="preparing"
+        with self.assertRaises(HTTPError):
+            Package.read_back(package,self.save,recovering=True)
+
+    def test_retry_preserves_prior_evidence_and_never_resubmits_pending_package(self):
+        import sync_recovery
+        child=str(uuid4())
+        progress=dict(sync={},batch={"documents":[self.row]},outcomes={
+            "doc":{"import":{"job":child,"phase":"mismatch","fields":"sha256"},"outcome":"failed"}},
+            package={"ids":["doc"]})
+        self.job.report=Mock()
+        self.job.checkpoint=Mock()
+        with self.assertRaisesRegex(TrialError,"PendingPackage"):
+            sync_recovery.retry_mismatches(self.job,progress)
+        del progress["package"]
+        sync_recovery.retry_mismatches(self.job,progress)
+        self.assertNotIn("doc",progress["outcomes"])
+        self.assertNotEqual(self.row["workid"],"doc")
+        self.assertEqual(self.job.report.call_count,2)
+        progress["outcomes"]["doc"]={"import":{"phase":"mismatch","fields":"sha256"}}
+        sync_recovery.retry_mismatches(self.job,progress)
+        self.job.checkpoint.assert_called_once()
+
+    def test_unstable_staging_never_publishes_or_obscures_other_errors(self):
+        from library_package import Package
+        member=Mock(operation="destination-readback")
+        member.read_back.side_effect=ValueError("Revision size changed or transfer was incomplete")
+        state={"phase":"preparing"}
+        package=Mock(members=[member],progress={"package":{"ids":["file"]},
+            "outcomes":{"file":{"import":state}}})
+        Package.read_back(package,self.save)
+        self.assertEqual(state,dict(phase="failed",error="UnstableStagingRead"))
+        state["phase"]="preparing"
+        member.read_back.side_effect=ValueError("unexpected")
+        with self.assertRaisesRegex(ValueError,"unexpected"):
+            Package.read_back(package,self.save)
+
+    def test_only_undispatched_package_can_split(self):
+        import library_package
+        self.job.checkpoint=Mock()
+        self.job.report=Mock()
+        member=dict(self.state,phase="preparing")
+        package=dict(ids=["doc"],child=str(uuid4()))
+        package["import"]=dict(member,job=package["child"],phase="submitted")
+        progress=dict(batch={"documents":[self.row]},package=package,outcomes={"doc":{"import":member}})
+        with patch("library_document.advance",side_effect=ValueError("Revision size changed or transfer was incomplete")):
+            with self.assertRaises(ValueError):
+                library_package.advance(self.job,progress)
+            self.job.report.assert_not_called()
+            package["import"]["phase"]="preparing"
+            self.assertTrue(library_package.advance(self.job,progress))
+        self.assertNotIn("package",progress)
+        self.assertEqual(progress["outcomes"]["doc"],{})
+        self.assertEqual(self.row["workid"],"doc/individual")
+        self.job.checkpoint.assert_called_once()

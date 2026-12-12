@@ -1,4 +1,5 @@
 """Combine small, absent documents in a single isolated Migration API submission."""
+from urllib.error import HTTPError
 from urllib.parse import quote
 from uuid import UUID, uuid5
 
@@ -35,14 +36,26 @@ class Package(Trial):
     def read_back(self, save, recovering=False):
         for identity, child in zip(self.progress["package"]["ids"], self.members):
             state = self.progress["outcomes"][identity]["import"]
-            if state["phase"] in ("verified", "mismatch"):
+            if state["phase"] in ("verified", "mismatch", "failed"):
                 continue
 
             def record(phase, **data):
                 state.update(data, phase=phase)
                 self.job_owner.checkpoint(self.progress)
 
-            child.read_back(record, recovering=recovering)
+            try:
+                child.read_back(record, recovering=recovering)
+            except HTTPError as error:
+                if error.code != 409 or recovering or child.operation != "destination-readback":
+                    raise
+                error.close()
+                # JobEnd confirmed the package. A locked member cannot be published.
+                record("failed",error="HTTP409")
+            except ValueError as error:
+                if (recovering or child.operation != "destination-readback" or str(error) not in
+                        ("Revision size changed or transfer was incomplete","Source file changed during inventory")):
+                    raise
+                record("failed",error="UnstableStagingRead")
         save("verified")
 
 
@@ -88,8 +101,33 @@ def advance(job, progress):
     package = progress["package"]
     outcomes = progress["outcomes"]
     initial = dict(outcomes[package["ids"][0]]["import"], job=package["child"], phase="requested")
-    state = library_document.advance(job, progress, package, initial,
-        factory=lambda state:Package(state,job,progress))
+    try:
+        state = library_document.advance(job, progress, package, initial,
+            factory=lambda state:Package(state,job,progress))
+    except (ValueError, HTTPError, TrialError) as error:
+        # Split only before durable dispatch. Keep the old evidence and never
+        # reuse member identities or staging folders for a different manifest.
+        if (package.get("import",{}).get("phase") != "preparing" or "batch" not in progress
+                or any(outcomes[key]["import"]["phase"] != "preparing" for key in package["ids"])):
+            raise
+        if isinstance(error,HTTPError) and error.code in (403,404,409):
+            error.close()
+        elif isinstance(error,TrialError) and error.code == "SourceChangedSincePreview":
+            pass
+        elif str(error) not in ("Revision size changed or transfer was incomplete","Source file changed during inventory"):
+            raise
+        job.report("sync/split/"+package["child"]+".json",dict(package=package,
+                   members=[outcomes[key] for key in package["ids"]]))
+        library_document.retain(job,package)
+        for row in progress["batch"]["documents"]:
+            key = row["id"]
+            if key in package["ids"]:
+                library_document.retain(job,outcomes[key])
+                row["workid"] = row.get("workid",key)+"/individual"
+                outcomes[key] = {}
+        del progress["package"]
+        job.checkpoint(progress)
+        return True
     phase = state["phase"]
     if phase in ("requested", "preparing", "dispatching", "submitted"):
         return False
@@ -104,7 +142,7 @@ def advance(job, progress):
         for index, identity in enumerate(package["ids"]):
             child = outcomes[identity]["import"]
             child["lastInPackage"] = index == len(package["ids"]) - 1
-            if child["phase"] not in ("verified","mismatch"):
+            if child["phase"] not in ("verified","mismatch","failed"):
                 raise ValueError("Incomplete package verification")
     del progress["package"]
     job.checkpoint(progress)
