@@ -1,4 +1,5 @@
 """Combine small, absent documents in a single isolated Migration API submission."""
+from concurrent.futures import ThreadPoolExecutor
 from urllib.error import HTTPError
 from urllib.parse import quote
 from uuid import UUID, uuid5
@@ -34,29 +35,55 @@ class Package(Trial):
             self.members.append(child)
 
     def read_back(self, save, recovering=False):
-        for identity, child in zip(self.progress["package"]["ids"], self.members):
-            state = self.progress["outcomes"][identity]["import"]
-            if state["phase"] in ("verified", "mismatch", "failed"):
-                continue
-
-            def record(phase, **data):
-                state.update(data, phase=phase)
-                self.job_owner.checkpoint(self.progress)
-
-            try:
-                child.read_back(record, recovering=recovering)
-            except HTTPError as error:
-                if error.code != 409 or recovering or child.operation != "destination-readback":
-                    raise
-                error.close()
-                # JobEnd confirmed the package. A locked member cannot be published.
-                record("failed",error="HTTP409")
-            except ValueError as error:
-                if (recovering or child.operation != "destination-readback" or str(error) not in
-                        ("Revision size changed or transfer was incomplete","Source file changed during inventory")):
-                    raise
-                record("failed",error="UnstableStagingRead")
+        pending = [(self.progress["outcomes"][identity]["import"], child)
+                   for identity,child in zip(self.progress["package"]["ids"],self.members)
+                   if self.progress["outcomes"][identity]["import"]["phase"] not in ("verified","mismatch","failed")]
+        if recovering:
+            # Unknown dispatch status requires the original serial evidence trail.
+            for state,child in pending:
+                def record(phase, **data):
+                    state.update(data, phase=phase)
+                    self.job_owner.checkpoint(self.progress)
+                child.read_back(record,recovering=True)
+        elif pending:
+            # Only after JobEnd. Each child has its own HTTP opener and evidence
+            # prefix. The lease owner alone updates the durable checkpoint.
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for index in range(0,len(pending),4):
+                    group = pending[index:index+4]
+                    futures = [(state,pool.submit(verify_member,child)) for state,child in group]
+                    errors = []
+                    for state,future in futures:
+                        error = future.exception()
+                        if error is not None:
+                            errors.append(error)
+                        else:
+                            state.update(future.result())
+                    self.job_owner.checkpoint(self.progress)
+                    if errors:
+                        raise errors[0]
         save("verified")
+
+
+def verify_member(child):
+    result = {}
+    def record(phase, **data):
+        result.update(data,phase=phase)
+    try:
+        child.read_back(record,recovering=False)
+    except HTTPError as error:
+        if error.code != 409 or child.operation != "destination-readback":
+            raise
+        error.close()
+        record("failed",error="HTTP409")
+    except ValueError as error:
+        if (child.operation != "destination-readback" or str(error) not in
+                ("Revision size changed or transfer was incomplete","Source file changed during inventory")):
+            raise
+        record("failed",error="UnstableStagingRead")
+    if result.get("phase") not in ("verified","mismatch","failed"):
+        raise TrialError("IncompletePackageReadback")
+    return result
 
 
 def start(job, progress, rows):

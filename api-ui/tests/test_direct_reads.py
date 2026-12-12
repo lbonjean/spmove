@@ -82,3 +82,34 @@ class DirectReadTests(TestCase):
         rows=[dict(path="book/group/b.onetoc2",id="b",etag="v"),dict(path="book/a.onetoc2",id="a",etag="v")]
         self.assertEqual(check(job,dict(documents=rows,outcomes={k:dict(outcome="failed") for k in ("a","b")})),
                          "candidate=1,tagged=1")
+
+    def test_completed_import_reads_four_at_once_and_resumes_only_incomplete_members(self):
+        from library_package import Package
+        from trial_import import TrialError
+        from threading import get_ident
+        owner=get_ident()
+        barrier=Barrier(4,timeout=4)
+        ids=list("abcd")
+        states={key:{"import":{"phase":"preparing"}} for key in ids}
+        progress=dict(package={"ids":ids},outcomes=states)
+        package=Mock(progress=progress,members=[Mock() for _ in ids])
+        package.job_owner.checkpoint.side_effect=lambda p:self.assertEqual(get_ident(),owner)
+        def read(key,record,recovering):
+            self.assertFalse(recovering)
+            barrier.wait()
+            if key=="b":
+                raise TrialError("HTTP429","120")
+            record("verified",destinationetag=key)
+        for key,child in zip(ids,package.members):
+            child.read_back.side_effect=lambda *a,key=key,**kw:read(key,*a,**kw)
+        save=Mock()
+        with self.assertRaisesRegex(TrialError,"HTTP429"):
+            Package.read_back(package,save)
+        save.assert_not_called()
+        package.job_owner.checkpoint.assert_called_once()
+        self.assertEqual(states["b"]["import"]["phase"],"preparing")
+        package.members[1].read_back.side_effect=lambda record,recovering:record("verified",destinationetag="b")
+        Package.read_back(package,save)
+        save.assert_called_once_with("verified")
+        self.assertEqual([states[k]["import"]["destinationetag"] for k in ids],ids)
+        self.assertEqual([child.read_back.call_count for child in package.members],[1,2,1,1])

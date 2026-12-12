@@ -169,6 +169,7 @@ class BatchTests(unittest.TestCase):
             with self.assertRaisesRegex(TrialError, "HTTP503"):
                 library_package.advance(self.job,progress)
         self.assertEqual(sum(call.args[0]=="create-migration-job" for call in calls.call_args_list),1)
+        self.assertEqual(sum(call.args[0]=="resolve-submitter" for call in calls.call_args_list),1)
         manifest = ET.fromstring(self.blobs.blobs[("manifest",package_id+"/Manifest.xml")].data)
         files = manifest.findall("./{*}SPObject/{*}File")
         self.assertEqual([f.get("ListItemIntId") for f in files],["5","6"])

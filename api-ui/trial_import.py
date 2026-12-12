@@ -118,6 +118,10 @@ class Trial:
             buffer = {"remaining":16*1024*1024, "payloads":{}}
             for member in members:
                 member.buffer = buffer
+        # The submitter is fixed for a single submission.
+        submitters = {}
+        for member in members:
+            member.submitters = submitters
         if len(members) > 1 and mode == "current":
             prepared = prepare_current(members, source, api, settings)
         else:
@@ -232,9 +236,14 @@ class Trial:
             raise TrialError("VersionSettingsIncompatible")
         self.report("inventory.json", source_rows)
         login = "i:0#.f|membership|" + self.state["upn"]
-        user = self.request("resolve-submitter", api + "/web/ensureuser", {"logonName": login})
-        if user["LoginName"].casefold() != login.casefold():
-            raise TrialError("SubmitterMismatch")
+        submitters = getattr(self,"submitters",{})
+        lookup = (api,login,self.state["submitter"])
+        if lookup not in submitters:
+            user = self.request("resolve-submitter", api + "/web/ensureuser", {"logonName": login})
+            if user["LoginName"].casefold() != login.casefold():
+                raise TrialError("SubmitterMismatch")
+            submitters[lookup] = user
+        user = submitters[lookup]
         try:
             mapping = json.loads(self.blobs.get_blob_client("jobs", "author-map.json").download_blob().readall())
         except ResourceNotFoundError:
