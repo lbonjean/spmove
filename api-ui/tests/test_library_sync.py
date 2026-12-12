@@ -243,3 +243,49 @@ class SyncTests(TestCase):
             state=self.blobs.controls["spmove-job-"+job].metadata
             self.assertEqual((state["phase"],state["sync"],state["submitter"]),("requested","current","operator"))
             grant.assert_not_called()
+
+    def test_partial_folder_counts_are_reported_without_private_values(self):
+        progress=dict(sync=sync.start(self.job),outcomes={},warnings={},
+                      batch=dict(folders=[{},{}],processed=1,documents=[{}]))
+        progress["sync"]["folders"]=12
+        progress["outcomes"]["doc"]={"outcome":"failed","reason":"private-file-name"}
+        sync.report(self.save,progress)
+        result=self.save.call_args.kwargs
+        self.assertEqual(result["scannedfolders"],"13")
+        self.assertEqual(result["pagefolders"],"2")
+        self.assertEqual(result["pagedocs"],"1")
+        self.assertNotIn("private-file-name",str(result))
+
+    def test_denied_folder_probe_reads_only_root_and_pending_path(self):
+        import sync_recovery
+        self.job.progress=Mock(return_value=dict(sync=sync.start(self.job),warnings={},folders={"":self.root},
+            batch={"folders":[{"path":"private/foo"}],"documents":[]}))
+        self.job.optional_item.side_effect=[self.root,TrialError("HTTP403")]
+        result=sync_recovery.probe(self.job)
+        self.assertEqual(result["pathcheck"],"denied")
+        self.assertNotIn("private",str(result))
+        self.assertEqual(self.job.optional_item.call_count,2)
+        failed=dict(self.state,phase="failed",stage="sync",operation="destination-path",error="HTTP403")
+        self.assertTrue(sync_recovery.due(failed))
+        self.assertFalse(sync_recovery.due(dict(failed,**result)))
+
+    def test_denied_path_rechecks_parent_and_never_treats_denial_as_absence(self):
+        self.job = LibraryJob(self.state,self.blobs,Mock())
+        parent={"id":"p","folder":{}}
+        child={"id":"child","parentReference":{"id":"p"}}
+        self.job.request=Mock(side_effect=[TrialError("HTTP403"),parent,child])
+        self.assertEqual(self.job.optional_item("folder/a #"),child)
+        self.assertIn("/items/p:/a%20%23?",self.job.request.call_args.args[1])
+        self.job.request.side_effect=[TrialError("HTTP403"),parent,TrialError("HTTP403")]
+        with self.assertRaisesRegex(TrialError,"HTTP403"):
+            self.job.optional_item("folder/a #")
+        self.job.request.side_effect=[TrialError("HTTP403"),parent,TrialError("HTTP404")]
+        self.assertIsNone(self.job.optional_item("folder/a #"))
+
+    def test_denied_branch_is_recorded_and_blocks_checkpoint_only(self):
+        progress=dict(sync=sync.start(self.job),folders={"":self.root},warnings={})
+        self.job.prepare_folder=Mock(side_effect=TrialError("HTTP403"))
+        sync.ensure_folder(self.job,progress,"denied/sub")
+        self.job.prepare_folder.assert_called_once()
+        self.assertTrue(progress["folders"]["denied/sub"]["blocked"])
+        self.assertFalse(sync.promote(self.job,progress["sync"]))

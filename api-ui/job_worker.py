@@ -117,6 +117,26 @@ def run_job(job_id):
                 parser(trial, False)
                 save(state["phase"],parserrestore="done")
                 return
+            import sync_recovery
+            if sync_recovery.retry_path(state):
+                progress = trial.progress()
+                if progress.get("package") or progress.get("outcomes") or "batch" not in progress:
+                    save("failed",pathretry="review")
+                    return
+                save("preparing",pathretry="relative",ended="",error="",retries="0",retryafter="")
+                trial.state = dict(state)
+            if sync_recovery.due(state):
+                try:
+                    details = sync_recovery.probe(trial)
+                except TrialError as error:
+                    details = dict(pathcheck="unavailable",patherror=error.code)
+                except (KeyError, ResourceNotFoundError):
+                    details = dict(pathcheck="incomplete")
+                if details.get("pathcheck") == "readable" and details.get("pendingimport") == "no":
+                    save("preparing", ended="",error="",retries="0",retryafter="",**details)
+                else:
+                    save(state["phase"], **details)
+                return
             import retired_stage
             if retired_stage.due(state):
                 try:

@@ -2,7 +2,7 @@
 from urllib.parse import quote
 from uuid import UUID, uuid5
 
-from trial_import import Trial
+from trial_import import Trial, TrialError
 import library_document
 
 
@@ -59,8 +59,13 @@ def start(job, progress, rows):
         parent = row["path"].rpartition("/")[0]
         if parent not in progress["folders"] or progress["folders"][parent].get("blocked"):
             break
-        if job.optional_item(row["path"]):
-            break
+        try:
+            if job.optional_item(row["path"]):
+                break
+        except TrialError as error:
+            if error.code not in ("HTTP400","HTTP403","DestinationParentMismatch"):
+                raise
+            break  # Process individually, recording the failure without a write.
         members.append(row)
     if len(members) < 2:
         return False

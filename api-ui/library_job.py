@@ -209,8 +209,26 @@ class LibraryJob(Trial):
     def optional_item(self, path):
         base = GRAPH + "/drives/" + segment(self.state["destdrive"])
         url = base + ("/root:/" + "/".join(segment(p) for p in path.split("/")) if path else "/root")
+        fields = "?$select=id,eTag,file,folder,sharepointIds,parentReference"
         try:
-            return self.request("destination-path", url + "?$select=id,eTag,file,folder,sharepointIds,parentReference")
+            try:
+                return self.request("destination-path", url + fields)
+            except TrialError as error:
+                if error.code != "HTTP403" or not path or not self.state.get("sync"):
+                    raise
+                # Resolve one segment relative to a verified parent. Never treat a
+                # forbidden path as absent or reuse the ID of a moved parent.
+                parent, _, name = path.rpartition("/")
+                if not parent:
+                    raise
+                folder = self.optional_item(parent)
+                if not folder or "folder" not in folder:
+                    raise TrialError("HTTP403") from None
+                relative = base + "/items/" + segment(folder["id"]) + ":/" + segment(name)
+                item = self.request("destination-relative", relative + fields)
+                if item.get("parentReference",{}).get("id") != folder["id"]:
+                    raise TrialError("DestinationParentMismatch")
+                return item
         except TrialError as error:
             if error.code == "HTTP404":
                 return None

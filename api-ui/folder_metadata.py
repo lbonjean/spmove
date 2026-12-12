@@ -50,13 +50,15 @@ def snapshot(graph, drive, folder, columns, warnings):
 
 def apply(trial, drive, folder, target, columns, warnings):
     url = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(target["id"]) + "/listItem"
+    item = None
     for name, attribute in folder.get("attributes", {}).items():
         column = columns.get(name)
         if not column or column.get("readOnly") or attribute["type"] not in column:
             warning(warnings, folder["path"], name, "map", "DestinationFieldIncompatible")
             continue
         try:
-            item = trial.request("folder-field-read", url + "?$expand=fields")
+            if item is None:
+                item = trial.request("folder-field-read", url + "?$expand=fields")
             fields = item.get("fields", {})
             if name not in fields:
                 fields = trial.request("folder-field-value", url + "/fields?$select=" + segment(name))
@@ -70,6 +72,7 @@ def apply(trial, drive, folder, target, columns, warnings):
             etag = item.get("eTag") or item.get("@odata.etag")
             if not etag:
                 raise TrialError("FolderETagUnavailable")
+            item = None  # The next field must use a fresh ETag after a write attempt.
             trial.request("folder-field-write", url + "/fields", {name:attribute["value"]}, method="PATCH", etag=etag)
             found = trial.request("folder-field-readback", url + "/fields?$select=" + segment(name))
             if name not in found or found[name] != attribute["value"]:

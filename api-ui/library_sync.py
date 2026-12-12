@@ -65,7 +65,7 @@ def start(job):
 
 
 def promote(job, cursor):
-    if cursor["failed"] or cursor["conflicted"]:
+    if cursor["failed"] or cursor["conflicted"] or cursor.get("blockedfolders"):
         return False
     job.guard()
     value = {"link":checked_link(job.state["sourcedrive"],cursor["end"]), "mode":cursor["mode"], "job":job.job}
@@ -159,13 +159,25 @@ def resolve_page(job, cursor, progress):
 def ensure_folder(job, progress, path):
     if path in progress["folders"]:
         return
-    ensure_folder(job,progress,path.rpartition("/")[0])
-    if not job.prepare_folder(progress,path):
-        raise TrialError("HTTP503")
+    parent = path.rpartition("/")[0]
+    ensure_folder(job,progress,parent)
+    try:
+        if progress["folders"][parent].get("blocked"):
+            progress["folders"][path] = {"blocked":True}
+        elif not job.prepare_folder(progress,path):
+            raise TrialError("HTTP503")
+    except TrialError as error:
+        if error.code not in ("HTTP403","HTTP400","DestinationParentMismatch"):
+            raise
+        progress["folders"][path] = {"blocked":True}
+        progress["warnings"][path+":access"] = error.code
+    if progress["folders"][path].get("blocked"):
+        progress["sync"]["blockedfolders"] = progress["sync"].get("blockedfolders",0)+1
+        progress["warnings"][path+":folder"] = "DestinationFolderConflict"
     job.checkpoint(progress)
 
 
-def apply_folders(job, progress, deadline):
+def apply_folders(job, progress, deadline, save):
     batch = progress["batch"]
     if batch.get("processed",0) == len(batch["folders"]):
         return True
@@ -177,18 +189,22 @@ def apply_folders(job, progress, deadline):
         except (TrialError, ValueError, OSError):
             schemas.append({})
             folder_metadata.warning(progress["warnings"], "", "*", side, "FolderSchemaUnavailable")
+    last_report = time.monotonic()
     for folder in batch["folders"][batch.get("processed",0):]:
         if time.monotonic() >= deadline:
+            report(save,progress)
             return False
         path = folder["path"]
         ensure_folder(job,progress,path)
         target = progress["folders"][path]
-        if target.get("blocked"):
-            raise TrialError("DestinationFolderConflict")
-        folder["attributes"] = folder_metadata.snapshot(source,job.state["sourcedrive"],folder,schemas[0],progress["warnings"])
-        folder_metadata.apply(job,job.state["destdrive"],folder,target,schemas[1],progress["warnings"])
+        if not target.get("blocked"):
+            folder["attributes"] = folder_metadata.snapshot(source,job.state["sourcedrive"],folder,schemas[0],progress["warnings"])
+            folder_metadata.apply(job,job.state["destdrive"],folder,target,schemas[1],progress["warnings"])
         batch["processed"] = batch.get("processed",0)+1
         job.checkpoint(progress)
+        if time.monotonic() - last_report >= 20 or batch["processed"] == len(batch["folders"]):
+            report(save,progress)
+            last_report = time.monotonic()
     return True
 
 
@@ -197,9 +213,20 @@ def report(save, progress, phase="preparing", **extra):
     results = list(progress["outcomes"].values())
     totals = {k:cursor[k]+sum(o.get("outcome")==k for o in results) for k in COUNTS}
     written = cursor["writtenbytes"]+sum(o.get("written",0) for o in results if o.get("outcome") in ("created","updated"))
-    save(phase,stage="sync",versionmode=cursor["mode"], scanned=str(sum(totals.values())),
+    batch = progress.get("batch", {})
+    processed = batch.get("processed",0)
+    package = progress.get("package", {})
+    errors = sorted({o.get("reason","") for o in results if o.get("outcome") in ("failed","conflicted")})
+    safe = [e for e in errors if e in {"mismatch","ImportErrors","FatalError","ExistingDestinationUnverified",
+            "SourceChangedSincePreview","PublishedVerificationMismatch","DestinationChangedBeforePublish",
+            "VersionSettingsIncompatible","DestinationFolderConflict","HTTP403","HTTP404","HTTP409","HTTP412"}]
+    if errors:
+        cursor["issue"] = ",".join(safe) or "Other"
+    save(phase,stage="sync",blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
+         pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
+         issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
          writtenbytes=str(written),warnings=str(cursor["warnings"]+len(progress["warnings"])),
-         deleted=str(cursor["deleted"]),scannedfolders=str(cursor["folders"]),retries="0",retryafter="",
+         deleted=str(cursor["deleted"]),scannedfolders=str(cursor["folders"]+processed),retries="0",retryafter="",
          **{k:str(v) for k,v in totals.items()},**extra)
 
 
@@ -226,7 +253,7 @@ def run(job, save):
             resolve_page(job,cursor,progress)
             report(save,progress)
         batch, outcomes = progress["batch"], progress["outcomes"]
-        if not apply_folders(job,progress,deadline):
+        if not apply_folders(job,progress,deadline,save):
             return
         for position, row in enumerate(batch["documents"]):
             if time.monotonic() >= deadline:
