@@ -12,6 +12,7 @@ from azure.core.exceptions import ResourceNotFoundError
 import copy_timing
 from copy_pressure import width
 import folder_metadata
+import failure_index
 import graph_metadata
 import library_document
 import library_package
@@ -248,7 +249,7 @@ def report(save, progress, phase="preparing", **extra):
         cursor["difffields"] = sync_recovery.differences(progress)
         cursor["issue"] = ",".join(safe) or "Other"
     checks = ",".join(f"{key}={value}" for key,value in sorted(cursor.get("stagechecks",{}).items()))
-    save(phase,stage="sync",stagechecks=checks,timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
+    save(phase,stage="sync",notebookfailed=failure_index.count(progress,totals["failed"]),stagechecks=checks,timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
          pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
          difffields=cursor.get("difffields",""),issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
          fieldwarnings=str(cursor.get("fieldwarnings",0)+field_warnings(progress["warnings"])),
@@ -267,6 +268,7 @@ def run(job, save):
         progress.update(sync=start(job), inline=True, outcomes={}, folders={"":{"id":root["id"],"created":False}})
         job.checkpoint(progress)
     cursor = progress["sync"]
+    failure_index.catch_up(job,cursor)
     stats = cursor.setdefault("timing",{})
     cursor.setdefault("solo",{})
     job.state["versionmode"] = cursor["mode"]
@@ -380,6 +382,9 @@ def run(job, save):
             return
         job.report(f"sync/results/{cursor['page']}.json",dict(outcomes=outcomes, warnings=progress["warnings"],
                     removed=batch["removed"], documents=batch["documents"], folders=batch["folders"]))
+        index = cursor["review"]
+        if not index.get("incomplete") and index["next"] == cursor["page"]:
+            failure_index.record(index,batch["documents"],outcomes)
         for outcome in outcomes.values():
             library_document.retain(job,outcome)
             cursor[outcome["outcome"]] += 1

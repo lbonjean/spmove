@@ -5,7 +5,7 @@ import ts from 'typescript';
 
 const source = readFileSync(new URL('../src/library-form.ts',import.meta.url),'utf8');
 const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ES2022}}).outputText;
-const {libraryOptions,volume,libraryProgress} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
+const {failureDetail,libraryOptions,volume,libraryProgress} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
 
 test('whole-library defaults, a positive cap and current-only mode produce explicit preview options', () => {
   assert.deepEqual(libraryOptions('history',''),{mode:'history',limit:null});
@@ -58,4 +58,11 @@ test('direct synchronization reports completed outcomes without a fabricated tot
   assert.equal(running.percent,null)
   assert.equal(running.detail,'10 documenten verwerkt')
   assert.equal(libraryProgress({phase:'completed',stage:'sync'}).percent,100)
+})
+
+test('notebook components are a subset of failures and missing counts stay hidden', () => {
+  assert.equal(failureDetail({failed:'34',notebookfailed:'32'}),'Mislukte bestanden · OneNote-onderdelen 32 · Overige 2')
+  for (const notebookfailed of [undefined,null,'','0','35','invalid']) {
+    assert.equal(failureDetail({failed:'34',notebookfailed}),'')
+  }
 })

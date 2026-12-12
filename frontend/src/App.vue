@@ -4,7 +4,7 @@ import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
 import Select from 'primevue/select'
 import LibraryProgress from './LibraryProgress.vue'
-import {libraryOptions,volume,type ProgressJob} from './library-form'
+import {failureDetail,libraryOptions,volume,type ProgressJob} from './library-form'
 
 type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
@@ -181,6 +181,7 @@ onUnmounted(()=>clearInterval(timer))
   <p v-if="j.versioncount!=null && j.phase!=='preview'">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
 
   <p v-if="j.created!==undefined && j.created!==null">Aangemaakt {{j.created}} · Bijgewerkt {{j.updated}} · Overgeslagen {{j.skipped}} · Conflicten {{j.conflicted}} · Mislukt {{j.failed}} · Geschreven {{volume(j.writtenbytes)}}</p>
+  <p v-if="failureDetail(j)">{{failureDetail(j)}}</p>
   <details v-if="Number(j.warnings)">
    <summary>{{j.warnings}} waarschuwingen<span v-if="Number(j.fieldwarnings)"> · {{j.fieldwarnings}} over mapvelden</span></summary>
    <p>Een map kan meerdere waarschuwingen geven. Mislukte documenten worden apart geteld. Details staan in het private opdrachtlog.</p>

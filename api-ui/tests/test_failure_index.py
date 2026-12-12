@@ -1,0 +1,52 @@
+from unittest import TestCase
+from unittest.mock import Mock
+from azure.core.exceptions import ResourceNotFoundError
+from failure_index import catch_up, count, record
+
+
+class FailureIndexTests(TestCase):
+    def test_legacy_pages_are_read_once_and_retry_replaces_previous_failure(self):
+        cursor=dict(page=10)
+        job=Mock()
+        docs=[dict(id="section",path="folder/a.ONE"),dict(id="image",path="a.jpeg"),
+              dict(id="index",path="folder/index.onetoc2")]
+        results={r["id"]:dict(outcome="failed") for r in docs}
+        job.saved.side_effect=[dict(documents=docs,outcomes=results)]+[dict(documents=[],outcomes={})]*9
+        progress=dict(sync=cursor,outcomes={})
+        catch_up(job,cursor)
+        self.assertEqual(job.saved.call_count,8)
+        self.assertEqual(count(progress,3),"")
+        catch_up(job,cursor)
+        catch_up(job,cursor)
+        self.assertEqual(job.saved.call_count,10)
+        self.assertEqual(cursor["review"],dict(next=10,pages=[0],notes=2))
+        self.assertEqual(count(progress,3),"2")
+        progress["batch"]=dict(documents=[dict(docs[0],priorpage=0)])
+        progress["outcomes"]["section"]=dict(retrying=True)
+        self.assertEqual(count(progress,3),"2")
+        progress["outcomes"]["section"]=dict(outcome="created")
+        self.assertEqual(count(progress,2),"1")
+        record(cursor["review"],progress["batch"]["documents"],progress["outcomes"])
+        cursor["page"]+=1
+        self.assertEqual(count(dict(sync=cursor,outcomes={}),2),"1")
+        job.source.assert_not_called()
+
+    def test_unavailable_evidence_never_reports_a_guess(self):
+        job=Mock()
+        job.saved.side_effect=ResourceNotFoundError()
+        cursor=dict(page=1)
+        catch_up(job,cursor)
+        catch_up(job,cursor)
+        job.saved.assert_called_once()
+        self.assertEqual(count(dict(sync=cursor,outcomes={}),2),"")
+
+    def test_conflict_and_recovered_file_do_not_count_as_failed(self):
+        cursor=dict(page=0)
+        catch_up(Mock(),cursor)
+        docs=[dict(id="a",path="a.one"),dict(id="b",path="b.onetoc2"),dict(id="c",path="c.onetemp")]
+        outcomes=dict(a=dict(outcome="conflicted"),b=dict(outcome="created"),c=dict(outcome="failed"))
+        progress=dict(sync=cursor,batch=dict(documents=docs),outcomes=outcomes)
+        self.assertEqual(count(progress,1),"1")
+        self.assertEqual(count(progress,0),"")
+        record(cursor["review"],docs,outcomes)
+        self.assertEqual(cursor["review"]["pages"],[0])

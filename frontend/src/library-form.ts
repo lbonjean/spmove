@@ -25,6 +25,7 @@ export type ProgressJob = {
   skipped?: string
   conflicted?: string
   failed?: string
+  notebookfailed?: string
   retryafter?: string
   lastchange?: string
 }
@@ -66,4 +67,11 @@ export function libraryProgress(job: ProgressJob) {
   const detail = number.format(done) + ' van ' + number.format(total) + ' documenten ' +
     (inventory || phase === 'preview' ? 'geïnventariseerd' : 'verwerkt')
   return {heading, detail, percent, active}
+}
+
+export function failureDetail(job: ProgressJob) {
+  const notes = Number(job.notebookfailed)
+  const failed = Number(job.failed)
+  if (!Number.isSafeInteger(notes) || !Number.isSafeInteger(failed) || notes <= 0 || notes > failed) return ''
+  return `Mislukte bestanden · OneNote-onderdelen ${count(job.notebookfailed)} · Overige ${number.format(failed-notes)}`
 }
