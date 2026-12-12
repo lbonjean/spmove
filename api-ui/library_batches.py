@@ -1,0 +1,219 @@
+"""Bound the working set of large inventories and keep their evidence immutable."""
+from concurrent.futures import ThreadPoolExecutor
+import time
+
+from azure.core.exceptions import ResourceNotFoundError
+import folder_metadata
+import library_document
+from library_inventory import revisions, compatible
+from trial_import import TrialError
+
+SIZE = 64
+KINDS = ("documents", "folders")
+
+
+def partition(job, selection):
+    if sum(len(selection[k]) for k in KINDS) <= SIZE:
+        return selection
+    index = {"pageSize": SIZE, "available": selection["available"]}
+    for kind in KINDS:
+        rows = selection[kind]
+        index[kind] = len(rows)
+        for offset in range(0, len(rows), SIZE):
+            if getattr(job, "guard", None):
+                job.guard()
+            job.report(f"selection/{kind}/{offset}.json", rows[offset:offset + SIZE])
+    return index
+
+
+def accepts(frozen, settings, mode):
+    if "pageSize" not in frozen:
+        return compatible(frozen["documents"], settings, mode)
+    return (compatible([], settings, mode) and
+            (mode == "current" or (frozen["major"] <= int(settings["MajorVersionLimit"])
+                                   and (not frozen["minor"] or settings["EnableMinorVersions"]))))
+
+
+def read_page(job, source, index, kind, offset, columns, pool):
+    name = f"inventory/{kind}/{offset}.json"
+    try:
+        page = job.saved(name)
+    except ResourceNotFoundError:
+        drive = job.state["sourcedrive"]
+        rows = job.saved(f"selection/{kind}/{offset}.json")
+
+        def read(row):
+            warnings = {}
+            if kind == "documents":
+                row["versions"] = revisions(source, drive, row, job.state["versionmode"])
+            else:
+                row["attributes"] = folder_metadata.snapshot(source, drive, row, columns, warnings)
+            return warnings
+
+        warnings = {}
+        # Limit outstanding calls so a throttle response stops further scheduling.
+        for start in range(0, len(rows), 4):
+            for result in pool.map(read, rows[start:start + 4]):
+                warnings.update(result)
+        page = {"rows": rows, "warnings": warnings}
+        job.report(name, page)
+    if len(page["rows"]) != min(index["pageSize"], index[kind] - offset):
+        raise TrialError("IncompleteEnumeration")
+    return page
+
+
+def preview(job, source, index, progress, save):
+    totals = progress.setdefault("inventory", dict(documents=0, folders=0, versions=0,
+        bytes=0, major=0, minor=False, warnings=0))
+    deadline = time.monotonic() + 100
+    columns = None
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for kind in KINDS:
+            while totals[kind] < index[kind]:
+                if time.monotonic() >= deadline:
+                    return
+                job.operation = "source-revisions" if kind == "documents" else "source-folder-fields"
+                if kind == "folders" and columns is None:
+                    try:
+                        columns = folder_metadata.schema(source, job.state["sourcesite"], job.state["sourcedrive"])
+                    except (TrialError, ValueError, OSError):
+                        columns = {}
+                        folder_metadata.warning(progress["warnings"], "", "*", "schema", "SourceFolderSchemaUnavailable")
+                page = read_page(job, source, index, kind, totals[kind], columns, pool)
+                if kind == "documents":
+                    for row in page["rows"]:
+                        versions = row["versions"]
+                        major = sum(v["label"].endswith(".0") for v in versions)
+                        totals["major"] = max(totals["major"], major)
+                        totals["minor"] |= major != len(versions)
+                        totals["versions"] += len(versions)
+                        totals["bytes"] += sum(v["bytes"] for v in versions)
+                totals[kind] += len(page["rows"])
+                totals["warnings"] += len(page["warnings"])
+                job.checkpoint(progress)
+                save("inventorying", stage="versions" if kind == "documents" else "folders",
+                     scanned=str(totals["documents"]), scannedfolders=str(totals["folders"]),
+                     selected=str(index["documents"]), available=str(index["available"]),
+                     foldercount=str(index["folders"]), versioncount=str(totals["versions"]),
+                     selectedbytes=str(totals["bytes"]), retries="0", retryafter="")
+    settings = job.settings()
+    if not int(settings["EffectiveBasePermissions"]["Low"]) & (1 << 30):
+        raise TrialError("DestinationFullControlRequired")
+    frozen = dict(index, **totals)
+    job.report("library-inventory.json", frozen)
+    save("preview", stage="preview", scanned=str(index["documents"]), selected=str(index["documents"]),
+         available=str(index["available"]), foldercount=str(index["folders"]),
+         selectedbytes=str(totals["bytes"]), versioncount=str(totals["versions"]),
+         warnings=str(totals["warnings"] + len(progress["warnings"])),
+         compatible="yes" if accepts(frozen, settings, job.state["versionmode"]) else "no")
+
+
+def folder_key(path):
+    from hashlib import sha256
+    return "folders/" + sha256(path.encode()).hexdigest() + ".json"
+
+
+def parent_target(job, progress, path):
+    parent = path.rpartition("/")[0]
+    if parent not in progress["folders"]:
+        progress["folders"][parent] = job.saved(folder_key(parent))
+    return progress["folders"][parent]
+
+
+def prepare_folders(job, frozen, progress, save, deadline, reader):
+    from source_inventory import GRAPH, segment
+    cursor = progress["copy"]
+    if "" not in progress["folders"]:
+        root = job.optional_item("")
+        if not root or "folder" not in root:
+            raise TrialError("DestinationRootUnavailable")
+        progress["folders"][""] = {"id": root["id"], "created": False}
+        job.checkpoint(progress)
+    if cursor["folders"] == frozen["folders"]:
+        return True
+    source = job.source()
+    try:
+        columns = folder_metadata.schema(reader, job.state["destsite"], job.state["destdrive"])
+    except (TrialError, ValueError):
+        columns = {}
+        folder_metadata.warning(progress["warnings"], "", "*", "schema", "DestinationFolderSchemaUnavailable")
+    while cursor["folders"] < frozen["folders"]:
+        offset = cursor["folders"]
+        rows = job.saved(f"inventory/folders/{offset}.json")["rows"]
+        if len(rows) != min(frozen["pageSize"], frozen["folders"] - offset):
+            raise TrialError("IncompleteEnumeration")
+        for i, folder in enumerate(rows):
+            if i < cursor.get("within", 0):
+                continue
+            if time.monotonic() >= deadline:
+                return False
+            path = folder["path"]
+            parent_target(job, progress, path)
+            found = source.metadata(GRAPH + "/drives/" + segment(job.state["sourcedrive"]) +
+                                    "/items/" + segment(folder["id"]) + "?$select=eTag")
+            if found["eTag"] != folder["etag"]:
+                raise TrialError("SourceFolderChangedSincePreview")
+            if path not in progress["folders"]:
+                if not job.prepare_folder(progress, path):
+                    return False
+                job.checkpoint(progress)
+            target = progress["folders"][path]
+            if not target.get("blocked"):
+                folder_metadata.apply(job, job.state["destdrive"], folder, target, columns, progress["warnings"])
+            job.report(folder_key(path), target)
+            cursor["within"] = i + 1
+            job.checkpoint(progress)
+            if i % 8 == 0 or i + 1 == len(rows):
+                save("preparing", stage="folders", scannedfolders=str(offset + i + 1), retries="0")
+        cursor["folders"] += len(rows)
+        cursor["within"] = 0
+        archive(job, progress, "folders", offset)
+    return True
+
+
+def archive(job, progress, kind, offset):
+    cursor = progress["copy"]
+    outcomes = progress.get("outcomes", {})
+    job.report(f"results/{kind}/{offset}.json", {"outcomes": outcomes, "warnings": progress["warnings"]})
+    for result in outcomes.values():
+        library_document.retain(job, result)
+        cursor[result["outcome"]] += 1
+        cursor["writtenbytes"] += result.get("written", 0)
+    cursor["warnings"] += len(progress["warnings"])
+    progress.update(folders={"":progress["folders"][""]}, outcomes={}, warnings={})
+    job.checkpoint(progress)
+
+
+def copy(job, frozen, progress, save, reader):
+    deadline = time.monotonic() + 100
+    progress["inline"] = True
+    cursor = progress.setdefault("copy", dict(documents=0, folders=0, created=0, skipped=0,
+        conflicted=0, failed=0, writtenbytes=0, warnings=frozen["warnings"]))
+    if not prepare_folders(job, frozen, progress, save, deadline, reader):
+        return
+    outcomes = progress.setdefault("outcomes", {})
+    while cursor["documents"] < frozen["documents"]:
+        offset = cursor["documents"]
+        rows = job.saved(f"inventory/documents/{offset}.json")["rows"]
+        if len(rows) != min(frozen["pageSize"], frozen["documents"] - offset):
+            raise TrialError("IncompleteEnumeration")
+        for row in rows:
+            if outcomes.get(row["id"], {}).get("outcome") == "indeterminate":
+                job.summary(save, frozen, progress)
+                return
+            if outcomes.get(row["id"], {}).get("outcome"):
+                continue
+            if time.monotonic() >= deadline:
+                return
+            parent_target(job, progress, row["path"])
+            job.process_document(row, progress)
+            job.checkpoint(progress)
+            if not outcomes[row["id"]].get("outcome") or outcomes[row["id"]]["outcome"] == "indeterminate":
+                job.summary(save, frozen, progress)
+                return
+            if offset + len(outcomes) < frozen["documents"]:
+                job.summary(save, frozen, progress)
+        cursor["documents"] += len(rows)
+        archive(job, progress, "documents", offset)
+        outcomes = progress["outcomes"]
+    job.summary(save, frozen, progress)

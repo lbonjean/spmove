@@ -1,0 +1,71 @@
+"""Run one private import under the library lease without a globally listed job per file."""
+import time
+from uuid import UUID
+
+from azure.core.exceptions import ResourceModifiedError
+from trial_import import Trial, TrialError
+
+
+def advance(job, progress, outcome, initial):
+    from job_worker import cleanup
+    state = outcome.setdefault("import", initial)
+    outcome["child"] = state["job"]
+
+    def save(phase, **fields):
+        state.update(fields, phase=phase)
+        job.checkpoint(progress)
+
+    def trial():
+        child = Trial(state, job.blobs, job.credential)
+        child.guard = getattr(job, "guard", None)
+        return child
+
+    phase = state["phase"]
+    if phase in ("requested", "preparing"):
+        save("preparing")
+        try:
+            trial().submit(save)
+        except ResourceModifiedError:
+            raise
+        except Exception:
+            if state["phase"] not in ("dispatching", "submitted"):
+                raise
+            # A POST may have succeeded. Resume only from its durable intent.
+            return state
+    elif phase == "dispatching":
+        try:
+            trial().read_back(save, recovering=True)
+        except TrialError as error:
+            checks = state.get("checks", 0) + 1
+            save("indeterminate" if checks >= 10 else "dispatching", checks=checks, error=error.code)
+    if state["phase"] == "submitted":
+        for pause in (0, 4, 8, 12):
+            if pause:
+                time.sleep(pause)
+            try:
+                trial().verify(save)
+            except TrialError as error:
+                checks = state.get("checks", 0) + 1
+                save("indeterminate" if checks >= 10 else "submitted", checks=checks, error=error.code)
+                break
+            if state["phase"] != "submitted":
+                break
+    if state["phase"] == "verified" and not state.get("cleaned"):
+        cleanup(job.blobs, state["job"])
+        save("verified", cleaned="yes")
+    return state
+
+
+def retain(job, outcome):
+    state = outcome.get("import")
+    if state and not state.get("cleaned"):
+        job.report("retained/" + str(UUID(state["job"])), {"child": state["job"]})
+
+
+def cleanup_retained(job, progress):
+    from job_worker import cleanup
+    for outcome in progress.get("outcomes", {}).values():
+        retain(job, outcome)
+    prefix = job.job + "/retained/"
+    for blob in job.blobs.get_container_client("jobs").list_blobs(name_starts_with=prefix):
+        cleanup(job.blobs, str(UUID(blob.name[len(prefix):])))

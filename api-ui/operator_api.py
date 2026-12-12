@@ -97,8 +97,8 @@ def confirm_library(blobs, credential, account, policy, data):
         if state.get("compatible") != "yes":
             raise ValueError("De doelbibliotheek kan de geselecteerde versies niet bewaren.")
         frozen = trial.saved("library-inventory.json")
-        from library_inventory import compatible
-        if not compatible(frozen["documents"], trial.settings(), state["versionmode"]):
+        from library_batches import accepts
+        if not accepts(frozen, trial.settings(), state["versionmode"]):
             raise ValueError("De versie-instellingen zijn gewijzigd. Maak een nieuwe preview.")
         claim_destination(blobs, state)
         control.set_container_metadata(dict(state, phase="requested"), lease=lease, etag=props.etag,

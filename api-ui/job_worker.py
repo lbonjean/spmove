@@ -104,7 +104,12 @@ def run_job(job_id):
                     from library_job import release_destination
                     if phase not in ("failed", "indeterminate"):
                         release_destination(blobs, state)
-                    children = [row["child"] for row in trial.progress().get("outcomes", {}).values() if row.get("child")]
+                    progress = trial.progress()
+                    if progress.get("inline"):
+                        from library_document import cleanup_retained
+                        cleanup_retained(trial, progress)
+                    children = [row["child"] for row in progress.get("outcomes", {}).values()
+                                if row.get("child") and "import" not in row]
                     if any(blobs.get_container_client("spmove-job-" + child).get_container_properties().metadata.get("cleaned") != "yes"
                            for child in children):
                         return
@@ -125,6 +130,10 @@ def run_job(job_id):
                 raise
             except Exception as error:
                 code = error.code if isinstance(error, TrialError) else type(error).__name__
+                if isinstance(error, ValueError) and str(error) in {
+                    "IncompleteEnumeration", "InvalidLibraryPath", "AmbiguousLibraryContents",
+                    "UnsupportedLibraryItem", "IncompleteRevisionInventory", "SourceChanged"}:
+                    code = str(error)
                 if isinstance(error, urllib.error.HTTPError) and state["phase"] in ("inventory-requested", "inventorying"):
                     code = "HTTP" + str(error.code)
                     delay = (error.headers or {}).get("Retry-After", "")

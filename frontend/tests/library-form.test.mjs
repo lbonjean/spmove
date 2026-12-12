@@ -36,3 +36,11 @@ test('copy progress counts terminal outcomes, not attempts or written bytes', ()
   assert.equal(libraryProgress({phase:'preparing',selected:'0'}).percent,null)
   for(const phase of ['failed','indeterminate']) assert.equal(libraryProgress({phase}),null)
 })
+
+test('folder phases use their own denominator', () => {
+  for (const phase of ['inventorying','preparing']) {
+    const view=libraryProgress({phase,stage:'folders',scannedfolders:'2',foldercount:'8',selected:'500'})
+    assert.equal(view.percent,25)
+    assert.equal(view.detail,'2 van 8 mappen')
+  }
+})

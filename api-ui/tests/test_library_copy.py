@@ -155,6 +155,34 @@ class JobTests(unittest.TestCase):
     def job(self):
         return LibraryJob(self.state, self.blobs, self.credential)
 
+    def test_large_preview_resumes_after_page_upload_before_checkpoint(self):
+        from library_batches import accepts
+        graph = Graph(130)
+        save = Mock()
+        with patch.object(LibraryJob,"source",return_value=graph), patch.object(
+                LibraryJob,"settings",return_value=settings()):
+            job = self.job()
+            persist = job.checkpoint
+            def interrupted(progress):
+                if "inventory" in progress:
+                    raise TimeoutError
+                persist(progress)
+            with patch.object(job,"checkpoint",side_effect=interrupted), self.assertRaises(TimeoutError):
+                job.preview(save)
+            self.job().preview(save)
+        self.assertEqual(sum("/versions" in url for url in graph.urls), 130)
+        self.assertEqual(save.call_args.args, ("preview",))
+        self.assertEqual(save.call_args.kwargs["versioncount"], "260")
+        self.assertEqual(save.call_args.kwargs["selectedbytes"], "1690")
+        frozen = job.saved("library-inventory.json")
+        self.assertEqual(frozen["documents"], 130)
+        self.assertEqual(len(job.saved("inventory/documents/128.json")["rows"]),2)
+        self.assertTrue(accepts(frozen,settings(),"history"))
+        self.assertFalse(accepts(frozen,dict(settings(),MajorVersionLimit=1),"history"))
+        self.assertFalse(accepts(dict(frozen,minor=True),dict(settings(),EnableMinorVersions=False),"history"))
+        self.assertTrue(accepts(dict(frozen,minor=True),dict(settings(),EnableMinorVersions=False),"current"))
+        self.assertFalse(accepts(frozen,dict(settings(),ForceCheckout=True),"current"))
+
     def test_scan_resumes_at_page_boundary_before_sort_and_limit(self):
         self.state["limit"] = "1"
         graph = Graph()

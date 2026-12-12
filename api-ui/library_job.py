@@ -15,6 +15,8 @@ from source_inventory import GRAPH, SourceGraph, inventory, segment
 from trial_import import Trial, TrialError
 from version_comparison import compare_selected
 import folder_metadata
+import library_batches
+import library_document
 
 SCAN_BATCHES = 4
 
@@ -134,6 +136,7 @@ class LibraryJob(Trial):
         selection = select_tree(all_rows(), limit)
         if selection["available"] != scan["documents"]:
             raise TrialError("IncompleteEnumeration")
+        selection = library_batches.partition(self, selection)
         self.report("library-tree.json", selection)
         return selection
 
@@ -147,6 +150,8 @@ class LibraryJob(Trial):
             if selection is None:
                 return
         progress.pop("scan", None)
+        if "pageSize" in selection:
+            return library_batches.preview(self, source, selection, progress, save)
         self.operation = "source-revisions"
         # A bounded number of files per delivery avoids an HTTP-bound preview.
         pending = [row for row in selection["documents"] if row["id"] not in progress["documents"]]
@@ -163,7 +168,7 @@ class LibraryJob(Trial):
         settings = self.settings()
         if not int(settings["EffectiveBasePermissions"]["Low"]) & (1 << 30):
             raise TrialError("DestinationFullControlRequired")
-        result = dict(selection, documents=documents, settings=settings)
+        result = dict(selection, documents=documents, settings=settings, inline=True)
         warnings = progress["warnings"]
         columns = {}
         if result["folders"]:
@@ -196,8 +201,10 @@ class LibraryJob(Trial):
         claim_destination(self.blobs, self.state)
         frozen = self.saved("library-inventory.json")
         progress = self.progress()
-        if not compatible(frozen["documents"], self.settings(), self.state["versionmode"]):
+        if not library_batches.accepts(frozen, self.settings(), self.state["versionmode"]):
             raise TrialError("VersionSettingsChanged")
+        if "pageSize" in frozen:
+            return library_batches.copy(self, frozen, progress, save, DestinationReader(self))
         if frozen["folders"]:
             source = self.source()
             for folder in frozen["folders"]:
@@ -216,25 +223,8 @@ class LibraryJob(Trial):
             path = folder["path"]
             if path in progress["folders"]:
                 continue
-            parent, _, name = path.rpartition("/")
-            existing = self.optional_item(path)
-            if existing and "folder" not in existing:
-                progress["folders"][path] = {"blocked":True}
-                progress["warnings"][path + ":folder"] = "DestinationFolderConflict"
-            elif existing:
-                progress["folders"][path] = {"id":existing["id"], "created":False}
-            elif progress["folders"][parent].get("blocked"):
-                progress["folders"][path] = {"blocked":True}
-            else:
-                try:
-                    result = self.request("create-library-folder", GRAPH + "/drives/" + segment(self.state["destdrive"]) +
-                        "/items/" + segment(progress["folders"][parent]["id"]) + "/children",
-                        {"name":name, "folder":{}, "@microsoft.graph.conflictBehavior":"fail"})
-                    progress["folders"][path] = {"id":result["id"], "created":True}
-                except TrialError as error:
-                    if error.code != "HTTP409":
-                        raise
-                    return  # Re-read a racing creation on the next leased delivery.
+            if not self.prepare_folder(progress, path):
+                return
             self.checkpoint(progress)
         if frozen["folders"] and not progress.get("folderfieldschecked"):
             try:
@@ -248,29 +238,62 @@ class LibraryJob(Trial):
                     folder_metadata.apply(self, self.state["destdrive"], folder, target, columns, progress["warnings"])
             progress["folderfieldschecked"] = True
             self.checkpoint(progress)
+        if frozen.get("inline"):
+            progress["inline"] = True
+        deadline = time.monotonic() + 100
         for row in frozen["documents"]:
+            if outcomes.get(row["id"], {}).get("outcome") == "indeterminate":
+                break
             if outcomes.get(row["id"], {}).get("outcome"):
                 continue
-            parent = row["path"].rpartition("/")[0]
-            if progress["folders"][parent].get("blocked"):
-                outcomes[row["id"]] = {"outcome":"conflicted", "reason":"DestinationFolderConflict"}
-            else:
-                try:
-                    self.document(row, progress)
-                except TrialError as error:
-                    if error.code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
-                        raise
-                    outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=error.code)
-                except urllib.error.HTTPError as error:
-                    code = "HTTP" + str(error.code)
-                    error.close()
-                    if code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
-                        raise TrialError(code) from None
-                    outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=code)
+            self.process_document(row, progress)
             self.checkpoint(progress)
+            if (not progress.get("inline") or outcomes[row["id"]].get("outcome") in (None, "indeterminate")
+                    or time.monotonic() >= deadline or len(outcomes) == len(frozen["documents"])):
+                break
             self.summary(save, frozen, progress)
-            return
         self.summary(save, frozen, progress)
+
+    def prepare_folder(self, progress, path):
+        parent, _, name = path.rpartition("/")
+        existing = self.optional_item(path)
+        if existing and "folder" not in existing:
+            progress["folders"][path] = {"blocked":True}
+            progress["warnings"][path + ":folder"] = "DestinationFolderConflict"
+        elif existing:
+            progress["folders"][path] = {"id":existing["id"], "created":False}
+        elif progress["folders"][parent].get("blocked"):
+            progress["folders"][path] = {"blocked":True}
+        else:
+            try:
+                result = self.request("create-library-folder", GRAPH + "/drives/" + segment(self.state["destdrive"]) +
+                    "/items/" + segment(progress["folders"][parent]["id"]) + "/children",
+                    {"name":name, "folder":{}, "@microsoft.graph.conflictBehavior":"fail"})
+                progress["folders"][path] = {"id":result["id"], "created":True}
+            except TrialError as error:
+                if error.code != "HTTP409":
+                    raise
+                return False  # Re-read a racing creation on the next leased delivery.
+        return True
+
+    def process_document(self, row, progress):
+        outcomes = progress["outcomes"]
+        parent = row["path"].rpartition("/")[0]
+        if progress["folders"][parent].get("blocked"):
+            outcomes[row["id"]] = {"outcome":"conflicted", "reason":"DestinationFolderConflict"}
+        else:
+            try:
+                self.document(row, progress)
+            except TrialError as error:
+                if error.code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
+                    raise
+                outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=error.code)
+            except urllib.error.HTTPError as error:
+                code = "HTTP" + str(error.code)
+                error.close()
+                if code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
+                    raise TrialError(code) from None
+                outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=code)
 
     def baseline_blob(self, row):
         key = ":".join((self.state["sourcetenant"], self.state["sourcedrive"], row["id"],
@@ -280,12 +303,19 @@ class LibraryJob(Trial):
     def document(self, row, progress):
         outcomes = progress["outcomes"]
         outcome = outcomes.setdefault(row["id"], {})
+        if "import" in outcome and outcome["import"]["phase"] in ("dispatching", "submitted"):
+            child = library_document.advance(self, progress, outcome, outcome["import"])
+            if child["phase"] in ("dispatching", "submitted"):
+                return
+            if child["phase"] == "indeterminate":
+                outcome.update(outcome="indeterminate", reason="ChildImportUncertain")
+                return
         current = self.source().metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
                                        "/items/" + segment(row["id"]) + "?$select=eTag")
         if current["eTag"] != row["etag"]:
             if outcome.get("child"):
-                child = self.blobs.get_container_client("spmove-job-" + outcome["child"]).get_container_properties().metadata
-                if child["phase"] in ("requested", "preparing", "dispatching", "submitted"):
+                child = outcome.get("import") or self.blobs.get_container_client("spmove-job-" + outcome["child"]).get_container_properties().metadata
+                if child["phase"] in ("dispatching", "submitted") or ("import" not in outcome and child["phase"] in ("requested", "preparing")):
                     return
                 if child["phase"] == "indeterminate":
                     outcome.update(outcome="indeterminate", reason="ChildImportUncertain")
@@ -303,15 +333,26 @@ class LibraryJob(Trial):
             outcome.update(outcome="skipped" if same else "conflicted", reason="" if same else "ExistingDestinationUnverified")
             return
         child_id = str(uuid5(UUID(self.job), row["id"]))
-        control = self.blobs.get_container_client("spmove-job-" + child_id)
-        try:
-            child_state = control.get_container_properties().metadata
-        except ResourceNotFoundError:
-            child_state = dict(self.state, job=child_id, kind="library-document", parent=self.job, phase="requested",
-                sourceitem=row["id"], sourceetag=row["etag"], file=quote(row["path"].rsplit("/", 1)[-1], safe=""), encodedfile="yes")
-            for key in ("ended", "selected", "selectedbytes", "compatible", "scanned", "cleaned"):
-                child_state.pop(key, None)
-            self.blobs.create_container("spmove-job-" + child_id, metadata=child_state)
+        initial = dict(self.state, job=child_id, kind="library-document", parent=self.job, phase="requested",
+            sourceitem=row["id"], sourceetag=row["etag"], file=quote(row["path"].rsplit("/", 1)[-1], safe=""), encodedfile="yes")
+        for key in ("ended", "selected", "selectedbytes", "compatible", "scanned", "cleaned"):
+            initial.pop(key, None)
+        if progress.get("inline"):
+            child_state = library_document.advance(self, progress, outcome, initial)
+            if child_state["phase"] == "verified":
+                fresh = self.source().metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
+                                               "/items/" + segment(row["id"]) + "?$select=eTag")
+                if fresh["eTag"] != row["etag"]:
+                    outcome.update(outcome="failed", reason="SourceChangedSincePreview")
+                    return
+                existing = self.optional_item(row["path"])
+        else:
+            control = self.blobs.get_container_client("spmove-job-" + child_id)
+            try:
+                child_state = control.get_container_properties().metadata
+            except ResourceNotFoundError:
+                child_state = initial
+                self.blobs.create_container("spmove-job-" + child_id, metadata=child_state)
         outcome["child"] = child_id
         if child_state["phase"] == "indeterminate":
             outcome.update(outcome="indeterminate", reason="ChildImportUncertain")
@@ -378,20 +419,22 @@ class LibraryJob(Trial):
 
     def summary(self, save, frozen, progress):
         outcomes = progress.get("outcomes", {})
-        counts = {name:sum(row.get("outcome") == name for row in outcomes.values())
+        cursor = progress.get("copy", {})
+        counts = {name:cursor.get(name, 0) + sum(row.get("outcome") == name for row in outcomes.values())
                   for name in ("created", "skipped", "conflicted", "failed")}
-        done = sum(counts.values()) == len(frozen["documents"])
+        total = frozen["documents"] if "pageSize" in frozen else len(frozen["documents"])
+        done = sum(counts.values()) == total
         uncertain = any(row.get("outcome") == "indeterminate" for row in outcomes.values())
         for row in outcomes.values():
             if row.get("outcome") == "failed" and row.get("child"):
-                child = self.blobs.get_container_client("spmove-job-" + row["child"]).get_container_properties().metadata
-                if child["phase"] in ("requested", "preparing", "dispatching", "submitted"):
+                child = row.get("import") or self.blobs.get_container_client("spmove-job-" + row["child"]).get_container_properties().metadata
+                if child["phase"] in ("dispatching", "submitted") or ("import" not in row and child["phase"] in ("requested", "preparing")):
                     done = False
                 if child["phase"] == "indeterminate":
                     uncertain = True
         phase = "indeterminate" if uncertain else "completed" if done else "preparing"
-        save(phase, stage="copy", **{key:str(value) for key,value in counts.items()}, updated="0",
-             writtenbytes=str(sum(row.get("written", 0) for row in outcomes.values())),
-             warnings=str(len(progress["warnings"])), error="ChildImportUncertain" if uncertain else "")
+        save(phase, stage="copy", retries="0", **{key:str(value) for key,value in counts.items()}, updated="0",
+             writtenbytes=str(cursor.get("writtenbytes", 0) + sum(row.get("written", 0) for row in outcomes.values())),
+             warnings=str(cursor.get("warnings", 0) + len(progress["warnings"])), error="ChildImportUncertain" if uncertain else "")
         if done and not uncertain:
             release_destination(self.blobs, self.state)

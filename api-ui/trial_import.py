@@ -263,6 +263,8 @@ class Trial:
                                    "options": {"AES256CBCKey": provision["EncryptionKey"]}})
             job_id = result.get("value") or result.get("CreateMigrationJobEncrypted")
             save("submitted", importid=str(UUID(job_id)))
+            if self.state.get("kind") == "library-document":
+                return
             # The log container and decryption key are available only in this invocation.
             try:
                 trace = migration_trace(manifests, key)
