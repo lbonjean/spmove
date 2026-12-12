@@ -1,7 +1,8 @@
 """Private per-package spot checks for acknowledged new current files only."""
 from secrets import randbelow
 
-from azure.core.exceptions import ResourceExistsError
+import json
+from uuid import UUID
 
 import pipeline_store as store
 from source_inventory import GRAPH, segment, revision_author, utc_instant
@@ -9,19 +10,52 @@ from trial_import import TrialError
 
 
 def stop(job):
-    try:
-        store.shared(job,"sample-failure").upload_blob(b"{}",overwrite=False)
-    except ResourceExistsError:
-        pass
+    # Every stop invalidates any review of an earlier marker, even on redelivery.
+    store.shared(job,"sample-failure").upload_blob(b"{}",overwrite=True)
 
 
 def disabled(job):
     from azure.core.exceptions import ResourceNotFoundError
     try:
-        store.shared(job,"sample-failure").download_blob().readall()
-        return True
+        marker=store.shared(job,"sample-failure").download_blob()
     except ResourceNotFoundError:
         return False
+    try:
+        review=json.loads(store.shared(job,"sample-review").download_blob().readall())
+        return not (marker.readall()==b"{}" and review["etag"]==marker.properties.etag
+                    and review["job"]==job.job and review["verified"] is True)
+    except (ResourceNotFoundError,KeyError,ValueError,TypeError):
+        return True
+
+
+def review_recovery(job,progress):
+    """Operator-only review of one stopped draw. Never remove a stop or edit job state."""
+    marker=store.shared(job,"sample-failure").download_blob()
+    results=progress["outcomes"]
+    draws=[(key,v) for key,v in results.items() if v.get("import",{}).get("sampled")]
+    if (marker.readall()!=b"{}" or progress["sync"].get("sampledstopped")!="yes"
+            or progress["sync"].get("sampled",0) or len(draws)!=1):
+        raise TrialError("AmbiguousSampleStop")
+    key,result=draws[0]
+    state=result["import"]
+    group=str(UUID(state["package"]))
+    work=store.read(store.record(job.blobs,job.job,group))["local"]
+    package=work["package"]
+    ids=package["ids"]
+    original=work["outcomes"][key]["import"]
+    if (not package.get("sampleFailure") or package.get("sample")!=[ids.index(key)]
+            or original.get("error")!="UnstableStagingRead" or original.get("phase")!="failed"
+            or not original.get("sampled") or original["job"]!=state["job"]
+            or state["parent"]!=job.job or result.get("priorreason")!="UnstableStagingRead"
+            or result.get("stagecheck")!="verified" or not result.get("sampled")
+            or any(results[k].get("outcome")!="created" or results[k]["import"].get("phase")!="verified"
+                   or results[k]["import"].get("assurance")=="metadata"
+                   or results[k]["import"].get("package")!=group
+                   or results[k]["import"]["job"]!=work["outcomes"][k]["import"]["job"]
+                   or (k!=key and work["outcomes"][k]["import"]["phase"]!="verified") for k in ids)):
+        raise TrialError("IncompleteSampleProof")
+    review=dict(job=job.job,etag=marker.properties.etag,verified=True,package=group,child=state["job"])
+    store.shared(job,"sample-review").upload_blob(json.dumps(review).encode(),overwrite=False)
 
 
 def prepare(job, package, data, save):

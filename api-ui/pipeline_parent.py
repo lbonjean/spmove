@@ -269,6 +269,10 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
         report(save,visible,"indeterminate",error="ChildImportUncertain",pipelinestages=stages,**details)
         return True
     cursor=progress["sync"]
+    if cursor.get("sampledstopped")=="yes" and any(d["step"]=="done" for d in states):
+        from sample_check import disabled
+        if not disabled(job):
+            cursor.pop("sampledstopped",None)
     previous_limit=cursor.get("importwindow",{}).get("limit",2)
     limit=buffer.capacity(job,cursor,states)
     verify_limit=cursor["verifywindow"]["limit"]

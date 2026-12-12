@@ -212,3 +212,9 @@ The job owner MAY opt into random SHA-256 spot checks for new current-only files
 #### Scenario: Content continuity cannot be established
 - **WHEN** the content marker is missing or changes during publication, or the move acknowledgement was lost
 - **THEN** require full destination readback before recording success
+
+#### Scenario: An operator reviews a recovered incomplete read
+- **WHEN** exactly one stopped draw was incomplete and the original file subsequently passed full verification and guarded publication
+- **AND** all original package members were fully verified and created
+- **THEN** permit a private operator review bound to the exact stop marker revision to restore the existing sampling choice
+- **AND** retain the original evidence and invalidate the review on any new stop
