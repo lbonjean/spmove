@@ -14,8 +14,9 @@ def resolve_revisions(rows, source_tenant, mappings, submitter, lookup, sleep=ti
     for row in rows:
         source_id = row["authorId"]
         if source_id not in users:
-            entry = tenant_map.get(source_id)
-            user, reason = submitter, "unmapped"
+            unknown = source_id.startswith("unresolved:")
+            entry = None if unknown else tenant_map.get(source_id)
+            user, reason = submitter, "missing-source-identity" if unknown else "unmapped"
             if entry is not None:
                 for attempt in range(3):
                     try:

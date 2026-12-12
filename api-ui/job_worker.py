@@ -27,6 +27,14 @@ ACTIVE = ("requested", "preparing", "dispatching", "submitted", "inventory-reque
 TERMINAL = ("verified", "mismatch", "failed", "indeterminate", "completed")
 
 
+def recheck_inventory(state):
+    """Retry the old undifferentiated metadata error once, without restarting a transfer."""
+    return (state.get("kind") == "library" and state.get("phase") == "failed"
+            and state.get("operation") == "source-revisions"
+            and state.get("error") in ("IncompleteRevisionInventory", "RevisionAuthorUnavailable")
+            and state.get("revisionrecheck") != "list-version" and not state.get("cleaned"))
+
+
 def cleanup_due(state, now):
     if state.get("phase") not in TERMINAL or state.get("cleaned") == "yes":
         return False
@@ -98,6 +106,13 @@ def run_job(job_id):
                     from library_job import release_destination
                     release_destination(blobs, state)
 
+            if recheck_inventory(state):
+                selection = trial.saved("library-tree.json")
+                save("inventorying", revisionrecheck="list-version", stage="versions", error="", retries="0",
+                     ended="", retryafter="", available=str(selection["available"]),
+                     selected=str(selection["documents"] if "pageSize" in selection else len(selection["documents"])),
+                     scanned=str(trial.progress().get("inventory", {}).get("documents", 0)))
+                trial.state = dict(state)
             phase = state["phase"]
             if phase == "cancelled":
                 return
@@ -146,7 +161,8 @@ def run_job(job_id):
                 code = error.code if isinstance(error, TrialError) else type(error).__name__
                 if isinstance(error, ValueError) and str(error) in {
                     "IncompleteEnumeration", "InvalidLibraryPath", "AmbiguousLibraryContents",
-                    "UnsupportedLibraryItem", "IncompleteRevisionInventory", "SourceChanged"}:
+                    "UnsupportedLibraryItem", "IncompleteRevisionInventory", "SourceChanged",
+                    "RevisionIdentityMismatch", "RevisionAuthorUnavailable", "RevisionSizeUnavailable", "NoRevisionsReturned", "DuplicateRevisionLabel"}:
                     code = str(error)
                 delay = getattr(error, "retry_after", "")
                 if isinstance(error, urllib.error.HTTPError) and state.get("kind") == "library":

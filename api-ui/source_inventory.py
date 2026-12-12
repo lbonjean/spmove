@@ -142,6 +142,58 @@ def find_acceptance_fixture(graph, site_id):
     return {"inspected": inspected, "candidate": None}
 
 
+def revision_author(version):
+    identity = version.get("lastModifiedBy") or {}
+    user = (identity.get("user") or {}).get("id")
+    if user:
+        return user
+    # A site-local ID or service identity is never an Entra user mapping key.
+    for kind in ("siteUser", "application"):
+        key = (identity.get(kind) or {}).get("id")
+        if key:
+            return kind + ":" + str(key)
+    raise ValueError("RevisionAuthorUnavailable")
+
+
+def revision_identity(graph, item, version):
+    """Only fall back to the same list item revision, never its current editor."""
+    try:
+        return {"authorId": revision_author(version)}
+    except ValueError:
+        pass
+    label = version["id"]
+    try:
+        details = graph.metadata(item + "/listItem/versions/" + segment(label)
+                                 + "?$expand=fields($select=EditorLookupId)")
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise
+        error.close()
+        details = {}
+    if details:
+        if details.get("id") != label:
+            raise ValueError("RevisionIdentityMismatch")
+        if details.get("lastModifiedDateTime") and (utc_instant(details["lastModifiedDateTime"]) !=
+                                                     utc_instant(version["lastModifiedDateTime"])):
+            raise ValueError("RevisionIdentityMismatch")
+        try:
+            return {"authorId": revision_author(details)}
+        except ValueError:
+            pass
+    editor = (details.get("fields") or {}).get("EditorLookupId")
+    evidence = {}
+    for record in (details, version):
+        for kind in ("user", "siteUser", "application"):
+            identity = (record.get("lastModifiedBy") or {}).get(kind) or {}
+            for key in ("displayName", "email", "loginName"):
+                if identity.get(key):
+                    evidence[kind + "." + key] = identity[key]
+    # The marker is revision-specific and cannot alias a mapped Entra identity.
+    key = "siteUser:" + str(editor) if editor else "unresolved:" + hashlib.sha256(
+        (item + "/" + label).encode()).hexdigest()
+    return {"authorId":key, "sourceAuthorEvidence":evidence}
+
+
 def inventory(graph, site_id, drive_id, item_id, mode="history"):
     if mode not in ("history", "current"):
         raise ValueError("Invalid revision mode")
@@ -161,10 +213,8 @@ def inventory(graph, site_id, drive_id, item_id, mode="history"):
     rows = []
     for index, version in enumerate(versions):
         label = version["id"]
-        author = version.get("lastModifiedBy", {}).get("user", {}).get("id")
+        author = revision_identity(graph, item, version)
         instant = utc_instant(version["lastModifiedDateTime"])
-        if not author:
-            raise ValueError("Source revision lacks author or timestamp")
         url = item + ("/content" if index == 0 else f"/versions/{segment(label)}/content")
         digest = hashlib.sha256()
         size = 0
@@ -175,7 +225,7 @@ def inventory(graph, site_id, drive_id, item_id, mode="history"):
         if size != version["size"] or (index == 0 and size != before["size"]):
             raise ValueError("Revision size changed or transfer was incomplete")
         rows.append(dict(label=label, utc=instant,
-                         authorId=author, bytes=size, sha256=digest.hexdigest()))
+                         bytes=size, sha256=digest.hexdigest(), **author))
     if graph.metadata(metadata)["eTag"] != before["eTag"]:
         raise ValueError("Source file changed during inventory")
     return dict(siteId=site_id, driveId=drive_id, itemId=item_id, revisions=rows)

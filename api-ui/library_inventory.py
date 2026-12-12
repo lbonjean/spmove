@@ -1,5 +1,5 @@
 """Read-only, deterministic library selection. No source mutation methods exist here."""
-from source_inventory import GRAPH, segment, utc_instant
+from source_inventory import GRAPH, segment, utc_instant, revision_identity
 
 
 def options(mode, limit):
@@ -138,17 +138,19 @@ def tree(graph, drive, limit=None):
 def revisions(graph, drive, row, mode):
     base = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(row["id"])
     versions = list(pages(graph, base + "/versions"))
-    if not versions or len({v["id"] for v in versions}) != len(versions):
-        raise ValueError("IncompleteRevisionInventory")
+    if not versions:
+        raise ValueError("NoRevisionsReturned")
+    if len({v["id"] for v in versions}) != len(versions):
+        raise ValueError("DuplicateRevisionLabel")
     versions.sort(key=lambda v: tuple(int(n) for n in v["id"].split(".")), reverse=True)
     if mode == "current":
         versions = versions[:1]
     selected = []
     for version in versions:
-        author = (version.get("lastModifiedBy") or {}).get("user", {}).get("id")
-        if not author or type(version.get("size")) is not int or version["size"] < 0:
-            raise ValueError("IncompleteRevisionInventory")
-        selected.append({"label":version["id"], "bytes":version["size"], "authorId":author,
+        author = revision_identity(graph, base, version)
+        if type(version.get("size")) is not int or version["size"] < 0:
+            raise ValueError("RevisionSizeUnavailable")
+        selected.append({"label":version["id"], "bytes":version["size"], **author,
                          "utc":utc_instant(version["lastModifiedDateTime"])})
     if graph.metadata(base + "?$select=eTag")["eTag"] != row["etag"]:
         raise ValueError("SourceChanged")
