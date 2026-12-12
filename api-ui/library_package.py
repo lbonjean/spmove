@@ -10,18 +10,87 @@ from copy_timing import timed
 from copy_pressure import width
 
 
-def candidates(rows, limit=16, *, max_bytes=100_000_000):
+# Stay strictly below both Migration API package recommendations.
+CURRENT_BYTES=249_999_999
+CURRENT_ITEMS=249
+FILL_TARGET=225_000_000
+
+
+def volume(row):
+    return sum(v["bytes"] for v in row["versions"])
+
+
+def candidates(rows, limit=16):
     names, chosen = set(), []
     count = size = 0
     for row in rows:
         name = row["path"].split("/")[-1].casefold()
         count += len(row["versions"])
-        size += sum(v["bytes"] for v in row["versions"])
-        if name in names or count > max(100,limit) or size > max_bytes or len(chosen) == limit:
+        size += volume(row)
+        if name in names or count > max(100,limit) or size > 100_000_000 or len(chosen) == limit:
             break
         chosen.append(row)
         names.add(name)
     return chosen
+
+
+def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS):
+    """Keep the oldest file first, then fill its remaining space with a close fit.
+
+    Only accepted rows consume space. A rejected destination leaves the byte
+    and revision budgets available for the next eligible document.
+    """
+    if not rows:
+        return []
+    # An existing path cannot reserve capacity or anchor the calculation.
+    lead=next((i for i,row in enumerate(rows) if volume(row)<=CURRENT_BYTES
+               and len(row["versions"])<=CURRENT_ITEMS and accept(row)),None)
+    if lead is None:
+        return []
+    rows=rows[lead:]
+    ordered=sorted(rows[1:],key=volume,reverse=True)
+    room=CURRENT_BYTES-volume(rows[0])
+    # Look for a pair that uses more space than the largest single fit.
+    left,right=0,len(ordered)-1
+    best=0
+    pair=None
+    while left<right:
+        size=volume(ordered[left])+volume(ordered[right])
+        if size>room:
+            left+=1
+        else:
+            if size>best:
+                best,pair=size,(left,right)
+            right-=1
+    largest=next((volume(r) for r in ordered if volume(r)<=room),0)
+    checked={rows[0]["path"]:True}
+    def eligible(row):
+        path=row["path"]
+        if path not in checked:
+            checked[path]=accept(row)
+        return checked[path]
+
+    if pair and best>largest and best>=FILL_TARGET-volume(rows[0]):
+        i,j=pair
+        if eligible(ordered[i]) and eligible(ordered[j]):
+            ordered=[ordered[i],ordered[j]]+[r for pos,r in enumerate(ordered) if pos not in pair]
+    names=set()
+    accepted=[]
+    size=count=0
+    for row in [rows[0],*ordered]:
+        if count>=CURRENT_ITEMS or len(accepted)>=limit:
+            break
+        name=row["path"].rsplit("/",1)[-1].casefold()
+        n=len(row["versions"])
+        amount=volume(row)
+        if name in names or size+amount>CURRENT_BYTES or count+n>CURRENT_ITEMS:
+            continue
+        if eligible(row):
+            accepted.append(row)
+            names.add(name)
+            size+=amount
+            count+=n
+    return accepted
 
 
 class Package(Trial):
@@ -100,31 +169,34 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
     if len(rows) < minimum:
         return False
     current=job.state.get("sync") and job.state.get("versionmode")=="current"
-    proposed = candidates(rows,limit or (32 if current else 16),
-                          max_bytes=200_000_000 if limit and current else 100_000_000)
-    if len(proposed) < minimum:
-        return False
-    members = []
-    for row in proposed:
+    def absent(row):
         if row["id"] in progress["outcomes"]:
-            break
+            return False
         parent = row["path"].rpartition("/")[0]
         if parent not in progress["folders"] or progress["folders"][parent].get("blocked"):
-            break
+            return False
         try:
-            if job.optional_item(row["path"]):
-                if skip_existing:
-                    row["serial"]=True
-                    continue
-                break
+            if not job.optional_item(row["path"]):
+                return True
         except TrialError as error:
             if error.code not in ("HTTP400","HTTP403","DestinationParentMismatch"):
                 raise
-            if skip_existing:
-                row["serial"]=True
-                continue
-            break  # Process individually, recording the failure without a write.
-        members.append(row)
+        if skip_existing:
+            row["serial"]=True
+        return False
+
+    if limit and current and job.state.get("sync")=="current":
+        members=current_candidates(rows,absent,limit)
+    else:
+        proposed=candidates(rows,limit or (32 if current else 16))
+        if len(proposed)<minimum:
+            return False
+        members=[]
+        for row in proposed:
+            if absent(row):
+                members.append(row)
+            elif not skip_existing:
+                break
     if len(members) < minimum:
         return False
     initialize(job,progress,members)

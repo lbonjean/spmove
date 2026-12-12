@@ -26,7 +26,7 @@ class PipelineTests(TestCase):
         self.job.pipeline_enabled=True
         self.job.guard=Mock()
         self.job.optional_item=Mock(return_value=None)
-        self.rows=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",versions=[dict(bytes=3)])
+        self.rows=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",versions=[dict(bytes=8_300_000)])
                    for n in range(60)]
         self.progress=dict(sync=start(self.job),outcomes={},folders={"":{"id":"root"}},warnings={},
                            batch=dict(documents=self.rows,folders=[],removed=[]))
@@ -287,22 +287,22 @@ class PipelineTests(TestCase):
         for group in self.progress["pipeline"]:
             change(group,"status")
         self.progress["batch"]["next"]="next"
-        more=[dict(self.rows[0],id=str(n),workid=f"0/{n}",path=f"file-{n}.txt") for n in range(60,580)]
+        more=[dict(self.rows[0],id=str(n),workid=f"0/{n}",path=f"file-{n}.txt",versions=[dict(bytes=3)]) for n in range(60,598)]
         def resolve(job,cursor,progress):
             progress["batch"]=dict(documents=more,folders=[],removed=[],end="end")
         with patch("library_sync.resolve_page",resolve):
             parent.reconcile(self.job,self.progress,self.save)
         first,second,third,fourth=self.progress["pipeline"]
-        self.assertEqual(self.save.call_args.kwargs["downloadfiles"],"480")
+        self.assertEqual(self.save.call_args.kwargs["downloadfiles"],"498")
         self.assertNotIn("end",self.progress["sync"])
         for group in (third,fourth):
             change(group,"prepared")
         parent.reconcile(self.job,self.progress,self.save)
-        self.assertEqual(self.save.call_args.kwargs["downloadready"],"480")
+        self.assertEqual(self.save.call_args.kwargs["downloadready"],"498")
         change(first,"done")
         send.reset_mock()
         parent.reconcile(self.job,self.progress,self.save)
-        self.assertEqual(self.save.call_args.kwargs["downloadready"],"240")
+        self.assertEqual(self.save.call_args.kwargs["downloadready"],"249")
         self.assertEqual(self.save.call_args.kwargs["downloadfiles"],"40")
         self.assertEqual(sum(call.args[-1]=="import" for call in send.call_args_list),1)
         self.assertEqual(self.progress["sync"]["page"],0)
@@ -455,3 +455,50 @@ class PipelineTests(TestCase):
         with patch.object(LibraryJob,"process_document",autospec=True,side_effect=process):
             steps.publish(self.job,local)
         self.assertTrue(all(local["outcomes"][r["id"]]["outcome"]=="created" for r in rows))
+
+    def test_refill_packs_gaps_and_keeps_skipped_files_first_for_next_round(self):
+        self.group()
+        for index,size in enumerate((155,110,46,43,3,2,42),start=60):
+            self.rows.append(dict(self.rows[0],id=str(index),path=f"extra-{index}",
+                                  workid=f"0/{index}",versions=[dict(bytes=size*1_000_000)]))
+        for expected in (["60","62","63","64","65"],["61","66"]):
+            self.assertTrue(parent.refill(self.job,self.progress))
+            group=self.progress["pipeline"][-1]
+            self.assertEqual(group["ids"],expected)
+            data=parent.initial(self.job,self.progress,group)
+            self.assertTrue(worker.bound(self.job,data,group["child"]))
+        self.assertFalse(parent.refill(self.job,self.progress))
+        self.assertEqual(len(self.job.optional_item.call_args_list),67)
+        self.assertEqual(self.progress["sync"]["page"],0)
+
+    def test_fill_gaps_respects_member_limit_and_never_uses_duplicate_basename(self):
+        from library_package import candidates,current_candidates
+        rows=[dict(path=f"{i}/file-{i}.txt",versions=[dict(bytes=1)]) for i in range(300)]
+        rows[1]["path"]="other/FILE-0.txt"
+        rows[2]["versions"]=[dict(bytes=250_000_000)]
+        chosen=current_candidates(rows)
+        self.assertEqual(chosen,[rows[0]]+rows[3:251])
+        self.assertEqual(candidates(rows,240),[rows[0]])
+
+    def test_fill_chooses_near_limit_pair_and_respects_strict_byte_limit(self):
+        from library_package import current_candidates,volume
+        rows=[dict(path=str(i),versions=[dict(bytes=n)]) for i,n in enumerate(
+            (155_000_000,95_000_000,80_000_000,50_000_000,44_999_999,20_000_000))]
+        chosen=current_candidates(rows)
+        self.assertEqual(chosen,[rows[0],rows[3],rows[4]])
+        self.assertEqual(sum(map(volume,chosen)),249_999_999)
+        self.assertEqual(current_candidates(rows,lambda r:r!=rows[3]),[rows[0],rows[2]])
+
+    def test_underfilled_refill_reads_ahead_before_scheduling_and_drains_tail(self):
+        self.group()
+        self.rows.append(dict(self.rows[0],id="large",path="large",workid="0/large",versions=[dict(bytes=180_000_000)]))
+        self.progress["batch"]["next"]="next"
+        extra=dict(self.rows[0],id="fit",path="fit",workid="0/fit",versions=[dict(bytes=60_000_000)])
+        def resolve(job,cursor,progress):
+            progress["batch"]=dict(documents=[extra],folders=[],removed=[],end="end")
+        with patch("library_sync.resolve_page",resolve):
+            self.assertTrue(parent.refill(self.job,self.progress,look_ahead=True))
+        self.assertEqual(len(self.job.progress()["pipeline"]),2)
+        self.assertTrue(parent.refill(self.job,self.progress,look_ahead=True))
+        self.assertEqual(self.progress["pipeline"][-1]["ids"],["large","fit"])
+        self.assertNotIn("end",self.progress["sync"])

@@ -21,8 +21,10 @@ def plan(job,progress,rows):
     scratch=dict(outcomes=dict(progress["outcomes"]),folders=progress["folders"])
     selected=[]
     used=set()
-    # Keep both stages fed when a page has enough documents. Do not split tiny tails.
-    limit=min(250,(len(rows)+1)//2) if len(rows)>=48 else min(len(rows),250)
+    current=job.state.get("sync")=="current"
+    limit=library_package.CURRENT_ITEMS
+    if not current:
+        limit=min(250,(len(rows)+1)//2) if len(rows)>=48 else min(len(rows),250)
     for _ in range(2):
         available=[]
         names=set()
@@ -33,15 +35,19 @@ def plan(job,progress,rows):
                 continue
             names.add(name)
             if row["path"].rpartition("/")[0] not in progress["folders"]:
+                if current:
+                    continue
                 break
             available.append(row)
-            if len(available)>=limit:
+            if not current and len(available)>=limit:
                 break
-        if not library_package.start(planner,scratch,available,limit=limit):
+        if current and available and library_package.volume(available[0])>library_package.CURRENT_BYTES:
+            break
+        if not library_package.start(planner,scratch,available,limit=limit,skip_existing=current):
             break
         group=scratch.pop("package")
         selected.append(group)
-        used.update(row["path"].casefold() for row in available[:len(group["ids"])])
+        used.update(row["path"].casefold() for row in available if row["id"] in scratch["outcomes"])
         rows=[r for r in rows if r["id"] not in scratch["outcomes"]]
         if not rows:
             break
@@ -83,7 +89,7 @@ def adopt(job,progress):
     job.checkpoint(progress)
 
 
-def refill(job,progress):
+def refill(job,progress,*,look_ahead=False):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
     from library_sync import ensure_folder
     prepared=duplicates=unprepared=oversize=0
@@ -100,7 +106,7 @@ def refill(job,progress):
         if name in names:
             duplicates+=1
             continue
-        if sum(v["bytes"] for v in row["versions"])>200_000_000:
+        if library_package.volume(row)>library_package.CURRENT_BYTES:
             oversize+=1
             continue
         parent=row["path"].rpartition("/")[0]
@@ -123,9 +129,16 @@ def refill(job,progress):
     scratch=dict(outcomes={},folders=progress["folders"])
     # Keep protected paths with the serial owner without cutting a package
     # short or probing the same existing file on every refill.
-    limit=240 if job.state.get("sync")=="current" else 100
+    limit=library_package.CURRENT_ITEMS if job.state.get("sync")=="current" else 100
     if not library_package.start(planner,scratch,available,limit=limit,skip_existing=True):
         return False
+    if look_ahead and job.state.get("sync")=="current":
+        selected=set(scratch["package"]["ids"])
+        used=sum(library_package.volume(row) for row in available if row["id"] in selected)
+        if len(selected)<limit and used<library_package.FILL_TARGET and buffer.extend(job,progress):
+            # The scratch plan has no durable ID or notification yet. Replan
+            # against the enlarged batch and recheck all destination paths.
+            return True
     progress["pipeline"].append(scratch["package"])
     job.checkpoint(progress)
     return True
@@ -244,8 +257,9 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
                 # yield the lease before resolving another page or package.
                 job.pipeline_continue=True
                 job.continue_ready=True
-            elif (not progress.get("refillblocked") or merged) and refill(job,progress):
-                return reconcile(job,progress,save,expanded=expanded,deadline=deadline)
+            elif (not progress.get("refillblocked") or merged) and refill(job,progress,look_ahead=not expanded):
+                grew=len(progress["pipeline"])==len(remaining)
+                return reconcile(job,progress,save,expanded=expanded or grew,deadline=deadline)
             elif not expanded and buffer.extend(job,progress):
                 return reconcile(job,progress,save,expanded=True,deadline=deadline)
             elif not progress.get("refillblocked"):
