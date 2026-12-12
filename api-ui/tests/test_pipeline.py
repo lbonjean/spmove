@@ -930,3 +930,17 @@ class PipelineTests(TestCase):
             self.assertEqual(throttle.call_args.args[1],240)
             self.assertEqual(store.read(blob)["pressurecounts"],{"download-source-content-429":1})
             self.assertEqual(store.read(blob)["limited"],"HTTP429")
+
+    def test_only_pressured_source_with_sufficient_prepared_work_defers_new_downloads(self):
+        import pipeline_buffer as buffer
+        ready=[dict(step="prepared") for _ in range(5)]
+        self.assertFalse(buffer.reserve_source_capacity(ready,1))
+        ready[0]["pressurecounts"]={"verify-destination-info-429":1}
+        self.assertFalse(buffer.reserve_source_capacity(ready,1))
+        ready[0]["pressurecounts"]={"download-source-info-low":2}
+        self.assertTrue(buffer.reserve_source_capacity(ready,4))
+        self.assertFalse(buffer.reserve_source_capacity(ready[:4],4))
+        self.assertFalse(buffer.reserve_source_capacity(ready[:2],1))
+        ready[0]=dict(step="verify",pressurestage="download")
+        self.assertTrue(buffer.reserve_source_capacity(ready,2))
+        self.assertFalse(buffer.reserve_source_capacity(ready[1:],2))

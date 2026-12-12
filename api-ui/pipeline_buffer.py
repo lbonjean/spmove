@@ -21,6 +21,16 @@ def download_limit(job):
     return vars(job).get("transfer_limits",DEFAULT)["download"]
 
 
+def reserve_source_capacity(pending,limit):
+    """Leave quota for source ETag checks while a pressured backlog drains."""
+    ready=[d for d in pending if d["step"]=="prepared"]
+    if len(ready)<max(3,limit+1):
+        return False
+    return any(d.get("pressurestage")=="download" or
+               any(count and name.startswith("download-source-")
+                   for name,count in d.get("pressurecounts",{}).items()) for d in pending)
+
+
 def occupied(pending):
     return sum(d["step"] in IN_FLIGHT or (d["step"] in ("readback","verify") and
                d["local"]["package"].get("import",{}).get("phase")=="dispatching") for d in pending)

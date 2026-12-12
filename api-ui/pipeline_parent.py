@@ -351,6 +351,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
                 visible["outcomes"][recovered]=progress["outcomes"][recovered]
         if (len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
+                and not buffer.reserve_source_capacity(pending,limit)
                 and not cooling and not job.state.get("limited") and len(remaining)==len(pending)):
             if monotonic()>=deadline:
                 # A previous iteration added durable work. Publish a sample and
