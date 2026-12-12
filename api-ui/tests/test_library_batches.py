@@ -209,3 +209,34 @@ class BatchTests(unittest.TestCase):
             source.request.side_effect = [listing,*responses]
             self.assertEqual(library_counts(source,site,"drive"),expected)
         self.assertTrue(all(len(c.args)==2 for c in source.request.call_args_list))
+
+    def test_resume_legacy_page_totals_and_narrow_without_modifying_evidence(self):
+        self.job.report("inventory/documents/0.json", {"rows":[{"versions":[{"bytes":4},{"bytes":12}]}]})
+        progress={"inventory":dict(documents=1,folders=0,bytes=16,major=2,minor=False,warnings=0,versions=2),"warnings":{}}
+        library_batches.preview(self.job,Graph(),dict(documents=1,folders=0,pageSize=1,available=1),progress,self.save)
+        self.assertEqual(self.save.call_args.kwargs["currentbytes"],"4")
+        self.assertEqual(self.save.call_args.kwargs["selectedbytes"],"16")
+        frozen=self.job.saved("inventory/documents/0.json")["rows"]
+        self.assertEqual(library_batches.selected_rows(frozen,"current")[0]["versions"],[{"bytes":4}])
+        self.assertEqual(len(frozen[0]["versions"]),2)
+
+    def test_partial_throttled_page_does_not_repeat_successful_reads(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from urllib.error import HTTPError
+        job = self.job
+        job.report("selection/documents/0.json", [dict(id=str(n),path=str(n),etag="source-etag") for n in range(4)])
+        def read(source,drive,row,mode):
+            if row["id"]=="3":
+                raise HTTPError("url",429,"throttle",{},None)
+            return [{"bytes":1}]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            args=(job,Graph(),dict(documents=4,pageSize=4),"documents",0,None,pool)
+            with patch("library_batches.preview_versions",side_effect=read), self.assertRaises(HTTPError):
+                library_batches.read_page(*args,job.progress())
+            progress=job.progress()
+            self.assertEqual(len(progress["partial"]["rows"]),3)
+            with patch("library_batches.preview_versions",return_value=[{"bytes":2}]) as retry:
+                page=library_batches.read_page(*args,progress)
+            retry.assert_called_once()
+            self.assertNotIn("partial",progress)
+            self.assertEqual([r["versions"][0]["bytes"] for r in page["rows"]],[1,1,1,2])

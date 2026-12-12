@@ -69,7 +69,10 @@ class LibraryJob(Trial):
         """The leased worker installs a throttled cancellation check during preview."""
 
     def source(self):
-        return SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
+        # A LibraryJob belongs to a single leased worker invocation.
+        if not hasattr(self, "_source"):
+            self._source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
+        return self._source
 
     def progress(self):
         try:
@@ -194,6 +197,8 @@ class LibraryJob(Trial):
              selectedbytes=str(sum(v["bytes"] for row in documents for v in row["versions"])),
              versioncount=str(sum(len(row["versions"]) for row in documents)),
              warnings=str(len(warnings)),
+             currentbytes=str(sum(row["versions"][0]["bytes"] for row in documents)),
+             currentcompatible="yes" if compatible(documents, settings, "current") else "no",
              compatible="yes" if compatible(documents, settings, self.state["versionmode"]) else "no")
 
     def optional_item(self, path):
@@ -250,7 +255,7 @@ class LibraryJob(Trial):
         if frozen.get("inline"):
             progress["inline"] = True
         deadline = time.monotonic() + 100
-        for row in frozen["documents"]:
+        for row in library_batches.selected_rows(frozen["documents"], self.state["versionmode"]):
             if outcomes.get(row["id"], {}).get("outcome") == "indeterminate":
                 break
             if outcomes.get(row["id"], {}).get("outcome"):

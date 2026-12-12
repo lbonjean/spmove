@@ -90,7 +90,7 @@ class DestinationGraph:
 
 
 def confirm_library(blobs, credential, account, policy, data):
-    if not isinstance(data, dict) or set(data) != {"job"}:
+    if not isinstance(data, dict) or set(data) not in ({"job"}, {"job", "mode"}):
         raise ValueError("Ongeldige bevestiging.")
     job = str(UUID(data["job"]))
     control = blobs.get_container_client("spmove-job-" + job)
@@ -106,15 +106,30 @@ def confirm_library(blobs, credential, account, policy, data):
             raise PermissionError
         if not all(row["ready"] for row in grant_plans(delegated_source, delegated_destination, sites)):
             raise ValueError("Controleer eerst de sitetoegang.")
+        mode = data.get("mode", state["versionmode"])
+        if mode not in ("history", "current") or (mode == "history" and state["versionmode"] != "history"):
+            raise ValueError("Voor alle versies is een volledige versie-inventarisatie nodig.")
         if state["phase"] != "preview":
+            if mode != state["versionmode"]:
+                raise ValueError("De versiekeuze ligt al vast.")
             if state["phase"] in ("requested", "preparing", "completed"):
                 return {"job":job}
             raise ValueError("De inventarisatie is nog niet klaar of is mislukt.")
         if inventory_cancel.requested(blobs, job):
             raise ValueError("Deze inventarisatie is afgebroken.")
+        if mode != state["versionmode"]:
+            if state.get("currentcompatible") != "yes" or not state.get("currentbytes", "").isdecimal():
+                raise ValueError("Geen gecontroleerde selectie voor alleen huidige versies.")
+            state = dict(state, versionmode=mode, versioncount=state["selected"],
+                         selectedbytes=state["currentbytes"], compatible="yes")
         if state.get("compatible") != "yes":
             raise ValueError("De doelbibliotheek kan de geselecteerde versies niet bewaren.")
         frozen = trial.saved("library-inventory.json")
+        if mode == "current" and "currentbytes" in state:
+            expected = (frozen["currentbytes"] if "pageSize" in frozen else
+                        sum(row["versions"][0]["bytes"] for row in frozen["documents"]))
+            if str(expected) != state["selectedbytes"]:
+                raise ValueError("Onvolledige selectie.")
         from library_batches import accepts
         if not accepts(frozen, trial.settings(), state["versionmode"]):
             raise ValueError("De versie-instellingen zijn gewijzigd. Maak een nieuwe preview.")
@@ -162,7 +177,7 @@ def operator_route(req: func.HttpRequest):
                     if m.get("submitter") == account["id"] and m.get("kind") != "library-document":
                         item = {k: unquote(m.get(k,"")) if k in ("file", "sourcename", "destname") else m.get(k) for k in (
                             "job","file","phase","kind","sourcename","destname","versionmode","limit","selected","available",
-                            "selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
+                            "currentbytes","currentcompatible","selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
                             "skipped","conflicted","failed","warnings","cleaned","revisions","differences","mapped","fallback","operation","error",
                             "scannedfolders","stage","retryafter","itemhint","sourcedrive")}
                         if (m.get("kind") == "library" and m.get("phase") in (*inventory_cancel.INVENTORY, "preview")

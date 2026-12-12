@@ -198,7 +198,7 @@ def revision_identity(graph, item, version):
     return {"authorId":key, "sourceAuthorEvidence":evidence}
 
 
-def inventory(graph, site_id, drive_id, item_id, mode="history"):
+def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None):
     if mode not in ("history", "current"):
         raise ValueError("Invalid revision mode")
     drives = graph.collection(f"{GRAPH}/sites/{segment(site_id)}/drives?$select=id")
@@ -209,6 +209,8 @@ def inventory(graph, site_id, drive_id, item_id, mode="history"):
     before = graph.metadata(metadata)
     if "file" not in before or not before.get("eTag"):
         raise ValueError("Expected a versioned source file")
+    if expected_etag and before["eTag"] != expected_etag:
+        raise ValueError("Source file changed during inventory")
     versions = list(graph.collection(item + "/versions"))
     if not versions or len({v["id"] for v in versions}) != len(versions):
         raise ValueError("Missing or duplicate source revisions")
@@ -222,10 +224,16 @@ def inventory(graph, site_id, drive_id, item_id, mode="history"):
         url = item + ("/content" if index == 0 else f"/versions/{segment(label)}/content")
         digest = hashlib.sha256()
         size = 0
+        cached = bytearray() if buffer is not None and version["size"] <= min(buffer["remaining"], 4*1024*1024) else None
         with graph.open(url) as content:
             while chunk := content.read(1024 * 1024):
                 digest.update(chunk)
                 size += len(chunk)
+                if cached is not None and size <= version["size"]:
+                    cached.extend(chunk)
+        if cached is not None and size == version["size"]:
+            buffer["payloads"][url] = bytes(cached)
+            buffer["remaining"] -= size
         if size != version["size"] or (index == 0 and size != before["size"]):
             raise ValueError("Revision size changed or transfer was incomplete")
         rows.append(dict(label=label, utc=instant,

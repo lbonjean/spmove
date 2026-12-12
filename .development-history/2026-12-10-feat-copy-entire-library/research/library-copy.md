@@ -73,3 +73,11 @@ An uncapped inventory reached revision enumeration and stopped with RevisionIden
 ## Inventory connections
 
 The full inventory selected 549,467 documents and 10,774 folders. After resuming from the saved tree, the first five minutes yielded about four document histories per second. During paged revision inventory each of the four reader threads can reuse one dedicated HTTPS connection to Graph. The reader accepts only the v1.0 Graph origin and uses GET. Redirects fail closed. HTTP status and Retry-After headers remain available for the worker. Connections are closed when the pool exits. Document downloads use their original transport. The first interval after deployment still included throttling, so there is no reliable speedup estimate.
+
+## Throughput and version selection at confirmation
+
+The first 5,568 documents had 6,657 revisions. This path-ordered sample is not random. The ten-file pilot used individual imports. It cannot establish sustained package throughput. For 549,467 documents, each additional second of serial processing adds 6.36 days. Recompute estimates after measuring the first grouped transfers, including import waits and backoff. A second submission to the same file [replaces its versions](https://learn.microsoft.com/en-us/sharepoint/dev/apis/migration-content-package). No incremental overwrite is enabled.
+
+A four-reader pool fills a free slot immediately. Completed rows in a throttled page are saved privately until the whole page can be frozen. Current-only volumes for already inventoried pages come from private evidence. The final confirmation rechecks eligibility and records the selected mode and bytes. A full history selection can narrow to the first revision per document. The frozen pages remain unchanged.
+
+Source authentication is reused within one library invocation. A transfer package buffers at most 16 MiB of revision data, up to 4 MiB per revision. Small payloads use a create-only blob upload. Larger revisions retain range checkpoints. Uploaded snapshot digests are verified before import and the source ETag is checked again immediately before dispatch. Destination staging and final checks remain independent.

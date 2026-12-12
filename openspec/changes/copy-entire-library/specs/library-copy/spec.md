@@ -146,3 +146,12 @@ After successful verification the system SHALL remove temporary document bytes, 
 
 - **WHEN** a terminal job is reopened
 - **THEN** the operator can distinguish the copy outcome from pending or completed cleanup and inspect the aggregate copy results
+
+### Requirement: Version choice at confirmation
+
+A full-history preview SHALL offer both full history and current-only at confirmation, with separate byte and revision totals. The choice SHALL preserve the inventoried document IDs and paths and remain fixed through retries. A current-only preview SHALL NOT authorize historical revisions.
+
+#### Scenario: Narrow a completed preview
+
+- **WHEN** the operator selects current-only at confirmation of a full-history preview
+- **THEN** the worker transfers only the latest inventoried revision of each selected file, verifies its content and reports the current-only totals without repeating the source scan

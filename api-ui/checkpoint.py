@@ -1,12 +1,21 @@
 """Resume private block staging at the first missing block of an inventoried revision."""
-from azure.core.exceptions import ResourceNotFoundError
+import hashlib
+from azure.core.exceptions import ResourceNotFoundError, ResourceExistsError
 from azure.storage.blob import BlobBlock
 
 BLOCK = 4 * 1024 * 1024
 
 
-def stage_revision(blob, source, url, row, metadata):
+def stage_revision(blob, source, url, row, metadata, payload=None):
     expected = dict(metadata, sha256=row["sha256"])
+    if payload is not None:
+        if len(payload) != row["bytes"] or hashlib.sha256(payload).hexdigest() != row["sha256"]:
+            raise ValueError("Buffered revision differs")
+        try:
+            blob.upload_blob(payload, metadata=expected, overwrite=False)
+            return
+        except ResourceExistsError:
+            pass  # A retry must match the existing private checkpoint exactly.
     try:
         props = blob.get_blob_properties()
     except ResourceNotFoundError:

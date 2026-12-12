@@ -46,3 +46,24 @@ class MetadataTests(unittest.TestCase):
             connection.request.side_effect = TimeoutError()
             with self.assertRaises(URLError):
                 graph.metadata(GRAPH+"/items")
+
+    def test_buffered_staging_does_not_download_twice_or_exceed_the_budget(self):
+        from source_inventory import inventory
+        from test_source_inventory import Source
+        from checkpoint import stage_revision
+        from unittest.mock import Mock
+        source = Source()
+        buffer = {"remaining":7, "payloads":{}}
+        evidence = inventory(source,"site","library","item",buffer=buffer,expected_etag="same")
+        self.assertEqual(buffer["remaining"],0)
+        self.assertEqual(list(buffer["payloads"].values()),[b"current"])
+        blob, network = Mock(), Mock()
+        row = evidence["revisions"][0]
+        stage_revision(blob, network, "url", row, {}, payload=b"current")
+        network.open.assert_not_called()
+        self.assertFalse(blob.upload_blob.call_args.kwargs["overwrite"])
+        with self.assertRaises(ValueError):
+            stage_revision(blob, network, "url", row, {}, payload=b"changed")
+        blob.upload_blob.assert_called_once()
+        with self.assertRaises(ValueError):
+            inventory(Source(),"site","library","item",expected_etag="old")

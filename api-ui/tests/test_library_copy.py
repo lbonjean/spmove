@@ -289,6 +289,26 @@ class JobTests(unittest.TestCase):
         self.assertEqual(save.call_args.kwargs["error"],"ChildImportUncertain")
         release.assert_not_called()
 
+    def test_choose_current_from_history_only_at_confirmation(self):
+        self.state.update(phase="preview",compatible="no",currentcompatible="yes",versionmode="history",
+                          selected="1",versioncount="2",currentbytes="7",selectedbytes="15")
+        self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
+        self.job().report("selection.json",{"source":"https://src.sharepoint.com/sites/test","destination":self.state["site"]})
+        self.job().report("library-inventory.json",{"documents":[{"versions":[{"bytes":7},{"bytes":8}]}]})
+        account = {"id":self.state["submitter"]}
+        def confirm(mode):
+            return confirm_library(self.blobs,self.credential,account,{},{"job":self.state["job"],"mode":mode})
+        with patch("operator_api.verified_sites",return_value=(Mock(),Mock(),[{"id":"src-site"},{"id":"dst-site"}])), patch(
+                "operator_api.grant_plans",return_value=[{"ready":True}]), patch.object(LibraryJob,"settings",return_value=settings()):
+            for mode in ("history","invalid"):
+                with self.assertRaises(ValueError):
+                    confirm(mode)
+            confirm("current")
+            state = self.blobs.get_container_client("spmove-job-"+self.state["job"]).metadata
+            self.assertEqual((state["versionmode"],state["versioncount"],state["selectedbytes"]),("current","1","7"))
+            with self.assertRaises(ValueError):
+                confirm("history")
+
     def test_confirmation_is_bound_to_owner_and_frozen_selection_and_rechecks_owners(self):
         self.state.update(phase="preview",compatible="yes")
         self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)

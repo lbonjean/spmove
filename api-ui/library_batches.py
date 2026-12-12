@@ -1,5 +1,5 @@
 """Bound the working set of large inventories and keep their evidence immutable."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import time
 
 from azure.core.exceptions import ResourceNotFoundError
@@ -60,7 +60,7 @@ def preview_versions(source, drive, row, mode):
     return versions
 
 
-def read_page(job, source, index, kind, offset, columns, pool):
+def read_page(job, source, index, kind, offset, columns, pool, progress):
     name = f"inventory/{kind}/{offset}.json"
     try:
         page = job.saved(name)
@@ -86,22 +86,60 @@ def read_page(job, source, index, kind, offset, columns, pool):
             return warnings
 
         warnings = {}
-        # Limit outstanding calls so a throttle response stops further scheduling.
-        for start in range(0, len(rows), 4):
-            job.check_cancel()
-            for result in pool.map(read, rows[start:start + 4]):
-                warnings.update(result)
+        partial = progress.get("partial", {})
+        if partial.get("name") == name:
+            for i, row in enumerate(rows):
+                previous = partial["rows"].get(row["id"])
+                if previous and previous["path"] == row["path"]:
+                    rows[i] = previous
+        pending = iter(row for row in rows if kind != "documents" or not row.get("versions"))
+        running = set()
+        try:
+            while True:
+                job.check_cancel()
+                while len(running) < 4:
+                    row = next(pending, None)
+                    if row is None:
+                        break
+                    running.add(pool.submit(read, row))
+                if not running:
+                    break
+                finished, running = wait(running, return_when=FIRST_COMPLETED)
+                for task in finished:
+                    warnings.update(task.result())
+        except (OSError, TrialError):
+            if running:
+                wait(running)
+            if kind == "documents":
+                progress["partial"] = {"name":name, "rows":{r["id"]:r for r in rows if r.get("versions")}}
+                job.checkpoint(progress)
+            raise
         page = {"rows": rows, "warnings": warnings}
         job.report(name, page)
     if len(page["rows"]) != min(index["pageSize"], index[kind] - offset):
         raise TrialError("IncompleteEnumeration")
+    progress.pop("partial", None)
     return page
+
+
+def selected_rows(rows, mode):
+    if mode == "current":
+        return [dict(row, versions=row["versions"][:1]) for row in rows]
+    return rows
 
 
 def preview(job, source, index, progress, save):
     totals = progress.setdefault("inventory", dict(documents=0, folders=0, versions=0,
         bytes=0, major=0, minor=False, warnings=0))
     deadline = time.monotonic() + 100
+    # Resume inventories started before current-only totals were recorded.
+    if "currentbytes" not in totals:
+        amount = 0
+        for offset in range(0, totals["documents"], index["pageSize"]):
+            job.check_cancel()
+            rows = job.saved(f"inventory/documents/{offset}.json")["rows"]
+            amount += sum(row["versions"][0]["bytes"] for row in rows)
+        totals["currentbytes"] = amount
     columns = None
     with graph_metadata.readers(source) as metadata, ThreadPoolExecutor(max_workers=4) as pool:
         for kind in KINDS:
@@ -116,10 +154,11 @@ def preview(job, source, index, progress, save):
                     except (TrialError, ValueError, OSError):
                         columns = {}
                         folder_metadata.warning(progress["warnings"], "", "*", "schema", "SourceFolderSchemaUnavailable")
-                page = read_page(job, metadata, index, kind, totals[kind], columns, pool)
+                page = read_page(job, metadata, index, kind, totals[kind], columns, pool, progress)
                 if kind == "documents":
                     for row in page["rows"]:
                         versions = row["versions"]
+                        totals["currentbytes"] += versions[0]["bytes"]
                         major = sum(v["label"].endswith(".0") for v in versions)
                         totals["major"] = max(totals["major"], major)
                         totals["minor"] |= major != len(versions)
@@ -132,7 +171,7 @@ def preview(job, source, index, progress, save):
                      scanned=str(totals["documents"]), scannedfolders=str(totals["folders"]),
                      selected=str(index["documents"]), available=str(index["available"]),
                      foldercount=str(index["folders"]), versioncount=str(totals["versions"]),
-                     selectedbytes=str(totals["bytes"]), retries="0", retryafter="")
+                     currentbytes=str(totals["currentbytes"]), selectedbytes=str(totals["bytes"]), retries="0", retryafter="")
     settings = job.settings()
     if not int(settings["EffectiveBasePermissions"]["Low"]) & (1 << 30):
         raise TrialError("DestinationFullControlRequired")
@@ -142,6 +181,7 @@ def preview(job, source, index, progress, save):
          available=str(index["available"]), foldercount=str(index["folders"]),
          selectedbytes=str(totals["bytes"]), versioncount=str(totals["versions"]),
          warnings=str(totals["warnings"] + len(progress["warnings"])),
+         currentbytes=str(totals["currentbytes"]), currentcompatible="yes" if accepts(frozen, settings, "current") else "no",
          compatible="yes" if accepts(frozen, settings, job.state["versionmode"]) else "no")
 
 
@@ -234,6 +274,7 @@ def copy(job, frozen, progress, save, reader):
         rows = job.saved(f"inventory/documents/{offset}.json")["rows"]
         if len(rows) != min(frozen["pageSize"], frozen["documents"] - offset):
             raise TrialError("IncompleteEnumeration")
+        rows = selected_rows(rows, job.state["versionmode"])
         for position, row in enumerate(rows):
             if "package" in progress:
                 if not library_package.advance(job, progress):

@@ -113,6 +113,10 @@ class Trial:
                              os.environ["SOURCE_CLIENT_SECRET"])
         mode = self.state.get("versionmode", "history")
         members = getattr(self, "members", [self])
+        if self.state.get("kind") == "library-document":
+            buffer = {"remaining":16*1024*1024, "payloads":{}}
+            for member in members:
+                member.buffer = buffer
         prepared = [child.prepare_source(source, api, settings, save if child is self else lambda *a, **k: None)
                     for child in members]
         provision = self.request("provision-import-containers", api + "/site/ProvisionMigrationContainers", {})
@@ -173,6 +177,11 @@ class Trial:
                         raise TrialError("ManifestCheckpointMismatch") from None
                 blob.create_snapshot()
                 upload_encrypted(manifests, name, [xml], key)
+            for member in members:
+                if member.state.get("sourceetag"):
+                    url = GRAPH + "/drives/" + segment(member.state["sourcedrive"]) + "/items/" + segment(member.state["sourceitem"])
+                    if source.metadata(url + "?$select=eTag")["eTag"] != member.state["sourceetag"]:
+                        raise TrialError("SourceChangedSincePreview")
             save("dispatching")
             result = self.request("create-migration-job", api + "/site/CreateMigrationJobEncrypted",
                                   {"gWebId": web["Id"], "azureContainerSourceUri": provision["DataContainerUri"],
@@ -208,11 +217,8 @@ class Trial:
         else:
             drive_id, item_id = find_document(source, site_id, self.state["file"])
         mode = self.state.get("versionmode", "history")
-        if self.state.get("sourceetag"):
-            if source.metadata(GRAPH + "/drives/" + segment(drive_id) + "/items/" + segment(item_id) +
-                               "?$select=eTag")["eTag"] != self.state["sourceetag"]:
-                raise TrialError("SourceChangedSincePreview")
-        source_rows = inventory(source, site_id, drive_id, item_id, mode=mode)
+        source_rows = inventory(source, site_id, drive_id, item_id, mode=mode,
+                                buffer=getattr(self,"buffer",None), expected_etag=self.state.get("sourceetag"))
         rows = source_rows["revisions"]
         save("preparing", labels=",".join(r["label"] for r in rows),
              authorcount=str(len({r["authorId"] for r in rows})))
@@ -291,7 +297,8 @@ class Trial:
             stage_revision(blob, source, item + path, row, {
                 "job": self.job, "revision": row["label"], "item": item_id, "library": drive_id,
                 "sourcetenant": os.environ["SOURCE_TENANT_ID"], "sourcesite": site_id,
-                "destinationlibrary": drive["id"], "destinationfolder": "spmove-" + package_id})
+                "destinationlibrary": drive["id"], "destinationfolder": "spmove-" + package_id},
+                payload=getattr(self,"buffer",{}).get("payloads",{}).pop(item + path,None))
             snapshot = blob.create_snapshot()["snapshot"]
             data = self.blobs.get_blob_client("content", self.job + "/" + name, snapshot=snapshot)
             digest = hashlib.sha256()
@@ -299,7 +306,9 @@ class Trial:
             if digest.hexdigest() != row["sha256"] or data.get_blob_properties().size != row["bytes"]:
                 raise TrialError("StagedRevisionMismatch")
             staged[row["label"]] = dict(name=name, snapshot=snapshot, sha256=digest.hexdigest(), bytes=row["bytes"])
-        if inventory(source, site_id, drive_id, item_id, mode=mode) != source_rows:
+        # Frozen library files are ETag-checked immediately before dispatch.
+        # The encrypted upload above is hashed against the original revision.
+        if not self.state.get("sourceetag") and inventory(source, site_id, drive_id, item_id, mode=mode) != source_rows:
             raise TrialError("SourceChanged")
         return staged
 

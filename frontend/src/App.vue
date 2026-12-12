@@ -10,7 +10,7 @@ type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
 type Job=ProgressJob & {job:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
- compatible?:string,warnings?:string,cleaned?:string,
+ currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,cleaned?:string,
  revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string}
 const user=ref(''), ready=ref(false), busy=ref(false), error=ref(''), notice=ref('')
 const statusError=ref(''), checked=ref(0)
@@ -100,8 +100,15 @@ async function cancelInventory(job:string){
  notice.value='Stopverzoek ontvangen. De Worker rondt de lopende aanvraag af.'
  await refresh().catch(e=>{statusError.value=e.message})
 }
-async function confirm(job:string){
- await api('confirm',{job});notice.value='De bevestigde bibliotheekkopie is gestart.'
+const choices=ref<Record<string,string>>({})
+function confirmMode(j:Job){
+ return choices.value[j.job] || j.versionmode || 'history'
+}
+function allowed(j:Job){
+ return (confirmMode(j)===j.versionmode?j.compatible:j.currentcompatible)==='yes'
+}
+async function confirm(j:Job){
+ await api('confirm',{job:j.job,mode:confirmMode(j)});notice.value='De bevestigde bibliotheekkopie is gestart.'
  await refresh().catch(e=>{statusError.value=e.message})
 }
 let timer:ReturnType<typeof setInterval>
@@ -131,7 +138,8 @@ onUnmounted(()=>clearInterval(timer))
  <small v-if="sourceCount" aria-live="polite">{{sourceCount}}</small>
  <label>Doelbibliotheek<Select v-model="destDrive" :options="destinations" optionLabel="name" optionValue="id"/></label>
  <template v-if="copyType==='library'">
-  <label>Versies<Select v-model="versionMode" :options="revisionModes" optionLabel="label" optionValue="value"/></label>
+  <label>Te inventariseren versies<Select v-model="versionMode" :options="revisionModes" optionLabel="label" optionValue="value"/></label>
+  <small v-if="versionMode==='history'">Bij de start kun je nog kiezen om alleen de huidige versies te kopiëren.</small>
   <label>Maximum aantal documenten (leeg = alle documenten)<InputText type="number" min="1" step="1" v-model="documentLimit" placeholder="Alle documenten"/></label>
   <p>De mapstructuur blijft behouden. Nieuwe bestanden worden gekopieerd. Bestaande bestanden worden alleen bij bewezen gelijkheid overgeslagen; andere bestaande bestanden blijven behouden en tellen als conflict.</p>
  </template>
@@ -147,14 +155,24 @@ onUnmounted(()=>clearInterval(timer))
   <LibraryProgress :job="displayProgress(j)" :checked="checked" />
   <Button v-if="['inventory-requested','inventorying'].includes(j.phase)" type="button" severity="danger" outlined
     label="Inventarisatie afbreken" :disabled="busy" @click="run(()=>cancelInventory(j.job))"/>
-  <p v-if="j.versioncount!=null">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
+  <p v-if="j.versioncount!=null && j.phase!=='preview'">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
 
   <p v-if="j.created!==undefined && j.created!==null">Aangemaakt {{j.created}} · Bijgewerkt {{j.updated}} · Overgeslagen {{j.skipped}} · Conflicten {{j.conflicted}} · Mislukt {{j.failed}} · Geschreven {{volume(j.writtenbytes)}}</p>
   <p v-if="Number(j.warnings)">{{j.warnings}} waarschuwingen. Details staan in het private opdrachtlog.</p>
   <template v-if="j.phase==='preview'">
-   <p v-if="j.compatible!=='yes'" role="alert">De versie-instellingen van de doelbibliotheek zijn niet geschikt. Deze kopie kan niet worden gestart.</p>
+   <p>{{j.selected}} documenten · {{j.foldercount}} mappen</p>
+   <fieldset v-if="j.versionmode==='history' && j.currentbytes!=null" :disabled="busy">
+    <legend>Welke versies wil je kopiëren?</legend>
+    <label v-for="mode in revisionModes" :key="mode.value" class="mode">
+     <input type="radio" :name="'mode-'+j.job" :checked="confirmMode(j)===mode.value" @change="choices[j.job]=mode.value"/>
+     {{mode.label}} · {{mode.value==='history'?j.versioncount:j.selected}} versies · {{volume(mode.value==='history'?j.selectedbytes:j.currentbytes)}}
+    </label>
+    <small v-if="confirmMode(j)==='current'">Oudere versies kunnen later niet veilig aan deze kopieën worden toegevoegd.</small>
+   </fieldset>
+   <p v-else>{{j.versioncount}} versies · {{volume(j.selectedbytes)}}</p>
+   <p v-if="!allowed(j)" role="alert">De versie-instellingen van de doelbibliotheek zijn niet geschikt. Deze kopie kan niet worden gestart.</p>
    <p v-else>Deze preview wijzigt niets in SharePoint. Controleer de bibliotheken en selectie voordat je start.</p>
-   <Button label="Deze bibliotheekkopie starten" :disabled="busy || j.compatible!=='yes'" @click="run(()=>confirm(j.job))"/>
+   <Button label="Deze bibliotheekkopie starten" :disabled="busy || !allowed(j)" @click="run(()=>confirm(j))"/>
   </template>
   <p v-if="['completed','failed','indeterminate'].includes(j.phase)">Tijdelijke opslag: {{j.cleaned==='yes'?'opgeruimd':'opruiming wordt verwerkt; bij fouten geldt zeven dagen bewaartijd'}}.</p>
  </template>
@@ -163,5 +181,6 @@ onUnmounted(()=>clearInterval(timer))
 </article></section>
 </template></template></main></template>
 <style>
+fieldset{border:1px solid #d3dee0;border-radius:.5rem}.mode{display:flex;align-items:center;gap:.5rem;margin:.5rem 0}.mode input{accent-color:#047857}
 *{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#18323c;font:16px/1.5 'Segoe UI',sans-serif}header,main{padding:1.2rem max(5vw,1.2rem)}header{display:flex;justify-content:space-between;align-items:center;background:#173944;color:white}header a{color:white}main{max-width:980px;margin:2rem auto}h1{font-size:clamp(2rem,4vw,3rem);margin:.5rem 0 1.5rem}form,article{padding:1.25rem;background:white;border:1px solid #d3dee0;border-radius:.5rem;margin:1rem 0}label{display:grid;gap:.3rem;margin-bottom:.8rem}section{margin-top:2rem}small{display:block;color:#546a75;overflow-wrap:anywhere}[role=alert]{color:#8e322d}
 </style>
