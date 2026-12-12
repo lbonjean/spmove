@@ -124,6 +124,30 @@ def confirm_library(blobs, credential, account, policy, data):
     return {"job":job}
 
 
+def pilot_issue(blobs, credential, account, job):
+    """Only the submitter can request a single mismatched pilot file."""
+    key = str(UUID(job))
+    state = blobs.get_container_client("spmove-job-" + key).get_container_properties().metadata
+    if (state.get("job") != key or state.get("submitter") != account["id"] or state.get("kind") != "library"
+            or state.get("phase") != "completed" or state.get("failed") != "1"
+            or not state.get("limit","").isdecimal() or not 1 <= int(state["limit"]) <= 10):
+        raise PermissionError
+    job = LibraryJob(state,blobs,credential)
+    progress = job.progress()
+    ids = [i for i,o in progress.get("outcomes",{}).items() if o.get("outcome") == "failed"
+           and o.get("reason") == "mismatch"]
+    if len(ids) != 1:
+        raise PermissionError
+    row = progress["documents"][ids[0]]
+    info = job.source().metadata(GRAPH+"/drives/"+segment(state["sourcedrive"])+"/items/"+segment(ids[0])+
+                                  "?$select=id,eTag,file,package,createdBy,lastModifiedBy,sharepointIds")
+    return dict(path=row["path"],unchanged=info.get("eTag")==row["etag"],package=bool(info.get("package")),
+                applicationCreated=bool((info.get("createdBy") or {}).get("application")),
+                applicationModified=bool((info.get("lastModifiedBy") or {}).get("application")),
+                userCreated=bool((info.get("createdBy") or {}).get("user")),
+                userModified=bool((info.get("lastModifiedBy") or {}).get("user")))
+
+
 @ui.route(route="operator/{action}", methods=["GET", "POST"], auth_level=func.AuthLevel.ANONYMOUS)
 def operator_route(req: func.HttpRequest):
     try:
@@ -147,9 +171,11 @@ def operator_route(req: func.HttpRequest):
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
-            if req.method != "POST" or action not in ("cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
+            if req.method != "POST" or action not in ("pilot-issue", "cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
+            if action == "pilot-issue":
+                return response(pilot_issue(blobs, credential, account, data["job"]))
             if action == "cancel":
                 return response(inventory_cancel.request_stop(blobs, account, data), 202)
             if action == "confirm":

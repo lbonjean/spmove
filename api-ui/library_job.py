@@ -40,7 +40,7 @@ def claim_destination(blobs, state):
                 old = blobs.get_container_client("spmove-job-" + str(UUID(owner["job"]))).get_container_properties().metadata
             except ResourceNotFoundError:
                 old = {}
-            if old.get("phase") not in ("verified", "mismatch", "completed"):
+            if old.get("parserrestore") == "pending" or old.get("phase") not in ("verified", "mismatch", "completed"):
                 raise ValueError("Er loopt al een opdracht voor deze doelbibliotheek, of de uitkomst vereist controle.") from None
             blob.upload_blob(json.dumps({"job":state["job"]}).encode(), overwrite=True,
                              etag=previous.properties.etag, match_condition=MatchConditions.IfNotModified)
@@ -374,6 +374,13 @@ class LibraryJob(Trial):
             child = Trial(child_state, self.blobs, self.credential)
             self.publish(row, progress, child, existing)
 
+    def revalidate(self, child, item):
+        graph = SourceGraph.__new__(SourceGraph)
+        graph.http, graph.token = self.http, self.credential.get_token("https://graph.microsoft.com/.default").token
+        observed = inventory(graph, self.state["destsite"], self.state["destdrive"], item["id"])
+        return compare_selected(child.saved("inventory.json")["revisions"], observed["revisions"],
+                                child.saved("resolutions.json"), self.state["versionmode"])["verified"]
+
     def publish(self, row, progress, child, existing):
         outcome = progress["outcomes"][row["id"]]
         intent = child.saved("intent.json")
@@ -387,8 +394,13 @@ class LibraryJob(Trial):
                                   "?$select=id,eTag,sharepointIds")
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
                 raise TrialError("StagedIdentityMismatch")
-            if not child.state.get("destinationetag") or staged.get("eTag") != child.state["destinationetag"]:
+            if not child.state.get("destinationetag") or not staged.get("eTag"):
                 raise TrialError("VerifiedStagingChanged")
+            if staged["eTag"] != child.state["destinationetag"]:
+                if not progress.get("inline") or not self.revalidate(child, staged):
+                    raise TrialError("VerifiedStagingChanged")
+                # The conditional move still requires this exact rechecked ETag.
+                outcome["rechecked"] = True
             # Move only the verified new file; conflict=fail protects an external creation.
             parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
             try:
@@ -403,13 +415,13 @@ class LibraryJob(Trial):
             existing = self.optional_item(row["path"])
         if not existing or existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
             raise TrialError("PublishedIdentityMismatch")
-        graph = SourceGraph.__new__(SourceGraph)
-        graph.http, graph.token = self.http, self.credential.get_token("https://graph.microsoft.com/.default").token
-        observed = inventory(graph, self.state["destsite"], self.state["destdrive"], existing["id"])
-        result = compare_selected(child.saved("inventory.json")["revisions"], observed["revisions"],
-                                  child.saved("resolutions.json"), self.state["versionmode"])
+        verified = self.revalidate(child, existing)
         after = self.optional_item(row["path"])
-        if not result["verified"] or not after or after["eTag"] != existing["eTag"]:
+        if verified and after and after["id"] == existing["id"] and after["eTag"] != existing["eTag"]:
+            existing = after
+            verified = self.revalidate(child, existing)
+            after = self.optional_item(row["path"])
+        if not verified or not after or after["id"] != existing["id"] or after["eTag"] != existing["eTag"]:
             outcome.update(outcome="failed", reason="PublishedVerificationMismatch")
             return
         self.baseline_blob(row).upload_blob(json.dumps({"sourceetag":row["etag"], "destinationid":existing["id"],
@@ -448,5 +460,5 @@ class LibraryJob(Trial):
         save(phase, stage="copy", retries="0", retryafter="", **{key:str(value) for key,value in counts.items()}, updated="0",
              writtenbytes=str(cursor.get("writtenbytes", 0) + sum(row.get("written", 0) for row in outcomes.values())),
              warnings=str(cursor.get("warnings", 0) + len(progress["warnings"])), error="ChildImportUncertain" if uncertain else "")
-        if done and not uncertain:
+        if done and not uncertain and self.state.get("parserrestore") != "pending":
             release_destination(self.blobs, self.state)

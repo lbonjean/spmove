@@ -20,6 +20,21 @@ class BatchTests(unittest.TestCase):
         self.job.optional_item = Mock(side_effect=lambda path: {"id":"root", "folder":{}} if not path else None)
         self.save = Mock()
 
+    def test_preview_refresh_requires_same_path_identity_and_stable_second_read(self):
+        source = Mock()
+        row = dict(id="doc", etag="old", path="Folder/A #.txt")
+        for identity in ("other", "doc"):
+            source.metadata.return_value = dict(id=identity, eTag="new", file={})
+            with patch("library_batches.revisions", side_effect=ValueError("SourceChanged")) as read:
+                with self.assertRaisesRegex(ValueError, "SourceChanged"):
+                    library_batches.preview_versions(source, "src", row, "history")
+                self.assertEqual(read.call_count, 1 if identity == "other" else 2)
+                self.assertEqual(row["etag"], "old")
+        with patch("library_batches.revisions", side_effect=[ValueError("SourceChanged"), ["fresh"]]):
+            self.assertEqual(library_batches.preview_versions(source, "src", row, "history"), ["fresh"])
+        self.assertIn("/root:/Folder/A%20%23.txt?", source.metadata.call_args.args[0])
+        self.assertEqual(row["etag"], "new")
+
     def test_interrupted_dispatch_recovers_without_second_post(self):
         job = self.job
         progress = job.progress()

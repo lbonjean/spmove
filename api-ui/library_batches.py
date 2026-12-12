@@ -7,6 +7,7 @@ import folder_metadata
 import library_document
 import library_package
 from library_inventory import revisions, compatible
+from source_inventory import GRAPH, segment
 from trial_import import TrialError
 
 SIZE = 64
@@ -39,6 +40,25 @@ def accepts(frozen, settings, mode):
                                    and (not frozen["minor"] or settings["EnableMinorVersions"]))))
 
 
+def preview_versions(source, drive, row, mode):
+    """Allow one fresh read before freezing a page, only at the original path."""
+    try:
+        return revisions(source, drive, row, mode)
+    except ValueError as error:
+        if str(error) != "SourceChanged":
+            raise
+    path = "/".join(segment(part) for part in row["path"].split("/"))
+    url = GRAPH + "/drives/" + segment(drive) + "/root:/" + path + "?$select=id,eTag,file,remoteItem"
+    item = source.metadata(url)
+    if (item.get("id") != row["id"] or not item.get("eTag") or "file" not in item
+            or item.get("remoteItem") is not None):
+        raise ValueError("SourceChanged")
+    current = dict(row, etag=item["eTag"])
+    versions = revisions(source, drive, current, mode)
+    row["etag"] = current["etag"]
+    return versions
+
+
 def read_page(job, source, index, kind, offset, columns, pool):
     name = f"inventory/{kind}/{offset}.json"
     try:
@@ -59,7 +79,7 @@ def read_page(job, source, index, kind, offset, columns, pool):
         def read(row):
             warnings = {}
             if kind == "documents":
-                row["versions"] = revisions(source, drive, row, job.state["versionmode"])
+                row["versions"] = preview_versions(source, drive, row, job.state["versionmode"])
             else:
                 row["attributes"] = folder_metadata.snapshot(source, drive, row, columns, warnings)
             return warnings

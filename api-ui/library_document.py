@@ -74,6 +74,8 @@ def cleanup_retained(job, progress):
         retain(job, progress["package"])
     for outcome in progress.get("outcomes", {}).values():
         retain(job, outcome)
+    for outcome in progress.get("previous", {}).values():
+        retain(job, outcome)
     prefix = job.job + "/retained/"
     for blob in job.blobs.get_container_client("jobs").list_blobs(name_starts_with=prefix):
         cleanup(job.blobs, str(UUID(blob.name[len(prefix):])))

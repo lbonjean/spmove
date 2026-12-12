@@ -102,10 +102,35 @@ def run_job(job_id):
                 control.set_container_metadata(state, lease=lease, etag=props.etag,
                                                match_condition=MatchConditions.IfNotModified)
                 props = control.get_container_properties()
-                if phase in ("verified", "mismatch", "completed") and state.get("destdrive") and state.get("kind") != "library-document":
+                if state.get("parserrestore") != "pending" and "audit" not in values and phase in ("verified", "mismatch", "completed") and state.get("destdrive") and state.get("kind") != "library-document":
                     from library_job import release_destination
                     release_destination(blobs, state)
 
+            if state.get("parserrestore") == "pending" and state["phase"] in TERMINAL:
+                from parser_trial import parser
+                parser(trial, False)
+                save(state["phase"],parserrestore="done")
+                return
+            import retired_stage
+            if retired_stage.due(state):
+                try:
+                    result = retired_stage.recycle(trial)
+                except (TrialError, ValueError, KeyError, OSError):
+                    result = "review"
+                save(state["phase"], retiredstage=result)
+                return
+            import pilot_check
+            if pilot_check.due(state):
+                try:
+                    details = pilot_check.compare(trial)
+                except ResourceModifiedError:
+                    raise
+                except Exception as error:
+                    attempts = int(state.get("audittries", "0")) + 1
+                    details = dict(audittries=str(attempts), audit="unavailable" if attempts >= 3 else "",
+                                   auditerror=error.code if isinstance(error, TrialError) else type(error).__name__)
+                save(state["phase"], **details)
+                return
             if recheck_inventory(state):
                 selection = trial.saved("library-tree.json")
                 save("inventorying", revisionrecheck="list-version", stage="versions", error="", retries="0",
@@ -164,6 +189,9 @@ def run_job(job_id):
                     "UnsupportedLibraryItem", "IncompleteRevisionInventory", "SourceChanged",
                     "RevisionIdentityMismatch", "RevisionAuthorUnavailable", "RevisionSizeUnavailable", "NoRevisionsReturned", "DuplicateRevisionLabel"}:
                     code = str(error)
+                if isinstance(error, ValueError) and str(error) in (
+                        "Source file changed during inventory", "Revision size changed or transfer was incomplete"):
+                    code = "UnstableRevisionRead"
                 delay = getattr(error, "retry_after", "")
                 if isinstance(error, urllib.error.HTTPError) and state.get("kind") == "library":
                     code = "HTTP" + str(error.code)
@@ -185,7 +213,7 @@ def run_job(job_id):
                     transient = (isinstance(error, (ServiceRequestError, ServiceResponseError, TimeoutError, ConnectionError))
                                  or isinstance(error, urllib.error.URLError) and not isinstance(error, urllib.error.HTTPError)
                                  or getattr(error, "status_code", None) in (408, 429, 500, 502, 503, 504)
-                                 or code in ("HTTP408","HTTP429","HTTP500","HTTP502","HTTP503","HTTP504","DirectoryUnavailable"))
+                                 or code in ("UnstableRevisionRead","HTTP408","HTTP429","HTTP500","HTTP502","HTTP503","HTTP504","DirectoryUnavailable"))
                     attempts = int(state.get("retries","0")) + 1
                     if transient and attempts <= 3:
                         save(state["phase"], retries=str(attempts), operation=trial.operation)
