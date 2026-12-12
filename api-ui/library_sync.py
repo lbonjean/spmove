@@ -317,6 +317,7 @@ def run(job, save):
     last_report = time.monotonic()
     while "end" not in cursor:
         if time.monotonic() >= deadline:
+            job.continue_ready = "package" not in progress
             return
         if "batch" not in progress:
             job.operation = "read-delta"
@@ -332,6 +333,7 @@ def run(job, save):
         for position, row in enumerate(batch["documents"]):
             if time.monotonic() >= deadline:
                 report(save,progress)
+                job.continue_ready = "package" not in progress
                 return
             identity = row["id"]
             if "package" in progress and not library_package.advance(job,progress):

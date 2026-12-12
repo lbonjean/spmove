@@ -79,6 +79,10 @@ def dispatch_jobs(timer: func.TimerRequest, work: func.Out[List[str]]):
 
 
 @app.queue_trigger(arg_name="message", queue_name="work", connection="AzureWebJobsStorage")
-def process_job(message: func.QueueMessage):
+@app.queue_output(arg_name="continuation", queue_name="work", connection="AzureWebJobsStorage")
+def process_job(message: func.QueueMessage, continuation: func.Out[str]):
+    from uuid import UUID
     from job_worker import run_job
-    run_job(message.get_body().decode())
+    job = str(UUID(message.get_body().decode()))
+    if run_job(job) is True:
+        continuation.set(job)

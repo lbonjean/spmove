@@ -91,6 +91,8 @@ def run_job(job_id):
 
             trial.guard = guard
             from copy_pressure import Pressure, choose, width
+            from copy_timing import Delivery
+            delivery = None
             pressure = Pressure()
             if state.get("sync") == "current":
                 guard.pressure = pressure
@@ -104,6 +106,8 @@ def run_job(job_id):
                     values["ended"] = datetime.now(timezone.utc).isoformat()
                 if pressure.low and not state.get("limited"):
                     values.update(limited="quota",parallel=str(max(1,width(state)//2)))
+                if delivery is not None:
+                    values.update(delivery.snapshot())
                 state = dict(state, phase=phase, **values)
                 control.set_container_metadata(state, lease=lease, etag=props.etag,
                                                match_condition=MatchConditions.IfNotModified)
@@ -202,12 +206,22 @@ def run_job(job_id):
                 return
             try:
                 if state.get("kind") == "library":
+                    initial_count = int(state.get("created") or 0)
                     if phase in ACTIVE and state.get("sync") == "current":
+                        delivery = Delivery(state)
                         changes = choose(state)
                         if changes:
                             save(phase,**changes)
                             trial.state.update(changes)
                     trial.step(save)
+                    # The output binding sends one UUID only after the finally block
+                    # releases the lease. The timer still recovers lost deliveries.
+                    if (delivery and getattr(trial,"continue_ready",False)
+                            and state["phase"] == "preparing" and not state.get("packagephase")
+                            and not state.get("retryafter") and not state.get("limited")
+                            and not pressure.status and not pressure.low and not lost.is_set()
+                            and int(state.get("created") or 0) > initial_count):
+                        return True
                 elif phase in ("requested", "preparing"):
                     save("preparing")
                     trial.submit(save)
