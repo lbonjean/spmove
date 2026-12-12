@@ -559,6 +559,14 @@ class PipelineTests(TestCase):
         recover.assert_not_called()
         with patch.object(store,"deadline",return_value=1):
             parent.reconcile(self.job,self.progress,self.save)
+        # After backoff one active verifier fills the reduced window.
+        recover.assert_not_called()
+        for group in self.progress["pipeline"]:
+            blob=store.record(self.blobs,self.uid,group["child"])
+            data=store.read(blob)
+            data["step"]="status"
+            blob.upload_blob(store.encoded(data),overwrite=True)
+        parent.reconcile(self.job,self.progress,self.save)
         recover.assert_called_once_with(self.job,self.progress)
 
     def test_large_current_files_get_disjoint_singletons_and_existing_target_stays_serial(self):
@@ -666,3 +674,33 @@ class PipelineTests(TestCase):
             child.read_back.side_effect=TrialError(code)
             with self.assertRaises(TrialError):
                 verify_member(child)
+
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_ramp_probes_only_one_stage_and_prioritizes_queued_verification(self,clock):
+        import pipeline_buffer as buffer
+        cursor=dict(importwindow=dict(limit=3,success=0))
+        data=dict(step="done",admitted=3,verifyadmitted=2,local=dict(outcomes={"1":dict(outcome="created")}))
+        self.assertEqual(buffer.capacity(self.job,cursor,[data]*3+[dict(step="readback")]),3)
+        self.assertEqual(cursor["verifywindow"]["limit"],3)
+        clock.return_value=1119
+        self.assertEqual(buffer.capacity(self.job,cursor,[data]*3),3)
+        clock.return_value=1120
+        self.assertEqual(buffer.capacity(self.job,cursor,[data]),4)
+        self.assertEqual(cursor["verifywindow"]["success"],0)
+        self.assertEqual(buffer.capacity(self.job,cursor,[dict(data,limited="HTTP503")]),1)
+        self.assertEqual(cursor["verifywindow"]["limit"],1)
+        clock.return_value=1300
+        self.assertEqual(buffer.capacity(self.job,cursor,[dict(data,admitted=1)]*4),1)
+
+    def test_partial_or_failed_package_reduces_capacity_and_preserves_buffer(self):
+        import pipeline_buffer as buffer
+        cursor=dict(importwindow=dict(limit=4,success=2))
+        done=dict(step="done",admitted=4,local=dict(outcomes={"1":dict(outcome="created")}))
+        partial=dict(done,local=dict(done["local"],package={"import":dict(partial=True)}))
+        self.assertEqual(buffer.capacity(self.job,cursor,[done,partial]),3)
+        self.assertEqual(cursor["importwindow"]["success"],0)
+        cursor=dict(importwindow=dict(limit=9,success=2),verifywindow=dict(limit=5,success=1))
+        self.assertEqual(buffer.capacity(self.job,cursor,[dict(done,admitted=9)]),9)
+        self.job.state["sync"]="history"
+        self.assertEqual(buffer.capacity(self.job,cursor,[done]*4),2)
+        self.assertEqual(cursor["verifywindow"]["limit"],2)

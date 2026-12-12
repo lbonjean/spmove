@@ -211,6 +211,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
         return True
     cursor=progress["sync"]
     limit=buffer.capacity(job,cursor,states)
+    verify_limit=cursor["verifywindow"]["limit"]
     rows={r["id"]:r for r in progress["batch"]["documents"]}
     merged=False
     for data in states:
@@ -241,7 +242,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
         if merged:
             job.checkpoint(progress)
         if not cooling and len(remaining)==len(pending):
-            buffer.release(job,pending,limit)
+            buffer.release(job,pending,limit,verify_limit)
         # Notify new work before spending time resolving another page.
         notified=progress.setdefault("notified",{})
         for data in pending:
@@ -255,7 +256,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
             from import_diagnostics import review
             review(job,progress)
         if (first_pass and not cooling and not job.state.get("limited") and len(remaining)==len(pending)
-                and sum(d["step"] in ("readback","verify") for d in pending)<buffer.MAX_VERIFY
+                and sum(d["step"] in ("readback","verify") for d in pending)<verify_limit
                 and monotonic()<deadline):
             from staging_recheck import recover_idle
             # Drain legacy package-wide failures within a bounded spare interval.

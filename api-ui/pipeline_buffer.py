@@ -5,8 +5,10 @@ from time import time
 import pipeline_store as store
 
 MAX_PACKAGES=16
-MAX_IMPORTS=3
-MAX_VERIFY=2
+# Keep space for downloads and prepared work inside the existing working set.
+MAX_IMPORTS=10
+MAX_VERIFY=6
+STEP_SECONDS=120
 WAITING=("ready","prepared","readback")
 IN_FLIGHT=("import","status")
 
@@ -17,21 +19,44 @@ def occupied(pending):
 
 
 def capacity(job,cursor,states):
-    """Probe one more slot only after verified work at a saturated limit."""
+    """Change one saturated stage at a time, counting only merged publications."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
+    verify=cursor.setdefault("verifywindow",dict(limit=2,success=0))
+    now=int(time())
     window["limit"]=min(MAX_IMPORTS,window["limit"])
+    verify["limit"]=min(MAX_VERIFY,verify["limit"])
     if job.state.get("limited") or any(d.get("limited") for d in states):
-        window.update(limit=1,success=0)
-    elif job.state.get("sync")=="current":
-        for data in states:
-            if data["step"]=="done" and data.get("admitted")==window["limit"]:
-                outcomes=data["local"]["outcomes"].values()
-                if all(o.get("outcome")=="created" for o in outcomes):
-                    window["success"]+=1
-                else:
-                    window["success"]=0
-        if window["success"]>=3 and window["limit"]<MAX_IMPORTS:
-            window.update(limit=window["limit"]+1,success=0)
+        for slot in (window,verify):
+            slot.update(limit=1,success=0)
+        cursor["probeafter"]=now+300
+        return 1
+    if job.state.get("sync")!="current":
+        verify.update(limit=2,success=0)
+        return min(2,window["limit"])
+    done=[d for d in states if d["step"]=="done"]
+    if not done:
+        return window["limit"]
+    for data in done:
+        local=data["local"]
+        if (not local["outcomes"] or any(o.get("outcome")!="created" for o in local["outcomes"].values())
+                or local.get("package",{}).get("import",{}).get("partial")):
+            # Do not cancel work already accepted by SharePoint.
+            window.update(limit=max(1,window["limit"]-1),success=0)
+            verify.update(success=0)
+            cursor["probeafter"]=now+300
+            return window["limit"]
+        for slot,key in ((window,"admitted"),(verify,"verifyadmitted")):
+            if data.get(key)==slot["limit"]:
+                slot["success"]=min(3,slot["success"]+1)
+    if now<cursor.get("probeafter",0) or window["limit"]+verify["limit"]>=MAX_PACKAGES-2:
+        return window["limit"]
+    waiting=any(d["step"]=="readback" for d in states)
+    slot=verify if waiting else window
+    ceiling=MAX_VERIFY if waiting else MAX_IMPORTS
+    if slot["success"]>=3 and slot["limit"]<ceiling:
+        slot["limit"]+=1
+        window["success"]=verify["success"]=0
+        cursor["probeafter"]=now+STEP_SECONDS
     return window["limit"]
 
 
@@ -72,18 +97,18 @@ def extend(job,progress):
     return True
 
 
-def release(job,pending,limit):
+def release(job,pending,limit,verify_limit=2):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     used=occupied(pending)
     verifying=sum(d["step"]=="verify" for d in pending)
     waiting=sum(d["step"]=="readback" for d in pending)
     # First allocate readback capacity. Already submitted jobs can finish even
-    # when both verifiers are busy, without launching a third verifier.
+    # when all verifiers are busy. Keep the readback backlog bounded.
     for data in sorted(pending,key=lambda d:d["step"]!="readback"):
         stage=data["step"]
-        if stage=="readback" and verifying>=MAX_VERIFY:
+        if stage=="readback" and verifying>=verify_limit:
             continue
-        if stage not in WAITING or (stage=="prepared" and (used>=limit or waiting>=MAX_VERIFY)):
+        if stage not in WAITING or (stage=="prepared" and (used>=limit or waiting>=verify_limit)):
             continue
         blob=store.record(job.blobs,job.job,data["key"])
         with store.locked(blob) as lock:
@@ -94,7 +119,7 @@ def release(job,pending,limit):
             if current["step"]!=stage:
                 continue
             if stage=="readback":
-                current.update(step="verify")
+                current.update(step="verify",verifyadmitted=verifying+1)
                 verifying+=1
                 waiting-=1
             elif stage=="ready":  # Upgrade a staged download from the previous worker.
