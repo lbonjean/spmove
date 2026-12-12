@@ -5,7 +5,7 @@ import ts from 'typescript';
 
 const source = readFileSync(new URL('../src/library-form.ts',import.meta.url),'utf8');
 const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ES2022}}).outputText;
-const {downloadDetail,failureDetail,libraryOptions,volume,libraryProgress} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
+const {downloadDetail,failureDetail,libraryOptions,volume,libraryProgress,transferLimits} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
 
 test('whole-library defaults, a positive cap and current-only mode produce explicit preview options', () => {
   assert.deepEqual(libraryOptions('history',''),{mode:'history',limit:null});
@@ -70,9 +70,16 @@ test('notebook components are a subset of failures and missing counts stay hidde
 test('queue distinguishes zero, unavailable and staged work for this job', () => {
   const job = {phase:'preparing',downloadsample:'1800000000',downloadfiles:'5',downloadready:'12',downloadempty:'120'}
   assert.match(downloadDetail(job),/meting niet beschikbaar/)
-  assert.match(downloadDetail({...job,downloaddepth:'0'}),/circa 0 berichten .*sinds 2 min .*in downloadfase 5 .*import 12/)
+  assert.match(downloadDetail({...job,downloaddepth:'0'}),/circa 0 berichten .*sinds 2 min .*in downloadfase 5 documenten .*import 12 documenten/)
   assert.doesNotMatch(downloadDetail({...job,downloaddepth:'1'}),/leeg/)
   assert.match(downloadDetail({...job,importlimit:'3',importactive:'2',importwaiting:'8'}),/in behandeling 2\/3 · wachtend 8/)
   assert.equal(downloadDetail({...job,phase:'completed'}),'')
   assert.equal(downloadDetail({phase:'preparing'}),'')
+})
+
+test('transfer settings have separate integer ceilings and no extra fields',()=>{
+  assert.deepEqual(transferLimits({download:8,upload:10,revision:'old'}),{download:8,upload:10})
+  assert.deepEqual(transferLimits({download:1,upload:1}),{download:1,upload:1})
+  for(const [download,upload] of [[9,1],[1,11],[1.5,2],[true,1],[0,2],[2,-1],['',2]])
+    assert.throws(()=>transferLimits({download,upload}))
 })

@@ -185,4 +185,13 @@ The service SHALL pipeline eligible direct copies through download, packaging, i
 - **WHEN** all import slots are occupied and eligible work remains
 - **THEN** continue bounded download and package preparation, retain prepared work durably, and admit further imports only as capacity becomes available
 - **AND** show the approximate download queue depth separately from file counts, waiting packages and active import slots
-- **AND** probe higher concurrency only after successful verified work under load and reduce admission under shared pressure
+- **AND** probe additional imports under load after confirmed admissions or verified work, increase verification only after successful publications and reduce admission under shared pressure
+
+### Requirement: Operator transfer ceilings
+
+The SWA SHALL let the submitting operator choose independent limits for concurrent download packages and upload/import packages on a direct copy at submission and during execution. The worker SHALL observe changes on its next coordination cycle without a deployment. Shared throttling and verification safeguards SHALL take precedence.
+
+#### Scenario: An operator lowers an active limit
+- **WHEN** the owner saves a smaller limit than the current number of active packages
+- **THEN** let active work finish and admit no new packages in that stage until capacity is available
+- **AND** reject edits from other users, stale revisions and invalid limits without changing the saved settings

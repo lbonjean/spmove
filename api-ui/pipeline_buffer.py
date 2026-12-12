@@ -6,14 +6,19 @@ from trial_import import TrialError
 from time import time
 
 import pipeline_store as store
+from transfer_limits import DEFAULT, MAXIMUM
 
 MAX_PACKAGES=16
 # Keep space for downloads and prepared work inside the existing working set.
-MAX_IMPORTS=10
+MAX_IMPORTS=MAXIMUM["upload"]
 MAX_VERIFY=6
 STEP_SECONDS=120
 WAITING=("ready","prepared","readback")
 IN_FLIGHT=("import","status")
+
+
+def download_limit(job):
+    return vars(job).get("transfer_limits",DEFAULT)["download"]
 
 
 def occupied(pending):
@@ -26,7 +31,8 @@ def capacity(job,cursor,states):
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
     verify=cursor.setdefault("verifywindow",dict(limit=2,success=0))
     now=int(time())
-    window["limit"]=min(MAX_IMPORTS,window["limit"])
+    maximum=vars(job).get("transfer_limits",DEFAULT)["upload"]
+    window["limit"]=min(maximum,window["limit"])
     verify["limit"]=min(MAX_VERIFY,verify["limit"])
     if job.state.get("limited") or any(d.get("limited") for d in states):
         for slot in (window,verify):
@@ -54,7 +60,7 @@ def capacity(job,cursor,states):
     waiting=any(d["step"]=="readback" for d in states)
     # A full set of independently acknowledged jobs is evidence of admission
     # only. Never count them as completed or infer additional Graph capacity.
-    if (not waiting and 2<=window["limit"]<MAX_IMPORTS
+    if (not waiting and 2<=window["limit"]<maximum
             and any(d["step"]=="prepared" for d in states)
             and not any(d.get("error") or d["step"] in ("uncertain","fallback") or
                         d.get("local",{}).get("package",{}).get("import",{}).get("partial")
@@ -68,14 +74,14 @@ def capacity(job,cursor,states):
                     and state.get("lastevent")!="JobError" and d.get("polls",0)<4):
                 accepted.add(state["importid"])
         if len(accepted)>=window["limit"]:
-            window.update(limit=min(MAX_IMPORTS,MAX_PACKAGES-2-verify["limit"],window["limit"]+2),
+            window.update(limit=min(maximum,MAX_PACKAGES-2-verify["limit"],window["limit"]+2),
                           success=0)
             cursor["probeafter"]=now+60
             return window["limit"]
     if not done:
         return window["limit"]
     slot=verify if waiting else window
-    ceiling=MAX_VERIFY if waiting else MAX_IMPORTS
+    ceiling=MAX_VERIFY if waiting else maximum
     if slot["success"]>=3 and slot["limit"]<ceiling:
         slot["limit"]+=1
         window["success"]=verify["success"]=0

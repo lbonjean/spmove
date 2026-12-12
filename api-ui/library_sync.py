@@ -269,6 +269,9 @@ def report(save, progress, phase="preparing", **extra):
 
 def run(job, save):
     claim_destination(job.blobs,job.state)
+    if getattr(job,"pipeline_enabled",False) is True:
+        import transfer_limits
+        job.transfer_limits=transfer_limits.load(job.blobs,job.job)[0]
     progress = job.progress()
     if "sync" not in progress:
         root = job.optional_item("")

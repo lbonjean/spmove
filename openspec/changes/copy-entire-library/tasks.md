@@ -36,3 +36,5 @@
 - [x] 5.1 Add private queue infrastructure, bounded scheduling, durable stage claims and shared backoff. Test stale delivery, missing messages and failed submissions.
 - [x] 5.2 Pipeline downloads, packaging and submission, schedule delayed status checks and verify content before publication. Retain active page checkpoints and history safeguards.
 - [x] 5.3 Publish in the test group and observe overlapping packages, progress and errors on the existing SWA job.
+- [x] 5.4 Expose independent transfer ceilings in the SWA, test live changes and protect settings against other owners and stale edits.
+- [ ] 5.5 Measure and tune toward 250 decimal GB/hour of verified destination publications over a full hour during the ITCE rehearsal. Preserve existing file protections and report limiting factors.

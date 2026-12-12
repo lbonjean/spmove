@@ -809,3 +809,19 @@ class PipelineTests(TestCase):
             self.progress["outcomes"]["0"]={}
             self.assertTrue(parent.resume_tail(self.job,self.progress))
             extend.assert_called_once()
+
+    @patch.object(store,"send")
+    def test_live_limits_cap_both_initial_and_refill_admission(self,send):
+        import pipeline_buffer as buffer
+        self.job.transfer_limits=dict(download=1,upload=1)
+        self.group()
+        self.assertEqual(len(self.progress["pipeline"]),1)
+        parent.reconcile(self.job,self.progress,self.save)
+        self.assertEqual(len(self.progress["pipeline"]),1)
+        self.assertEqual(self.save.call_args.kwargs["importlimit"],"1")
+        self.job.transfer_limits=dict(download=3,upload=2)
+        parent.reconcile(self.job,self.progress,self.save)
+        self.assertEqual(len(self.progress["pipeline"]),2)
+        cursor={"importwindow":dict(limit=8,success=3)}
+        done=dict(step="done",admitted=2,local=dict(outcomes={"1":dict(outcome="created")}))
+        self.assertEqual(buffer.capacity(self.job,cursor,[done]),2)

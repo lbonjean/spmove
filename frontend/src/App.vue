@@ -4,11 +4,12 @@ import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
 import Select from 'primevue/select'
 import LibraryProgress from './LibraryProgress.vue'
-import {downloadDetail,failureDetail,libraryOptions,volume,type ProgressJob} from './library-form'
+import TransferLimits from './TransferLimits.vue'
+import {downloadDetail,failureDetail,libraryOptions,volume,type ProgressJob,transferLimits,type Limits} from './library-form'
 
 type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
-type Job=ProgressJob & {job:string,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
+type Job=ProgressJob & {job:string,limits?:Limits,downloadactive?:number,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
  currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,fieldwarnings?:string,cleaned?:string,
  revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string}
@@ -89,11 +90,19 @@ async function setupAccess(){
  const r=await api('grants',{source:source.value,destination:destination.value})
  grants.value=r.grants;notice.value='De sitegrants zijn teruggelezen. Uitvoeringstoegang wordt bij indiening gecontroleerd.'
 }
+const initialLimits=ref<Limits>({download:2,upload:10})
+async function changeLimits(job:string,values:Limits){
+ try{
+  const limits=await api('limits',{job,limits:transferLimits(values),revision:values.revision})
+  const current=jobs.value.find(row=>row.job===job)
+  if(current)current.limits=limits
+ }finally{await refresh().catch(e=>{statusError.value=e.message})}
+}
 async function submit(){
  if(syncLabels[copyType.value]){
   const names=[sources.value.find(l=>l.id===sourceDrive.value)?.name,destinations.value.find(l=>l.id===destDrive.value)?.name]
   if(!names.every(Boolean) || !window.confirm(syncLabels[copyType.value]+'\n'+names.join(' → ')+'\nStart nu zonder preview? Alleen ongewijzigde SPMove-kopieën mogen worden vervangen. Deellinks kunnen wijzigen.'))return
-  const r=await api('sync',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,sync:copyType.value})
+  const r=await api('sync',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,sync:copyType.value,limits:transferLimits(initialLimits.value)})
   notice.value='Synchronisatie '+r.job+' gestart.'
   await refresh()
   return
@@ -160,6 +169,7 @@ onUnmounted(()=>clearInterval(timer))
   <p v-if="copyType==='current'">Kopieer per groep de huidige bestanden, zonder voorafgaande volledige inventarisatie.</p>
   <p v-else-if="copyType==='changes'">Gebruik het laatste geslaagde wijzigingspunt van dit bibliotheekpaar. Verwijderde bronbestanden blijven op het doel staan.</p>
   <p v-else>Lees de volledige bron opnieuw en vervang waar nodig eerder geverifieerde kopieën door alle actuele bronversies in dezelfde doelbibliotheek.</p>
+  <TransferLimits :value="initialLimits" @change="initialLimits=$event"/>
   <p>Onafhankelijk gewijzigde en onbekende doelbestanden blijven behouden. Vervanging kan deellinks wijzigen.</p>
  </div>
  <label v-else>Bestandsnaam of pad binnen de bronbibliotheek<InputText required v-model="file"/></label>
@@ -182,6 +192,11 @@ onUnmounted(()=>clearInterval(timer))
 
   <p v-if="j.created!==undefined && j.created!==null">Aangemaakt {{j.created}} · Bijgewerkt {{j.updated}} · Overgeslagen {{j.skipped}} · Conflicten {{j.conflicted}} · Mislukt {{j.failed}} · Geschreven {{volume(j.writtenbytes)}}</p>
   <p v-if="downloadDetail(j)">{{downloadDetail(j)}}</p>
+  <template v-if="j.limits">
+   <p>Actieve pakketten · download {{j.downloadactive || 0}} van {{j.limits.download}} · upload en import {{j.importactive || 0}} van {{j.limits.upload}}</p>
+   <small>De downloadteller omvat alle documenten in een pakket tot het hele pakket is opgehaald.</small>
+   <TransferLimits :value="j.limits" :save="values=>changeLimits(j.job,values)"/>
+  </template>
   <p v-if="failureDetail(j)">{{failureDetail(j)}}</p>
   <details v-if="Number(j.warnings)">
    <summary>{{j.warnings}} waarschuwingen<span v-if="Number(j.fieldwarnings)"> · {{j.fieldwarnings}} over mapvelden</span></summary>

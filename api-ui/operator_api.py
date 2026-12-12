@@ -11,6 +11,7 @@ from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
 
 from job_worker import clients
 import inventory_cancel
+import transfer_limits
 from source_inventory import GRAPH, SourceGraph, segment
 from trial_import import Trial, TrialError
 from library_inventory import options
@@ -184,18 +185,30 @@ def operator_route(req: func.HttpRequest):
                         if (m.get("kind") == "library" and m.get("phase") in (*inventory_cancel.INVENTORY, "preview")
                                 and inventory_cancel.requested(blobs, m["job"])):
                             item["phase"] = "cancelled" if m["phase"] == "preview" else "cancelling"
+                        if (m.get("kind")=="library" and m.get("sync") in ("current","changes","history")
+                                and m.get("phase") in ("requested","preparing")):
+                            item["limits"]=transfer_limits.load(blobs,m["job"])[0]
+                            item["downloadactive"]=(m.get("pipelinestages") or "").split(",").count("download")
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
-            if req.method != "POST" or action not in ("sync", "pilot-issue", "cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
+            if req.method != "POST" or action not in ("limits", "sync", "pilot-issue", "cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
+            if action == "limits":
+                try:
+                    return response(transfer_limits.update(blobs,account,data))
+                except ResourceModifiedError:
+                    return response({"message":"De instellingen zijn intussen gewijzigd. Vernieuw de opdracht."},409)
             if action == "pilot-issue":
                 return response(pilot_issue(blobs, credential, account, data["job"]))
             if action == "cancel":
                 return response(inventory_cancel.request_stop(blobs, account, data), 202)
             if action == "confirm":
                 return response(confirm_library(blobs, credential, account, policy, data), 202)
+            limits = None
+            if action == "sync" and isinstance(data,dict) and "limits" in data:
+                limits = transfer_limits.validate(data.pop("limits"))
             keys = {"source", "destination"}
             if action == "counts":
                 keys.add("sourcedrive")
@@ -273,6 +286,8 @@ def operator_route(req: func.HttpRequest):
                         raise ValueError("De doelbibliotheek moet versiebeheer en volledige toegang toestaan.")
                 trial.report("selection.json", {key:data[key] for key in ("source", "destination")})
                 if action == "sync":
+                    if limits is not None:
+                        transfer_limits.save(blobs,state["job"],limits)
                     claim_destination(blobs,state)
                 blobs.create_container("spmove-job-" + state["job"], metadata=state)
                 return response({"job":state["job"]}, 202)

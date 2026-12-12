@@ -58,7 +58,7 @@ def plan(job,progress,rows):
     limit=library_package.CURRENT_ITEMS
     if not current:
         limit=min(250,(len(rows)+1)//2) if len(rows)>=48 else min(len(rows),250)
-    for _ in range(2):
+    for _ in range(min(2,buffer.download_limit(job))):
         available=[]
         names=set()
         for row in rows:
@@ -333,7 +333,7 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
                 if recovered is None:
                     break
                 visible["outcomes"][recovered]=progress["outcomes"][recovered]
-        if (len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<2
+        if (len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
                 and not cooling and not job.state.get("limited") and len(remaining)==len(pending)):
             if monotonic()>=deadline:

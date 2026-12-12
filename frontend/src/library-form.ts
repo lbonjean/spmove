@@ -92,5 +92,12 @@ export function downloadDetail(job: ProgressJob) {
     ? ` · leeg bij metingen sinds ${Math.floor(Number(job.downloadempty)/60)} min` : ''
   const stamp = new Date(Number(job.downloadsample)*1000).toLocaleTimeString('nl-BE')
   const imports = job.importlimit ? ` · importpakketten in behandeling ${count(job.importactive)}/${count(job.importlimit)} · wachtend ${count(job.importwaiting)}` : ''
-  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} · klaar voor import ${count(job.downloadready)}${imports}`
+  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten · klaar voor import ${count(job.downloadready)} documenten${imports}`
+}
+
+export type Limits = {download:number,upload:number,revision?:string}
+export function transferLimits({download,upload}:Limits){
+  if(!Number.isInteger(download)||download<1||download>8||!Number.isInteger(upload)||upload<1||upload>10)
+    throw Error('Kies 1 tot 8 downloadpakketten en 1 tot 10 uploadpakketten.')
+  return {download,upload}
 }
