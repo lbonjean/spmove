@@ -328,9 +328,10 @@ def run(job, save):
                 if not library_package.advance(job,progress):
                     report(save,progress)
                     return
-            if not outcomes.get(identity,{}).get("outcome"):
-                job.process_document(row,progress)
-            job.checkpoint(progress)
+            if not library_package.publish_ready(job,progress,batch["documents"][position:position+4]):
+                if not outcomes.get(identity,{}).get("outcome"):
+                    job.process_document(row,progress)
+                job.checkpoint(progress)
             if sync_recovery.refresh_changed(job,progress,row):
                 report(save,progress)
                 return

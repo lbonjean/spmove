@@ -180,3 +180,61 @@ def advance(job, progress):
     del progress["package"]
     job.checkpoint(progress)
     return phase != "indeterminate"
+
+
+def publish_ready(job,progress,rows):
+    """Publish distinct, already verified new files. Keep replacements and cleanup serial."""
+    if not progress.get("inline") or progress["sync"]["mode"] != "current" or "package" in progress:
+        return False
+    from library_job import LibraryJob
+    outcomes = progress["outcomes"]
+    chosen = []
+    paths = set()
+    for row in rows[:4]:
+        result = outcomes.get(row["id"],{})
+        state = result.get("import",{})
+        parent = progress["folders"].get(row["path"].rpartition("/")[0],{})
+        if (state.get("phase") != "verified" or not state.get("package") or state.get("lastInPackage",True)
+                or state.get("sourceitem") != row["id"] or state.get("sourceetag") != row["etag"]
+                or state.get("parent") != job.job or result.get("child") != state.get("job")
+                or state.get("job") != str(uuid5(UUID(job.job),row.get("workid",row["id"])))
+                or any(state.get(k) != job.state.get(k) for k in ("site","destdrive","sourcedrive"))
+                or result.get("previous") or result.get("publishing") or result.get("outcome")
+                or not parent.get("id") or row["path"].casefold() in paths):
+            break
+        chosen.append(row)
+        paths.add(row["path"].casefold())
+    if len(chosen)<2:
+        return False
+
+    source = job.source()
+    for row in chosen:
+        outcomes[row["id"]]["publishing"] = True
+    job.checkpoint(progress)
+
+    def publish(row):
+        from job_worker import cleanup
+        identity = row["id"]
+        result = outcomes[identity]
+        state = result["import"]
+        worker = LibraryJob(job.state,job.blobs,job.credential)
+        worker.guard = job.guard
+        worker._source = source.independent_reader()
+        # The owner already persisted all publication intents. This path can
+        # only publish the verified child and never submit or park another file.
+        if not state.get("cleaned"):
+            worker.guard()
+            cleanup(job.blobs,state["job"])
+            state["cleaned"] = "yes"
+        worker.process_document(row,progress)
+        # A fresh group member can only report this reason before its first move.
+        if result.get("reason") == "SourceChangedSincePreview":
+            result.pop("publishing",None)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [pool.submit(publish,row) for row in chosen]
+    # All threads have stopped. Save successful peers before propagating a retry.
+    job.checkpoint(progress)
+    for future in futures:
+        future.result()
+    return True

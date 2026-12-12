@@ -113,3 +113,59 @@ class DirectReadTests(TestCase):
         save.assert_called_once_with("verified")
         self.assertEqual([states[k]["import"]["destinationetag"] for k in ids],ids)
         self.assertEqual([child.read_back.call_count for child in package.members],[1,2,1,1])
+
+    def test_group_publication_preserves_unknown_target_and_retries_only_the_unfinished_member(self):
+        from library_job import LibraryJob
+        from library_package import publish_ready
+        from uuid import uuid4,uuid5,UUID
+        from trial_import import TrialError
+        from threading import get_ident
+        from copy import deepcopy
+        state=dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",destdrive="dst",sourcedrive="src")
+        job=LibraryJob(state,Mock(),Mock())
+        job.guard=Mock()
+        job.source=Mock(return_value=Mock())
+        owner=get_ident()
+        snapshots=[]
+        def checkpoint(progress):
+            self.assertEqual(get_ident(),owner)
+            snapshots.append(deepcopy(progress))
+        job.checkpoint=checkpoint
+        rows=[dict(path=k+".txt",id=k,etag=k,versions=[dict(bytes=3)]) for k in "abcd"]
+        progress=dict(inline=True,sync=dict(mode="current"),folders={"":{"id":"root"}},outcomes={},warnings={})
+        for row in rows:
+            key=row["id"]
+            child=str(uuid5(UUID(job.job),key))
+            data=dict(state,job=child,parent=job.job,phase="verified",sourceitem=key,sourceetag=key,
+                      lastInPackage=key=="d",package="group",cleaned="yes",destinationetag="stable")
+            progress["outcomes"][key]={"child":child,"import":data}
+        readers=job.source.return_value.independent_reader
+        barrier=Barrier(3,timeout=4)
+        def read(url):
+            barrier.wait()
+            self.assertTrue(all(snapshots[0]["outcomes"][k]["publishing"] for k in "abc"))
+            return {"eTag":url.split("/items/")[1].split("?")[0]}
+        readers.return_value.metadata.side_effect=read
+        def optional(worker,path):
+            if path=="c.txt":
+                raise TrialError("HTTP429","20")
+            if path=="b.txt":
+                return {"id":"unknown","sharepointIds":{"listItemUniqueId":"unrelated"}}
+            return None
+        with patch.object(LibraryJob,"optional_item",autospec=True,side_effect=optional), \
+                patch("trial_import.Trial.saved",return_value=dict(target=dict(fileId="wanted"),name="a.txt",folderId="folder")), \
+                patch.object(LibraryJob,"request",side_effect=[dict(sharepointIds=dict(listItemUniqueId="wanted"),
+                    id="item",eTag="stable"),TrialError("HTTP412")]) as requests, \
+                patch("trial_import.Trial.submit") as submit:
+            with self.assertRaisesRegex(TrialError,"HTTP429"):
+                publish_ready(job,progress,rows)
+            submit.assert_not_called()
+            self.assertEqual(requests.call_count,2)
+            move=requests.call_args
+            self.assertEqual(move.kwargs["etag"],"stable")
+            self.assertIn("conflictBehavior=fail",move.args[1])
+            self.assertEqual(len(snapshots),2)
+            self.assertEqual([snapshots[1]["outcomes"][k].get("outcome") for k in "abcd"],
+                             ["conflicted","conflicted",None,None])
+            self.assertNotIn("publishing",progress["outcomes"]["d"])
+            self.assertFalse(publish_ready(job,progress,rows[2:]))

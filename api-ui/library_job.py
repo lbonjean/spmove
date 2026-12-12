@@ -409,8 +409,9 @@ class LibraryJob(Trial):
         elif child_state["phase"] in ("failed", "mismatch"):
             outcome.update(outcome="failed", reason=child_state.get("error") or child_state["phase"])
         elif child_state["phase"] == "verified":
-            outcome["publishing"] = True
-            self.checkpoint(progress)
+            if not outcome.get("publishing"):
+                outcome["publishing"] = True
+                self.checkpoint(progress)
             child = Trial(child_state, self.blobs, self.credential)
             self.publish(row, progress, child, existing)
 
