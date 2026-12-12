@@ -83,7 +83,7 @@ def retry(job,data,error,pressure):
         if data["attempts"]<=10:
             return
     if phase=="dispatching" and data["step"]=="import":
-        data.update(step="verify",due=max(data["due"],time()+60),attempts=0)
+        data.update(step="readback",due=max(data["due"],time()+60),attempts=0)
         return
     if data["attempts"]<4 and code not in ("ValueError","SourceChangedSincePreview","HTTP403","HTTP404"):
         data["due"]=time()+15*data["attempts"]
@@ -141,5 +141,5 @@ def consume(stage,body):
             save(data)
         if data["step"] in store.STAGES:
             store.send(credential,parent,key,data["step"],data["due"]-time())
-        if data["step"] not in store.STAGES or (stage,data["step"]) in (("download","package"),("status","verify")):
+        if data["step"] not in store.STAGES or (stage,data["step"])==("download","package"):
             store.send(credential,parent)

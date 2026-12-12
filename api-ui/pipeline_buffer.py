@@ -6,12 +6,13 @@ import pipeline_store as store
 
 MAX_PACKAGES=16
 MAX_IMPORTS=3
-WAITING=("ready","prepared")
+MAX_VERIFY=2
+WAITING=("ready","prepared","readback")
 IN_FLIGHT=("import","status")
 
 
 def occupied(pending):
-    return sum(d["step"] in IN_FLIGHT or (d["step"]=="verify" and
+    return sum(d["step"] in IN_FLIGHT or (d["step"] in ("readback","verify") and
                d["local"]["package"].get("import",{}).get("phase")=="dispatching") for d in pending)
 
 
@@ -74,11 +75,15 @@ def extend(job,progress):
 def release(job,pending,limit):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     used=occupied(pending)
-    if sum(d["step"]=="verify" for d in pending)>=2:
-        return
-    for data in pending:
+    verifying=sum(d["step"]=="verify" for d in pending)
+    waiting=sum(d["step"]=="readback" for d in pending)
+    # First allocate readback capacity. Already submitted jobs can finish even
+    # when both verifiers are busy, without launching a third verifier.
+    for data in sorted(pending,key=lambda d:d["step"]!="readback"):
         stage=data["step"]
-        if stage not in WAITING or (stage=="prepared" and used>=limit):
+        if stage=="readback" and verifying>=MAX_VERIFY:
+            continue
+        if stage not in WAITING or (stage=="prepared" and (used>=limit or waiting>=MAX_VERIFY)):
             continue
         blob=store.record(job.blobs,job.job,data["key"])
         with store.locked(blob) as lock:
@@ -88,7 +93,11 @@ def release(job,pending,limit):
             current=store.read(blob)
             if current["step"]!=stage:
                 continue
-            if stage=="ready":  # Upgrade a staged download from the previous worker.
+            if stage=="readback":
+                current.update(step="verify")
+                verifying+=1
+                waiting-=1
+            elif stage=="ready":  # Upgrade a staged download from the previous worker.
                 current.update(step="package",held=False)
             else:
                 used+=1

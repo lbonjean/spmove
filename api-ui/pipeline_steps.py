@@ -82,7 +82,7 @@ def advance(job,data,save):
             package.submit(update)
         if state["phase"]=="dispatching":
             # Never repeat a POST with an unknown acknowledgement.
-            return "verify",60
+            return "readback",60
         if state["phase"]=="submitted" and state.get("importid"):
             return "status",15
         raise TrialError("MissingImportId")
@@ -102,7 +102,7 @@ def advance(job,data,save):
             return "done",0
         if state["phase"]!="imported":
             raise TrialError("UnexpectedPackageState")
-        return "verify",0
+        return "readback",0
     if step!="verify":
         raise TrialError("InvalidPackageStage")
     if state["phase"] in ("imported","dispatching"):

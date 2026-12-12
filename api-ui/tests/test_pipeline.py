@@ -87,7 +87,7 @@ class PipelineTests(TestCase):
         with patch.object(Package,"submit",side_effect=submit) as post:
             with self.assertRaises(TimeoutError):
                 steps.advance(self.job,data,Mock())
-            self.assertEqual(steps.advance(self.job,data,Mock()),("verify",60))
+            self.assertEqual(steps.advance(self.job,data,Mock()),("readback",60))
             post.assert_called_once()
 
     def test_one_poll_per_delivery_and_no_content_check_before_end(self):
@@ -99,7 +99,7 @@ class PipelineTests(TestCase):
                 dict(Logs=[dict(Event="JobEnd",TotalErrors=0)])]) as poll,patch.object(Package,"read_back") as read:
             self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
             self.assertEqual(poll.call_count,1)
-            self.assertEqual(steps.advance(self.job,data,Mock()),("verify",0))
+            self.assertEqual(steps.advance(self.job,data,Mock()),("readback",0))
             self.assertIn("nextToken=7",poll.call_args.args[1])
             read.assert_not_called()
         self.assertEqual(data["polls"],2)
@@ -502,3 +502,39 @@ class PipelineTests(TestCase):
         self.assertTrue(parent.refill(self.job,self.progress,look_ahead=True))
         self.assertEqual(self.progress["pipeline"][-1]["ids"],["large","fit"])
         self.assertNotIn("end",self.progress["sync"])
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    def test_import_continues_during_verification_until_readback_queue_fills(self):
+        import pipeline_buffer as buffer
+        def add(stage,phase):
+            key=str(uuid4())
+            data=dict(step=stage,key=key,local={"package":{"import":{"phase":phase}}},due=0)
+            store.record(self.blobs,self.uid,key).upload_blob(store.encoded(data))
+            return data
+        prepared=add("prepared","preparing")
+        pending=[prepared,add("verify","imported"),add("verify","imported")]
+        buffer.release(self.job,pending,1)
+        self.assertEqual(prepared["step"],"import")
+        pending.remove(prepared)
+        pending.extend([add("prepared","preparing"),add("readback","imported"),add("readback","imported")])
+        buffer.release(self.job,pending,1)
+        self.assertEqual([d["step"] for d in pending],["verify","verify","prepared","readback","readback"])
+        pending.pop(0)
+        buffer.release(self.job,pending,1)
+        self.assertEqual([d["step"] for d in pending],["verify","import","verify","readback"])
+        self.assertTrue(all(store.read(store.record(self.blobs,self.uid,d["key"]))==d for d in pending))
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    def test_unacknowledged_readback_retains_import_slot_and_original_delay(self):
+        import pipeline_buffer as buffer
+        data=self.group()
+        data["local"]["package"]["import"]={"phase":"dispatching"}
+        data.update(step="readback",due=10**11)
+        store.record(self.blobs,self.uid,data["key"]).upload_blob(store.encoded(data))
+        pending=[dict(step="prepared"),data]
+        self.assertEqual(buffer.occupied(pending),1)
+        buffer.release(self.job,pending,1)
+        self.assertEqual(data["step"],"verify")
+        self.assertEqual(data["due"],10**11)
+        self.assertEqual(buffer.occupied(pending),1)
+        self.assertEqual(pending[0]["step"],"prepared")
