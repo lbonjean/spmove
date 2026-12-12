@@ -361,3 +361,42 @@ class SyncTests(TestCase):
         self.assertEqual(progress["outcomes"]["doc"],{})
         self.assertEqual(self.row["workid"],"doc/individual")
         self.job.checkpoint.assert_called_once()
+
+    def test_live_edit_refresh_requires_same_path_identity_and_never_replays_publishing(self):
+        import sync_recovery
+        self.job.report=Mock()
+        self.job.checkpoint=Mock()
+        failed=dict(outcome="failed",reason="SourceChangedSincePreview")
+        progress=dict(sync=sync.start(self.job),outcomes={"doc":failed})
+        self.source.metadata.return_value=dict(id="another",eTag="fresh",file={})
+        self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
+        self.job.checkpoint.assert_not_called()
+        self.source.metadata.return_value=dict(id="doc",eTag="fresh",file={})
+        with patch("library_batches.revisions",return_value=[dict(bytes=3)]) as revisions:
+            for flag in ("publishing","previous"):
+                failed[flag]=True
+                self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
+                del failed[flag]
+            revisions.assert_not_called()
+            self.assertTrue(sync_recovery.refresh_changed(self.job,progress,self.row))
+            self.assertEqual(self.row["etag"],"fresh")
+            self.assertEqual(progress["outcomes"]["doc"],{})
+            progress["outcomes"]["doc"]=failed
+            self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
+            revisions.assert_called_once()
+
+    def test_sealed_edit_is_carried_once_without_counting_twice(self):
+        import sync_recovery
+        self.job.checkpoint=Mock()
+        self.job.saved=Mock(return_value=dict(documents=[self.row],outcomes={"doc":dict(
+            outcome="failed",reason="SourceChangedSincePreview")}))
+        cursor=dict(sync.start(self.job),page=2,failed=17,issue="SourceChangedSincePreview,mismatch")
+        progress=dict(sync=cursor,batch={"documents":[]},outcomes={},warnings={})
+        for i in range(2):
+            sync_recovery.recover_first_page_edits(self.job,progress)
+        self.job.saved.assert_called_once_with("sync/results/0.json")
+        self.job.checkpoint.assert_called_once()
+        self.assertEqual(len(progress["batch"]["documents"]),1)
+        self.assertEqual(cursor["failed"],16)
+        sync.report(self.save,progress)
+        self.assertEqual(self.save.call_args.kwargs["failed"],"17")

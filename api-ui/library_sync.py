@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import time
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, unquote
 
 from azure.core import MatchConditions
@@ -253,6 +253,21 @@ def run(job, save):
                 return
             retry_mismatches(job,progress)
             report(save,progress,parserretry="done")
+    if (not job.state.get("notebookroots") and "onetoc2=" in job.state.get("difffields","")
+            and job.state.get("sync") == "current"):
+        from notebook_check import check
+        try:
+            page = (job.saved("sync/results/0.json") if cursor["page"] else
+                    dict(documents=progress["batch"]["documents"],outcomes=progress["outcomes"]))
+            status = check(job,page)
+        except HTTPError as error:
+            if error.code in (429,503):
+                raise
+            error.close()
+            status = "unknown"
+        except (KeyError,ValueError,ResourceNotFoundError,TimeoutError,URLError):
+            status = "unknown"
+        save("preparing",notebookroots=status)
     settings = job.settings()
     if not compatible([],settings,cursor["mode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
         raise TrialError("DestinationSettingsInvalid")
@@ -264,6 +279,7 @@ def run(job, save):
             job.operation = "read-delta"
             resolve_page(job,cursor,progress)
             report(save,progress)
+        sync_recovery.recover_first_page_edits(job,progress)
         batch, outcomes = progress["batch"], progress["outcomes"]
         if not apply_folders(job,progress,deadline,save):
             return
@@ -277,7 +293,7 @@ def run(job, save):
             if outcomes.get(identity,{}).get("outcome") == "indeterminate":
                 report(save,progress,"indeterminate",error=outcomes[identity].get("reason","ChildImportUncertain"))
                 return
-            if outcomes.get(identity,{}).get("outcome"):
+            if outcomes.get(identity,{}).get("outcome") and not sync_recovery.refresh_changed(job,progress,row):
                 continue
             ensure_folder(job,progress,row["path"].rpartition("/")[0])
             if not compatible([row],settings,cursor["mode"]):
@@ -289,6 +305,9 @@ def run(job, save):
             if not outcomes.get(identity,{}).get("outcome"):
                 job.process_document(row,progress)
             job.checkpoint(progress)
+            if sync_recovery.refresh_changed(job,progress,row):
+                report(save,progress)
+                return
             result = outcomes[identity].get("outcome")
             if result == "indeterminate":
                 report(save,progress,"indeterminate",error=outcomes[identity].get("reason","ChildImportUncertain"))

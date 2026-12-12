@@ -119,12 +119,18 @@ def advance(job, progress):
         job.report("sync/split/"+package["child"]+".json",dict(package=package,
                    members=[outcomes[key] for key in package["ids"]]))
         library_document.retain(job,package)
+        index = getattr(error,"member_index",None)
+        isolated = package["ids"][index] if index is not None else None
         for row in progress["batch"]["documents"]:
             key = row["id"]
             if key in package["ids"]:
                 library_document.retain(job,outcomes[key])
-                row["workid"] = row.get("workid",key)+"/individual"
-                outcomes[key] = {}
+                if isolated is None or key == isolated:
+                    row["workid"] = row.get("workid",key)+"/individual"
+                    outcomes[key] = {}
+                else:
+                    row["workid"] = row.get("workid",key)+"/regroup"
+                    del outcomes[key]
         del progress["package"]
         job.checkpoint(progress)
         return True

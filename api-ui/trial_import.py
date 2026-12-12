@@ -1,4 +1,5 @@
 """Run the controlled import against the two explicitly selected SharePoint sites."""
+from concurrent.futures import ThreadPoolExecutor
 import base64
 import hashlib
 import json
@@ -117,8 +118,11 @@ class Trial:
             buffer = {"remaining":16*1024*1024, "payloads":{}}
             for member in members:
                 member.buffer = buffer
-        prepared = [child.prepare_source(source, api, settings, save if child is self else lambda *a, **k: None)
-                    for child in members]
+        if len(members) > 1 and mode == "current":
+            prepared = prepare_current(members, source, api, settings)
+        else:
+            prepared = [child.prepare_source(source, api, settings, save if child is self else lambda *a, **k: None)
+                        for child in members]
         provision = self.request("provision-import-containers", api + "/site/ProvisionMigrationContainers", {})
         if "ProvisionMigrationContainers" in provision:
             provision = provision["ProvisionMigrationContainers"]
@@ -203,7 +207,7 @@ class Trial:
             manifests.close()
             content.close()
 
-    def prepare_source(self, source, api, settings, save):
+    def prepare_source(self, source, api, settings, save, source_rows=None):
         site_id = self.state.get("sourcesite") or os.environ["SOURCE_SITE_ID"]
         if self.state.get("scanfixture") == "yes":
             fixture = find_acceptance_fixture(source, site_id)
@@ -217,7 +221,8 @@ class Trial:
         else:
             drive_id, item_id = find_document(source, site_id, self.state["file"])
         mode = self.state.get("versionmode", "history")
-        source_rows = inventory(source, site_id, drive_id, item_id, mode=mode,
+        if source_rows is None:
+            source_rows = inventory(source, site_id, drive_id, item_id, mode=mode,
                                 buffer=getattr(self,"buffer",None), expected_etag=self.state.get("sourceetag"))
         rows = source_rows["revisions"]
         save("preparing", labels=",".join(r["label"] for r in rows),
@@ -457,3 +462,28 @@ def upload_encrypted(container, name, chunks, key, digest=None):
     blob.upload_blob(ciphertext(), metadata={"IV": base64.b64encode(iv).decode()}, overwrite=False)
     blob.set_http_headers(ContentSettings(content_md5=transport_md5.digest()))
     blob.create_snapshot()
+
+
+def prepare_current(members, source, api, settings):
+    """Parallelize only source reads, retaining ordered evidence and serial destination writes."""
+    lanes = min(4,len(members))
+    def read(group):
+        reader = source.independent_reader()
+        buffer = {"remaining":4*1024*1024, "payloads":{}}
+        results = []
+        for child in group:
+            child.buffer = buffer
+            state = child.state
+            try:
+                results.append(inventory(reader,state["sourcesite"],state["sourcedrive"],state["sourceitem"],
+                                         mode="current",buffer=buffer,expected_etag=state["sourceetag"]))
+            except (ValueError, urllib.error.HTTPError) as error:
+                # A private index allows the scheduler to isolate just this member.
+                error.member_index = members.index(child)
+                raise
+        return results
+
+    with ThreadPoolExecutor(max_workers=lanes) as pool:
+        groups = list(pool.map(read,[members[i::lanes] for i in range(lanes)]))
+    return [child.prepare_source(source,api,settings,lambda *a,**k: None,groups[i%lanes][i//lanes])
+            for i,child in enumerate(members)]

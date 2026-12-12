@@ -100,3 +100,67 @@ def retry_mismatches(job, progress):
     if changed:
         progress["sync"].pop("issue",None)
         job.checkpoint(progress)
+
+
+def refresh_changed(job, progress, row):
+    """Retry a live edit once before sealing a direct page. Never replay a publication."""
+    from urllib.error import HTTPError
+    from library_batches import refreshed_versions
+    from library_document import retain
+
+    result = progress["outcomes"].get(row["id"],{})
+    if (progress["sync"]["mode"] != "current" or row.get("refreshed")
+            or result.get("outcome") != "failed"
+            or result.get("reason") != "SourceChangedSincePreview"
+            or result.get("publishing") or result.get("previous")
+            or result.get("import",{}).get("phase") not in (None,"preparing","verified","mismatch","failed")
+            or row["id"] in progress.get("package",{}).get("ids",[])):
+        return False
+    fresh = dict(row)
+    try:
+        fresh["versions"] = refreshed_versions(job.source(),job.state["sourcedrive"],fresh,"current")
+    except ValueError as error:
+        if str(error) != "SourceChanged":
+            raise
+        return False
+    except HTTPError as error:
+        if error.code not in (403,404,409):
+            raise
+        error.close()
+        return False
+    if row["etag"] == fresh["etag"]:
+        return False
+    retain(job,result)
+    job.report(f"sync/changed/{progress['sync']['page']}/{row['id']}.json",dict(row=row,result=result))
+    row.update(fresh,refreshed=True,workid=row.get("workid",row["id"])+"/refresh")
+    progress["outcomes"][row["id"]] = {}
+    job.checkpoint(progress)
+    return True
+
+
+def recover_first_page_edits(job, progress):
+    """Carry unresolved pre-refresh edits forward once, leaving the sealed page intact."""
+    cursor = progress["sync"]
+    if (cursor["mode"] != "current" or not cursor["page"] or cursor.get("editschecked")
+            or "SourceChangedSincePreview" not in cursor.get("issue","") or not cursor["failed"]
+            or progress.get("package") or "batch" not in progress):
+        return
+    page = job.saved("sync/results/0.json")
+    rows = progress["batch"]["documents"]
+    present = {row["id"] for row in rows}
+    for old in page["documents"]:
+        key = old["id"]
+        result = page["outcomes"][key]
+        if (key in present or key in progress["outcomes"] or old.get("refreshed")
+                or result.get("reason") != "SourceChangedSincePreview" or result.get("outcome") != "failed"
+                or result.get("publishing") or result.get("previous")
+                or result.get("import",{}).get("phase") not in (None,"preparing","verified","mismatch","failed")):
+            continue
+        if not cursor["failed"]:
+            raise TrialError("InvalidFailureCount")
+        rows.insert(0,dict(old,priorpage=0))
+        progress["outcomes"][key] = result
+        cursor["failed"] -= 1
+        present.add(key)
+    cursor["editschecked"] = True
+    job.checkpoint(progress)

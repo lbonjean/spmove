@@ -35,6 +35,12 @@ class SourceGraph:
         with self.http.open(endpoint, form, timeout=30) as response:
             self.token = json.load(response)["access_token"]
 
+    def independent_reader(self):
+        reader = SourceGraph.__new__(SourceGraph)
+        reader.http = urllib.request.build_opener(DownloadRedirect())
+        reader.token = self.token
+        return reader
+
     def open(self, url, offset=0):
         if not url.startswith(GRAPH + "/"):
             raise ValueError("Unexpected Graph URL")
