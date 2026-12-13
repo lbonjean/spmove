@@ -53,3 +53,54 @@ def readers(source):
     finally:
         for connection in reader.connections:
             connection.close()
+
+
+class DestinationReads:
+    """Exclusive sockets shared across short-lived threads in one verify delivery."""
+
+    def __init__(self):
+        from queue import LifoQueue
+        self.idle = LifoQueue(maxsize=3)
+
+    def close(self):
+        from queue import Empty
+        while True:
+            try:
+                self.idle.get_nowait().close()
+            except Empty:
+                return
+
+    def get(self, url, token, pressure):
+        from queue import Empty, Full
+        if not url.startswith(GRAPH + "/drives/"):
+            raise ValueError("Unexpected destination Graph URL")
+        try:
+            conn = self.idle.get_nowait()
+        except Empty:
+            conn = HTTPSConnection("graph.microsoft.com", timeout=60)
+        reusable = False
+        try:
+            pressure.check()
+            conn.request("GET", url.removeprefix("https://graph.microsoft.com"),
+                         headers={"Authorization":"Bearer " + token, "Accept":"application/json"})
+            with conn.getresponse() as response:
+                if response.status not in (200, 404):
+                    raise HTTPError(GRAPH, response.status, "Metadata read failed", response.headers, None)
+                raw = response.read()
+                reusable = not response.will_close
+                if response.status == 404:
+                    raise HTTPError(GRAPH, 404, "Metadata unavailable", response.headers, None)
+                pressure.observe(response.status, response.headers, "destination-info")
+                return json.loads(raw)
+        except HTTPError:
+            raise
+        except (HTTPException, OSError):
+            raise URLError("Destination metadata read interrupted") from None
+        finally:
+            if reusable:
+                try:
+                    self.idle.put_nowait(conn)
+                except Full:
+                    conn.close()
+            else:
+                conn.close()

@@ -78,6 +78,12 @@ class Trial:
         if etag:
             request.add_header("If-Match", etag)
         try:
+            reads = vars(pressure).get("destination_reads") if pressure else None
+            if (reads is not None and category == "destination-info" and not etag
+                    and url.startswith(GRAPH + "/drives/") and operation in (
+                        "destination-item", "sample-versions", "destination-path",
+                        "read-staged-file", "published-revisions")):
+                return reads.get(url, token, pressure)
             with self.http.open(request, timeout=60) as response:
                 if pressure:
                     pressure.observe(response.status,response.headers,category)

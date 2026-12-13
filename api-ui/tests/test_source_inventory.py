@@ -123,3 +123,22 @@ class InventoryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"outside"):
             validate_drive(reader,"site","another")
         self.assertEqual(reader.collection.call_count,2)
+
+
+class FrozenCurrentTests(unittest.TestCase):
+    def test_scanned_row_avoids_one_get_and_keeps_fresh_post_download_validation(self):
+        from unittest.mock import Mock
+        row=dict(id="item",etag="same",versions=[{"bytes":7}])
+        source=Source()
+        current=dict(id="item",file={},size=7,eTag="same")
+        source.metadata=Mock(return_value=current)
+        result=inventory(source,"site","library","item","current",expected_etag="same",scanned=row)
+        self.assertEqual(result["revisions"][0]["sha256"],hashlib.sha256(b"current").hexdigest())
+        source.metadata.assert_called_once()
+        for change in (dict(eTag="new"),dict(size=8),dict(id="other")):
+            source.metadata.return_value=dict(current,**change)
+            with self.assertRaisesRegex(ValueError,"changed"):
+                inventory(source,"site","library","item","current",expected_etag="same",scanned=row)
+        for mode,tag in (("current","new"),("history","same"),("current",None)):
+            with self.assertRaisesRegex(ValueError,"Invalid scanned"):
+                inventory(source,"site","library","item",mode,expected_etag=tag,scanned=row)

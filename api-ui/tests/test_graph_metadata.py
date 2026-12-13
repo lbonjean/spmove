@@ -67,3 +67,69 @@ class MetadataTests(unittest.TestCase):
         blob.upload_blob.assert_called_once()
         with self.assertRaises(ValueError):
             inventory(Source(),"site","library","item",expected_etag="old")
+
+
+class DestinationTests(unittest.TestCase):
+    @patch("graph_metadata.HTTPSConnection")
+    def test_scoped_destination_reads_reuse_after_absence_and_honor_throttle(self, connect):
+        from graph_metadata import DestinationReads
+        from copy_pressure import Pressure
+        from trial_import import Trial, TrialError
+        from unittest.mock import Mock
+        from uuid import uuid4
+        worker=Trial(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test"),None,Mock())
+        worker.guard=Mock()
+        pressure=worker.guard.pressure=Pressure()
+        reads=pressure.destination_reads=DestinationReads()
+        worker.credential.get_token.return_value.token="fixture"
+        conn=connect.return_value
+        response=conn.getresponse.return_value.__enter__.return_value
+        response.headers={"Retry-After":"42"}
+        response.will_close=False
+        response.read.return_value=b'{"id":"a"}'
+        url=GRAPH+"/drives/b/items/a"
+        with self.assertRaises(ValueError):
+            reads.get("https://example.org/drives/b","fixture",pressure)
+        connect.assert_not_called()
+        response.status=404
+        with self.assertRaises(TrialError) as err:
+            worker.request("destination-path",url)
+        self.assertEqual(err.exception.code,"HTTP404")
+        response.status=200
+        self.assertEqual(worker.request("destination-item",url),{"id":"a"})
+        from unittest.mock import MagicMock
+        worker.http=MagicMock()
+        worker.http.open.return_value.__enter__.return_value.status=204
+        worker.request("destination-item",url,{"name":"new"},method="PATCH",etag="original")
+        worker.http.open.assert_called_once()
+        response.status=429
+        with self.assertRaises(TrialError) as err:
+            worker.request("sample-versions",url)
+        self.assertEqual(err.exception.retry_after,"42")
+        self.assertEqual(pressure.signals,{"destination-info-429":1})
+        reads.close()
+        conn.close.assert_called_once()
+        connect.assert_called_once()
+        self.assertEqual(conn.request.call_count,3)
+        self.assertTrue(all(c.args==("GET","/v1.0/drives/b/items/a") for c in conn.request.call_args_list))
+
+    @patch("graph_metadata.HTTPSConnection")
+    def test_redirect_is_never_followed_and_idle_connections_close(self,connect):
+        from graph_metadata import DestinationReads
+        from copy_pressure import Pressure
+        reads=DestinationReads()
+        response=connect.return_value.getresponse.return_value.__enter__.return_value
+        response.status=302
+        response.headers={"Location":"https://other.example"}
+        url=GRAPH+"/drives/b/items/a"
+        with self.assertRaises(HTTPError):
+            reads.get(url,"fixture",Pressure())
+        response.read.assert_not_called()
+        connect.return_value.close.assert_called_once()
+        response.status=200
+        response.will_close=False
+        response.read.return_value=b'{}'
+        reads.get(url,"fixture",Pressure())
+        reads.close()
+        self.assertEqual(connect.return_value.close.call_count,2)
+        self.assertEqual(connect.return_value.request.call_count,2)

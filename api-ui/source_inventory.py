@@ -267,19 +267,30 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None):
     return rows
 
 
-def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None):
+def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None, scanned=None):
     if mode not in ("history", "current"):
         raise ValueError("Invalid revision mode")
     validate_drive(graph,site_id,drive_id)
     item = f"{GRAPH}/drives/{segment(drive_id)}/items/{segment(item_id)}"
     metadata = item + "?$select=id,eTag,file,size"
-    before = graph.metadata(metadata)
+    # A direct scan already read the same Graph file before this download.
+    # Only use a bound current row. A fresh post-read check remains mandatory.
+    if scanned is not None:
+        if (mode!="current" or not expected_etag or scanned["id"]!=item_id
+                or scanned["etag"]!=expected_etag or len(scanned["versions"])!=1
+                or type(scanned["versions"][0]["bytes"]) is not int or scanned["versions"][0]["bytes"]<0):
+            raise ValueError("Invalid scanned file")
+        before={"file":{}, "eTag":expected_etag, "size":scanned["versions"][0]["bytes"]}
+    else:
+        before = graph.metadata(metadata)
     if "file" not in before or not before.get("eTag"):
         raise ValueError("Expected a versioned source file")
     if expected_etag and before["eTag"] != expected_etag:
         raise ValueError("Source file changed during inventory")
     rows=read_revisions(graph,item,before,mode,buffer=buffer,current_blocks=current_blocks)
-    if graph.metadata(metadata)["eTag"] != before["eTag"]:
+    after = graph.metadata(metadata)
+    if (after["eTag"] != before["eTag"] or (scanned is not None and
+            (after.get("id")!=item_id or "file" not in after or after.get("size")!=before["size"]))):
         raise ValueError("Source file changed during inventory")
     if current_blocks is not None and mode=="current":
         current_blocks.finish()

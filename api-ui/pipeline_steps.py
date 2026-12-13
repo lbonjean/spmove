@@ -11,6 +11,10 @@ from trial_import import TrialError
 def download(package):
     source=package.job_owner.source()
     mode=package.state["versionmode"]
+    scanned = {}
+    if mode=="current" and package.job_owner.state.get("sync")=="current":
+        scanned={row["id"]:row for row in package.progress["batch"]["documents"]
+                 if not row.get("omission")}
     if len(package.members)>1:
         validate_drive(source,package.state["sourcesite"],package.state["sourcedrive"])
     def fetch(child):
@@ -26,7 +30,7 @@ def download(package):
         except ResourceNotFoundError:
             blocks=InventoryBlocks(revision_blob(0),child.guard) if mode=="current" else None
             rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
-                           expected_etag=state["sourceetag"],current_blocks=blocks)
+                           expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item))
             child.guard()
             child.report("inventory.json",rows)
         if (rows["siteId"],rows["driveId"],rows["itemId"])!=(site,drive,item):
