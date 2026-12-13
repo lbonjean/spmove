@@ -61,6 +61,32 @@ def public_wait(metadata):
     return None
 
 
+def public_idle(metadata):
+    """Consecutive samples with ready work but no known active submission."""
+    try:
+        value=json.loads(metadata.get("diagnostics","{}"))["importidle"]
+        if (type(value) is int and 0<=value<=31*86400 and metadata.get("downloadsample")
+                and metadata.get("importactive")=="0" and int(metadata.get("importwaiting","0"))>0
+                and "prepared" in metadata.get("pipelinestages","").split(",")
+                and not {"import","status","uncertain"}.intersection(metadata["pipelinestages"].split(","))):
+            return value
+    except (ValueError,TypeError,KeyError,AttributeError):
+        pass
+    return None
+
+
+def idle_sample(previous,now):
+    """Only join adjacent coordinator observations. Never bridge a missing sample."""
+    elapsed=public_idle(previous)
+    if elapsed is None:
+        return 0
+    try:
+        delta=now-int(previous["downloadsample"])
+    except (ValueError,TypeError):
+        return 0
+    return min(elapsed+delta,31*86400) if 0<=delta<=150 else 0
+
+
 def milliseconds(value):
     # An arbitrary origin in the service's own clock, independent of host TZ.
     return (datetime.fromisoformat(value) - datetime(2000, 1, 1)) // timedelta(milliseconds=1)

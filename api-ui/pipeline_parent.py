@@ -538,9 +538,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 inspect_closed(job,progress)
                 if not vars(job).get("transfer_limits",{}).get("trustImport"):
                     inspect_deferred(job,progress)
-                elif not vars(job).get("download_paused"):
-                    from source_window import probe
-                    probe(job,progress,pending)
         if (not download_paused and not vars(job).get("destination_paused")
                 and len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
@@ -583,6 +580,10 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                        aheadreason=batch.get("aheadreason","end" if "end" in batch else ""),
                        aheadpages=str(batch.get("ahead",0)))
         details.update(buffer.sample(job,pending))
+        details["importidle"]=None
+        if (details["importactive"]=="0" and details["importwaiting"]!="0"
+                and len(remaining)==len(pending)):
+            details["importidle"]=import_clock.idle_sample(job.state,int(details["downloadsample"]))
         details["importwait"]=import_clock.oldest(pending,time())
         details["flowpause"]=("shared" if cooling else "destination" if vars(job).get("destination_paused")
                               else "source" if vars(job).get("download_paused") else "")

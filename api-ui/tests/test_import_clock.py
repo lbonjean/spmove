@@ -2,7 +2,7 @@ import json
 from datetime import datetime, timedelta
 from unittest import TestCase
 
-from import_clock import hour, oldest, public_hour, public_wait, record
+from import_clock import hour, idle_sample, oldest, public_hour, public_idle, public_wait, record
 from job_worker import compact_metadata
 
 
@@ -13,6 +13,28 @@ def event(start,end,**extra):
 
 
 class ImportClockTests(TestCase):
+    def test_idle_only_joins_dense_samples_with_prepared_work_and_no_import(self):
+        state=dict(kind="library",sync="current",importidle=0,downloadsample="900",
+                   pipelinestages="prepared,verify",importactive="0",importwaiting="1")
+        compact_metadata(state)
+        self.assertNotIn("importidle",state)
+        self.assertEqual(public_idle(state),0)
+        self.assertEqual(idle_sample(state,960),60)
+        state.update(importidle=60,downloadsample="960")
+        compact_metadata(state)
+        self.assertEqual(public_idle(state),60)
+        self.assertEqual(idle_sample(state,1110),210)
+        self.assertEqual(idle_sample(state,1111),0)
+        self.assertEqual(idle_sample(state,959),0)
+        self.assertEqual(idle_sample(dict(state,downloadsample="bad"),1000),0)
+        for change in (dict(importactive="1"),dict(importwaiting="0"),dict(downloadsample=""),
+                       *(dict(pipelinestages=stage) for stage in (
+                           "prepared,uncertain","prepared,import","prepared,status","verify","")),
+                       *(dict(diagnostics=json.dumps(dict(importidle=value)))
+                         for value in (None,True,-1,31*86400+1,"private"))):
+            self.assertIsNone(public_idle(dict(state,**change)))
+            self.assertEqual(idle_sample(dict(state,**change),1000),0)
+
     def test_wait_uses_only_oldest_acknowledged_open_import_and_allowlisted_event(self):
         state=dict(phase="submitted",importid="private",lastevent="JobWarning")
         status=dict(step="status",submittedAt=199.9,local=dict(package={"import":state}))
