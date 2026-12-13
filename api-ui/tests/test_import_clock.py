@@ -2,7 +2,7 @@ import json
 from datetime import datetime, timedelta
 from unittest import TestCase
 
-from import_clock import hour, public_hour, record
+from import_clock import hour, oldest, public_hour, public_wait, record
 from job_worker import compact_metadata
 
 
@@ -13,6 +13,22 @@ def event(start,end,**extra):
 
 
 class ImportClockTests(TestCase):
+    def test_wait_uses_only_oldest_acknowledged_open_import_and_allowlisted_event(self):
+        state=dict(phase="submitted",importid="private",lastevent="JobWarning")
+        status=dict(step="status",submittedAt=199.9,local=dict(package={"import":state}))
+        later=dict(step="status",submittedAt=220,local=dict(package={"import":dict(state,lastevent="JobStart")}))
+        value=oldest([later,dict(status,step="verify",submittedAt=1),status],590)
+        self.assertEqual(value,[390,"JobWarning"])
+        metadata=dict(kind="library",sync="current",importwait=value)
+        compact_metadata(metadata)
+        self.assertEqual(public_wait(metadata),dict(seconds=390,event="JobWarning"))
+        for invalid in (None,True,591,-1):
+            self.assertIsNone(oldest([later,dict(status,submittedAt=invalid)],590))
+        state.update(lastevent="private")
+        self.assertIsNone(oldest([status],590))
+        for bad in ([10,"private"],[-1,"JobError"],[True,"JobStart"],None):
+            self.assertIsNone(public_wait(dict(diagnostics=json.dumps(dict(importwait=bad)))))
+
     def test_only_confirmed_intervals_crossing_a_full_hour(self):
         cursor={}
         record(cursor,[event(30,60),event(0,40),event(50,65),event(75,3599.999)])

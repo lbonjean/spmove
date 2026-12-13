@@ -3,7 +3,7 @@ import base64
 from datetime import datetime
 from time import time
 from publication_rate import rates
-from import_clock import public_hour
+from import_clock import public_hour, public_wait
 import json
 import os
 import urllib.error
@@ -221,6 +221,8 @@ def operator_route(req: func.HttpRequest):
                                 item["flowpause"]=pause
                             item["uploading"]=stages.count("import")
                             item["submitted"]=stages.count("status")
+                            if item["submitted"] and (wait:=public_wait(m)):
+                                item["importwait"]=wait
                             item["awaitingverification"]=stages.count("readback")
                             if "verify" in stages:
                                 item["verification"]=verification_counts(m)

@@ -32,6 +32,7 @@ export type ProgressJob = {
   packaging?: number
   flowpause?: 'shared'|'source'
   submitted?: number
+  importwait?: {seconds:number,event:'pending'|'JobQueued'|'JobStart'|'JobProgress'|'JobWarning'|'JobError'}
   awaitingverification?: number
   importactive?: string
   importlimit?: string
@@ -145,7 +146,12 @@ export function downloadDetail(job: ProgressJob) {
   const preparing = job.packaging ? ` · pakketten in opbouw ${job.packaging}` : ''
   const pause = job.flowpause==='source' ? ' Bronquotum laag bij deze meting. Nieuwe downloads wachten.'
     : job.flowpause==='shared' ? ' Gedeelde wachttijd actief bij deze meting.' : ''
-  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten${preparing} · klaar voor import ${count(job.downloadready)} documenten${imports}${pause}`
+  const wait = job.importwait
+  const event = wait && {pending:'nog geen melding',JobQueued:'in de wachtrij',JobStart:'gestart',
+    JobProgress:'voortgang gemeld',JobWarning:'waarschuwing',JobError:'fout gemeld'}[wait.event]
+  const delay = job.submitted && wait && wait.seconds>=120 && event
+    ? ` Oudste ingediende pakket wacht ${Math.floor(wait.seconds/60)} min op de eindstatus. Laatste SharePoint-melding · ${event}.` : ''
+  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten${preparing} · klaar voor import ${count(job.downloadready)} documenten${imports}${pause}${delay}`
 }
 
 export type Limits = {download:number,upload:number,revision?:string,sampling?:boolean,trustImport?:boolean}

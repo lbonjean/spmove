@@ -475,6 +475,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                        aheadreason=batch.get("aheadreason","end" if "end" in batch else ""),
                        aheadpages=str(batch.get("ahead",0)))
         details.update(buffer.sample(job,pending))
+        details["importwait"]=import_clock.oldest(pending,time())
         details["flowpause"]="shared" if cooling else "source" if vars(job).get("download_paused") else ""
         if not cooling:
             check_preparation(job,pending,limit,started)

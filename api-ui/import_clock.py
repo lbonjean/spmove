@@ -30,6 +30,35 @@ def observe(clock, job_id, events):
 
 
 HOUR = 3_600_000
+EVENTS = ("pending","JobQueued","JobStart","JobProgress","JobWarning","JobError")
+
+
+def oldest(pending,now):
+    """Elapsed time since acknowledgement, measured on the worker clock."""
+    first=None
+    for data in pending:
+        if data["step"]!="status":
+            continue
+        state=data["local"]["package"].get("import",{})
+        submitted=data.get("submittedAt")
+        if (state.get("phase")!="submitted" or not state.get("importid")
+                or type(submitted) not in (int,float) or not 0<submitted<=now):
+            return None
+        if first is None or submitted<first[0]:
+            first=(submitted,state.get("lastevent") or "pending")
+    if first and first[1] in EVENTS:
+        return [int(now-first[0]),first[1]]
+    return None
+
+
+def public_wait(metadata):
+    try:
+        seconds,event=json.loads(metadata.get("diagnostics","{}"))["importwait"]
+        if type(seconds) is int and 0<=seconds<=31*86400 and event in EVENTS:
+            return dict(seconds=seconds,event=event)
+    except (ValueError,TypeError,KeyError):
+        pass
+    return None
 
 
 def milliseconds(value):
