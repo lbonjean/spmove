@@ -200,6 +200,11 @@ The SWA SHALL let the submitting operator choose independent limits for concurre
 
 The job owner MAY opt into random SHA-256 spot checks for new current-only files following a successful SharePoint import. The default SHALL remain full verification. For each import package the worker SHALL draw one member at random per started group of 100 before verification, persist the draw and run full checks on these members first. Partial, unacknowledged, historical and replacement imports SHALL require full checks.
 
+#### Scenario: A package contains OneNote components
+- **WHEN** a current-only package contains OneNote sections, indices or temporary components
+- **THEN** require full verification of every such component and draw the random sample from the remaining documents
+- **AND** preserve an existing draw on retries, even when it selected a notebook component
+
 #### Scenario: An independent sample fails
 - **WHEN** a selected member fails verification
 - **THEN** disable further sampling and require full checks of the rest of the affected package

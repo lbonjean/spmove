@@ -338,3 +338,9 @@ The three isolated JPEG imports completed with 2,551,124, 3,870,327 and 7,523,30
 ### Reuse of direct-pass Graph observations
 
 [Graph driveItem delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0) can return repeated or partial drive items. Only the last event for an ID on a page can supply data. For new current passes, retain an allowlist of complete, local file fields in memory and continue resolving the parent chain live. Read all incomplete items, folders, history and changes-only events independently. Never checkpoint an entire delta response or file download URL. Require the current source identity, drive, name, parent, size and ETag in the existing publication check for these rows. The last observation before rollout was 6,910 documents on page 21 after 37 lookahead pages.
+
+### First direct delta observations and a stopped OneNote sample
+
+The first page resolved all 135 document records from the delta response. Three further lookahead steps raised the new observation count to 908. At 00:57 UTC, 67 such rows were merged as created and one failed. A separate 467,162,150-byte singleton was published with matching full SHA-256 and a bound baseline.
+
+At 00:53:53 UTC the Worker stopped sampling after a 38,858-byte OneNote section failed the SHA-256 comparison. The ten-member package closed at 00:54:15. Offset 7 was the only draw. Its mismatch was never published. The nine other members were fully verified and published. Independently comparing the ten saved inventories to the ten observed digests confirmed exactly one mismatch. Across the sealed pages and active batch, no notebook component had been reported as a metadata-only publication. Always verify all notebook sections, indices and temporary components independently. Preserve previous draws and the active stop marker.

@@ -68,14 +68,21 @@ def prepare(job, package, data, save):
             or state["phase"]!="imported" or state.get("partial") or not state.get("importid")
             or any(r.get("previous") for r in local["outcomes"].values())):
         return
+    # Notebook sections and indices have exhibited content transformation.
+    # Never use metadata-only validation for any of these components.
+    notes={row["id"] for row in local["batch"]["documents"]
+           if row["path"].casefold().endswith((".one",".onetoc2",".onetemp"))}
     if "sample" not in work:
         if any(o["import"]["phase"] in ("verified","failed","mismatch") for o in local["outcomes"].values()):
             return
         from transfer_limits import load
         if not load(job.blobs,job.job)[0].get("sampling") or disabled(job):
             return
-        n=len(work["ids"])
-        work["sample"]=[start+randbelow(min(100,n-start)) for start in range(0,n,100)]
+        candidates=[index for index,key in enumerate(work["ids"]) if key not in notes]
+        n=len(candidates)
+        if not n:
+            return
+        work["sample"]=[candidates[start+randbelow(min(100,n-start))] for start in range(0,n,100)]
         save(data)
     for index in work["sample"]:
         result=local["outcomes"][work["ids"][index]]["import"]
@@ -99,7 +106,7 @@ def prepare(job, package, data, save):
     if work.get("sampleFailure") or disabled(job):
         return
     for index,member in enumerate(package.members):
-        if index not in work["sample"]:
+        if index not in work["sample"] and work["ids"][index] not in notes:
             member.metadata_only=True
 
 

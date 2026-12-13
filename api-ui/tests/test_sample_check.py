@@ -14,7 +14,8 @@ class SamplingTests(TestCase):
         self.state=dict(phase="imported",versionmode="current",importid=str(uuid4()))
         self.work={"import":self.state,"ids":list(range(209))}
         self.outcomes={i:{"import":dict(phase="preparing")} for i in self.work["ids"]}
-        self.data={"local":dict(package=self.work,outcomes=self.outcomes)}
+        self.rows=[dict(id=i,path=f"folder/{i}.txt") for i in self.work["ids"]]
+        self.data={"local":dict(package=self.work,outcomes=self.outcomes,batch=dict(documents=self.rows))}
         self.package=Mock(members=[Mock(metadata_only=False) for _ in self.work["ids"]])
         self.save=Mock()
 
@@ -118,3 +119,29 @@ class SamplingTests(TestCase):
         self.assertFalse(sample_check.disabled(self.job))
         sample_check.stop(self.job)
         self.assertTrue(sample_check.disabled(self.job))
+
+    @patch("library_package.verify_member",return_value=dict(phase="verified"))
+    def test_notebook_components_always_get_full_checks_and_do_not_displace_draws(self,verify):
+        self.enable()
+        for index,suffix in enumerate((".ONE",".onetoc2",".onetemp")):
+            self.rows[index]["path"]+=suffix
+        with patch("sample_check.randbelow",return_value=0):
+            self.prepare()
+        self.assertEqual(self.work["sample"],[3,103,203])
+        self.assertEqual(verify.call_count,3)
+        self.assertTrue(all(not m.metadata_only for m in self.package.members[:4]))
+        self.assertEqual(sum(m.metadata_only for m in self.package.members),203)
+
+    @patch("library_package.verify_member")
+    def test_notebook_only_has_no_metadata_mode_or_redraw(self,verify):
+        self.enable()
+        for row in self.rows:
+            row["path"]+=".one"
+        self.prepare()
+        self.assertNotIn("sample",self.work)
+        self.work["sample"]=[0]
+        verify.return_value=dict(phase="mismatch")
+        self.prepare()
+        verify.assert_called_once_with(self.package.members[0])
+        self.assertTrue(sample_check.disabled(self.job))
+        self.assertFalse(any(m.metadata_only for m in self.package.members))
