@@ -58,14 +58,17 @@ def stream(graph,url,size,blocks):
         last_resume=offset
         # Give the connection a brief recovery window on this reader only.
         # The next iteration rechecks the lease and shared backoff.
-        sleep(min(2,0.75*resumes))
+        from range_connection import RangeConnection
+        if isinstance(graph,RangeConnection):
+            graph.close()
+        sleep(min(5,2.5*resumes))
 
     while offset<size:
         blocks.guard()
         if offset>last:
             last=min(offset+span,size)-1 if ranged else size-1
-        # Ask Graph for a fresh redirect. Only the redirected request carries
-        # Range. No signed address survives in the inventory or checkpoint.
+        # Only the redirected host receives the range. The first request
+        # and a continuation after transport loss get fresh redirects.
         try:
             if ranged or offset:
                 response=graph.open(url,interval=(offset,last))

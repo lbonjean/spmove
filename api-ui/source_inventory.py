@@ -342,7 +342,18 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
                 and graph.side=="source" and getattr(graph,"_validated_drive",None)
                 and re.fullmatch(r"[a-z0-9-]+\.sharepoint\.com",graph._validated_drive[0].partition(",")[0].lower()))
         if trusted_source and current_blocks is not None and version["size"]>4*source_ranges.MIB:
-            responses=source_ranges.stream(graph,url,version["size"],current_blocks)
+            if version["size"]>=source_ranges.MIN_SIZE:
+                from range_connection import RangeConnection
+                host=graph._validated_drive[0].partition(",")[0].lower()
+                session=RangeConnection(graph,url,host,_client_context())
+                try:
+                    responses=source_ranges.stream(session,url,version["size"],current_blocks)
+                    current_blocks.direct_ranges=session.direct
+                    current_blocks.reused_ranges=session.reused
+                finally:
+                    session.close()
+            else:
+                responses=source_ranges.stream(graph,url,version["size"],current_blocks)
             if version["size"]>=source_ranges.MIN_SIZE or current_blocks.source_resumed:
                 current_blocks.source_responses=responses
             rows.append(dict(label=label,utc=instant,bytes=version["size"],trustImport=True,**author))

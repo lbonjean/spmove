@@ -155,6 +155,9 @@ def mail_versions(package,reader,scanned,buffered,listing=None):
         record[label]=record.get(label,0)+value
     if extended:
         record["locations"]=record.get("locations",0)+len(listing.paths)
+        # Fixed counters only, never a path, query parameter or identifier.
+        for label,count in listing.rejected.items():
+            record[label]=record.get(label,0)+count
     return present if len(present)>=64 else {}
 
 

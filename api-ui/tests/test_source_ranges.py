@@ -42,6 +42,98 @@ class RangeTests(TestCase):
         return [reply(self.payload[first:last+1],**{"Content-Range":f"bytes {first}-{last}/19"})
                 for first,last in [(0,7),(8,15),(16,18)]]
 
+    def scoped_parts(self):
+        parts=self.parts()
+        parts[0].url="https://tenant.sharepoint.com/sites/source/_layouts/15/download.aspx?tempauth=temporary"
+        return parts
+
+    @patch("range_connection.HTTPSConnection")
+    def test_scoped_socket_only_sends_ranges_for_the_assigned_file(self,connect):
+        first,second,third=self.scoped_parts()
+        self.graph.http.open.side_effect=[first]
+        sock=connect.return_value
+        sock.getresponse.side_effect=[second,third]
+        recorded=self.read()
+        self.assertEqual(self.payload,self.content)
+        self.graph.http.open.assert_called_once()
+        self.assertEqual(connect.call_args.args,("tenant.sharepoint.com",))
+        self.assertEqual([c.kwargs["headers"] for c in sock.request.call_args_list],
+                         [{"Range":"bytes=8-15"},{"Range":"bytes=16-18"}])
+        self.assertTrue(all(c.args==("GET",first.url.split(".com")[1]) for c in sock.request.call_args_list))
+        self.assertEqual(self.blocks.direct_ranges,2)
+        self.assertEqual(self.blocks.reused_ranges,1)
+        self.assertNotIn("tempauth",str(recorded))
+        self.assertNotIn("fixture",str(sock.request.call_args_list))
+        sock.close.assert_called_once()
+
+    @patch("range_connection.HTTPSConnection")
+    def test_unknown_paths_never_receive_another_request(self,connect):
+        for bad in ("http://tenant.sharepoint.com/_layouts/15/download.aspx?t=1",
+                    "https://tenant.sharepoint.com.invalid/_layouts/15/download.aspx?t=1",
+                    "https://tenant.sharepoint.com@evil.invalid/_layouts/15/download.aspx?t=1",
+                    "https://tenant.sharepoint.com/../_layouts/15/download.aspx?t=1",
+                    "https://tenant.sharepoint.com/_layouts/15/download.aspx?t=1#fragment",
+                    "https://tenant.sharepoint.com/api/other"):
+            self.content.clear()
+            parts=self.parts()
+            parts[0].url=bad
+            self.graph.http.open.side_effect=parts
+            self.read()
+            self.assertEqual(self.content,self.payload)
+        connect.assert_not_called()
+
+    @patch("range_connection.HTTPSConnection")
+    def test_reset_drops_the_location_and_returns_to_graph_at_the_same_byte(self,connect):
+        parts=self.scoped_parts()
+        self.graph.http.open.side_effect=parts
+        connect.return_value.getresponse.side_effect=RemoteDisconnected("private")
+        self.read()
+        self.assertEqual(self.content,self.payload)
+        self.assertEqual(self.blocks.source_responses,4)
+        self.assertEqual([c.args[0]._content_interval[1:] for c in self.graph.http.open.call_args_list],
+                         [(0,7),(8,15),(16,18)])
+        connect.return_value.close.assert_called_once()
+        self.backoff.assert_called_once()
+
+    @patch("range_connection.HTTPSConnection")
+    def test_direct_range_rejection_is_neither_followed_nor_retried(self,connect):
+        for code in (302,403,429,503):
+            with self.subTest(code=code):
+                sock=connect.return_value
+                sock.reset_mock()
+                self.graph.pressure=Mock(low=False,status=0)
+                self.graph.http.open.reset_mock()
+                self.graph.http.open.side_effect=[self.scoped_parts()[0]]
+                failed=reply(b"private",code,Location="https://invalid/private",**{"Retry-After":"120"})
+                sock.getresponse.return_value=failed
+                with self.assertRaises(RevisionSizeMismatch if code==302 else HTTPError) as caught:
+                    self.read()
+                self.graph.pressure.observe.assert_called_with(code,failed.headers,"source-content")
+                if code!=302:
+                    self.assertEqual(caught.exception.headers,{"Retry-After":"120"})
+                self.assertNotIn("private",str(caught.exception))
+                self.assertNotIn("tempauth",str(caught.exception))
+                self.assertTrue(failed.closed)
+                self.graph.http.open.assert_called_once()
+                sock.request.assert_called_once()
+                self.backoff.assert_not_called()
+                self.blocks.finish.assert_not_called()
+
+    @patch("range_connection.HTTPSConnection")
+    def test_location_is_scoped_to_one_url_and_expires_before_reuse(self,connect):
+        from range_connection import RangeConnection
+        reader=RangeConnection(self.graph,self.url,"tenant.sharepoint.com",Mock())
+        self.graph.http.open.side_effect=self.scoped_parts()
+        with reader.open(self.url,interval=(0,7)):
+            self.assertTrue(reader.path)
+        with self.assertRaises(ValueError):
+            reader.open(self.url.replace("file","other"),interval=(8,15))
+        with patch("range_connection.monotonic",return_value=reader.expiry):
+            with reader.open(self.url,interval=(8,15)):
+                self.assertIsNone(reader.path)
+        self.assertEqual(self.graph.http.open.call_count,2)
+        connect.assert_not_called()
+
     def read(self,trust=True):
         return inventory(self.graph,self.site,"d!","file",mode="current",trust_import=trust,
                          expected_etag="same",current_blocks=self.blocks)
@@ -184,7 +276,7 @@ class RangeTests(TestCase):
         self.assertEqual(self.content,self.payload)
         self.assertEqual(self.blocks.source_continuations,2)
         self.assertEqual(self.blocks.source_responses,5)
-        self.assertEqual([c.args[0] for c in self.backoff.call_args_list],[0.75,1.5])
+        self.assertEqual([c.args[0] for c in self.backoff.call_args_list],[2.5,5])
         self.blocks.finish.assert_called_once()
 
     def test_large_transfer_keeps_a_total_continuation_ceiling(self):
@@ -197,7 +289,7 @@ class RangeTests(TestCase):
         self.assertEqual(self.graph.http.open.call_count,13)
         self.assertEqual(len(self.content),48)
         self.assertEqual(self.backoff.call_count,6)
-        self.assertLessEqual(max(c.args[0] for c in self.backoff.call_args_list),2)
+        self.assertLessEqual(max(c.args[0] for c in self.backoff.call_args_list),5)
 
     def test_no_extra_source_request_on_storage_failure_or_quota_notice(self):
         self.graph.pressure=Mock(low=True)

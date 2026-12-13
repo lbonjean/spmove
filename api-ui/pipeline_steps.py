@@ -66,6 +66,9 @@ def download(package):
                            trust_import=state.get("trustImport") is True)
             if blocks is not None and getattr(blocks,"source_responses",None):
                 package.progress["outcomes"][item]["sourceResponses"]=blocks.source_responses
+                if getattr(blocks,"direct_ranges",0):
+                    package.progress["outcomes"][item]["directRanges"]=blocks.direct_ranges
+                    package.progress["outcomes"][item]["reusedRanges"]=blocks.reused_ranges
                 if getattr(blocks,"source_resumed",False) is True:
                     package.progress["outcomes"][item]["sourceResumed"]=True
                     package.progress["outcomes"][item]["sourceContinuations"]=blocks.source_continuations

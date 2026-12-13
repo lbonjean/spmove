@@ -1,5 +1,6 @@
 """Use a fresh Graph content location at most once inside its download delivery."""
 import re
+from collections import Counter
 from threading import Lock
 from time import monotonic
 from urllib.parse import parse_qsl
@@ -7,26 +8,35 @@ from uuid import UUID
 from source_inventory import segment
 
 
-def identity(path):
+def identity(path, rejected=None):
     """Recognize only a direct SharePoint download with a unique file GUID."""
+    def reject(label):
+        if rejected is not None:
+            rejected[label]+=1
+
     if (not isinstance(path,str) or len(path)>16384 or not path.isascii()
             or any(ord(c)<=32 or ord(c)==127 for c in path) or "#" in path or "\\" in path):
-        return
+        return reject("invalidPath")
     route,_,query=path.partition("?")
     if (not re.fullmatch(r"(?:/[\w.~-]+)*/_layouts/15/download\.aspx",route,re.IGNORECASE)
             or any(segment in (".","..") for segment in route.split("/"))):
-        return
+        return reject("unexpectedRoute")
     try:
         pairs=parse_qsl(query,keep_blank_values=True,strict_parsing=True,max_num_fields=12)
         params={key.casefold():value for key,value in pairs}
-        if (len(params)!=len(pairs) or not params.get("tempauth")
-                or set(params)-{"uniqueid","tempauth","translate","apiversion"}):
-            return
+        if len(params)!=len(pairs) or not params.get("tempauth"):
+            return reject("invalidParameters")
+        if set(params)-{"uniqueid","tempauth","translate","apiversion"}:
+            return reject("extraParameters")
+    except ValueError:
+        return reject("invalidParameters")
+    try:
         guid=UUID(params.get("uniqueid",""))
         if guid.int:
             return route,guid
     except ValueError:
-        return
+        pass
+    return reject("missingGuid")
 
 
 class Listing:
@@ -37,6 +47,7 @@ class Listing:
         self.deadline=monotonic()+120
         self.lock=Lock()
         self.paths={}
+        self.rejected=Counter()
         self.confirmed=set()
         self.offered=set()
         self.ambiguous=False
@@ -49,21 +60,33 @@ class Listing:
     def offer(self,key,item):
         address=item.get("@microsoft.graph.downloadUrl")
         ids=item.get("sharepointIds")
-        if (not isinstance(address,str) or not address.startswith(self.origin+"/")
-                or not isinstance(ids,dict) or not isinstance(ids.get("listItemUniqueId"),str)):
+        if not isinstance(address,str):
+            self.rejected["missingLocation"]+=1
+            return
+        if not address.startswith(self.origin+"/"):
+            self.rejected["differentOrigin"]+=1
+            return
+        if not isinstance(ids,dict) or not isinstance(ids.get("listItemUniqueId"),str):
+            self.rejected["missingItemId"]+=1
             return
         path=address[len(self.origin):]
-        found=identity(path)
-        try:
-            if found and found[1]==UUID(ids["listItemUniqueId"]):
-                if found[1] in self.offered or (self.route and self.route!=found[0]):
-                    self.ambiguous=True
-                    return
-                self.route=found[0]
-                self.offered.add(found[1])
-                self.paths[self.content(key)]=(path,found)
-        except ValueError:
+        found=identity(path,self.rejected)
+        if not found:
             return
+        try:
+            matches=found[1]==UUID(ids["listItemUniqueId"])
+        except ValueError:
+            matches=False
+        if not matches:
+            self.rejected["differentItemId"]+=1
+            return
+        if found[1] in self.offered or (self.route and self.route!=found[0]):
+            self.ambiguous=True
+            self.rejected["ambiguousLocation"]+=1
+            return
+        self.route=found[0]
+        self.offered.add(found[1])
+        self.paths[self.content(key)]=(path,found)
 
     def observe(self,url,path):
         # Compare the three ordinary Graph redirects independently. Their

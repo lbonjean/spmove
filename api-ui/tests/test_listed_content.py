@@ -56,6 +56,17 @@ class ListingTests(TestCase):
             self.assertIsNone(self.listing.take(self.listing.content("3")))
         self.assertNotIn(self.listing.content("3"),self.listing.paths)
 
+    def test_only_fixed_categories_count_rejections(self):
+        field="@microsoft.graph.downloadUrl"
+        self.listing.offer("4",{})
+        self.listing.offer("4",{field:"https://other.invalid/private"})
+        self.listing.offer("4",{field:"https://"+HOST+"/private"})
+        self.listing.offer("4",dict(item("4"),**{field:item("4")[field]+"&sensitiveName=private"}))
+        self.listing.offer("4",dict(item("4"),**{field:item("5")[field]}))
+        self.assertEqual(self.listing.rejected,dict(missingLocation=1,differentOrigin=1,
+                         missingItemId=1,extraParameters=1,differentItemId=1))
+        self.assertFalse(self.listing.paths)
+
     def test_unrelated_or_ambiguous_paths_never_become_credentials(self):
         url=item("3")["@microsoft.graph.downloadUrl"]
         for bad in (url.replace("https:","http:"),url.replace(HOST,HOST+".invalid"),
