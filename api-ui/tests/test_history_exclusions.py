@@ -89,3 +89,19 @@ class HistoryExclusionTests(TestCase):
         events=dict(a=True,b=False)
         self.assertEqual(exclusions.exclude(cursor,events,dict(outcomes={})),[])
         self.assertEqual(events,dict(a=True,b=False))
+
+    def test_legacy_job_indexes_sealed_results_once_without_reopening_members(self):
+        import failure_index
+        progress=self.prior.progress()
+        self.prior.guard=Mock()
+        self.prior.saved=Mock(wraps=self.prior.saved)
+        with patch.object(failure_index,"monotonic",side_effect=[0,16]):
+            self.assertFalse(failure_index.restore_closed(self.prior,progress))
+        self.assertTrue(self.prior.continue_ready and self.prior.pipeline_continue)
+        progress=self.prior.progress()
+        self.assertEqual(progress["sync"]["closedScan"]["next"],1)
+        self.assertTrue(failure_index.restore_closed(self.prior,progress))
+        self.assertTrue(failure_index.restore_closed(self.prior,self.prior.progress()))
+        self.assertEqual(self.prior.saved.call_count,2)
+        self.assertEqual(self.prior.progress()["sync"]["closedIds"],{"a":True,"b":True})
+        self.assertNotIn("closedScan",progress["sync"])

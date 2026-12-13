@@ -86,6 +86,38 @@ class SyncTests(TestCase):
                 sync.checked_link("src",url)
         self.assertEqual(sync.start(self.job)["link"],state["end"])
 
+    def test_closed_ids_remain_closed_on_later_pages_but_deletions_stay_visible(self):
+        first=self.url
+        def metadata(url):
+            if url==first:
+                return {"value":[dict(id="a"),dict(id="b")],"@odata.nextLink":first+"?next"}
+            if url==first+"?next":
+                return {"value":[dict(id="a",name="renamed"),dict(id="b"),dict(id="c")],
+                        "@odata.nextLink":first+"?again"}
+            if url==first+"?again":
+                return {"value":[dict(id="a",deleted={})],"@odata.deltaLink":first+"?done"}
+            if "/items/root?" in url:
+                return self.root
+            key=url.split("/items/")[1].split("?")[0]
+            reads.append(key)
+            return dict(id=key,name=key+".docx",file={},size=3,eTag=key,parentReference={"id":"root"})
+        reads=[]
+        copied=[]
+        def process(row,progress):
+            key=row["id"]
+            copied.append(key)
+            progress["outcomes"][key]=dict(outcome=dict(a="failed",b="conflicted",c="created")[key])
+        self.source.metadata.side_effect=metadata
+        self.job.process_document=process
+        with patch.object(sync.library_package,"start",return_value=False):
+            self.job.step(self.save)
+        self.assertCountEqual(reads,["a","b","c"])
+        self.assertEqual(copied,["a","b","c"])
+        self.assertEqual(self.job.progress()["sync"]["closedIds"],{"a":True,"b":True})
+        result=self.save.call_args.kwargs
+        self.assertEqual([result[k] for k in ("created","failed","conflicted","deleted","checkpoint")],
+                         ["1","1","1","1","retained"])
+
     def test_existing_history_replacement_requires_exact_verified_destination(self):
         self.baseline()
         self.job.state.update(versionmode="history")

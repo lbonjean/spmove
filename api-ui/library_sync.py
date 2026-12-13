@@ -70,7 +70,7 @@ def start(job):
         link = GRAPH + "/drives/" + segment(drive) + "/root/delta"
     if mode not in ("current","history"):
         raise TrialError("InvalidSyncMode")
-    return dict(link=link, mode=mode, prior=etag, page=0, deleted=0, folders=0, warnings=0,
+    return dict(link=link, mode=mode, prior=etag, page=0, deleted=0, folders=0, warnings=0,closedIds={},
                 writtenbytes=0, **dict.fromkeys(COUNTS, 0))
 
 
@@ -135,6 +135,9 @@ def resolve_page(job, cursor, progress):
     history = cursor["mode"]=="history" and job.state.get("sync")=="history"
     files = {} if history or (cursor["mode"]=="current" and job.state.get("sync")=="current") else None
     events, key, link = read_delta(source, drive, cursor, files=files)
+    for identity in list(events):
+        if not events[identity] and identity in cursor.get("closedIds",{}):
+            del events[identity]
     closed=history_exclusions.exclude(cursor,events,progress)
     base = GRAPH + "/drives/" + segment(drive) + "/items/"
     parents = {}
@@ -338,6 +341,8 @@ def run(job, save):
     if not history_exclusions.load(job,progress):
         report(save,progress)
         return
+    if not failure_index.restore_closed(job,progress):
+        return
     if (getattr(job,"pipeline_enabled",False) is True and "pipeline" not in progress
             and job.state.get("limited") and not job.state.get("retryafter")):
         from pipeline_store import deadline as shared_deadline
@@ -477,6 +482,7 @@ def run(job, save):
         index = cursor["review"]
         if not index.get("incomplete") and index["next"] == cursor["page"]:
             failure_index.record(index,batch["documents"],outcomes)
+        failure_index.remember_closed(cursor,outcomes)
         for outcome in outcomes.values():
             library_document.retain(job,outcome)
             cursor[outcome["outcome"]] += 1

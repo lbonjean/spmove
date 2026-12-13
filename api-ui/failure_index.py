@@ -1,6 +1,7 @@
 """Private page references for selective review, without a second source scan."""
 from collections import Counter
 import json
+from time import monotonic
 from azure.core.exceptions import ResourceNotFoundError
 
 
@@ -61,6 +62,40 @@ def record(index,documents,outcomes):
         index["pages"].append(index["next"])
     index["notes"] += notebook_delta(documents,outcomes)
     index["next"] += 1
+
+
+def remember_closed(cursor,outcomes):
+    """Keep terminal IDs across delta pages. A renamed file retains its ID."""
+    closed=cursor.setdefault("closedIds",{})
+    for key,result in outcomes.items():
+        if result.get("outcome") in ("failed","conflicted"):
+            closed[key]=True
+
+
+def restore_closed(job,progress):
+    """Upgrade an existing private checkpoint once, in sealed page order."""
+    cursor=progress["sync"]
+    if "closedIds" in cursor:
+        return True
+    if not cursor.get("failed") and not cursor.get("conflicted"):
+        cursor["closedIds"]={}
+        return True
+    from history_exclusions import collect
+    index=cursor.setdefault("closedScan",dict(next=0,items={}))
+    stop=monotonic()+15
+    while index["next"]<cursor["page"]:
+        job.guard()
+        collect(index,job.saved(f"sync/results/{index['next']}.json"))
+        if monotonic()>=stop and index["next"]<cursor["page"]:
+            job.checkpoint(progress)
+            job.continue_ready=True
+            job.pipeline_continue=True
+            job.exclusion_continue=True
+            return False
+    cursor["closedIds"]=dict.fromkeys(index["items"],True)
+    del cursor["closedScan"]
+    job.checkpoint(progress)
+    return True
 
 
 def catch_up(job, cursor):

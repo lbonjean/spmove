@@ -243,6 +243,11 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **THEN** preserve that outcome and the evidence, continue eligible siblings and diagnose the cause without reopening the file
 - **AND** allow in-flight transport retries and reconciliation of uncertain submissions without repeating an import
 
+#### Scenario: An already closed source identity reappears during the same direct pass
+- **WHEN** a later change page repeats an identity already reported as failed or conflicted on a closed result page
+- **THEN** retain the original result exactly once and do not read its versions or schedule another copy even after a rename
+- **AND** keep deletion observations and continue processing other source IDs
+
 ### Requirement: Explicit import and metadata trust
 The owner SHALL be able to select import and metadata trust for a direct current, changes or history job at submission or during execution. This explicit choice supersedes the content comparison and sampling requirements for newly admitted work only. The default SHALL remain full content verification. The system SHALL distinguish metadata-only creations and updates from hashed results.
 
