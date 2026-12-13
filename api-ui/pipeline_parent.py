@@ -126,6 +126,19 @@ def check_selection(job,progress,scratch,rows):
     return True
 
 
+def choose_order_trial(job,progress,group):
+    """Reserve one fresh package after a documented staging-folder collision."""
+    cursor=progress["sync"]
+    issue=cursor.get("lastimporterror",{})
+    if (job.state.get("sync")=="current" and cursor.get("mode")=="current"
+            and vars(job).get("transfer_limits",{}).get("trustImport") is True
+            and not cursor.get("orderTrial") and not group.get("upgrades")
+            and 64<=len(group["ids"])<=library_package.CURRENT_ITEMS
+            and issue.get("errors")==1 and issue.get("absent")==1
+            and issue.get("stagingNumber") is True and issue.get("overlaps")==1):
+        cursor["orderTrial"]=group["child"]
+
+
 def plan(job,progress,rows):
     """Choose disjoint chunks before any worker can publish. Existing targets stay serial."""
     if (not getattr(job,"pipeline_enabled",False) or "package" in progress or "pipeline" in progress
@@ -181,6 +194,8 @@ def plan(job,progress,rows):
             break
     if not selected:
         return False
+    for group in selected:
+        choose_order_trial(job,progress,group)
     progress["pipeline"]=selected
     job.checkpoint(progress)
     return True
@@ -334,6 +349,8 @@ def refill(job,progress,*,look_ahead=False,pending=()):
     # A previous scan may have been empty while singletons were in flight.
     # A successful selection invalidates that result for the next refill.
     progress.pop("refillblocked",None)
+    if not splitting:
+        choose_order_trial(job,progress,scratch["package"])
     progress["pipeline"].append(scratch["package"])
     job.checkpoint(progress)
     return True
@@ -399,6 +416,8 @@ def initial(job,progress,group):
         raise TrialError("PackageIdentityMismatch")
     if "upgrades" in group:
         local["package"]["historyStaging"]=True
+    elif progress["sync"].get("orderTrial")==group["child"] and job.state.get("sync")=="current":
+        local["package"]["orderTrial"]=True
     return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
 
 

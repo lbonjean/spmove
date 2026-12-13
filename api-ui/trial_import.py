@@ -243,6 +243,13 @@ class Trial:
                                   folderPath=folder_path, listPath=list_path, relativeFolder=folder_path[len(self.web_path)+1:],
                                   name=self.state["file"], buildVersion="16.0.0.0", databaseVersion="11552",
                                   siteVersion=str(web["UIVersion"]))
+                    if (getattr(self,"prepared_package",False) and mode=="current"
+                            and self.state.get("sync")=="current" and self.state.get("trustImport") is True
+                            and self.progress["package"].get("orderTrial") is True
+                            and not self.progress["package"].get("deferred")
+                            and 64<=len(members)<=249):
+                        # The immutable target fixes the XML order on redelivery.
+                        target["highestFirst"]=True
                     self.report("target.json", target)
             with timed(stats,"manifest"):
                 self.operation = "stage-manifests"
@@ -259,6 +266,8 @@ class Trial:
                 save_intents(members,documents,drive["id"],folder["id"],graph_site["id"],parallel=queued_current)
                 if queued_current:
                     self.progress["package"]["firstNumber"]=target["itemNumber"]
+                    if target.get("highestFirst") is True:
+                        self.progress["package"]["highestFirst"]=True
                 for name, xml in package_manifests(documents, mode=mode).items():
                     blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)
                     try:

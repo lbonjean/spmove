@@ -31,6 +31,7 @@ def package_manifests(documents, mode="history"):
     references = {}
     names, ids, numbers, blobs = set(), set(), set(), set()
     for destination, inventory, staged, resolutions in documents:
+        last_start=len(objects)
         if any(destination[key] != target[key] for key in target if key not in ("name", "fileId", "itemNumber")):
             raise ValueError("Mixed staging folders")
         for keys, identity in ((names, destination["name"].casefold()), (ids, UUID(destination["fileId"])),
@@ -43,6 +44,15 @@ def package_manifests(documents, mode="history"):
                 raise ValueError("Duplicate package content name")
             blobs.add(blob["name"])
         _append_document(objects, entries, references, destination, inventory, staged, resolutions, mode)
+    if target.get("highestFirst") is True:
+        # A concurrent staging folder may receive a number within the range
+        # while SharePoint is walking it. Emit the highest pair immediately
+        # after the folder. Preserve every intent, user and file association.
+        if (mode!="current" or not 64<=len(documents)<=249
+                or any(doc[0]["itemNumber"]!=target["itemNumber"]+i
+                       for i,doc in enumerate(documents))):
+            raise ValueError("Invalid manifest order")
+        objects[1:]=objects[last_start:]+objects[1:last_start]
     export = ET.Element("ExportSettings", xmlns="urn:deployment-exportsettings-schema",
                         SiteUrl=target["siteUrl"], IncludeSecurity="None", SourceType="SharePointOnline")
     exported = ET.SubElement(export, "ExportObjects")

@@ -82,3 +82,29 @@ class ManifestTests(unittest.TestCase):
                 package_manifests([first,(dict(other,**changes),*second[1:])])
         with self.assertRaises(ValueError):
             package_manifests([first,(other,second[1],self.staged,users)])
+
+    def test_trial_changes_only_the_order_of_complete_file_and_item_pairs(self):
+        from migration_manifest import package_manifests
+        documents=[]
+        for i in range(249):
+            target=dict(self.target,itemNumber=500+i,fileId=str(uuid4()),name=f"file-{i}.txt")
+            staged={"2.0":dict(self.staged["2.0"],name=f"r{i}.dat")}
+            users={"2.0":dict(self.users["2.0"],destinationLogin=f"member-{i%3}")}
+            documents.append((target,{"revisions":self.rows[:1]},staged,users))
+        original=package_manifests(documents,mode="current")
+        for doc in documents:
+            doc[0]["highestFirst"]=True
+        changed=package_manifests(documents,mode="current")
+        self.assertEqual(changed,package_manifests(documents,mode="current"))
+        before=ET.fromstring(original.pop("Manifest.xml"))
+        after=ET.fromstring(changed.pop("Manifest.xml"))
+        self.assertEqual(original,changed)
+        self.assertEqual(len(after),499)
+        self.assertEqual([ET.tostring(o) for o in after],
+                         [ET.tostring(o) for o in before[:1]+before[-2:]+before[1:-2]])
+        self.assertEqual(after[1][0].get("ListItemIntId"),"748")
+        self.assertEqual(after[2][0].get("IntId"),"748")
+        self.assertEqual(documents[0][0]["itemNumber"],500)
+        for invalid in (documents[:12],documents[::-1]):
+            with self.assertRaisesRegex(ValueError,"Invalid manifest order"):
+                package_manifests(invalid,mode="current")

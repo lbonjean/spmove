@@ -332,6 +332,40 @@ class PipelineTests(TestCase):
             self.assertEqual(store.throttle(self.job,60),220)
         self.assertEqual(data["due"],220)
 
+    def test_one_new_queue_group_owns_the_order_trial_after_a_single_overlap(self):
+        self.job.transfer_limits={"trustImport":True,"download":4,"upload":6}
+        self.rows[:]=[dict(id=str(n),path=f"entry-{n}.png",workid=f"0/{n}",etag="tag",
+                           versions=[dict(bytes=1024)]) for n in range(450)]
+        cursor=self.progress["sync"]
+        cursor["lastimporterror"]=dict(errors=1,absent=1,stagingNumber=True,overlaps=1)
+        first=self.group()
+        self.assertEqual(cursor["orderTrial"],first["key"])
+        self.assertTrue(first["local"]["package"]["orderTrial"])
+        second=parent.initial(self.job,self.progress,self.progress["pipeline"][1])
+        self.assertNotIn("orderTrial",second["local"]["package"])
+        parent.choose_order_trial(self.job,self.progress,self.progress["pipeline"][1])
+        self.assertEqual(cursor["orderTrial"],first["key"])
+        self.assertTrue(worker.bound(self.job,first,first["key"]))
+
+    def test_order_trial_excludes_unknown_overlap_partial_and_history(self):
+        group=dict(ids=list(range(128)),child=str(uuid4()))
+        cursor=self.progress["sync"]
+        self.job.transfer_limits={"trustImport":True}
+        hint=dict(errors=1,absent=1,stagingNumber=True,overlaps=1)
+        for change in (dict(errors=2),dict(absent=0),dict(stagingNumber=False),dict(overlaps=2)):
+            cursor["lastimporterror"]=dict(hint,**change)
+            parent.choose_order_trial(self.job,self.progress,group)
+            self.assertNotIn("orderTrial",cursor)
+        cursor["lastimporterror"]=hint
+        parent.choose_order_trial(self.job,self.progress,dict(group,ids=["one"]))
+        parent.choose_order_trial(self.job,self.progress,dict(group,upgrades=["history"]))
+        self.job.transfer_limits={"trustImport":False}
+        parent.choose_order_trial(self.job,self.progress,group)
+        self.job.transfer_limits={"trustImport":True}
+        self.job.state["sync"]="history"
+        parent.choose_order_trial(self.job,self.progress,group)
+        self.assertNotIn("orderTrial",cursor)
+
     def test_duplicate_delivery_cannot_advance_twice(self):
         data=self.group()
         key=data["key"]
