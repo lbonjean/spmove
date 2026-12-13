@@ -1066,6 +1066,47 @@ class PipelineTests(TestCase):
         parent.reconcile(self.job,self.progress,self.save)
         recover.assert_not_called()
 
+    def test_mixed_initial_downloads_reserve_last_slot_for_an_ordinary_batch(self):
+        for row in self.rows[:2]:
+            row["versions"]=[dict(bytes=3_000_000_000)]
+        self.job.optional_item.side_effect=lambda path: {"id":"existing"} if path=="file-2.txt" else None
+        self.group()
+        first,batch=self.progress["pipeline"]
+        self.assertEqual(first["ids"],["0"])
+        self.assertEqual(batch["ids"],list(map(str,range(3,33))))
+        self.assertTrue(self.rows[2]["serial"])
+        self.assertEqual(self.rows[1]["workid"],"0/1")
+        # As soon as one large download leaves, the oldest one can start again.
+        self.assertTrue(parent.refill(self.job,self.progress,pending=[parent.initial(self.job,self.progress,batch)]))
+        self.assertEqual(self.progress["pipeline"][2]["ids"],["1"])
+        for group in self.progress["pipeline"]:
+            self.assertTrue(worker.bound(self.job,parent.initial(self.job,self.progress,group),group["child"]))
+
+    def test_two_large_downloads_and_one_remaining_slot_keep_small_files_moving(self):
+        self.job.transfer_limits=dict(download=3,upload=4,trustImport=True)
+        self.progress["sync"].update(importwindow=dict(limit=4,success=0),largesuccess=6)
+        for row in self.rows[:3]:
+            row["versions"]=[dict(bytes=2_000_000_000)]
+        self.group()
+        groups=self.progress["pipeline"]
+        self.assertEqual([g["ids"] for g in groups],[["0"],["1"]])
+        active=[parent.initial(self.job,self.progress,g) for g in groups]
+        self.assertTrue(parent.reserve_batch(self.job,active))
+        self.assertFalse(parent.reserve_batch(self.job,active+[dict(step="package"),dict(step="prepared")]))
+        self.assertTrue(parent.refill(self.job,self.progress,pending=active))
+        self.assertEqual(groups[-1]["ids"],list(map(str,range(3,33))))
+        self.assertNotIn("serial",self.rows[2])
+
+    def test_last_slot_still_takes_large_file_when_all_smaller_paths_are_protected(self):
+        self.rows[:]=self.rows[:5]
+        for row in self.rows[:2]:
+            row["versions"]=[dict(bytes=1_000_000_000)]
+        self.job.optional_item.side_effect=lambda path: None if path in ("file-0.txt","file-1.txt") else {"id":"existing"}
+        self.group()
+        self.assertEqual([g["ids"] for g in self.progress["pipeline"]],[["0"],["1"]])
+        self.assertTrue(all(row["serial"] for row in self.rows[2:]))
+        self.assertFalse(self.progress["outcomes"])
+
     def test_large_current_files_get_disjoint_singletons_and_existing_target_stays_serial(self):
         for row in self.rows[:4]:
             row["versions"]=[dict(bytes=300_000_000)]

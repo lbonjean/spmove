@@ -57,13 +57,35 @@ def resume_tail(job,progress):
     return False
 
 
-def select_package(planner,progress,scratch,rows,limit,skip_existing):
+def reserve_batch(job,pending):
+    """Keep the last free download slot useful while large singletons run."""
+    if job.state.get("sync")!="current" or buffer.download_limit(job)<2:
+        return False
+    active=[d for d in pending if d["step"]=="download"]
+    if (len(active)!=buffer.download_limit(job)-1
+            or sum(d["step"] in ("package","prepared") for d in pending)>=2):
+        return False
+    for data in active:
+        rows=data["local"]["batch"]["documents"]
+        if len(rows)!=1 or library_package.volume(rows[0])<1_000_000_000:
+            return False
+    return True
+
+
+def select_package(planner,progress,scratch,rows,limit,skip_existing,*,prefer_batch=False):
     """Measure coordinator selection only, without emitting per-file request logs."""
     stats=None
     if planner.state.get("sync")=="current":
         stats=progress["sync"].setdefault("planning",{})
         stats["attempts"]=stats.get("attempts",0)+1
     with timed(stats,"elapsed"):
+        if (prefer_batch and rows and library_package.volume(rows[0])>library_package.CURRENT_BYTES):
+            ordinary=[row for row in rows if library_package.volume(row)<=library_package.CURRENT_BYTES]
+            if ordinary and library_package.start(planner,scratch,ordinary,limit=limit,skip_existing=skip_existing):
+                return True
+            # All smaller paths may be existing files. Leave them with the
+            # serial owner and keep the original singleton eligible.
+            rows=rows[:1]
         return library_package.start(planner,scratch,rows,limit=limit,skip_existing=skip_existing)
 
 
@@ -86,6 +108,7 @@ def plan(job,progress,rows):
     planner.checkpoint=lambda data: None
     scratch=dict(outcomes=dict(progress["outcomes"]),folders=progress["folders"])
     selected=[]
+    prefer_batch=False
     used=set()
     current=job.state.get("sync")=="current"
     limit=library_package.CURRENT_ITEMS
@@ -109,10 +132,12 @@ def plan(job,progress,rows):
             available.append(row)
             if not current and len(available)>=limit:
                 break
-        if not select_package(planner,progress,scratch,available,limit,current):
+        if not select_package(planner,progress,scratch,available,limit,current,prefer_batch=prefer_batch):
             break
         group=scratch.pop("package")
         selected.append(group)
+        prefer_batch=(current and buffer.download_limit(job)==2 and group["ids"]==[available[0]["id"]]
+                      and library_package.volume(available[0])>=1_000_000_000)
         used.update(row["path"].casefold() for row in available if row["id"] in scratch["outcomes"])
         rows=[r for r in rows if r["id"] not in scratch["outcomes"]]
         if not rows:
@@ -228,7 +253,8 @@ def refill(job,progress,*,look_ahead=False,pending=()):
             row.pop("serial")
     elif job.state.get("sync")=="current":
         refresh_candidates(job,progress,available[:limit])
-    started=select_package(planner,progress,scratch,available,limit,True)
+    started=select_package(planner,progress,scratch,available,limit,True,
+                           prefer_batch=not splitting and reserve_batch(job,pending))
     if splitting:
         for row in available:
             if row["id"] not in scratch["outcomes"] and not row.get("serial"):
