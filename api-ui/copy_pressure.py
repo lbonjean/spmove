@@ -50,6 +50,7 @@ class Pressure:
             code=str(status) if status in (429,503) else "low"
             key=category+"-"+code
             self.signals[key]=self.signals.get(key,0)+1
+            return key
 
     def check(self):
         if self.status:

@@ -181,11 +181,64 @@ class PipelineTests(TestCase):
             save("dispatching")
             save("submitted",importid=uid)
         with patch.object(Package,"submit",side_effect=submit) as post,patch("time.sleep") as sleep:
+            with patch.object(steps,"time",return_value=125):
+                self.assertEqual(steps.advance(self.job,data,Mock()),("status",15))
             self.assertEqual(steps.advance(self.job,data,Mock()),("status",15))
-            self.assertEqual(steps.advance(self.job,data,Mock()),("status",15))
+            self.assertEqual(data["submittedAt"],125)
             self.assertEqual(data["local"]["package"]["import"]["importid"],uid)
             post.assert_called_once()
             sleep.assert_not_called()
+        data["step"]="status"
+        with patch.object(steps,"time",return_value=145),patch.object(Package,"request",
+                return_value=dict(Logs=[dict(Event="JobEnd",TotalErrors=0)])):
+            self.assertEqual(steps.advance(self.job,data,Mock()),("readback",0))
+        self.assertEqual(data["terminalObservedAt"],145)
+
+    def test_prepare_reads_saved_inventory_once_and_scopes_author_map_to_delivery(self):
+        self.rows[:]=self.rows[:3]
+        self.job.state.update(submitter=str(uuid4()),upn="test@example.invalid")
+        self.job.settings=Mock(return_value={})
+        data=self.group()
+        data["step"]="package"
+        local=data["local"]
+        login="i:0#.f|membership|test@example.invalid"
+        for key,result in local["outcomes"].items():
+            trial=Trial(result["import"],self.blobs,self.job.credential)
+            trial.report("inventory.json",dict(siteId="srcsite",driveId="src",itemId=key,
+                         revisions=[dict(label="1.0",authorId="author")]))
+        author_map=self.blobs.get_blob_client("jobs","author-map.json")
+        inventory=self.blobs.get_blob_client("jobs",trial.job+"/inventory.json")
+        with patch.dict("os.environ",SOURCE_TENANT_ID=str(uuid4())),patch.object(
+                Trial,"request",side_effect=[dict(LoginName=login,Id=1),dict(UserId=dict(NameId="0"*16))]) as request,patch.object(
+                author_map,"download_blob",wraps=author_map.download_blob) as read,patch.object(
+                inventory,"download_blob",wraps=inventory.download_blob) as fetch,patch.object(inventory,"upload_blob") as write:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("prepared",0))
+            read.assert_called_once()
+            fetch.assert_called_once()
+            write.assert_not_called()
+            self.assertEqual(request.call_count,2)
+            self.assertEqual(trial.saved("resolutions.json")["1.0"]["substitution"],"unmapped")
+            self.assertIn("prepare",local["sync"]["timing"])
+        inventory.upload_blob(b'{"siteId":"foreign","driveId":"src","itemId":"x"}',overwrite=True)
+        with self.assertRaisesRegex(TrialError,"PackageIdentityMismatch"):
+            trial.prepare_source(None,"api",{},Mock(),saved_maps={})
+
+    def test_early_advisory_only_defers_new_downloads_once_per_window(self):
+        pressure=worker.SharedPressure(self.job)
+        headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18"}
+        with patch.object(worker,"time",return_value=100) as now,patch.object(store,"time",side_effect=now):
+            pressure.observe(200,headers,"destination-info")
+            self.assertEqual(store.download_pause(self.job),0)
+            pressure.observe(200,headers,"source-info")
+            now.return_value=130
+            pressure.observe(200,headers,"source-content")
+            self.assertEqual(store.download_pause(self.job),160)
+            now.return_value=165
+            pressure.observe(200,{},"source-info")
+            self.assertEqual(store.download_pause(self.job),160)
+            pressure.observe(200,headers,"source-info")
+            self.assertEqual(store.download_pause(self.job),225)
+            self.assertEqual(store.deadline(self.job),0)
 
     def test_existing_import_polls_once_and_returns_to_timer(self):
         import library_document

@@ -1,8 +1,55 @@
-"""One bounded read-only size check per extension on deferred current files."""
+"""Bounded read-only source diagnostics. Closed failures use metadata only."""
 from hashlib import sha256
 from urllib.error import HTTPError, URLError
 
 from source_inventory import GRAPH, segment, validate_drive
+
+
+def size_evidence(reader,drive,row):
+    item=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(row["id"])
+    url=item+"?$select=id,eTag,file,remoteItem,name,parentReference,size"
+    current=reader.metadata(url)
+    parent=current.get("parentReference") or {}
+    if (current.get("id")!=row["id"] or not current.get("eTag")
+            or "remoteItem" in current or not isinstance(current.get("file"),dict)
+            or parent.get("driveId")!=drive or type(current.get("size")) is not int):
+        return "unconfirmed"
+    if (current.get("name")!=row["path"].rsplit("/",1)[-1]
+            or (row.get("deltaparent") and parent.get("id")!=row["deltaparent"])):
+        return "location-changed"
+    version=next(iter(reader.collection(item+"/versions")),None)
+    if not version or not version.get("id") or type(version.get("size")) is not int:
+        return "no-version"
+    if current["size"]!=version["size"]:
+        return "item-version-size"
+    different=current["size"]!=row["versions"][0]["bytes"]
+    if current["eTag"]!=row["etag"]:
+        return "changed-size" if different else "changed-tag"
+    return "scan-size" if different else "metadata-consistent"
+
+
+def inspect_closed(job,progress):
+    if job.state.get("sync")!="current":
+        return
+    for row in progress["batch"]["documents"]:
+        result=progress["outcomes"].get(row["id"],{})
+        if (result.get("outcome")!="failed" or result.get("reason")!="IncompleteRevision"
+                or "sourceAudit" in result or len(row["versions"])!=1):
+            continue
+        try:
+            reader=job.source()
+            validate_drive(reader,job.state["sourcesite"],job.state["sourcedrive"])
+            evidence=size_evidence(reader,job.state["sourcedrive"],row)
+        except HTTPError as error:
+            if error.code in (429,503):
+                raise
+            error.close()
+            evidence="unavailable"
+        except (KeyError,ValueError,TypeError,IndexError,OSError):
+            evidence="unknown"
+        result["sourceAudit"]=evidence
+        job.checkpoint(progress)
+        return
 
 
 def observe(reader,drive,row):

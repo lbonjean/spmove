@@ -1,9 +1,12 @@
 """One bounded queue stage per delivery. No sleeps or credentials in queue payloads."""
 from concurrent.futures import ThreadPoolExecutor
+from threading import local
+from time import time
 from azure.core.exceptions import ResourceNotFoundError
 
 from checkpoint import InventoryBlocks
 from copy_timing import timed
+from graph_metadata import readers
 from library_package import Package, publish_ready
 from source_inventory import GRAPH,inventory,segment,validate_drive
 from trial_import import TrialError
@@ -18,11 +21,18 @@ def download(package):
                  if not row.get("omission")}
     if len(package.members)>1:
         validate_drive(source,package.state["sourcesite"],package.state["sourcedrive"])
+    thread=local()
     def fetch(child):
         child.guard()
         state=child.state
         site,drive,item=(state[k] for k in ("sourcesite","sourcedrive","sourceitem"))
-        reader=source.independent_reader()
+        if not hasattr(thread,"reader"):
+            thread.reader=source.independent_reader()
+            if metadata is not source:
+                # Only Graph JSON reads reuse the pinned connection. Content
+                # continues to use the reader's credential-stripping redirects.
+                thread.reader.metadata=metadata.metadata
+        reader=thread.reader
         child.buffer={"remaining":3*1024*1024,"payloads":{}}
         def revision_blob(index):
             return child.blobs.get_blob_client("content",child.job+"/"+child.job+f"-revision-{index}.dat")
@@ -52,8 +62,9 @@ def download(package):
             if not code or mode!="current" or package.job_owner.state.get("sync")!="current":
                 raise
             return code
-    with ThreadPoolExecutor(max_workers=3) as uploads, ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
-        errors=list(pool.map(isolated,package.members))
+    with readers(source) as metadata, ThreadPoolExecutor(max_workers=3) as uploads:
+        with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
+            errors=list(pool.map(isolated,package.members))
     if any(errors):
         if all(errors):
             raise ValueError("No readable members")
@@ -102,10 +113,11 @@ def selected(local):
 def prepare(package):
     settings=package.job_owner.settings()
     submitters={}
+    saved_maps={}
     for child in package.members:
         child.guard()
         child.submitters=submitters
-        child.prepare_source(None,child.site+"/_api",settings,lambda *_a,**_k:None,child.saved("inventory.json"))
+        child.prepare_source(None,child.site+"/_api",settings,lambda *_a,**_k:None,saved_maps=saved_maps)
 
 
 def publish(job,progress):
@@ -132,6 +144,10 @@ def advance(job,data,save):
 
     def update(phase,**fields):
         fields.pop("detail",None)
+        if phase=="submitted" and fields.get("importid"):
+            data.setdefault("submittedAt",time())
+        if phase in ("imported","failed") and state["phase"]=="submitted":
+            data.setdefault("terminalObservedAt",time())
         state.update(fields,phase=phase)
         save(data)
 
@@ -139,10 +155,12 @@ def advance(job,data,save):
     if step=="download":
         if state["phase"]!="preparing" or work.get("deferred") or state.get("importid"):
             raise TrialError("InvalidPackageStage")
-        download(package)
+        with timed(package.timing,"download"):
+            download(package)
         return "package",0
     if step=="package":
-        prepare(package)
+        with timed(package.timing,"prepare"):
+            prepare(package)
         return "prepared",0
     if step=="import":
         if state["phase"]=="preparing":

@@ -3,10 +3,34 @@ from unittest import TestCase
 from unittest.mock import Mock,patch
 from urllib.error import HTTPError
 
-from revision_diagnostics import observe,inspect_deferred
+from revision_diagnostics import observe,inspect_deferred,inspect_closed
 
 
 class SizeChecks(TestCase):
+    @patch("revision_diagnostics.validate_drive")
+    def test_closed_size_diagnosis_is_once_only_and_metadata_only(self,validate):
+        job=Mock(state=dict(sync="current",sourcesite="site",sourcedrive="drive"))
+        job.source.return_value=self.reader
+        self.row.update(deltaparent="dir")
+        current=dict(self.item,name="a.xlsx",parentReference=dict(id="dir",driveId="drive"))
+        self.reader.collection.return_value=[dict(id="2.0",size=5)]
+        for item,expected in [(dict(current,eTag="new",size=5),"changed-size"),
+                              (current,"item-version-size"),(dict(current,name="b.xlsx"),"location-changed"),
+                              (dict(current,remoteItem={}),"unconfirmed")]:
+            self.reader.metadata.return_value=item
+            result=dict(outcome="failed",reason="IncompleteRevision")
+            p=dict(batch=dict(documents=[self.row]),outcomes={"file":result})
+            inspect_closed(job,p)
+            inspect_closed(job,p)
+            self.assertEqual(result,dict(outcome="failed",reason="IncompleteRevision",sourceAudit=expected))
+        self.reader.open.assert_not_called()
+        self.assertEqual(job.checkpoint.call_count,4)
+        del result["sourceAudit"]
+        self.reader.metadata.side_effect=HTTPError("url",429,"wait",{},None)
+        with self.assertRaises(HTTPError):
+            inspect_closed(job,p)
+        self.assertNotIn("sourceAudit",result)
+
     def setUp(self):
         self.row=dict(id="file",path="folder/a.xlsx",etag="original",versions=[dict(bytes=3)],
                       serial=True,workid="2/file/individual")

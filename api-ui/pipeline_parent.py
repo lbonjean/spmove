@@ -368,8 +368,11 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             inspect_metadata(job,progress)
             if not vars(job).get("transfer_limits",{}).get("trustImport"):
                 audit(job,progress)
-            from revision_diagnostics import inspect_deferred
-            inspect_deferred(job,progress)
+            if not download_paused:
+                from revision_diagnostics import inspect_closed,inspect_deferred
+                inspect_closed(job,progress)
+                if not vars(job).get("transfer_limits",{}).get("trustImport"):
+                    inspect_deferred(job,progress)
         if (not download_paused and len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
                 and not buffer.reserve_source_capacity(pending,limit)

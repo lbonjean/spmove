@@ -266,41 +266,7 @@ class Trial:
             manifests.close()
             content.close()
 
-    def prepare_source(self, source, api, settings, save, source_rows=None):
-        site_id = self.state.get("sourcesite") or os.environ["SOURCE_SITE_ID"]
-        if self.state.get("scanfixture") == "yes":
-            fixture = find_acceptance_fixture(source, site_id)
-            self.report("fixture.json", fixture)
-            save("preparing", inspected=str(fixture["inspected"]),
-                 candidate=urllib.parse.quote(fixture["candidate"] or "", safe=""))
-        if self.state.get("sourcedrive"):
-            drive_id = self.state["sourcedrive"]
-            item_id = self.state.get("sourceitem") or source.metadata(GRAPH + "/drives/" + segment(drive_id) + "/root:/" +
-                                      segment(self.state["file"]) + "?$select=id")["id"]
-        else:
-            drive_id, item_id = find_document(source, site_id, self.state["file"])
-        mode = self.state.get("versionmode", "history")
-        if source_rows is None:
-            with timed(getattr(self,"timing",None),"source"):
-                source_rows = inventory(source, site_id, drive_id, item_id, mode=mode,
-                                        buffer=getattr(self,"buffer",None), expected_etag=self.state.get("sourceetag"),
-                                        trust_import=self.state.get("trustImport") is True)
-        rows = source_rows["revisions"]
-        save("preparing", labels=",".join(r["label"] for r in rows),
-             authorcount=str(len({r["authorId"] for r in rows})))
-        if mode == "history" and (int(settings["MajorVersionLimit"]) < sum(r["label"].endswith(".0") for r in rows) or
-                (not settings["EnableMinorVersions"] and any(not r["label"].endswith(".0") for r in rows))):
-            raise TrialError("VersionSettingsIncompatible")
-        self.report("inventory.json", source_rows)
-        login = "i:0#.f|membership|" + self.state["upn"]
-        submitters = getattr(self,"submitters",{})
-        lookup = (api,login,self.state["submitter"])
-        if lookup not in submitters:
-            user = self.request("resolve-submitter", api + "/web/ensureuser", {"logonName": login})
-            if user["LoginName"].casefold() != login.casefold():
-                raise TrialError("SubmitterMismatch")
-            submitters[lookup] = user
-        user = submitters[lookup]
+    def author_map(self):
         try:
             mapping = json.loads(self.blobs.get_blob_client("jobs", "author-map.json").download_blob().readall())
         except ResourceNotFoundError:
@@ -314,6 +280,58 @@ class Trial:
                     if source_id in target_map and target_map[source_id] != target_account:
                         raise TrialError("ExistingMappingConflict")
                     target_map[source_id] = target_account
+        return mapping
+
+    def prepare_source(self, source, api, settings, save, source_rows=None, *, saved_maps=None):
+        site_id = self.state.get("sourcesite") or os.environ["SOURCE_SITE_ID"]
+        if self.state.get("scanfixture") == "yes":
+            fixture = find_acceptance_fixture(source, site_id)
+            self.report("fixture.json", fixture)
+            save("preparing", inspected=str(fixture["inspected"]),
+                 candidate=urllib.parse.quote(fixture["candidate"] or "", safe=""))
+        if self.state.get("sourcedrive"):
+            drive_id = self.state["sourcedrive"]
+            item_id = self.state.get("sourceitem") or source.metadata(GRAPH + "/drives/" + segment(drive_id) + "/root:/" +
+                                      segment(self.state["file"]) + "?$select=id")["id"]
+        else:
+            drive_id, item_id = find_document(source, site_id, self.state["file"])
+        mode = self.state.get("versionmode", "history")
+        if saved_maps is not None:
+            # Only the queue stage consumes an immutable inventory written by download.
+            if source_rows is not None or self.state.get("mapalias"):
+                raise TrialError("InvalidPackageMembers")
+            source_rows = self.saved("inventory.json")
+            if (source_rows["siteId"], source_rows["driveId"], source_rows["itemId"]) != (site_id, drive_id, item_id):
+                raise TrialError("PackageIdentityMismatch")
+        elif source_rows is None:
+            with timed(getattr(self,"timing",None),"source"):
+                source_rows = inventory(source, site_id, drive_id, item_id, mode=mode,
+                                        buffer=getattr(self,"buffer",None), expected_etag=self.state.get("sourceetag"),
+                                        trust_import=self.state.get("trustImport") is True)
+        rows = source_rows["revisions"]
+        save("preparing", labels=",".join(r["label"] for r in rows),
+             authorcount=str(len({r["authorId"] for r in rows})))
+        if mode == "history" and (int(settings["MajorVersionLimit"]) < sum(r["label"].endswith(".0") for r in rows) or
+                (not settings["EnableMinorVersions"] and any(not r["label"].endswith(".0") for r in rows))):
+            raise TrialError("VersionSettingsIncompatible")
+        if saved_maps is None:
+            self.report("inventory.json", source_rows)
+        login = "i:0#.f|membership|" + self.state["upn"]
+        submitters = getattr(self,"submitters",{})
+        lookup = (api,login,self.state["submitter"])
+        if lookup not in submitters:
+            user = self.request("resolve-submitter", api + "/web/ensureuser", {"logonName": login})
+            if user["LoginName"].casefold() != login.casefold():
+                raise TrialError("SubmitterMismatch")
+            submitters[lookup] = self.package_user(user, self.state["submitter"])
+        if saved_maps is None:
+            mapping = self.author_map()
+        else:
+            # This cache belongs to one preparation delivery. Never cache alias edits.
+            key = self.state.get("authormapjob") or None
+            if key not in saved_maps:
+                saved_maps[key] = self.author_map()
+            mapping = saved_maps[key]
         requested_source = None
         if self.state.get("mapalias"):
             self.operation = "identify-source-author"
@@ -340,7 +358,7 @@ class Trial:
             tenant_map[requested_source] = entry
             self.report("author-map.json", mapping)
         resolved = resolve_revisions(rows, os.environ["SOURCE_TENANT_ID"], mapping,
-                                     self.package_user(user, self.state["submitter"]),
+                                     submitters[lookup],
                                      self.resolve_mapping)
         self.report("resolutions.json", resolved)
         if requested_source:

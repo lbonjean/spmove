@@ -1,6 +1,7 @@
 """Consume a single durable package stage under its own renewable lease."""
 import json
 from time import time
+from threading import Lock
 from urllib.error import HTTPError
 from uuid import UUID,uuid5
 
@@ -20,6 +21,19 @@ class SharedPressure(Pressure):
         self.job=job
         self.shared_until=0
         self.refresh=time()+2
+        self.advisory_lock=Lock()
+        self.advisory_until=0
+
+    def observe(self,status,headers,category="other"):
+        signal=super().observe(status,headers,category)
+        if status!=200 or self.status or signal not in ("source-info-low","source-content-low"):
+            return
+        # A long package can outlast the quota window. Notify the coordinator
+        # on the first warning instead of admitting more downloads until it ends.
+        with self.advisory_lock:
+            if self.advisory_until>time():
+                return
+            self.advisory_until=store.throttle(self.job,60,"download-pressure")
 
     def check(self):
         super().check()
@@ -160,7 +174,8 @@ def consume(stage,body):
                     if source_warning(stage,pressure):
                         # Stop new bulk reads. Allow a finished download to move
                         # on and let already prepared packages use the target.
-                        store.throttle(job,60,"download-pressure")
+                        if not pressure.advisory_until:
+                            store.throttle(job,60,"download-pressure")
                     elif pressure.low or pressure.status:
                         data["limited"]="quota"
                         data["due"]=max(data["due"],store.throttle(job,max(60,pressure.delay)))
