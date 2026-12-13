@@ -162,6 +162,18 @@ class PipelineTests(TestCase):
             self.assertEqual(send.call_args_list[0].args[3],"package")
             self.assertEqual(send.call_args.args,(self.job.credential,self.uid))
             self.assertEqual(store.read(blob)["step"],"package")
+            data.update(step="import",due=0)
+            blob.upload_blob(store.encoded(data),overwrite=True)
+            send.reset_mock()
+            advance.return_value=("status",0)
+            worker.consume("import",(self.uid+"/"+key).encode())
+            self.assertEqual(send.call_count,2)
+            self.assertEqual(send.call_args_list[0].args[3],"status")
+            self.assertEqual(send.call_args.args,(self.job.credential,self.uid))
+            send.reset_mock()
+            worker.consume("status",(self.uid+"/"+key).encode())
+            self.assertEqual(send.call_count,1)
+            self.assertEqual(send.call_args.args[3],"status")
 
     def test_sibling_throttle_interrupts_an_active_stage(self):
         with patch("pipeline_worker.time",return_value=100):
@@ -1460,6 +1472,24 @@ class AdmissionOrderTests(TestCase):
         for stage in ("import","status","readback","verify"):
             self.large["step"]=stage
             self.assertEqual(admission_order(self.job,pending),sorted(pending,key=lambda d:d["step"]!="readback"))
+
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_full_low_item_package_can_overlap_busy_publication_without_starving_small_files(self,clock):
+        from pipeline_buffer import admission_order
+        first=self.work("prepared",24,10_000_000)
+        second=self.work("prepared",12,20_000_000)
+        self.small["due"]=821
+        pending=[self.small,first,second,self.busy]
+        self.assertEqual(admission_order(self.job,pending),[first,self.small,second,self.busy])
+        first["step"]="status"
+        self.assertEqual(admission_order(self.job,pending),pending)
+        first["step"]="prepared"
+        clock.return_value=1001
+        self.assertEqual(admission_order(self.job,pending),pending)
+        for ordinary in (self.work("prepared",33,7_000_000),self.work("prepared",10,22_499_999)):
+            self.small["due"]=990
+            normal=[self.small,ordinary,self.busy]
+            self.assertEqual(admission_order(self.job,normal),normal)
 
     def test_fifo_without_busy_verifier_or_when_limited(self):
         from pipeline_buffer import admission_order

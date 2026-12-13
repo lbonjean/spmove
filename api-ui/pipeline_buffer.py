@@ -303,9 +303,10 @@ def extend(job,progress):
 
 def admission_order(job,pending):
     """Overlap one large import with a busy verifier. Check finished imports in arrival order."""
-    from library_package import CURRENT_BYTES, volume
+    from library_package import FILL_TARGET, volume
     preferred=None
     busy=False
+    cutoff=time()-180
     if job.state.get("sync")=="current" and not job.state.get("limited"):
         for data in pending:
             local=data.get("local",{})
@@ -317,12 +318,19 @@ def admission_order(job,pending):
                 break
             if data["step"] in ("readback","verify") and sum(not local["outcomes"][k].get("outcome") for k in ids)>=32:
                 busy=True
-            if len(ids)!=1 or len(rows)!=1 or volume(rows[0])<=CURRENT_BYTES:
+            # A prepared group keeps its original due timestamp. A long wait
+            # takes precedence over volume regardless of subsequent arrivals.
+            if data["step"]=="prepared" and data.get("due") and data["due"]<=cutoff:
+                preferred=None
+                break
+            if (not 1<=len(ids)<=32 or [row["id"] for row in rows]!=ids
+                    or not all(row.get("versions") for row in rows)
+                    or sum(map(volume,rows))<FILL_TARGET):
                 continue
             if data["step"] in (*IN_FLIGHT,"readback","verify"):
                 preferred=None
                 break
-            if (preferred is None and data["step"]=="prepared" and rows[0]["id"]==ids[0]
+            if (preferred is None and data["step"]=="prepared"
                     and not work.get("deferred") and work.get("import",{}).get("phase")=="preparing"):
                 preferred=data
     # Planning order is not completion order. A quick singleton can otherwise

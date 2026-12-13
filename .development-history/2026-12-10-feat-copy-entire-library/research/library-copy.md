@@ -560,3 +560,11 @@ One 249-member verification reported 64 low remaining destination read signals, 
 ## 13 December 2026 — History preparation
 
 The original direct planner excluded every existing destination. That would have left each applicable history upgrade waiting for an individual Migration API request on the parent timer. The new history planner groups independently approved baselines and keeps all previous destination evidence in the parent. An explicit staging-only queue result releases the original guarded publication path. The current-only job never enters this branch. Tests selected 31 of 34 candidates in two groups while excluding a closed failure, an independently edited target and an oversize item. Validation also covered altered membership, missing acknowledgements, mismatched history, changed verification settings, a concurrent edit after staging, and a complete conditional swap. All 375 Python tests passed. Real history transfer still depends on completing the current pass.
+
+## 13 December 2026 — Admission of full packages
+
+At 08:38:09 UTC four packages were ready. Two contained 249 documents each with about 10 and 14 MB. Two others held 249,999,997 bytes in 24 documents and 249,999,982 bytes in 12. The larger payloads waited approximately 147 and 126 seconds before admission and needed 6.3 and 3.5 seconds of staging. SharePoint acknowledged them at 08:40:55 and 08:40:33. Give one such package priority while publication is busy, with a three-minute upper bound on bypassing other prepared work. Notify the parent on the first acknowledgement and allow up to eight listing pages for dense destination folders. Keep fresh path checks before publication.
+
+The baseline showed five gaps of 30 to 109 seconds from observed completion to the next acknowledgement between 08:25 and 08:39, including Worker deployments. Acknowledgements overlapped from 08:39:13 through 08:44. The polling interval can conceal real idle time. Three new DOCX failures all showed a different source ETag and size on read-only inspection. The coordinator enabled its existing bounded preflight on unassigned DOCX files. No closed failures were replayed. All 377 Python tests and strict change validation passed.
+
+Worker publication succeeded at 08:45:11 UTC with the five stage triggers and the parent coordinator registered.

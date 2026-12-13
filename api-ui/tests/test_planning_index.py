@@ -47,3 +47,16 @@ class PlanningIndexTests(TestCase):
         self.job.request.side_effect=TrialError("HTTP429")
         with self.assertRaises(TrialError):
             absence_probe(self.job,self.rows,self.folders)("folder/1.txt")
+
+    def test_dense_folder_can_finish_more_pages_without_assuming_partial_absence(self):
+        pages=[{"value":[],"@odata.nextLink":self.url+str(i)} for i in range(8)]
+        self.job.request.side_effect=pages[:5]+[{"value":[self.item]}]
+        probe=absence_probe(self.job,self.rows,self.folders)
+        self.assertTrue(probe("folder/2.txt"))
+        self.assertFalse(probe("folder/0.txt"))
+        self.assertEqual(self.job.request.call_count,6)
+        for rows,limit in ((self.rows,8),(self.rows[:16],2)):
+            self.job.request.reset_mock()
+            self.job.request.side_effect=pages
+            self.assertFalse(absence_probe(self.job,rows,self.folders)("folder/2.txt"))
+            self.assertEqual(self.job.request.call_count,limit)

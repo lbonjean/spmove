@@ -231,5 +231,7 @@ def consume(stage,body):
             save(data)
         if data["step"] in store.STAGES:
             store.send(credential,parent,key,data["step"],data["due"]-time())
-        if data["step"] not in store.STAGES or (stage,data["step"])==("download","package"):
+        # A new acknowledgement can open another slot. A status poll alone
+        # provides no additional admission evidence.
+        if data["step"] not in store.STAGES or (stage,data["step"]) in (("download","package"),("import","status")):
             store.send(credential,parent)

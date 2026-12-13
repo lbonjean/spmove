@@ -5,12 +5,12 @@ from source_inventory import GRAPH, children_page, segment
 from trial_import import TrialError
 
 
-def folder_names(job, folder):
+def folder_names(job, folder, pages=2):
     drive = job.state["destdrive"]
     root = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(folder) + "/children"
     url = root + "?$select=id,name,parentReference&$top=999"
     visited, names, ids = set(), set(), set()
-    for _ in range(2):
+    for _ in range(pages):
         if not children_page(root,url) or url in visited:
             return None
         visited.add(url)
@@ -29,7 +29,7 @@ def folder_names(job, folder):
             name,identity = item.get("name"),item.get("id")
             if (not isinstance(ref,dict) or ref.get("driveId")!=drive or ref.get("id")!=folder
                     or not isinstance(identity,str) or not identity or identity in ids
-                    or not isinstance(name,str) or not name or name.casefold() in names or len(ids)>=1998):
+                    or not isinstance(name,str) or not name or name.casefold() in names or len(ids)>=999*pages):
                 return None
             names.add(name.casefold())
             ids.add(identity)
@@ -51,7 +51,8 @@ def absence_probe(job, rows, folders):
                 or (parent and folder.get("nameverified") is not True)):
             return False
         if parent not in cache:
-            cache[parent]=folder_names(job,folder["id"])
+            pages=min(8,max(2,counts[parent]//16))
+            cache[parent]=folder_names(job,folder["id"],pages)
         names=cache[parent]
         return names is not None and leaf.casefold() not in names
 
