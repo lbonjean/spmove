@@ -208,8 +208,10 @@ def refresh_candidates(job,progress,rows):
             continue
         if item["eTag"]==row["etag"]:
             row["sizeObservation"]="same" if item["size"]==row["versions"][0]["bytes"] else "inconsistent"
-            if (row["sizeObservation"]=="same" and probes<4 and 0<item["size"]<=128*1024
-                    and row["path"].casefold().endswith((".xlsx",".docx"))
+            # The observation reads one byte even when the file is larger
+            # than the in-memory download buffer. Keep an independent ceiling.
+            if (row["sizeObservation"]=="same" and probes<4 and 0<item["size"]<=4*1024*1024
+                    and row["path"].casefold().endswith((".xlsx",".docx",".xlsm",".msg"))
                     and vars(job).get("transfer_limits",{}).get("trustImport") is True
                     and not vars(job).get("download_paused")
                     and not getattr(getattr(reader,"pressure",None),"low",False)):

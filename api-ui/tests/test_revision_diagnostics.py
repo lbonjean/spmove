@@ -57,6 +57,40 @@ class PreassignmentLengthTests(TestCase):
                          ("new","original",[dict(bytes=5)]))
         self.assertEqual(self.progress["outcomes"],{})
 
+    def test_length_observation_above_buffer_ceiling_still_reads_only_one_byte(self):
+        size=4*1024*1024
+        self.row["versions"]=[dict(bytes=size)]
+        body=self.body(206,{"Content-Range":f"bytes 0-0/{size+1}"})
+        body.read=Mock(wraps=body.read)
+        self.reader.metadata.side_effect=[dict(self.item,size=size),dict(self.item,eTag="fresh",size=size+1)]
+        refresh_candidates(self.job,self.progress,[self.row])
+        body.read.assert_called_once_with(1)
+        self.assertEqual(self.row["lengthObservation"],"refreshed")
+        self.assertEqual(self.row["etag"],"fresh")
+        self.assertFalse(self.progress["outcomes"])
+
+    def test_larger_or_unaffected_extensions_have_no_content_probe(self):
+        for extension,size,review in (("xlsx",4*1024*1024+1,"changed"),("xlsx",0,"changed"),
+                                      ("msg",540000,"same"),("xlsm",450000,"unknown"),("eml",34000,"changed")):
+            row=dict(self.row,path="folder/a."+extension,versions=[dict(bytes=size)])
+            self.reader.metadata.return_value=dict(self.item,name="a."+extension,size=size)
+            self.progress["sync"]["sizechecks"]={extension:review}
+            refresh_candidates(self.job,self.progress,[row])
+            self.assertNotIn("lengthObservation",row)
+            self.reader.open.assert_not_called()
+
+    def test_probe_only_new_messages_and_macro_workbooks_with_proven_size_drift(self):
+        for extension in ("msg","xlsm"):
+            size=440000
+            row=dict(self.row,path="folder/a."+extension,versions=[dict(bytes=size)])
+            self.reader.metadata.return_value=dict(self.item,name="a."+extension,size=size)
+            self.progress["sync"]["sizechecks"]={extension:"changed"}
+            self.body(206,{"Content-Range":f"bytes 0-0/{size}"})
+            refresh_candidates(self.job,self.progress,[row])
+            self.assertEqual(row["lengthObservation"],"same")
+            self.assertEqual(row["etag"],"original")
+        self.assertEqual(self.progress["sync"]["lengthChecks"],dict(checked=2,same=2))
+
     def test_no_changed_source_snapshot_on_missing_or_inconsistent_evidence(self):
         for change in (dict(id="other"),dict(name="wrong"),dict(eTag="original"),dict(size=6),
                        dict(parentReference=dict(id="other",driveId="drive")),dict(file=None),dict(remoteItem={})):
