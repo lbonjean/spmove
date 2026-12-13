@@ -14,8 +14,25 @@ def warning(warnings, path, attribute, operation, code):
 
 def schema(graph, site, drive):
     listing = graph.metadata(GRAPH + "/drives/" + segment(drive) + "/list?$select=id")
-    columns = pages(graph, GRAPH + "/sites/" + segment(site) + "/lists/" + segment(listing["id"]) + "/columns")
-    return {col["name"]:col for col in columns}
+    url = GRAPH + "/sites/" + segment(site) + "/lists/" + segment(listing["id"]) + "/columns"
+    # Selecting hidden makes Graph include hidden column definitions. Only
+    # folder color may extend the ordinary set of transferable fields.
+    columns = {col["name"]:col for col in pages(graph,url)}
+    if "_ColorHex" in columns:
+        return columns
+    try:
+        for col in pages(graph,url+"?$select=id,name,hidden,readOnly,text"):
+            if col.get("name")=="_ColorHex" and col.get("readOnly") is False and col.get("id"):
+                columns["_ColorHex"]=col
+                break
+    except urllib.error.HTTPError as error:
+        if error.code not in (400,403,404):
+            raise
+        error.close()
+    except TrialError as error:
+        if error.code not in ("HTTP400","HTTP403","HTTP404"):
+            raise
+    return columns
 
 
 def snapshot(graph, drive, folder, columns, warnings):
@@ -35,10 +52,17 @@ def snapshot(graph, drive, folder, columns, warnings):
         warning(warnings, folder["path"], "_ColorHex", "read", "FolderColorUnavailable")
     values = {}
     for name, value in fields.items():
+        if name == "FileLeafRef":
+            # The leaf name is part of the folder path, never a writable column.
+            if value != folder["path"].rsplit("/",1)[-1]:
+                warning(warnings,folder["path"],name,"compare","SourceFolderNameMismatch")
+            else:
+                values[name] = {"type":"path"}
+            continue
         column = columns.get(name)
         if not column or column.get("readOnly"):
             continue
-        kind = next((kind for kind in TYPES if kind in column), None)
+        kind = next((kind for kind in TYPES if isinstance(column.get(kind),dict)), None)
         if kind is None:
             warning(warnings, folder["path"], name, "map", "UnsupportedFieldType")
         else:
@@ -52,8 +76,12 @@ def apply(trial, drive, folder, target, columns, warnings):
     url = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(target["id"]) + "/listItem"
     item = None
     for name, attribute in folder.get("attributes", {}).items():
+        if name == "FileLeafRef":
+            if target.get("nameverified") is not True:
+                warning(warnings,folder["path"],name,"compare","DestinationFolderNameUnverified")
+            continue
         column = columns.get(name)
-        if not column or column.get("readOnly") or attribute["type"] not in column:
+        if not column or column.get("readOnly") or not isinstance(column.get(attribute["type"]),dict):
             warning(warnings, folder["path"], name, "map", "DestinationFieldIncompatible")
             continue
         try:
@@ -66,7 +94,7 @@ def apply(trial, drive, folder, target, columns, warnings):
                 raise TrialError("FolderFieldValueUnavailable")
             if fields[name] == attribute["value"]:
                 continue
-            if not target["created"]:
+            if not target["created"] or (name=="_ColorHex" and fields[name] not in (None,"")):
                 warning(warnings, folder["path"], name, "compare", "ExistingFolderAttributeConflict")
                 continue
             etag = item.get("eTag") or item.get("@odata.etag")

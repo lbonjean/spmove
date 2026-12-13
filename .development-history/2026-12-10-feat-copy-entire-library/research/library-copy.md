@@ -410,3 +410,9 @@ The live worker published at 02:23:24 UTC. At 02:24:39 the first new assignment 
 ### Live rates
 
 Show document publications per minute alongside decimal GB/hour using the existing jobs poll. Each keyed job component keeps at most five minutes of observations in browser memory. Start after one minute and restart on counter regression, time reversal or a polling gap over 90 seconds. Include waiting in the elapsed interval and exclude failures, conflicts and skips. The 19 frontend tests, production build and a 390-pixel Playwright run with simulated 61-second elapsed time passed.
+
+### Folder name evidence and hidden color definition
+
+Page 21 recorded 1,258 unsupported-field warnings apiece for FileLeafRef, ContentType and MediaServiceImageTags. The color read omitted a value in 1,257 folders and one explicit color lacked its schema. There were 44 Title value warnings. Preserve this closed report. For new observations compare FileLeafRef with the exact source path component and the name observed during destination lookup or creation. Preserve whitespace. Never patch the leaf as a separate field. Missing destination name evidence or a mismatch remains a warning.
+
+[Graph column definitions](https://learn.microsoft.com/en-us/graph/api/resources/columndefinition?view=graph-rest-1.0) require explicitly selecting hidden to enumerate hidden columns. If the ordinary schema lacks _ColorHex, supplement it only with the writable color definition. Keep normal columns intact when optional access is denied. Omitted values remain unknown. Preserve an explicit destination color even when an earlier stage created that folder. Tests cover double spaces, missing or different names, denied and throttled schema reads, excluded unrelated hidden columns, unavailable color, protected user color and an injected color write failure. The 300 Python tests and strict change validation passed. Live verification of a new explicit color remains outstanding.

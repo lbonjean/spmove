@@ -504,6 +504,53 @@ class JobTests(unittest.TestCase):
 
 
 class FolderTests(unittest.TestCase):
+    def test_only_writable_hidden_color_extends_normal_folder_columns(self):
+        graph=Mock()
+        regular={"value":[dict(name="Title",text={})]}
+        color=dict(name="_ColorHex",id="color",text={},hidden=True,readOnly=False)
+        graph.metadata.side_effect=[{"id":"list"},regular,
+                                    {"value":[dict(color,name="OtherHidden"),color]}]
+        columns=folder_metadata.schema(graph,"site","drive")
+        self.assertIn("hidden",graph.metadata.call_args.args[0])
+        self.assertEqual(set(columns),{"Title","_ColorHex"})
+        warnings={}
+        graph.metadata.side_effect=[{},{"_ColorHex":"#ff0000"}]
+        values=folder_metadata.snapshot(graph,"drive",dict(path="A",id="a"),columns,warnings)
+        self.assertEqual(values["_ColorHex"]["value"],"#ff0000")
+        self.assertFalse(warnings)
+        for extra in ({"value":[dict(color,readOnly=True)]},TrialError("HTTP403")):
+            graph.metadata.side_effect=[{"id":"list"},regular,extra]
+            self.assertEqual(set(folder_metadata.schema(graph,"site","drive")),{"Title"})
+        graph.metadata.side_effect=[{"id":"list"},regular,TrialError("HTTP429")]
+        with self.assertRaises(TrialError):
+            folder_metadata.schema(graph,"site","drive")
+
+    def test_folder_leaf_is_verified_during_path_resolution_and_never_patched(self):
+        graph=Mock()
+        folder=dict(path="Parent/Two  spaces",id="source")
+        for existing,observed in ((True,"Two  spaces"),(False,"Two  spaces"),(True,"Two spaces"),(False,None)):
+            job=LibraryJob(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",
+                                destdrive="dest"),Mock(),Mock())
+            target=dict(id="child",folder={},name=observed)
+            job.optional_item=Mock(return_value=target if existing else None)
+            job.request=Mock(return_value=target)
+            progress=dict(folders={"Parent":{"id":"root"}})
+            self.assertTrue(job.prepare_folder(progress,folder["path"]))
+            warnings={}
+            graph.metadata.side_effect=[{"FileLeafRef":"Two  spaces"},{"_ColorHex":None}]
+            columns={"FileLeafRef":{},"_ColorHex":{"text":{}}}
+            values=folder_metadata.snapshot(graph,"src",folder,columns,warnings)
+            self.assertFalse(warnings)
+            folder_metadata.apply(job,"dest",dict(folder,attributes={"FileLeafRef":values["FileLeafRef"]}),
+                                  progress["folders"][folder["path"]],{},warnings)
+            self.assertEqual(len(warnings),int(observed!="Two  spaces"))
+            self.assertEqual(job.request.call_count,int(not existing))
+        graph.metadata.side_effect=[{"FileLeafRef":"renamed"},{"_ColorHex":None}]
+        warnings={}
+        values=folder_metadata.snapshot(graph,"src",folder,columns,warnings)
+        self.assertNotIn("FileLeafRef",values)
+        self.assertEqual(next(iter(warnings.values()))["reason"],"SourceFolderNameMismatch")
+
     def test_omitted_hidden_color_is_not_assumed_to_be_the_default_color(self):
         trial, warnings = Mock(), {}
         trial.request.return_value = {"eTag":"etag","fields":{}}
@@ -511,6 +558,14 @@ class FolderTests(unittest.TestCase):
                               {"id":"folder","created":True},{"_ColorHex":{"text":{}}},warnings)
         self.assertEqual(len(warnings),1)
         self.assertFalse(any(call.args[0]=="folder-field-write" for call in trial.request.call_args_list))
+
+    def test_explicit_folder_color_is_preserved_even_if_created_earlier_in_the_pass(self):
+        trial,warnings=Mock(),{}
+        trial.request.return_value={"eTag":"new","fields":{"_ColorHex":"#123456"}}
+        folder_metadata.apply(trial,"dst",dict(path="A",attributes={"_ColorHex":dict(type="text",value="#abcdef")}),
+                              dict(id="folder",created=True),{"_ColorHex":{"text":{}}},warnings)
+        self.assertEqual(next(iter(warnings.values()))["reason"],"ExistingFolderAttributeConflict")
+        trial.request.assert_called_once()
 
     def test_unreadable_color_and_field_metadata_warn_without_blocking_contents(self):
         warnings, graph = {}, Mock()
@@ -528,13 +583,14 @@ class FolderTests(unittest.TestCase):
         columns = {name:{"text":{}} for name in ("_ColorHex","Title")}
         def request(op,url,body=None,**kwargs):
             if op=="folder-field-read":
-                return {"eTag":"etag","fields":{"_ColorHex":"#000000","Title":"Old"}}
+                return {"eTag":"etag","fields":{"_ColorHex":None,"Title":"Old"}}
             if op=="folder-field-write" and "_ColorHex" in body:
                 raise TrialError("HTTP400")
             return {"Title":"Folder"}
         trial.request.side_effect = request
         folder_metadata.apply(trial,"dst",folder,{"id":"folder","created":True},columns,warnings)
         self.assertEqual(len(warnings),1)
+        self.assertEqual(next(iter(warnings.values()))["reason"],"HTTP400")
         self.assertTrue(any(call.args[0]=="folder-field-write" and call.args[2]=={"Title":"Folder"} for call in trial.request.call_args_list))
         trial.request.reset_mock()
         folder_metadata.apply(trial,"dst",folder,{"id":"folder","created":False},columns,warnings)

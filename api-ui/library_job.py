@@ -256,7 +256,7 @@ class LibraryJob(Trial):
     def optional_item(self, path):
         base = GRAPH + "/drives/" + segment(self.state["destdrive"])
         url = base + ("/root:/" + "/".join(segment(p) for p in path.split("/")) if path else "/root")
-        fields = "?$select=id,eTag,cTag,size,file,folder,sharepointIds,parentReference"
+        fields = "?$select=id,name,eTag,cTag,size,file,folder,sharepointIds,parentReference"
         try:
             try:
                 return self.request("destination-path", url + fields)
@@ -345,7 +345,8 @@ class LibraryJob(Trial):
             progress["folders"][path] = {"blocked":True}
             progress["warnings"][path + ":folder"] = "DestinationFolderConflict"
         elif existing:
-            progress["folders"][path] = {"id":existing["id"], "created":False}
+            progress["folders"][path] = {"id":existing["id"], "created":False,
+                                         "nameverified":existing.get("name")==name}
         elif progress["folders"][parent].get("blocked"):
             progress["folders"][path] = {"blocked":True}
         else:
@@ -353,7 +354,8 @@ class LibraryJob(Trial):
                 result = self.request("create-library-folder", GRAPH + "/drives/" + segment(self.state["destdrive"]) +
                     "/items/" + segment(progress["folders"][parent]["id"]) + "/children",
                     {"name":name, "folder":{}, "@microsoft.graph.conflictBehavior":"fail"})
-                progress["folders"][path] = {"id":result["id"], "created":True}
+                progress["folders"][path] = {"id":result["id"], "created":True,
+                                             "nameverified":result.get("name")==name}
             except TrialError as error:
                 if error.code != "HTTP409":
                     raise
