@@ -153,14 +153,16 @@ def inspect_metadata(job,progress):
     for result in progress["outcomes"].values():
         state=result.get("import",{})
         identity=state.get("fields") in identity_fields
+        by_id=identity and result.get("metadataAudit")=="path-missing" and not result.get("pathAudit")
         if (result.get("outcome")!="failed" or result.get("reason")!="PublishedVerificationMismatch"
-                or not result.get("moveobserved") or result.get("previous") or result.get("metadataAudit") not in (None,"invalid-metadata")
+                or not result.get("moveobserved") or result.get("previous")
+                or (not by_id and result.get("metadataAudit") not in (None,"invalid-metadata"))
                 or state.get("trustImport") is not True or not state.get("stagedid")
                 or (state.get("fields") not in (None,"invalid-metadata") and not identity)
                 or state.get("phase")!="verified" or state.get("parent")!=job.job
                 or state.get("job")!=result.get("child") or state.get("destdrive")!=job.state.get("destdrive")):
             continue
-        if identity:
+        if identity and not by_id:
             if observations is None:
                 observations=sum(1 for entry in progress["outcomes"].values()
                                  if entry.get("import",{}).get("fields") in identity_fields and entry.get("metadataAudit"))
@@ -170,12 +172,21 @@ def inspect_metadata(job,progress):
         row=next((r for r in progress["batch"]["documents"] if r["id"]==state.get("sourceitem")),None)
         if not row or str(uuid5(UUID(job.job),row["workid"]))!=result["child"]:
             continue
+        if by_id and "~" not in row["path"].rsplit("/",1)[-1]:
+            continue
         try:
             child=Trial(state,job.blobs,job.credential)
             child.guard=job.guard
-            item=job.optional_item(row["path"])
             guid=child.saved("intent.json")["target"]["fileId"]
-            if not item:
+            if by_id:
+                from path_identity import anchored_item
+                directory,_,name=row["path"].rpartition("/")
+                folder=progress.get("folders",{}).get(directory,{}).get("id")
+                if guid!=str(uuid5(UUID(result["child"]),name)):
+                    detail="different"
+                else:
+                    _,detail=anchored_item(job,row["path"],state["stagedid"],folder,guid)
+            elif not (item:=job.optional_item(row["path"])):
                 detail="path-missing"
             elif item.get("id")!=state["stagedid"]:
                 detail="path-item"
@@ -193,7 +204,7 @@ def inspect_metadata(job,progress):
             detail="unavailable"
         except (AzureError,ValueError,TypeError,KeyError,IndexError,URLError,TimeoutError):
             detail="unknown"
-        result["metadataAudit"]=detail
+        result["pathAudit" if by_id else "metadataAudit"]=detail
         inspected+=1
         if inspected==2:
             break

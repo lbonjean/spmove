@@ -670,11 +670,21 @@ class LibraryJob(Trial):
             # A staging move can be acknowledged before the path is visible.
             # Repeat only the missing observation, never the move. A visible
             # different identity is final and never triggers this branch.
-            fresh=self.optional_item(row["path"])
+            by_id="~" in row["path"].rsplit("/",1)[-1]
+            if by_id:
+                from path_identity import anchored_item
+                fresh,detail=anchored_item(self,row["path"],staged["id"],parent,wanted)
+                if fresh and (fresh["eTag"]!=existing["eTag"] or fresh["cTag"]!=existing["cTag"]
+                              or fresh["size"]!=existing["size"]):
+                    fresh,detail=None,"changed"
+                outcome["pathIdentity"]=detail
+            else:
+                fresh=self.optional_item(row["path"])
             if (confirmed_move(fresh,staged,self.state["destdrive"],parent,row["path"].rsplit("/",1)[-1],wanted)
                     and fresh.get("sharepointIds",{}).get("listItemUniqueId")==wanted):
                 after=fresh
-                outcome["pathVisibleOnSecondRead"]=True
+                if not by_id:
+                    outcome["pathVisibleOnSecondRead"]=True
         if verified and after and after["id"] == existing["id"] and after["eTag"] != existing["eTag"]:
             # A post-move metadata update can advance the ETag again. Repeat
             # the audit check only if content continuity has never been lost.

@@ -272,6 +272,74 @@ class TrustTests(TestCase):
                     self.assertEqual(outcome["outcome"],"created")
                     job.baseline_blob.return_value.upload_blob.assert_called_once()
 
+    def test_tilde_move_requires_a_fresh_parent_and_identical_file_by_id(self):
+        job=LibraryJob(dict(self.state,job=str(uuid4())),Mock(),Mock())
+        self.child.state.update(phase="verified",parent=job.job,package=str(uuid4()),
+                                lastInPackage=False,destinationetag="before")
+        self.child.request=Mock(return_value={"value":[self.version]})
+        row=dict(path="folder/files~1.cab",id="source",etag="original",versions=[dict(bytes=5)])
+        moved=dict(self.item,name="files~1.cab",parentReference=dict(id="p",driveId="dst"),cTag="new")
+        parent=dict(folder={},id="p")
+        for change in ({},{"id":"else"},{"name":"other"},{"eTag":"later"},{"cTag":"later"},{"size":6},
+                       {"remoteItem":{}},{"folder":{}},{"deleted":{}},{"file":None},{"sharepointIds":{}},
+                       {"parentReference":dict(id="p",driveId="other")},{"parentReference":dict(id="x",driveId="dst")}):
+            with self.subTest(change=change):
+                job.request=Mock(side_effect=[dict(self.item,eTag="before"),moved,dict(moved,**change)])
+                job.optional_item=Mock(side_effect=[None,parent])
+                job.baseline_blob=Mock()
+                outcome={"import":self.child.state}
+                progress=dict(inline=True,folders={"folder":{"id":"p"}},outcomes={"source":outcome})
+                job.publish(row,progress,self.child,None)
+                self.assertEqual([c.args[0] for c in job.optional_item.call_args_list],[row["path"],"folder"])
+                self.assertEqual(sum(c.kwargs.get("method")=="PATCH" for c in job.request.call_args_list),1)
+                self.assertIn("/drives/dst/items/id?",job.request.call_args.args[1])
+                self.assertNotIn("~",job.request.call_args.args[1])
+                if change:
+                    self.assertEqual(outcome["reason"],"PublishedVerificationMismatch")
+                    job.baseline_blob.assert_not_called()
+                else:
+                    self.assertEqual(outcome["pathIdentity"],"bound")
+                    self.assertEqual(outcome["outcome"],"created")
+                    job.baseline_blob.return_value.upload_blob.assert_called_once()
+
+    def test_identity_checks_cannot_accept_a_new_parent_or_mask_service_pressure(self):
+        from path_identity import anchored_item
+        job=LibraryJob(self.state,Mock(),Mock())
+        job.request=Mock(side_effect=[TrialError("HTTP404"),TrialError("HTTP429")])
+        job.optional_item=Mock(side_effect=[None,dict(id="new",folder={}),dict(id="p",file={}),
+                                           dict(id="p",folder={}),dict(id="p",folder={})])
+        for expected in ["parent","parent","parent","missing"]:
+            self.assertEqual(anchored_item(job,"dir/file~1.cab","id","p","guid"),(None,expected))
+        with self.assertRaisesRegex(TrialError,"HTTP429"):
+            anchored_item(job,"dir/file~1.cab","id","p","guid")
+
+    def test_diagnosing_a_tilde_path_by_id_never_reclassifies_a_failure(self):
+        from publication_audit import inspect_metadata
+        from uuid import uuid5,UUID
+        job=LibraryJob(self.state,Mock(),Mock())
+        job.guard=Mock()
+        job.checkpoint=Mock()
+        key=str(uuid5(UUID(job.job),"work"))
+        row=dict(id="source",path="folder/file~1.cab",workid="work")
+        guid=str(uuid5(UUID(key),"file~1.cab"))
+        self.child.saved=Mock(return_value=dict(target=dict(fileId=guid)))
+        job.optional_item=Mock(return_value=dict(id="p",folder={}))
+        job.request=Mock(return_value=dict(self.item,cTag="new",name="file~1.cab",
+                         sharepointIds=dict(listItemUniqueId=guid),parentReference=dict(id="p",driveId="dst")))
+        state=dict(self.state,parent=job.job,job=key,stagedid="id",sourceitem="source",
+                   phase="verified",fields="identity")
+        result=dict(outcome="failed",reason="PublishedVerificationMismatch",moveobserved=True,
+                    metadataAudit="path-missing",child=key,**{"import":state})
+        progress=dict(batch=dict(documents=[row]),folders={"folder":dict(id="p")},outcomes={"source":result})
+        with patch("publication_audit.Trial",return_value=self.child):
+            inspect_metadata(job,progress)
+            inspect_metadata(job,progress)
+        job.request.assert_called_once()
+        self.assertEqual(result["pathAudit"],"bound")
+        self.assertEqual(result["metadataAudit"],"path-missing")
+        self.assertEqual(result["outcome"],"failed")
+        self.assertNotIn("written",result)
+
     def test_identity_diagnosis_is_bounded_per_page_and_never_promotes_a_failure(self):
         from publication_audit import inspect_metadata
         from uuid import uuid5,UUID
