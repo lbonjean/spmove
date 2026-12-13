@@ -222,6 +222,7 @@ class HistoryPackagesTests(TestCase):
             submit.assert_not_called()
         self.assertEqual(progress["outcomes"]["0"]["outcome"],"conflicted")
         self.assertEqual(progress["outcomes"]["0"]["reason"],"DestinationChangedBeforePublish")
+        self.assertEqual(progress["outcomes"]["0"]["conflictStage"],"previousETag")
         self.job.request.assert_not_called()
 
     def test_downloaded_history_must_match_all_selected_revisions(self):

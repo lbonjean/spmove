@@ -209,6 +209,7 @@ class SyncTests(TestCase):
         self.job.request.side_effect=[self.new,TrialError("HTTP412")]
         self.job.publish(self.row,progress,child,self.old)
         self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
+        self.assertEqual(progress["outcomes"]["doc"]["conflictStage"],"parkHTTP412")
         self.assertEqual(self.job.request.call_count,2)
 
     def test_failed_publication_restores_an_empty_path_conditionally(self):
@@ -220,6 +221,7 @@ class SyncTests(TestCase):
         self.assertEqual(self.job.request.call_args.args[0],"restore-verified-copy")
         self.assertEqual(self.job.request.call_args.kwargs["etag"],"saved")
         self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
+        self.assertEqual(progress["outcomes"]["doc"]["conflictStage"],"moveHTTP412")
 
     def test_delta_preserves_history_mode_and_requires_valid_link(self):
         self.job.state["sync"]="history"

@@ -563,13 +563,15 @@ class LibraryJob(Trial):
         previous = outcome.get("previous")
         if previous and existing and existing["id"] == previous["id"]:
             if existing.get("eTag") != previous["etag"] or previous.get("parked"):
-                outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
+                outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish",
+                               conflictStage="previousParked" if previous.get("parked") else "previousETag")
                 return
             old, existing = existing, None
         else:
             old = None
         if existing and existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
-            outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
+            outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish",
+                           conflictStage="targetOccupied")
             return
         base = GRAPH + "/drives/" + segment(self.state["destdrive"])
         staged = None
@@ -600,7 +602,8 @@ class LibraryJob(Trial):
                     replacement.park(self, progress, row, old, intent)
                 except TrialError as error:
                     if error.code in ("HTTP409", "HTTP412", "DestinationChangedBeforePublish"):
-                        outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
+                        outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish",
+                                       conflictStage="park"+error.code if error.code.startswith("HTTP") else "previousMissing")
                         return
                     if error.code == "BackupMoveUncertain":
                         outcome.update(outcome="indeterminate", reason=error.code)
@@ -616,7 +619,8 @@ class LibraryJob(Trial):
                 if error.code in ("HTTP409", "HTTP412"):
                     if previous:
                         replacement.restore(self, progress, row)
-                    outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
+                    outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish",
+                                   conflictStage="move"+error.code)
                     return
                 raise
             if (not previous and self.state.get("sync")=="current" and child.state.get("package")

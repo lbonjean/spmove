@@ -390,9 +390,15 @@ class JobTests(unittest.TestCase):
             self.assertIn("conflictBehavior=fail",args[0])
             raise TrialError("HTTP409")
         progress = {"outcomes":{"doc":{}},"folders":{"":{"id":"root"}}}
+        with patch.object(LibraryJob,"request") as request:
+            job.publish(row,progress,child,{"sharepointIds":{"listItemUniqueId":str(uuid4())}})
+            request.assert_not_called()
+        self.assertEqual(progress["outcomes"]["doc"]["conflictStage"],"targetOccupied")
+        progress["outcomes"]["doc"]={}
         with patch.object(LibraryJob,"request",side_effect=call):
             job.publish(row,progress,child,None)
         self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
+        self.assertEqual(progress["outcomes"]["doc"]["conflictStage"],"moveHTTP409")
         with patch.object(LibraryJob,"request",return_value={"id":"stage","eTag":"externally-edited","sharepointIds":{"listItemUniqueId":file_id}}) as request:
             with self.assertRaisesRegex(TrialError,"VerifiedStagingChanged"):
                 job.publish(row,progress,child,None)
