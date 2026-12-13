@@ -455,3 +455,52 @@ class RangeTests(TestCase):
         graph.open.side_effect=part
         self.assertEqual(ranges.stream(graph,self.url,1599,self.blocks),16)
         self.assertEqual(len(self.content),1599)
+
+    def test_long_queued_continuation_reads_two_blocks_then_exact_tail_in_budget(self):
+        size=1599
+        payload=bytes(i%251 for i in range(size))
+        def part(url,*,interval):
+            first,last=interval
+            self.assertEqual(first,4+len(self.content))
+            self.assertEqual(first%4,0)
+            return reply(payload[first:last+1],**{"Content-Range":f"bytes {first}-{last}/{size}"})
+        graph=Mock(pressure=None)
+        graph.open.side_effect=part
+        self.blocks.source_start=4
+        self.blocks.source_used=2
+        self.assertLessEqual(ranges.stream(graph,self.url,size,self.blocks),16)
+        self.assertEqual(graph.open.call_args_list[0].kwargs["interval"],(4,11))
+        self.assertEqual(self.content,payload[4:])
+        self.assertEqual(self.blocks.recovery_window,"complete")
+        self.assertEqual(self.blocks.source_continuations,2)
+
+    def test_narrowed_continuation_never_restarts_or_retries_a_failed_offset(self):
+        self.blocks.source_start=896
+        self.blocks.source_used=3
+        for error,reason,observation in [
+                (RemoteDisconnected("private"),"disconnected","requested"),
+                (reply(b"a"*8,200),"status","requested"),
+                (reply(b"a"*8,**{"Content-Range":"bytes 895-902/1791"}),"range","requested"),
+                (reply(b"abcd",**{"Content-Range":"bytes 896-903/1791","Content-Length":"8"}),"short","headers")]:
+            graph=Mock(pressure=None)
+            if isinstance(error,Exception):
+                graph.open.side_effect=error
+            else:
+                graph.open.return_value=error
+            with self.assertRaises(RevisionSizeMismatch) as caught:
+                ranges.stream(graph,self.url,1791,self.blocks)
+            self.assertEqual(caught.exception.transfer["reason"],reason)
+            self.assertEqual(self.blocks.recovery_window,observation)
+            graph.open.assert_called_once_with(self.url,interval=(896,903))
+            self.backoff.assert_not_called()
+            self.blocks.finish.assert_not_called()
+
+    def test_small_final_suffix_or_no_saved_prefix_does_not_add_a_request(self):
+        for start,size in [(1592,1599),(0,1599)]:
+            graph=Mock(pressure=None)
+            self.blocks.source_start=start
+            graph.open.side_effect=RemoteDisconnected()
+            with self.assertRaises(RevisionSizeMismatch):
+                ranges.stream(graph,self.url,size,self.blocks)
+            graph.open.assert_called_once_with(self.url,interval=(start,1598 if start else 99))
+            self.assertNotIn("recovery_window",vars(self.blocks))

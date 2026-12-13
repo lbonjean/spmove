@@ -85,6 +85,8 @@ def download(package):
             finally:
                 if blocks is not None and "first_interruption" in vars(blocks):
                     package.progress["outcomes"][item].setdefault("firstInterruption",blocks.first_interruption)
+                if blocks is not None and "recovery_window" in vars(blocks):
+                    package.progress["outcomes"][item]["recoveryWindow"]=blocks.recovery_window
             if blocks is not None and getattr(blocks,"source_responses",None):
                 package.progress["outcomes"][item]["sourceResponses"]=blocks.source_responses
                 if item in paused:

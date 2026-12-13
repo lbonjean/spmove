@@ -54,6 +54,15 @@ def stream(graph,url,size,blocks):
     first_loss=None
     hop=None
     ranged=size>=MIN_SIZE
+    # A previously interrupted stream can stall again before any response
+    # headers. Start its one queued continuation with two aligned blocks.
+    # Ordinary transfers and the overall request budget remain unchanged.
+    initial=offset
+    narrow=delayed and ranged and offset>0 and min(span,size-offset)>8*MIB
+    if narrow:
+        remaining=size-offset-8*MIB
+        scale=(MAX_REQUESTS-1)*unit
+        span=max(span,((remaining+scale-1)//scale)*unit)
     started=monotonic()
     def mismatch(reason):
         proof=dict(reason=reason,received=offset,expected=size,complete=parts)
@@ -92,11 +101,14 @@ def stream(graph,url,size,blocks):
     while offset<size:
         blocks.guard()
         if offset>last:
-            last=min(offset+span,size)-1 if ranged else size-1
+            width=8*MIB if narrow and offset==initial else span
+            last=min(offset+width,size)-1 if ranged else size-1
         # Only the redirected host receives the range. The first request
         # and a continuation after transport loss get fresh redirects.
         request_start=offset
         requested=monotonic()
+        if narrow and offset==initial:
+            blocks.recovery_window="requested"
         try:
             if ranged or offset:
                 response=graph.open(url,interval=(offset,last))
@@ -128,6 +140,8 @@ def stream(graph,url,size,blocks):
                 raise mismatch("status")
             if "Content-Length" in headers and headers["Content-Length"]!=str(last-offset+1):
                 raise mismatch("length")
+            if narrow and offset==initial:
+                blocks.recovery_window="headers"
             while offset<=last:
                 try:
                     chunk=response.read(min(MIB,last-offset+1))
@@ -153,6 +167,8 @@ def stream(graph,url,size,blocks):
             reconnect("short")
             continue
         parts+=1
+        if narrow and request_start==initial:
+            blocks.recovery_window="complete"
     blocks.source_resumed=bool(resumes or delayed)
     blocks.source_continuations=used+resumes
     return parts+resumes
