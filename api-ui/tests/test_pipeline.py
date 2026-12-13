@@ -1342,7 +1342,7 @@ class PipelineTests(TestCase):
 
     def test_expired_backoff_clears_on_progress_but_preserves_new_pressure(self):
         data=self.group()
-        data.update(limited="HTTP429",error="HTTP429",attempts=1,due=150)
+        data.update(limited="HTTP429",error="HTTP429",attempts=1,due=150,resumeReaders=3)
         key=data["key"]
         blob=store.record(self.blobs,self.uid,key)
         blob.upload_blob(store.encoded(data))
@@ -1376,6 +1376,52 @@ class PipelineTests(TestCase):
             with patch("pipeline_worker.time",return_value=201),patch.object(store,"deadline",return_value=200):
                 worker.consume("download",(self.uid+"/"+key).encode())
             self.assertEqual(store.read(blob)["limited"],"HTTP429")
+
+    def test_assign_complementary_download_budgets_once_per_record(self):
+        self.rows[:]=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",versions=[dict(bytes=2000)])
+                      for n in range(498)]
+        self.group()
+        with patch.object(store,"send"):
+            parent.reconcile(self.job,self.progress,self.save)
+        records=[store.read(store.record(self.blobs,self.uid,g["child"])) for g in self.progress["pipeline"]]
+        self.assertEqual([d["resumeReaders"] for d in records],[3,1])
+        first,second=records
+        fresh=dict(local=first["local"])
+        parent.reserve_readers(self.job,fresh,[dict(first,step="package"),second])
+        self.assertEqual(fresh.pop("resumeReaders"),3)
+        for peers in ([dict(step="download")],[first,second],[dict(first,resumeReaders=42)]):
+            parent.reserve_readers(self.job,fresh,peers)
+            self.assertNotIn("resumeReaders",fresh)
+        with patch.dict(self.job.state,sync="history"):
+            parent.reserve_readers(self.job,fresh,[])
+            self.assertNotIn("resumeReaders",fresh)
+        for limit in (1,3,8):
+            self.job.transfer_limits={"download":limit}
+            parent.reserve_readers(self.job,fresh,[])
+            self.assertNotIn("resumeReaders",fresh)
+
+    def test_only_a_recent_expired_source_advisory_uses_paired_readers(self):
+        data=self.group()
+        key=data["key"]
+        blob=store.record(self.blobs,self.uid,key)
+        @contextmanager
+        def clients():
+            yield self.blobs,self.job.credential
+        @contextmanager
+        def lock(_):
+            yield Mock(),Mock()
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(
+                store,"send"),patch("pipeline_worker.time",return_value=100),patch.object(
+                store,"deadline",return_value=0),patch.object(steps,"advance",return_value=("package",0)) as advance:
+            for readers,until,expected in [(3,90,"3"),(1,90,"1"),(None,90,"2"),(8,90,"2"),(3,10,"6"),(3,150,None)]:
+                advance.reset_mock()
+                blob.upload_blob(store.encoded(dict(data,resumeReaders=readers)),overwrite=True)
+                with patch.object(store,"download_pause",return_value=until):
+                    worker.consume("download",(self.uid+"/"+key).encode())
+                if expected is None:
+                    advance.assert_not_called()
+                else:
+                    self.assertEqual(advance.call_args.args[0].state["parallel"],expected)
 
     def test_only_pressured_source_with_sufficient_prepared_work_defers_new_downloads(self):
         import pipeline_buffer as buffer

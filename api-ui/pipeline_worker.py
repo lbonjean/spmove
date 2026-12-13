@@ -190,7 +190,13 @@ def consume(stage,body):
                         or (pressure.publishing and until and time()-until<60)):
                     job.state["parallel"]="1"
                 elif stage=="download" and until and time()-until<60:
-                    job.state["parallel"]="2"
+                    # The coordinator pairs complementary budgets. On an
+                    # actual rejection the single-reader branch above wins.
+                    lanes=data.get("resumeReaders")
+                    if type(lanes) is int and lanes in (1,3) and state["sync"]=="current":
+                        job.state["parallel"]=str(lanes)
+                    else:
+                        job.state["parallel"]="2"
                 elif stage=="verify":
                     job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"
                 try:

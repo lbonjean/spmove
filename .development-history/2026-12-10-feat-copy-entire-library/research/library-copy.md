@@ -578,3 +578,11 @@ The [SharePoint Migration Job Progress API](https://learn.microsoft.com/en-us/sh
 In a simulated history pass over 34 identical single-version copies, 34 destination lookups produced 34 skips without starting an import. In a separate fixture 32 matched, one needed an additional revision and one needed a different native label. Only these two entered staging. A changed or missing source identity prevents the early skip. The active current job remains separate. All 382 Python tests passed.
 
 The Worker deployed successfully at 08:52:51 UTC. The published SWA showed 40,375 creations, 120 failures, four skips and zero conflicts. The hourly rate was 142.1 documents per minute and 2.00 GB per hour, with 2.77 GB per hour overall.
+
+## 13 December 2026 — Service time and staggering
+
+Fourteen completed service intervals from 08:51:31 through 09:03:06 covered 619.0 of 694.9 seconds (89.1%). Queue delay ranged from 0.7 to 4.7 seconds. There were three gaps of 18.85, 20.59 and 36.49 seconds. The first overlapped a Worker deployment. After the longest gap, two 249-file imports began about one second apart. Both downloads resumed together at 08:58:18–19 and used 76.8 and 76.4 seconds of active download time. Both uploads started at 08:59:33. There was no sustained supply of prepared packages to justify raising the upload ceiling. The coordinator spent 44.6 seconds in 13 package selections. The SWA reported 42,669 creations at 09:02:17 UTC at 1.79 GB in the past hour and 2.75 GB/hour overall.
+
+Test a staggered restart on new packages after successful low-quota responses. The coordinator assigns a pair of three and one readers in creation order, keeping the previous combined budget of four during soft recovery. The assignment is stable per package and the first unpaired small group retains two. Tests cover a partial prior pair, invalid hints, other job modes, live and expired deadlines, owner ceilings and real HTTP rejection. All 384 Python tests passed.
+
+The Worker published successfully at 09:05:45 UTC with all queue triggers registered.

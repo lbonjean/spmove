@@ -249,6 +249,19 @@ def refill(job,progress,*,look_ahead=False):
     return True
 
 
+def reserve_readers(job,data,states):
+    """Stagger two dense downloads after a shared source advisory."""
+    if job.state.get("sync")!="current" or buffer.download_limit(job)!=2:
+        return
+    active=[peer for peer in states if peer["step"]=="download"]
+    if not active:
+        if len(data["local"]["package"]["ids"])>=100:
+            data["resumeReaders"]=3
+    elif (len(active)==1 and type(active[0].get("resumeReaders")) is int
+          and active[0]["resumeReaders"] in (1,3)):
+        data["resumeReaders"]=4-active[0]["resumeReaders"]
+
+
 def initial(job,progress,group):
     by_id={row["id"]:row for row in progress["batch"]["documents"]}
     rows=[by_id[key] for key in group["ids"]]
@@ -286,6 +299,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 data=adopted
             else:
                 data=initial(job,progress,group)
+                reserve_readers(job,data,states)
             try:
                 blob.upload_blob(store.encoded(data),overwrite=False)
             except ResourceExistsError:
