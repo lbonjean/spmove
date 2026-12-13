@@ -32,6 +32,18 @@ class RecheckTests(TestCase):
                     writtenbytes=0,deleted=0,warnings=0,folders=0)
         self.progress=dict(sync=cursor,batch=dict(documents=[]),outcomes={},warnings={})
 
+    def test_alias_readback_keeps_original_guid_and_rejects_another_child(self):
+        from staging_names import alias
+        self.intent["name"]=alias(str(uuid4()),"a.jpg")
+        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+            self.assertEqual(staging_recheck.inspect(self.job,self.row,self.record),"identity")
+        self.job.request.assert_not_called()
+        self.intent["name"]=alias(self.record["child"],"a.jpg")
+        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+            self.assertEqual(staging_recheck.inspect(self.job,self.row,self.record),"verified")
+        self.assertIn(self.intent["name"],self.job.request.call_args.args[1])
+        self.job.optional_item.assert_called_with("folder/a.jpg")
+
     def test_only_exact_verified_staged_identity_can_be_reconsidered(self):
         with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]),patch.object(Trial,"submit") as submit:
             staging_recheck.backfill(self.job,self.progress)

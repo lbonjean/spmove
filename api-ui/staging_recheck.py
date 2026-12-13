@@ -4,6 +4,7 @@ from uuid import UUID, uuid5
 
 from azure.core.exceptions import ResourceNotFoundError
 from source_inventory import GRAPH, segment
+import staging_names
 from trial_import import Trial, TrialError
 
 
@@ -45,7 +46,11 @@ def inspect(job, row, result, *, missing_only=False):
     source = child.saved("inventory.json")
     name = row["path"].rsplit("/",1)[-1]
     expected = str(uuid5(UUID(identity),name))
-    if (intent["name"] != name or intent["target"]["fileId"] != expected
+    if intent["name"]!=name:
+        if not staging_names.eligible(name) or intent["name"]!=staging_names.alias(identity,name):
+            return "identity"
+        name=intent["name"]
+    if (intent["target"]["fileId"] != expected
             or intent["driveId"] != state["destdrive"] or intent["siteId"] != state["destsite"]
             or source["itemId"] != row["id"] or source["driveId"] != state["sourcedrive"]
             or source["siteId"] != state["sourcesite"] or len(source["revisions"]) != 1

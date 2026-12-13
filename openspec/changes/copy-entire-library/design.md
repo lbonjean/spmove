@@ -81,3 +81,5 @@ In current-only queued downloads, isolate a member with incomplete revision byte
 A waiting verification may use a further slot after 24 durable creations in a fully checked, acknowledged active package at the current width. Retain the shared cooldown, concurrency ceilings and pressure reset.
 
 When an active package reports download pressure or a low source quota, defer additional prefetch while at least three prepared packages and more than a full import window remain ready. Resume as that reserve drains. Existing stages retain the global backoff and operator ceilings. This preserves capacity for source ETag checks required before dispatch and publication.
+
+For current-only refill, distinct destination paths with equal file names can share a package. Keep distinct temporary names in the staging folder by deriving each repeated eligible leaf from its manifest GUID and preserving the extension. Keep notebook components separate. Retain the original source path and child identity for authorization, publication, retries and later history comparison. The staging alias never supplies a final destination path.

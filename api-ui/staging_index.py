@@ -48,7 +48,14 @@ def attach(package, pending):
     for _,child in pending:
         if vars(child).get("metadata_only") or child.state["file"].lower().endswith((".one",".onetoc2",".onetemp")):
             continue
-        child.staged_observation=index.get(child.state["file"])
+        from staging_names import alias, eligible
+        leaf=child.state["file"]
+        if eligible(leaf) and vars(child).get("job"):
+            candidate=index.get(alias(child.job,leaf))
+            if candidate:
+                child.staged_observation=candidate
+                continue
+        child.staged_observation=index.get(leaf)
 
 
 def take_observation(child, intent):

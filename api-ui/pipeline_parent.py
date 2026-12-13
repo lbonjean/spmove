@@ -6,6 +6,7 @@ from uuid import UUID
 from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
 
 import library_package
+import staging_names
 import missing_import
 import pipeline_buffer as buffer
 import pipeline_store as store
@@ -149,7 +150,7 @@ def refill(job,progress,*,look_ahead=False):
         if (row.get("serial") and not split) or (available and splitting!=split):
             continue
         name=path.rsplit("/",1)[-1]
-        if name in names:
+        if name in names and not (job.state.get("sync")=="current" and staging_names.eligible(name)):
             duplicates+=1
             continue
         if library_package.volume(row)>library_package.CURRENT_BYTES:

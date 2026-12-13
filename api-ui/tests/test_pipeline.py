@@ -234,6 +234,44 @@ class PipelineTests(TestCase):
             self.assertEqual(self.progress["sync"]["queuedpackages"],1)
             self.assertEqual(len(self.job.progress()["outcomes"]),30)
 
+    def test_refill_repeated_leaves_use_distinct_staging_names_and_original_paths(self):
+        from staging_names import assign
+        from uuid import uuid5,UUID
+        self.progress["pipeline"]=[]
+        original=[]
+        for i,row in enumerate(self.rows):
+            row.update(path=f"{i}/"+("same.wav" if i%2 else "same.flow"),versions=[dict(bytes=1024)])
+            original.append(row["path"])
+            self.progress["folders"][str(i)]=dict(id=str(i))
+        self.assertTrue(parent.refill(self.job,self.progress))
+        group,=self.progress["pipeline"]
+        self.assertEqual(len(group["ids"]),60)
+        data=parent.initial(self.job,self.progress,group)
+        self.assertTrue(worker.bound(self.job,data,group["child"]))
+        local=data["local"]
+        members=[Trial(local["outcomes"][k]["import"],self.blobs,self.job.credential) for k in group["ids"]]
+        names=list(assign(members))
+        self.assertEqual(len(set(n.casefold() for n in names)),60)
+        self.assertEqual(names,list(assign(members)))
+        self.assertEqual([r["path"] for r in local["batch"]["documents"]],original)
+        for i,child in enumerate(members):
+            leaf=original[i].split("/")[-1]
+            self.assertEqual(child.state["file"],leaf)
+            self.assertEqual(names[i],leaf if i<2 else "spmove-"+str(uuid5(UUID(child.job),leaf))+"."+leaf.split(".")[-1])
+
+    def test_refill_never_aliases_notebooks_or_identical_paths(self):
+        from library_package import current_candidates
+        from staging_names import assign,alias
+        for leaf in ("a.one","a.onetoc2","a.ONETEMP","noextension"):
+            rows=[dict(path=f"{i}/"+leaf,versions=[dict(bytes=10)]) for i in range(2)]
+            self.assertEqual(current_candidates(rows,aliases=True),rows[:1])
+        rows=[dict(path=path,versions=[dict(bytes=10)]) for path in ("a/name.wav","A/NAME.WAV")]
+        self.assertEqual(current_candidates(rows,aliases=True),rows[:1])
+        members=[Mock(job=str(uuid4()),state=dict(file="same.wav")) for _ in range(2)]
+        members.append(Mock(job=str(uuid4()),state=dict(file=alias(members[1].job,"same.wav"))))
+        with self.assertRaisesRegex(ValueError,"Duplicate package identity"):
+            list(assign(members))
+
     def test_equal_basenames_are_separated_without_cutting_the_package_short(self):
         for index,row in enumerate(self.rows):
             row["path"]=str(index%2)+"/"+str(index//2)+".txt"

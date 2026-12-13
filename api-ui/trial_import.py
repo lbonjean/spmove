@@ -218,11 +218,14 @@ class Trial:
             with timed(stats,"manifest"):
                 self.operation = "stage-manifests"
                 documents = []
-                for number, (child, payload) in enumerate(zip(members, payloads)):
-                    destination = dict(target, itemNumber=target["itemNumber"] + number, name=child.state["file"],
+                from staging_names import assign
+                leaves = (assign(members) if mode=="current" and self.state.get("sync")=="current"
+                          else (child.state["file"] for child in members))
+                for number, (child,payload,leaf) in enumerate(zip(members,payloads,leaves,strict=True)):
+                    destination = dict(target, itemNumber=target["itemNumber"] + number, name=leaf,
                                        fileId=str(uuid5(UUID(child.job), child.state["file"])))
                     documents.append((destination, *payload))
-                    child.report("intent.json", dict(driveId=drive["id"], folderId=folder["id"], name=child.state["file"],
+                    child.report("intent.json", dict(driveId=drive["id"], folderId=folder["id"], name=leaf,
                                                       siteId=graph_site["id"], target=destination))
                 for name, xml in package_manifests(documents, mode=mode).items():
                     blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)

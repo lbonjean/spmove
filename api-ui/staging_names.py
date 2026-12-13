@@ -1,0 +1,31 @@
+"""Unique temporary leaves for equal names in separate current-copy folders."""
+import re
+from uuid import UUID, uuid5
+
+
+def eligible(name):
+    return (not name.casefold().endswith((".one",".onetoc2",".onetemp"))
+            and re.search(r"\.[a-zA-Z0-9]{1,16}\Z",name) is not None)
+
+
+def alias(identity,name):
+    if not eligible(name):
+        raise ValueError("Invalid staging suffix")
+    return "spmove-"+str(uuid5(UUID(identity),name))+"."+name.rsplit(".",1)[1]
+
+
+def assign(members):
+    """Derive names from the immutable selected order without changing child IDs."""
+    occupied={child.state["file"].casefold() for child in members}
+    seen=set()
+    for child in members:
+        name=child.state["file"]
+        if name.casefold() in seen:
+            leaf=alias(child.job,name)
+            if leaf.casefold() in occupied:
+                raise ValueError("Duplicate package identity")
+            occupied.add(leaf.casefold())
+            yield leaf
+        else:
+            seen.add(name.casefold())
+            yield name

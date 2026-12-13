@@ -6,6 +6,7 @@ from uuid import UUID, uuid5
 
 from trial_import import Trial, TrialError
 import library_document
+import staging_names
 from copy_timing import timed
 from copy_pressure import width
 
@@ -34,7 +35,7 @@ def candidates(rows, limit=16):
     return chosen
 
 
-def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS):
+def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS,*,aliases=False):
     """Keep the oldest file first, then fill its remaining space with a close fit.
 
     Only accepted rows consume space. A rejected destination leaves the byte
@@ -75,6 +76,7 @@ def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS):
         if eligible(ordered[i]) and eligible(ordered[j]):
             ordered=[ordered[i],ordered[j]]+[r for pos,r in enumerate(ordered) if pos not in pair]
     names=set()
+    paths=set()
     accepted=[]
     size=count=0
     for row in [rows[0],*ordered]:
@@ -83,11 +85,14 @@ def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS):
         name=row["path"].rsplit("/",1)[-1].casefold()
         n=len(row["versions"])
         amount=volume(row)
-        if name in names or size+amount>CURRENT_BYTES or count+n>CURRENT_ITEMS:
+        if row["path"].casefold() in paths or (name in names and not (aliases and staging_names.eligible(name))):
+            continue
+        if size+amount>CURRENT_BYTES or count+n>CURRENT_ITEMS:
             continue
         if eligible(row):
             accepted.append(row)
             names.add(name)
+            paths.add(row["path"].casefold())
             size+=amount
             count+=n
     return accepted
@@ -222,7 +227,7 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
             # Large current files travel alone, with the same absence check.
             members=[first] if len(first["versions"])==1 and absent(first) else []
         else:
-            members=current_candidates(rows,absent,limit)
+            members=current_candidates(rows,absent,limit,aliases=True)
     else:
         proposed=candidates(rows,limit or (32 if current else 16))
         if len(proposed)<minimum:
