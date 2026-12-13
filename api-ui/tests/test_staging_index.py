@@ -64,6 +64,7 @@ class StagingIndexTests(TestCase):
         self.assertNotIn("renumbered",work)
         observe_numbers(self.package,members,dict(reversed(index.items())))
         self.assertEqual(work["renumbered"],1)
+        self.assertEqual((work["lowestNumber"],work["highestNumber"],work["outsideRange"]),(880,985,1))
         self.assertEqual(work["ids"],[str(n) for n in range(8)])
 
     def test_paged_folder_read_never_transfers_unverified_identity_or_aliases(self):

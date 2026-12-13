@@ -235,22 +235,29 @@ class Trial:
                     root = self.request("library-root", api + "/web/lists(guid'" + str(UUID(library["id"])) +
                                         "')/RootFolder?$select=UniqueId")
                     first = max(int(entry["Id"]) for entry in newest) + 1
+                    ordered=(getattr(self,"prepared_package",False) and mode=="current"
+                             and self.state.get("sync")=="current" and self.state.get("trustImport") is True
+                             and (self.progress["package"].get("orderTrial") is True
+                                  or self.progress["package"].get("preferredOrder") is True)
+                             and not self.progress["package"].get("deferred")
+                             and 64<=len(members)<=249)
+                    gap=0
                     if getattr(self,"prepared_package",False):
                         from pipeline_store import reserve
-                        first = reserve(self.job_owner,first,len(members),ids.get("listItemId"))
+                        if ordered and self.progress["package"].get("spacedOrder") is True:
+                            from pipeline_buffer import MAX_PACKAGES
+                            gap=MAX_PACKAGES
+                        first = reserve(self.job_owner,first,len(members),ids.get("listItemId"),gap=gap)
                     target = dict(rootFolderId=root["UniqueId"], itemNumber=first, siteUrl=self.site, webPath=self.web_path, webId=web["Id"], listId=library["id"],
                                   folderId=ids["listItemUniqueId"], fileId=str(uuid5(UUID(self.job), self.state["file"])),
                                   folderPath=folder_path, listPath=list_path, relativeFolder=folder_path[len(self.web_path)+1:],
                                   name=self.state["file"], buildVersion="16.0.0.0", databaseVersion="11552",
                                   siteVersion=str(web["UIVersion"]))
-                    if (getattr(self,"prepared_package",False) and mode=="current"
-                            and self.state.get("sync")=="current" and self.state.get("trustImport") is True
-                            and (self.progress["package"].get("orderTrial") is True
-                                 or self.progress["package"].get("preferredOrder") is True)
-                            and not self.progress["package"].get("deferred")
-                            and 64<=len(members)<=249):
+                    if ordered:
                         # The immutable target fixes the XML order on redelivery.
                         target["highestFirst"]=True
+                        if gap:
+                            target["numberGap"]=gap
                     self.report("target.json", target)
             with timed(stats,"manifest"):
                 self.operation = "stage-manifests"
@@ -269,6 +276,8 @@ class Trial:
                     self.progress["package"]["firstNumber"]=target["itemNumber"]
                     if target.get("highestFirst") is True:
                         self.progress["package"]["highestFirst"]=True
+                        if target.get("numberGap"):
+                            self.progress["package"]["numberGap"]=target["numberGap"]
                 for name, xml in package_manifests(documents, mode=mode).items():
                     blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)
                     try:

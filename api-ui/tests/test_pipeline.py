@@ -348,6 +348,47 @@ class PipelineTests(TestCase):
         self.assertTrue(replay["local"]["package"]["orderTrial"])
         self.assertNotIn("preferredOrder",replay["local"]["package"])
 
+    def test_trial_gap_applies_to_the_larger_of_observed_and_reserved_numbers(self):
+        self.assertEqual(store.reserve(self.job,45,20),45)
+        self.assertEqual(store.reserve(self.job,46,249,folder_id=44,gap=16),81)
+        self.assertEqual(store.reserve(self.job,400,64,gap=16),416)
+        for start,count,gap in [(450,64,200),(450,63,16),(2**31-80,65,16)]:
+            with self.assertRaisesRegex(ValueError,"Invalid trial list number range"):
+                store.reserve(self.job,start,count,gap=gap)
+        self.assertEqual(store.reserve(self.job,401,1),480)
+
+    def test_spacing_trial_is_separate_bounded_and_never_opens_the_original_gate(self):
+        self.job.transfer_limits={"trustImport":True,"download":4,"upload":6}
+        cursor=self.progress["sync"]
+        cursor["orderProbes"]={"one":"confirmed","two":"held","three":"confirmed"}
+        proof=dict(checked=True,errors=1,absent=1,number="file",position=1,files=17,matched=17,members=18)
+        def reserve():
+            group=dict(ids=list(range(70)),child=str(uuid4()))
+            parent.choose_order(self.job,self.progress,group)
+            return group
+        for change in (dict(number="folder"),dict(position=2),dict(files=16),dict(errors=2),
+                       dict(checked=False),dict(absent=2),dict(members=17),dict(matched=None)):
+            cursor["lastimporterror"]=dict(proof,**change)
+            self.assertNotIn("highestFirst",reserve())
+        cursor["lastimporterror"]=proof
+        self.rows[:]=[dict(id=str(n),path=f"entry-{n}.png",workid=f"0/{n}",etag="tag",
+                           versions=[dict(bytes=1024)]) for n in range(249)]
+        first=self.group()
+        self.assertTrue(first["local"]["package"]["spacedOrder"])
+        self.assertTrue(first["local"]["package"]["preferredOrder"])
+        probes=[self.progress["pipeline"][0],reserve(),reserve()]
+        self.assertEqual(len(cursor["spacingProbes"]),3)
+        self.assertNotIn("highestFirst",reserve())
+        for group in probes:
+            work=dict(group,renumbered=0,numberGap=16)
+            work["import"]=dict(phase="verified",importid=str(uuid4()),trustImport=True)
+            results={k:dict(outcome="created",contentverified="metadata") for k in group["ids"]}
+            parent.observe_order(cursor,dict(local=dict(package=work,outcomes=results),key=group["child"],
+                                              step="done",serviceClock=dict(JobEnd="ok")))
+        self.assertEqual(set(cursor["spacingProbes"].values()),{"confirmed"})
+        self.assertEqual(cursor["orderProbes"]["two"],"held")
+        self.assertNotIn("highestFirst",reserve())
+
     def test_order_trial_excludes_singletons_strict_serial_and_history(self):
         group=dict(ids=list(range(128)),child=str(uuid4()))
         cursor=self.progress["sync"]

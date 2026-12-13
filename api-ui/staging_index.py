@@ -125,7 +125,12 @@ def observe_numbers(package,pending,index):
             changed+=numbers[uuid5(UUID(child.job),child.state["file"])]!=first+offset
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return
-    work["renumbered"]=changed
+    # Record only aggregate bounds for a complete, GUID-bound observation.
+    # A changed integer within the reservation differs from spill into a peer.
+    if numbers:
+        work.update(renumbered=changed,lowestNumber=min(numbers.values()),
+                    highestNumber=max(numbers.values()),
+                    outsideRange=sum(not first<=n<first+len(pending) for n in numbers.values()))
 
 
 def attach(package, pending):

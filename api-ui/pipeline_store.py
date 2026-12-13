@@ -106,9 +106,14 @@ def change(blob,update):
     raise ResourceModifiedError("Pipeline counter busy")
 
 
-def reserve(job,minimum,count,folder_id=None):
+def reserve(job,minimum,count,folder_id=None,*,gap=0):
     def allocate(data):
         start=max(data.get("next",0),minimum)
+        if gap:
+            from pipeline_buffer import MAX_PACKAGES
+            if gap!=MAX_PACKAGES or not 64<=count<=249 or start+gap+count-1>2147483647:
+                raise ValueError("Invalid trial list number range")
+            start+=gap
         data["next"]=start+count
         # The staging folder can disappear before a peer reports JobEnd.
         # Record its actual list ID in the existing CAS, without an extra write.

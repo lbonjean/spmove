@@ -140,6 +140,22 @@ def choose_order(job,progress,group):
         probes.setdefault(group["child"],"waiting")
     if probes.get(group["child"])=="waiting" or (len(probes)==3 and set(probes.values())=={"confirmed"}):
         group["highestFirst"]=True
+        return
+    # A previous package may advance SharePoint's list counter while the
+    # next one is being prepared. Test separation independently of the
+    # original order gate, only after an observed occupied file number.
+    error=cursor.get("lastimporterror",{})
+    if (len(probes)==3 and "held" in probes.values() and "waiting" not in probes.values()
+            and group["child"] not in probes and error.get("checked") and error.get("errors")==1
+            and error.get("absent")==1 and error.get("number")=="file"
+            and error.get("position")==1 and error.get("files")==error.get("matched")
+            and type(error.get("matched")) is int and error["matched"]>0
+            and error.get("members")==error["matched"]+1):
+        trial=cursor.setdefault("spacingProbes",{})
+        if len(trial)<3:
+            trial.setdefault(group["child"],"waiting")
+        if trial.get(group["child"])=="waiting":
+            group.update(highestFirst=True,spacedOrder=True)
 
 
 def observe_order(cursor,data):
@@ -148,6 +164,9 @@ def observe_order(cursor,data):
     work=local["package"]
     probes=cursor.get("orderProbes",{})
     key=data["key"]
+    spaced=cursor.get("spacingProbes",{})
+    if key in spaced:
+        probes=spaced
     if key not in probes and not work.get("highestFirst"):
         return
     state=work.get("import",{})
@@ -159,6 +178,7 @@ def observe_order(cursor,data):
     if key in probes:
         clean=(not cursor.get("orderStopped") and type(work.get("renumbered")) is int
                and work["renumbered"]==0 and not work.get("deferred")
+               and (key not in spaced or work.get("numberGap")==buffer.MAX_PACKAGES)
                and (not clock.get("issue") or clock.get("notices")=={"warning+none":1})
                and state.get("trustImport") is True and work["child"]==key
                and len(work["ids"])==len(local["outcomes"])>=64
@@ -449,6 +469,8 @@ def initial(job,progress,group):
         local["package"]["orderTrial"]=True
     elif group.get("highestFirst") is True and job.state.get("sync")=="current":
         local["package"]["preferredOrder"]=True
+        if group.get("spacedOrder") is True and group["child"] in progress["sync"].get("spacingProbes",{}):
+            local["package"]["spacedOrder"]=True
     return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
 
 
