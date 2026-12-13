@@ -53,8 +53,8 @@ class SharedPressure(Pressure):
                 self.service_until=max(self.service_until,time()+advisory_delay(headers))
             elif status!=200 or signal not in ("source-info-low","source-content-low"):
                 self.unscoped_service=True
-        redirect=self.downloading and status==302 and signal=="source-content-low"
-        if not publish and not redirect and (status!=200 or signal not in ("source-info-low","source-content-low")):
+        content=self.downloading and status in (206,302) and signal=="source-content-low"
+        if not publish and not content and (status!=200 or signal not in ("source-info-low","source-content-low")):
             return
         # A long package can outlast the quota window. Notify the coordinator
         # on the first warning instead of admitting more downloads until it ends.

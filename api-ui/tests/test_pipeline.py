@@ -2111,6 +2111,23 @@ class PipelineTests(TestCase):
             self.assertTrue(worker.source_warning("download",pressure))
             self.assertEqual(pressure.minimum,{"source-content":[245,1250,21]})
 
+    def test_partial_download_warns_siblings_before_the_last_range(self):
+        pressure=worker.SharedPressure(self.job)
+        pressure.downloading=True
+        with patch.object(store,"time",return_value=100),patch.object(worker,"time",return_value=100) as now:
+            sibling=worker.SharedPressure(self.job)
+            sibling.downloading=True
+            pressure.observe(206,{"RateLimit-Limit":"1250","RateLimit-Remaining":"240",
+                                  "RateLimit-Reset":"18"},"source-content")
+            now.return_value=103
+            sibling.check()
+            self.assertEqual(pressure.advisory_until,119)
+            self.assertEqual(sibling.advisory_until,119)
+            self.assertEqual(store.deadline(self.job),0)
+            self.assertTrue(worker.source_warning("download",pressure))
+            pressure.observe(503,{"Retry-After":"60"},"source-content")
+            self.assertFalse(worker.source_warning("download",pressure))
+
     def test_low_source_quota_pauses_new_downloads_without_blocking_sharepoint(self):
         pressure=Pressure()
         headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18"}
