@@ -197,10 +197,14 @@ def verify_member(child):
         if vars(child).get("used_listing") is True:
             result["listed"]=True
     except TrialError as error:
-        if (error.code != "HTTP404" or child.operation != "destination-item"
-                or getattr(child,"partial_import",False) is not True):
+        if error.code != "HTTP404" or child.operation != "destination-item":
             raise
-        record("failed",error="ImportErrors")
+        if getattr(child,"partial_import",False) is True:
+            record("failed",error="ImportErrors")
+        elif getattr(child,"confirmed_current_import",False) is True:
+            record("failed",error="StagedItemNotFound")
+        else:
+            raise
     except HTTPError as error:
         if error.code != 409 or child.operation != "destination-readback":
             raise

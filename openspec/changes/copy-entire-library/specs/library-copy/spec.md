@@ -249,6 +249,17 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** bind the continuation to the exact private package record, retain its original evidence and count unconfirmed files as failures without replaying them
 - **AND** allow only the remaining work to continue, rejecting ambiguous submissions, changed records and competing requests
 
+#### Scenario: A staged file cannot be found after confirmed completion
+- **WHEN** a current-only metadata import has a unique acknowledgement and a clean JobEnd but a staging item lookup returns 404 before publication
+- **THEN** keep that item unpublished as a failure while checking eligible siblings normally
+- **AND** keep publication, upgrade and ambiguous dispatch safeguards in force
+
+#### Scenario: An older staging check stopped the whole current pass
+- **WHEN** the submitting operator requests remaining work after a terminal import and a 404 interrupted the first staging check
+- **THEN** require the original reservation, exact work records, unique acknowledgements, unchanged evidence, verified peers and no publication attempt
+- **AND** preserve the sealed record, close members without staging confirmation as failures and allow only verified peers to proceed through normal publication checks
+- **AND** never submit the package again or reopen any closed outcome
+
 #### Scenario: A status request fails after the service accepted the import
 - **WHEN** a current-only job stops after polling one acknowledged import and its operator requests a status review
 - **THEN** confirm the original library reservation, exact work records, unique service identities and absence of any publication or terminal event for that package

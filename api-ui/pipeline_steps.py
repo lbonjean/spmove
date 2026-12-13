@@ -450,6 +450,15 @@ def advance(job,data,save):
     if state.get("partial"):
         for member in package.members:
             member.partial_import=True
+    elif (state["phase"]=="imported" and state.get("importid") and state.get("trustImport") is True
+            and state.get("versionmode")=="current" and job.state.get("sync")=="current"
+            and data.get("terminalObservedAt") and data.get("serviceClock",{}).get("JobEnd")
+            and not data["serviceClock"].get("ambiguous") and not state.get("error")
+            and not work.get("historyStaging")
+            and all(not o.get("previous") and not o.get("publishing") and not o.get("moveobserved")
+                    and o["import"].get("trustImport") is True for o in outcomes.values())):
+        for member in package.members:
+            member.confirmed_current_import=True
     if state["phase"] in ("imported","dispatching"):
         with timed(package.timing,"verifyread"):
             package.read_back(update,recovering=state["phase"]=="dispatching")
@@ -459,6 +468,8 @@ def advance(job,data,save):
         child=outcomes[key]["import"]
         if child["phase"] not in ("failed","mismatch","verified"):
             raise TrialError("IncompletePackageReadback")
+        if child["phase"]=="failed" and child.get("error")=="StagedItemNotFound":
+            outcomes[key].update(outcome="failed",reason="StagedItemNotFound")
         child["lastInPackage"]=pos==len(work["ids"])-1
     if not state.get("cleaned") and not state.get("partial"):
         job.guard()

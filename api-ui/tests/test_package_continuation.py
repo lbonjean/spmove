@@ -73,6 +73,81 @@ class ContinuationTests(TestCase):
         self.persist()
         self.sibling("prepared")
 
+    def stopped_readback(self):
+        self.stopped_poll()
+        self.control.metadata["statusseal"]="prior/status"
+        self.data.update(terminalObservedAt=60,attempts=1,error="HTTP404",verifyadmitted=2,
+                         serviceClock=dict(JobEnd="2026-12-13T11:31:00"))
+        self.work.update(deferred={"0":"IncompleteRevision"},ids=["1","2","3"])
+        self.work["import"].update(phase="imported",sync="current")
+        self.local["outcomes"]["1"]["import"].update(phase="verified",stagedid="one",
+                                                       assurance="metadata",destinationetag="etag")
+        self.persist()
+
+    def test_owner_closes_only_unconfirmed_members_before_eligible_peers_can_publish(self):
+        from contextlib import contextmanager
+        import pipeline_steps
+        self.stopped_readback()
+        original=self.record.data
+        before=store.read(self.record)
+        with self.assertRaises(PermissionError):
+            self.request("other")
+        self.assertEqual(self.request(),dict(job=self.key,unconfirmed=2))
+        with self.assertRaises(TrialError):
+            self.request()
+        self.assertEqual(self.record.data,original)
+        self.job.state=self.control.metadata.copy()
+        self.assertEqual(self.job.state["statusseal"],"prior/status")
+        self.assertEqual(self.job.state["unconfirmed"],"3")
+        self.assertEqual(self.job.state["parsercontinuation"],"")
+        @contextmanager
+        def lock(blob):
+            yield Mock(),lambda data:blob.upload_blob(store.encoded(data),overwrite=True)
+        with patch.object(store,"locked",lock):
+            changed=store.read(self.record)
+            changed["polls"]+=1
+            with self.assertRaises(TrialError):
+                continuation.resume_staging(self.job,self.record,changed)
+            data=continuation.resume_staging(self.job,self.record,store.read(self.record))
+        self.assertEqual(self.job.saved("sync/unconfirmed/"+self.job.state["readbackseal"]+".json"),before)
+        self.assertEqual(data["step"],"readback")
+        self.assertEqual(data["local"]["package"]["import"],self.work["import"])
+        records=data["local"]["outcomes"]
+        self.assertNotIn("outcome",records["0"])
+        self.assertEqual(records["1"]["import"]["phase"],"verified")
+        self.assertEqual([records[k]["reason"] for k in ("2","3")],["StagingUnconfirmed"]*2)
+        data["step"]="verify"
+        def publish(job,progress):
+            for key,entry in progress["outcomes"].items():
+                if key=="1":
+                    entry.update(outcome="created",written=3)
+                else:
+                    self.assertEqual(entry["outcome"],"failed")
+            return 0
+        with patch("library_package.Package.submit") as submit,patch("library_package.Package.verify") as poll,\
+                patch("trial_import.Trial.read_back") as readback,patch("job_worker.cleanup"),\
+                patch("staging_index.publication_index"),patch.object(pipeline_steps,"publish",side_effect=publish):
+            self.assertEqual(pipeline_steps.advance(self.job,data,Mock()),("done",0))
+            submit.assert_not_called()
+            poll.assert_not_called()
+            readback.assert_not_called()
+
+    def test_terminal_404_cannot_release_an_unacknowledged_or_changed_assignment(self):
+        self.stopped_readback()
+        result=self.local["outcomes"]["1"]
+        for obj,change in ((self.data,dict(terminalObservedAt=None)),(self.data,dict(verifyadmitted=0)),
+                (self.data,dict(error="HTTP403")),(self.data,dict(attempts=2)),
+                (self.data["serviceClock"],dict(ambiguous=True)),(self.data["serviceClock"],dict(JobEnd="")),
+                (self.work["import"],dict(importid="")),(self.work["import"],dict(phase="submitted")),
+                (self.work["import"],dict(trustImport=False)),(self.work["import"],dict(partial=True)),
+                (result,dict(publishing=True)),(result,dict(moveobserved=True)),
+                (result,dict(previous={"id":"old"})),(result["import"],dict(stagedid="")),
+                (result["import"],dict(assurance="other")),(result["import"],dict(destinationetag="")),
+                (self.local["outcomes"]["2"],dict(outcome="created"))):
+            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(TrialError):
+                self.persist()
+                self.request()
+
     def test_owner_resumes_only_the_same_status_cursor_and_preserves_prior_seal(self):
         from contextlib import contextmanager
         import pipeline_steps

@@ -116,6 +116,72 @@ def resume_poll(job,blob,data):
     return data
 
 
+def missing_staging(data):
+    """Only for a closed current import interrupted during the first staging read."""
+    local=data["local"]
+    work=local["package"]
+    service=work["import"]
+    clock=data.get("serviceClock",{})
+    if (data["step"]!="uncertain" or data.get("error")!="HTTP404" or data.get("attempts")!=1
+            or not data.get("verifyadmitted") or not data.get("polls") or not data.get("submittedAt")
+            or not data.get("terminalObservedAt") or data["terminalObservedAt"]<data["submittedAt"]
+            or not clock.get("JobEnd") or clock.get("ambiguous") or data.get("pollFault")
+            or data.get("statusReview") or data.get("readbackReview")
+            or work.get("historyStaging") or work.get("sampleFailure")
+            or service.get("phase")!="imported" or service.get("sync")!="current"
+            or service.get("versionmode")!="current" or service.get("trustImport") is not True
+            or service.get("error") or service.get("partial") or service.get("cleaned")):
+        raise TrialError("IncompletePackage")
+    missing=[]
+    verified=set()
+    for key in work["ids"]:
+        result=local["outcomes"][key]
+        child=result["import"]
+        if (result.get("outcome") or result.get("reason") or result.get("previous")
+                or result.get("publishing") or result.get("moveobserved") or "written" in result
+                or child.get("trustImport") is not True or child.get("cleaned") or child.get("error")):
+            raise TrialError("IncompletePackage")
+        if (child.get("phase")=="verified" and child.get("assurance")=="metadata"
+                and child.get("destinationetag") and child.get("stagedid") and child["stagedid"] not in verified):
+            verified.add(child["stagedid"])
+        elif child.get("phase")=="preparing" and not child.get("stagedid") and not child.get("destinationetag"):
+            missing.append(key)
+        else:
+            raise TrialError("IncompletePackage")
+    if not missing or not verified:
+        raise TrialError("IncompletePackage")
+    return missing
+
+
+def resume_staging(job,blob,data):
+    """Preserve the exact evidence and only release previously verified siblings."""
+    from pipeline_store import locked
+    import time
+    seal=job.state.get("readbackseal","")
+    if data["step"]!="uncertain" or not seal.startswith(data["key"]+"/"):
+        return data
+    if seal!=data["key"]+"/"+digest(data) or not bound(job,data,data["key"]):
+        raise TrialError("IncompletePackage")
+    check_dispatch(job,dict(data,step="readback"),set(),status_only=True)
+    missing=missing_staging(data)
+    with locked(blob) as lease:
+        if not lease:
+            return None
+        _,persist=lease
+        if read(blob)!=data:
+            raise TrialError("IncompletePackage")
+        job.guard()
+        job.report("sync/unconfirmed/"+seal+".json",data)
+        data["readbackReview"]=dict(seal=digest(data),count=len(missing),error="HTTP404")
+        for key in missing:
+            result=data["local"]["outcomes"][key]
+            result["import"].update(phase="failed",error="StagingUnconfirmed")
+            result.update(outcome="failed",reason="StagingUnconfirmed")
+        data.update(step="readback",attempts=0,error="",due=time.time())
+        persist(data)
+    return data
+
+
 def missing_results(job,data):
     local=data["local"]
     work=local["package"]
@@ -190,7 +256,7 @@ def inspect(job,*,status_only=False,withhold=False):
     if len(rows)!=len(documents):
         raise TrialError("IncompletePackage")
     seen=set(progress["outcomes"])
-    acknowledged=set()
+    acknowledged={UUID(k) for k in progress["sync"].get("withheldImports",{})}
     seal=None
     for group in groups:
         data=read(record(job.blobs,job.job,group["child"]))
@@ -201,9 +267,15 @@ def inspect(job,*,status_only=False,withhold=False):
             raise TrialError("IncompletePackage")
         if status_only and data["step"] not in ("uncertain","prepared","readback","done","fallback"):
             raise TrialError("IncompletePackage")
-        check_dispatch(job,data,acknowledged,status_only=status_only and data["step"]=="uncertain")
+        staging=(status_only and withhold and data["step"]=="uncertain" and data.get("error")=="HTTP404")
+        check_dispatch(job,dict(data,step="readback") if staging else data,acknowledged,
+                       status_only=status_only and data["step"]=="uncertain")
         seen.update(ids)
-        if status_only and data["step"]=="uncertain":
+        if staging:
+            if seal or job.state.get("readbackseal"):
+                raise TrialError("IncompletePackage")
+            seal=("readback/"+data["key"]+"/"+digest(data),len(missing_staging(data)))
+        elif status_only and data["step"]=="uncertain":
             if (seal or not pollable(data,withhold=withhold) or (withhold and
                     job.state.get("statusseal")!=data["key"]+"/"+data.get("statusReview",{}).get("seal",""))):
                 raise TrialError("IncompletePackage")
@@ -247,7 +319,10 @@ def continue_remaining(blobs,credential,account,payload):
         # A stale request or expired lease cannot overwrite a concurrent transition.
         updated=dict(state,phase="preparing",error="",ended="",retryafter="",retries="0")
         if status_only or withhold:
-            if withhold:
+            if withhold and fingerprint.startswith("readback/"):
+                updated["readbackseal"]=fingerprint.removeprefix("readback/")
+                updated["unconfirmed"]=str(int(state.get("unconfirmed") or 0)+count)
+            elif withhold:
                 updated["withheldseal"]=fingerprint
             else:
                 updated["statusseal"]=fingerprint

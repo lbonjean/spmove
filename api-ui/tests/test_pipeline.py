@@ -1514,6 +1514,18 @@ class PipelineTests(TestCase):
             with self.assertRaises(TrialError):
                 verify_member(child)
 
+    def test_completed_current_import_only_isolates_a_missing_staged_item(self):
+        from library_package import verify_member
+        child=Mock(operation="destination-item",confirmed_current_import=True,partial_import=False)
+        child.read_back.side_effect=TrialError("HTTP404")
+        self.assertEqual(verify_member(child),dict(phase="failed",error="StagedItemNotFound"))
+        for operation,code in (("destination-readback","HTTP404"),("destination-item","HTTP403"),
+                               ("destination-item","HTTP429"),("destination-item","HTTP503")):
+            child.operation=operation
+            child.read_back.side_effect=TrialError(code)
+            with self.assertRaises(TrialError):
+                verify_member(child)
+
     @patch("pipeline_buffer.time",return_value=1000)
     def test_ramp_probes_only_one_stage_and_prioritizes_queued_verification(self,clock):
         import pipeline_buffer as buffer
