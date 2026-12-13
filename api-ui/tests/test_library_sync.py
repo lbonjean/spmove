@@ -637,3 +637,52 @@ class SyncTests(TestCase):
             with patch("library_job.inventory",return_value={"revisions":[]}) as full:
                 self.assertFalse(self.job.revalidate(child,final,publication=True))
                 full.assert_called_once()
+
+
+class DirectDeltaTests(TestCase):
+    def setUp(self):
+        self.link="https://graph.microsoft.com/v1.0/drives/src/root/delta"
+        self.item=dict(id="file",name="a.docx",eTag="tag",size=3,file={},
+                       parentReference=dict(id="dir",driveId="src"))
+        self.item["@microsoft.graph.downloadUrl"]="private-fixture"
+        self.cursor=dict(mode="current",page=1,link=self.link)
+        self.job=Mock(state=dict(sync="current",sourcedrive="src"))
+        self.source=self.job.source.return_value
+
+    def page(self,events):
+        return {"value":events,"@odata.deltaLink":self.link+"?end"}
+
+    def test_complete_row_avoids_item_get_but_checks_live_folder_and_excludes_sensitive_fields(self):
+        self.source.metadata.side_effect=[self.page([self.item]),dict(id="dir",folder={},root={})]
+        progress={}
+        sync.resolve_page(self.job,self.cursor,progress)
+        self.assertEqual(self.source.metadata.call_count,2)
+        row,=progress["batch"]["documents"]
+        self.assertEqual(row["deltaparent"],"dir")
+        self.assertEqual(row["path"],"a.docx")
+        self.assertNotIn("private-fixture",json.dumps(progress))
+        from library_job import matches_delta_file
+        self.assertTrue(matches_delta_file(row,self.item,"src"))
+        for change in (dict(name="b.docx"),dict(id="new"),dict(size=2),dict(remoteItem={"id":"other"}),
+                       dict(parentReference=dict(id="dir",driveId="other")),
+                       dict(parentReference=dict(id="new",driveId="src"))):
+            self.assertFalse(matches_delta_file(row,dict(self.item,**change),"src"))
+
+    def test_last_event_supersedes_complete_record_and_incomplete_rows_use_live_fetch(self):
+        for final in (dict(id="file"),dict(id="file",deleted={}),dict(self.item,remoteItem={"id":"other"}),
+                      dict(self.item,parentReference={"id":"dir"}),dict(self.item,size=True)):
+            files={}
+            self.source.metadata.return_value=self.page([self.item,final])
+            events,_,_=sync.read_delta(self.source,"src",self.cursor,files=files)
+            self.assertEqual(files,{})
+            self.assertEqual(events["file"],"deleted" in final)
+
+    def test_change_pass_still_uses_current_item_even_for_complete_event(self):
+        self.job.state["sync"]="changes"
+        self.source.metadata.side_effect=[self.page([self.item]),dict(self.item,name="new.docx"),
+                                          dict(id="dir",folder={},root={})]
+        progress={}
+        sync.resolve_page(self.job,self.cursor,progress)
+        row,=progress["batch"]["documents"]
+        self.assertEqual(row["path"],"new.docx")
+        self.assertNotIn("deltaparent",row)

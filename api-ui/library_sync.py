@@ -93,7 +93,7 @@ def promote(job, cursor):
     return True
 
 
-def read_delta(source, drive, cursor):
+def read_delta(source, drive, cursor, *, files=None):
     try:
         page = source.metadata(checked_link(drive,cursor["link"]))
     except HTTPError as error:
@@ -107,23 +107,37 @@ def read_delta(source, drive, cursor):
     link = checked_link(drive,page[keys[0]])
     if keys[0] == "@odata.nextLink" and link == cursor["link"]:
         raise TrialError("IncompleteDelta")
-    # Keep the last event per ID in this page. Re-resolve the live item for
-    # every occurrence across pages, where the verified baseline handles repeats.
+    # Only the last event per ID can supply an observation. Never persist
+    # arbitrary delta fields such as preauthenticated download URLs.
     events = {}
     for item in page["value"]:
         if not item.get("id"):
             raise TrialError("IncompleteDelta")
         events[item["id"]] = "deleted" in item
+        if files is not None:
+            files.pop(item["id"],None)
+            ref=item.get("parentReference") or {}
+            if (not any(k in item for k in ("deleted","folder","root","remoteItem","package"))
+                    and isinstance(item.get("file"),dict) and isinstance(ref,dict)
+                    and ref.get("driveId")==drive and isinstance(ref.get("id"),str) and ref["id"]
+                    and isinstance(item.get("name"),str) and item["name"]
+                    and isinstance(item.get("eTag"),str) and item["eTag"]
+                    and type(item.get("size")) is int and item["size"]>=0):
+                files[item["id"]]=dict(id=item["id"], name=item["name"], eTag=item["eTag"],
+                                       size=item["size"], file={}, parentReference={"id":ref["id"]})
     return events, ("next" if keys[0]=="@odata.nextLink" else "end"), link
 
 
 def resolve_page(job, cursor, progress):
     source, drive = job.source(), job.state["sourcedrive"]
-    events, key, link = read_delta(source, drive, cursor)
+    files = {} if cursor["mode"]=="current" and job.state.get("sync")=="current" else None
+    events, key, link = read_delta(source, drive, cursor, files=files)
     base = GRAPH + "/drives/" + segment(drive) + "/items/"
     parents = {}
 
     def fetch(reader, identity):
+        if files and identity in files:
+            return files[identity]
         item = reader.metadata(base + segment(identity) + "?$select=id,name,parentReference,eTag,file,folder,remoteItem,root,size")
         if (item.get("id") != identity or item.get("remoteItem") or
                 item.get("parentReference",{}).get("driveId",drive) != drive):
@@ -154,6 +168,8 @@ def resolve_page(job, cursor, progress):
                     folders.append(row)
                 elif "file" in item and row["etag"] and type(item.get("size")) is int and item["size"] >= 0:
                     row["versions"] = [{"bytes":item["size"]}]
+                    if files and item["id"] in files:
+                        row["deltaparent"]=item["parentReference"]["id"]
                     documents.append(row)
                 else:
                     raise TrialError("UnsupportedLibraryItem")

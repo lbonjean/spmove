@@ -334,3 +334,7 @@ Reuse up to three idle destination HTTPS connections for the duration of a curre
 ### Recovery outcome at 00:35 UTC
 
 The three isolated JPEG imports completed with 2,551,124, 3,870,327 and 7,523,300 bytes. For each, the original and observed revision digests matched, the comparison was verified, the outcome was created, the baseline source ETag matched the row, the destination ETag was present and the metadata-only flag was absent. The SWA reported 9,632 created, 30,687,656,338 bytes, four skipped, zero conflicts and 34 failures. The previous URL-category errors remain unexplained. Successful isolated import demonstrates recoverability for these items without identifying the causal factor. The 34 OneNote components still require independent resolution.
+
+### Reuse of direct-pass Graph observations
+
+[Graph driveItem delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0) can return repeated or partial drive items. Only the last event for an ID on a page can supply data. For new current passes, retain an allowlist of complete, local file fields in memory and continue resolving the parent chain live. Read all incomplete items, folders, history and changes-only events independently. Never checkpoint an entire delta response or file download URL. Require the current source identity, drive, name, parent, size and ETag in the existing publication check for these rows. The last observation before rollout was 6,910 documents on page 21 after 37 lookahead pages.

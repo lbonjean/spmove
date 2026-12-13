@@ -23,6 +23,17 @@ import library_batches
 import library_document
 import replacement
 
+def matches_delta_file(row, item, drive):
+    """Require a fresh identity and path check before using a delta observation."""
+    if not row.get("deltaparent"):
+        return True
+    parent=item.get("parentReference") or {}
+    return (item.get("id")==row["id"] and item.get("name")==row["path"].rsplit("/",1)[-1]
+            and parent.get("driveId")==drive and parent.get("id")==row["deltaparent"]
+            and isinstance(item.get("file"),dict) and not item.get("remoteItem")
+            and item.get("size")==row["versions"][0]["bytes"])
+
+
 def quick_xor(item):
     """Graph change marker only. Never count it as a cryptographic check."""
     try:
@@ -379,9 +390,12 @@ class LibraryJob(Trial):
                 outcome.update(outcome="indeterminate", reason="ChildImportUncertain")
                 return
         already_verified = progress.get("inline") and outcome.get("import",{}).get("phase") == "verified"
+        fields = "eTag"
+        if row.get("deltaparent"):
+            fields += ",id,name,parentReference,file,remoteItem,size"
         current = self.source().metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
-                                       "/items/" + segment(row["id"]) + "?$select=eTag")
-        if current["eTag"] != row["etag"]:
+                                       "/items/" + segment(row["id"]) + "?$select=" + fields)
+        if current["eTag"] != row["etag"] or not matches_delta_file(row,current,self.state["sourcedrive"]):
             if outcome.get("previous", {}).get("parked"):
                 replacement.restore(self, progress, row)
             if outcome.get("child"):
