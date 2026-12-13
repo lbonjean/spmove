@@ -107,7 +107,7 @@ In metadata mode, a missing drive revision author can be resolved using the corr
 
 ### Keeping the import queue supplied
 
-Run one delivery per queue function per instance and use parallelism inside each package. Reuse an unmodified verified TLS context with independent request handlers. Keep the 8,000-document checkpoint bound. Up to three times per active window, the coordinator can seal already verified, cleaned creations into a result page without advancing either Graph continuation. Retain active assignments, failures, warnings and folder ownership until the ordinary page boundary.
+Run one delivery per queue function per instance and use parallelism inside each package. Reuse an unmodified verified TLS context with independent request handlers. Keep the 8,000-document checkpoint bound. The coordinator can seal verified, cleaned creations into a result page without advancing either Graph continuation up to eight times per active window. After three such pages, require at most 1,200 retained folder rows, 1,000 deletions and 4,000 warnings before another early seal. Retain active assignments, failures, warnings and folder ownership until the ordinary page boundary.
 
 For small current files in dense folders, hold up to 32 MiB of payloads per package for a fresh grouped ID, ETag, size and file check after downloading. Require individual confirmation on any incomplete or ambiguous observation. A successful low destination quota response during verification pauses publication between durable groups. Rejections still pause the entire job. A successful source warning pauses new downloads and leaves submission and status checks available.
 

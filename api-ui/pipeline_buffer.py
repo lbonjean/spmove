@@ -9,6 +9,7 @@ import pipeline_store as store
 from transfer_limits import DEFAULT, MAXIMUM
 
 MAX_PACKAGES=16
+MAX_SEALS=8
 # Keep space for downloads and prepared work inside the existing working set.
 MAX_IMPORTS=MAXIMUM["upload"]
 # Five simultaneous publishers exhausted both tenants' quota in the rehearsal.
@@ -280,7 +281,12 @@ def seal_creations(job,progress):
     if (job.state.get("sync")!="current" or cursor["mode"]!="current"
             or not progress.get("pipeline") or "package" in progress
             or "next" not in batch or batch.get("aheadreason") or "end" in batch
-            or len(batch["documents"])<6500 or batch.get("seals",0)>=3):
+            or len(batch["documents"])<6500 or batch.get("seals",0)>=MAX_SEALS):
+        return
+    # Dense windows can keep feeding downloads after three early reports.
+    # Drain normally when retained non-document work would keep growing.
+    if batch.get("seals",0)>=3 and (len(batch["folders"])>1200 or len(batch["removed"])>1000
+                                  or len(progress["warnings"])>4000):
         return
     outcomes=progress["outcomes"]
     archived={k:v for k,v in outcomes.items() if "evidence" in v}

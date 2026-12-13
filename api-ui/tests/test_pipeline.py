@@ -1470,11 +1470,29 @@ class PipelineTests(TestCase):
         report(self.save,saved)
         for key in ("created","failed","warnings","scanned","writtenbytes","sampled","metadataonly","metadatabytes"):
             self.assertEqual(before[key],self.save.call_args.kwargs[key])
-        for key,value in (("seals",3),("aheadreason","overlap")):
+        for key,value in (("seals",8),("aheadreason","overlap")):
             batch[key]=value
             buffer.seal_creations(self.job,self.progress)
             self.assertEqual(cursor["page"],0)
             del batch[key]
+        batch["seals"]=3
+        for field,count in (("folders",1201),("removed",1001)):
+            with patch.dict(batch,{field:[{}]*count}):
+                buffer.seal_creations(self.job,self.progress)
+                self.assertEqual(cursor["page"],0)
+        with patch.dict(self.progress,warnings={str(i):{} for i in range(4001)}):
+            buffer.seal_creations(self.job,self.progress)
+            self.assertEqual(cursor["page"],0)
+        from copy import deepcopy
+        fourth=deepcopy(self.progress)
+        with patch.object(self.job,"checkpoint"),patch.object(self.job,"report"):
+            buffer.seal_creations(self.job,fourth)
+        self.assertEqual(fourth["batch"]["seals"],4)
+        self.assertEqual(fourth["batch"]["documents"],rows[4100:])
+        self.assertEqual(fourth["pipeline"],self.progress["pipeline"])
+        self.assertEqual(fourth["batch"]["next"],"pending")
+        self.assertEqual(fourth["outcomes"],{"4100":{"outcome":"failed"}})
+        self.assertNotIn("refillblocked",fourth)
         self.progress["pipeline"][0]["ids"].append("5")
         buffer.seal_creations(self.job,self.progress)
         self.assertEqual(cursor["page"],0)
