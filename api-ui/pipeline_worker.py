@@ -137,11 +137,13 @@ def consume(stage,body):
                     job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"
                 try:
                     if stage=="verify" and state.get("sync")=="current":
-                        from graph_metadata import DestinationReads
+                        from graph_metadata import DestinationReads, SourceReads
                         pressure.destination_reads=DestinationReads()
+                        pressure.source_reads=SourceReads()
                         try:
                             step,delay=pipeline_steps.advance(job,data,save)
                         finally:
+                            pressure.source_reads.close()
                             pressure.destination_reads.close()
                     else:
                         step,delay=pipeline_steps.advance(job,data,save)

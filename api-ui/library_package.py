@@ -352,6 +352,8 @@ def publish_ready(job,progress,rows):
         outcomes[row["id"]]["publishing"] = True
     job.checkpoint(progress)
 
+    metrics = {row["id"]:{} for row in chosen}
+
     def publish(row):
         from job_worker import cleanup
         identity = row["id"]
@@ -359,6 +361,7 @@ def publish_ready(job,progress,rows):
         state = result["import"]
         worker = LibraryJob(job.state,job.blobs,job.credential)
         worker.guard = job.guard
+        worker.publication_times = metrics[identity]
         worker._source = source.independent_reader()
         # The owner already persisted all publication intents. This path can
         # only publish the verified child and never submit or park another file.
@@ -373,6 +376,13 @@ def publish_ready(job,progress,rows):
 
     with ThreadPoolExecutor(max_workers=width(job.state)) as pool:
         futures = [pool.submit(publish,row) for row in chosen]
+    # Merge thread-local durations only after joining. These are aggregate
+    # request times and overlap across concurrent publication lanes.
+    stats = progress["sync"].get("timing")
+    if stats is not None:
+        for durations in metrics.values():
+            for key,elapsed in durations.items():
+                stats[key]=stats.get(key,0)+elapsed
     # The caller checkpoints a successful group after recording elapsed time.
     # On error, save completed peers here before propagating a retry.
     for future in futures:

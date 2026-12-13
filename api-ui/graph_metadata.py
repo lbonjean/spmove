@@ -55,29 +55,15 @@ def readers(source):
             connection.close()
 
 
-class DestinationReads:
+class DriveReads:
     """Exclusive sockets shared across short-lived threads in one verify delivery."""
 
     def __init__(self):
         from queue import LifoQueue
-        from threading import Lock
         self.idle = LifoQueue(maxsize=3)
-        self.drive_lock = Lock()
-        self.drive = None
-
-    def validate(self, graph, credential, site, drive):
-        """One successful membership lookup per delivery, identity and site/drive."""
-        from source_inventory import validate_drive
-        with self.drive_lock:
-            if self.drive and self.drive[0] is credential and self.drive[1:] == (site, drive):
-                graph._validated_drive = (site, drive)
-                return
-            validate_drive(graph, site, drive)
-            self.drive = (credential, site, drive)
 
     def close(self):
         from queue import Empty
-        self.drive = None
         while True:
             try:
                 self.idle.get_nowait().close()
@@ -87,7 +73,7 @@ class DestinationReads:
     def get(self, url, token, pressure):
         from queue import Empty, Full
         if not url.startswith(GRAPH + "/drives/"):
-            raise ValueError("Unexpected destination Graph URL")
+            raise ValueError("Unexpected drive Graph URL")
         try:
             conn = self.idle.get_nowait()
         except Empty:
@@ -104,12 +90,12 @@ class DestinationReads:
                 reusable = not response.will_close
                 if response.status == 404:
                     raise HTTPError(GRAPH, 404, "Metadata unavailable", response.headers, None)
-                pressure.observe(response.status, response.headers, "destination-info")
+                pressure.observe(response.status, response.headers, self.category)
                 return json.loads(raw)
         except HTTPError:
             raise
         except (HTTPException, OSError):
-            raise URLError("Destination metadata read interrupted") from None
+            raise URLError("Drive metadata read interrupted") from None
         finally:
             if reusable:
                 try:
@@ -118,3 +104,40 @@ class DestinationReads:
                     conn.close()
             else:
                 conn.close()
+
+
+class SourceReads(DriveReads):
+    category = "source-info"
+
+    def metadata(self, source, url):
+        try:
+            return self.get(url, source.token, source.pressure)
+        except HTTPError as error:
+            from copy_pressure import LocalBackoff
+            if not isinstance(error,LocalBackoff):
+                source.pressure.observe(error.code,error.headers,self.category)
+            raise
+
+
+class DestinationReads(DriveReads):
+    category = "destination-info"
+
+    def __init__(self):
+        from threading import Lock
+        super().__init__()
+        self.drive_lock = Lock()
+        self.drive = None
+
+    def close(self):
+        self.drive = None
+        super().close()
+
+    def validate(self, graph, credential, site, drive):
+        """One successful membership lookup per delivery, identity and site/drive."""
+        from source_inventory import validate_drive
+        with self.drive_lock:
+            if self.drive and self.drive[0] is credential and self.drive[1:] == (site, drive):
+                graph._validated_drive = (site, drive)
+                return
+            validate_drive(graph, site, drive)
+            self.drive = (credential, site, drive)

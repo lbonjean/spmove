@@ -105,6 +105,15 @@ class DestinationReader:
 
 
 class LibraryJob(Trial):
+    def request(self, operation, url, *args, **kwargs):
+        stats=vars(self).get("publication_times")
+        if stats is None:
+            return super().request(operation,url,*args,**kwargs)
+        key={"destination-path":"pubpath","published-revisions":"pubversions",
+             "read-staged-file":"pubstage","publish-new-file":"pubmove"}.get(operation,"pubother")
+        with timed(stats,key):
+            return super().request(operation,url,*args,**kwargs)
+
     def check_cancel(self, force=False):
         """The leased worker installs a throttled cancellation check during preview."""
 
@@ -411,8 +420,12 @@ class LibraryJob(Trial):
         fields = "eTag"
         if row.get("deltaparent"):
             fields += ",id,name,parentReference,file,remoteItem,size"
-        current = self.source().metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
-                                       "/items/" + segment(row["id"]) + "?$select=" + fields)
+        url = GRAPH + "/drives/" + segment(self.state["sourcedrive"]) + "/items/" + segment(row["id"]) + "?$select=" + fields
+        with timed(vars(self).get("publication_times"),"pubsource"):
+            source = self.source()
+            pressure = getattr(source,"pressure",None)
+            pool = vars(pressure).get("source_reads") if pressure else None
+            current = pool.metadata(source,url) if pool is not None else source.metadata(url)
         if current["eTag"] != row["etag"] or not matches_delta_file(row,current,self.state["sourcedrive"]):
             if outcome.get("previous", {}).get("parked"):
                 replacement.restore(self, progress, row)

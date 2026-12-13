@@ -160,3 +160,52 @@ class DestinationTests(unittest.TestCase):
         reads.close()
         self.assertEqual(connect.return_value.close.call_count,2)
         self.assertEqual(connect.return_value.request.call_count,2)
+
+    @patch("graph_metadata.HTTPSConnection")
+    def test_publication_source_uses_separate_sockets_and_shared_backoff(self,connect):
+        from copy_pressure import Pressure, LocalBackoff
+        from graph_metadata import SourceReads, DestinationReads
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock
+        source=SimpleNamespace(token="fixture",pressure=Pressure())
+        pool=SourceReads()
+        dest=DestinationReads()
+        left,right=MagicMock(),MagicMock()
+        connect.side_effect=[left,right]
+        for conn in (left,right):
+            response=conn.getresponse.return_value.__enter__.return_value
+            response.headers={}
+            response.status=200
+            response.read.return_value=b'{"id":"a"}'
+            response.will_close=False
+        url=GRAPH+"/drives/b/items/a"
+        with self.assertRaises(ValueError):
+            pool.metadata(source,"https://other.invalid/drives/b/items/a")
+        connect.assert_not_called()
+        self.assertEqual(pool.metadata(source,url),{"id":"a"})
+        dest.get(url,"other",source.pressure)
+        response=left.getresponse.return_value.__enter__.return_value
+        response.status=429
+        response.headers={"Retry-After":"92"}
+        with self.assertRaises(HTTPError):
+            pool.metadata(source,url)
+        with self.assertRaises(LocalBackoff):
+            dest.get(url,"other",source.pressure)
+        self.assertEqual(source.pressure.signals,{"source-info-429":1})
+        self.assertEqual(source.pressure.delay,92)
+        self.assertEqual(left.request.call_count,2)
+        self.assertEqual(right.request.call_count,1)
+        self.assertTrue(all(c.args==("GET","/v1.0/drives/b/items/a") for c in left.request.call_args_list))
+        left.close.assert_called_once()
+        right.close.assert_called_once()
+
+    @patch("trial_import.Trial.request")
+    def test_publication_timing_keeps_only_fixed_operation_categories(self,request):
+        from library_job import LibraryJob
+        worker=LibraryJob.__new__(LibraryJob)
+        worker.publication_times={}
+        request.return_value={"id":"value"}
+        for op in ("destination-path","read-staged-file","publish-new-file","published-revisions","private"):
+            self.assertEqual(worker.request(op,"private"),{"id":"value"})
+        self.assertEqual(set(worker.publication_times),{"pubpath","pubstage","pubmove","pubversions","pubother"})
+        self.assertTrue(all(isinstance(t,int) for t in worker.publication_times.values()))
