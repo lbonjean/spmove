@@ -236,7 +236,11 @@ class Trial:
                     if isinstance(cost,int):
                         add(stats,"crypto",cost)
             with timed(stats,"sourcetag"):
-                verify_before_dispatch(source,members)
+                progress = None
+                if (getattr(self,"prepared_package",False) and mode=="current"
+                        and self.job_owner.state.get("sync")=="current"):
+                    progress = self.progress
+                verify_before_dispatch(source,members,progress)
             save("dispatching")
             with timed(stats,"dispatch"):
                 result = self.request("create-migration-job", api + "/site/CreateMigrationJobEncrypted",
@@ -671,7 +675,7 @@ def stage_current(package,members,prepared,source,content,key,drive):
         return list(pool.map(bounded,range(len(members))))
 
 
-def verify_before_dispatch(source,members):
+def verify_before_dispatch(source,members,progress=None):
     """All source versions must still match before recording the dispatch intent."""
     from graph_metadata import readers
     def verify(pair):
@@ -687,4 +691,6 @@ def verify_before_dispatch(source,members):
         verify((0,members[0]))
         return
     with readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
-        list(pool.map(verify,enumerate(members)))
+        from dispatch_check import grouped
+        checked = grouped(reader,members,progress) if progress is not None and len(members)>=32 else set()
+        list(pool.map(verify,(pair for pair in enumerate(members) if pair[0] not in checked)))

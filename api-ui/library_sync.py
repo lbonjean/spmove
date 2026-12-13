@@ -134,6 +134,7 @@ def resolve_page(job, cursor, progress):
     events, key, link = read_delta(source, drive, cursor, files=files)
     base = GRAPH + "/drives/" + segment(drive) + "/items/"
     parents = {}
+    child_counts = {}
 
     def fetch(reader, identity):
         if files and identity in files:
@@ -151,6 +152,9 @@ def resolve_page(job, cursor, progress):
             folder = fetch(source,identity)
             if "folder" not in folder:
                 raise TrialError("InvalidSourceParent")
+            count = (folder["folder"] or {}).get("childCount")
+            if type(count) is int and count>=0:
+                child_counts[identity]=count
             parents[identity] = "" if "root" in folder else (
                 parent_path(folder["parentReference"]["id"],seen | {identity}) + component(folder["name"]) + "/")
         return parents[identity]
@@ -170,6 +174,8 @@ def resolve_page(job, cursor, progress):
                     row["versions"] = [{"bytes":item["size"]}]
                     if files and item["id"] in files:
                         row["deltaparent"]=item["parentReference"]["id"]
+                        if row["deltaparent"] in child_counts:
+                            row["parentcount"]=child_counts[row["deltaparent"]]
                     documents.append(row)
                 else:
                     raise TrialError("UnsupportedLibraryItem")

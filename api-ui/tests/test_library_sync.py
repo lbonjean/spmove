@@ -685,12 +685,13 @@ class DirectDeltaTests(TestCase):
         return {"value":events,"@odata.deltaLink":self.link+"?end"}
 
     def test_complete_row_avoids_item_get_but_checks_live_folder_and_excludes_sensitive_fields(self):
-        self.source.metadata.side_effect=[self.page([self.item]),dict(id="dir",folder={},root={})]
+        self.source.metadata.side_effect=[self.page([self.item]),dict(id="dir",folder={"childCount":123},root={})]
         progress={}
         sync.resolve_page(self.job,self.cursor,progress)
         self.assertEqual(self.source.metadata.call_count,2)
         row,=progress["batch"]["documents"]
         self.assertEqual(row["deltaparent"],"dir")
+        self.assertEqual(row["parentcount"],123)
         self.assertEqual(row["path"],"a.docx")
         self.assertNotIn("private-fixture",json.dumps(progress))
         from library_job import matches_delta_file
