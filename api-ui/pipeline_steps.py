@@ -278,6 +278,8 @@ def advance(job,data,save):
             package.service_clock=data.setdefault("serviceClock",{})
             data["polls"]=data.get("polls",0)+1
             package.verify(update)
+            if state["phase"]=="submitted":
+                data["lastPollAt"]=time()
         if state["phase"]=="submitted":
             if data["polls"]>=4 and not data.get("diagnosis"):
                 data["diagnosis"]=diagnose_wait(package)

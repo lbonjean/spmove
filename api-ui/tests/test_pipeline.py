@@ -153,6 +153,55 @@ class PipelineTests(TestCase):
             queue.return_value.__enter__.return_value.send_message.assert_called_once_with(
                 self.uid+"/"+data["key"],visibility_timeout=16)
 
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_large_started_import_cannot_block_small_packages_after_quiet_restart(self,clock):
+        import pipeline_buffer as buffer
+        self.rows[0]["versions"]=[dict(bytes=11_698_959_872)]
+        self.progress["pipeline"]=[]
+        for _ in range(3):
+            self.assertTrue(parent.refill(self.job,self.progress))
+        groups=[parent.initial(self.job,self.progress,g) for g in self.progress["pipeline"]]
+        for d in groups:
+            d["step"]="prepared"
+            work=d["local"]["package"]
+            work["import"]=dict(d["local"]["outcomes"][work["ids"][0]]["import"],job=d["key"])
+        active=groups[0]
+        active.update(step="status",admitted=1,submittedAt=650,polls=4)
+        state=active["local"]["package"]["import"]
+        uid=str(uuid4())
+        state.update(phase="submitted",importid=uid)
+        start=dict(JobId=uid,Time="12/13/2026 10:11:30.123",Event="JobStart")
+        with patch.object(Package,"request",return_value=dict(Logs=[start],NextToken=7)),patch.object(
+                steps,"time",return_value=990),patch.object(steps,"diagnose_wait",return_value="JobStart"):
+            self.assertEqual(steps.advance(self.job,active,Mock()),("status",60))
+        def capacity(items=groups,**extra):
+            cursor=dict(importwindow=dict(limit=1,success=0),largesuccess=1,probeafter=999)
+            cursor.update(extra)
+            return buffer.capacity(self.job,cursor,items)
+        self.assertEqual(capacity(),2)
+        self.assertEqual(capacity(groups[:2]),1)
+        self.assertEqual(capacity(groups+[dict(step="readback")]),1)
+        self.assertEqual(capacity(probeafter=1001),1)
+        self.assertEqual(capacity(largesuccess=0),1)
+        self.job.transfer_limits=dict(download=2,upload=1)
+        self.assertEqual(capacity(),1)
+        self.job.transfer_limits["upload"]=4
+        self.job.download_paused=True
+        self.assertEqual(capacity(),1)
+        self.job.download_paused=False
+        for obj,change in ((active,dict(lastPollAt=899)),(active,dict(submittedAt=890)),
+                           (active,dict(limited="HTTP429")),(groups[1],dict(error="SharedBackoff")),
+                           (active["serviceClock"],dict(ambiguous=True)),(active["serviceClock"],dict(JobStart=None)),
+                           (state,dict(lastevent="JobQueued")),(state,dict(phase="dispatching")),
+                           (groups[2]["local"]["batch"]["documents"][0]["versions"][0],dict(bytes=300_000_000))):
+            with patch.dict(obj,change):
+                self.assertEqual(capacity(),1,change)
+        with patch.object(Package,"request",return_value=dict(Logs=[dict(start,Event="JobWarning"),start],NextToken=8)),patch.object(
+                steps,"time",return_value=995):
+            self.assertEqual(steps.advance(self.job,active,Mock()),("status",60))
+        self.assertTrue(active["serviceClock"]["issue"])
+        self.assertEqual(capacity(),1)
+
     def test_service_clock_tracks_only_this_import_across_status_deliveries(self):
         data=self.group()
         data.update(step="status")

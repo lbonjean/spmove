@@ -91,6 +91,39 @@ def recent_import(data,now):
     return data.get("admitted")==1 and clean_import(data,now) and now-300<data["submittedAt"]
 
 
+def large_in_service(states,now):
+    """Only overlap an acknowledged singleton after a recent healthy poll."""
+    from library_package import CURRENT_BYTES, volume
+    active=[d for d in states if d["step"]=="status"]
+    ready=[d for d in states if d["step"]=="prepared"]
+    if (len(active)!=1 or len(ready)<2 or any(d["step"] not in ("status","prepared","download","package")
+            or d.get("error") or d.get("limited") for d in states)):
+        return False
+    data=active[0]
+    clock=data.get("serviceClock",{})
+    local=data["local"]
+    work=local["package"]
+    state=work.get("import",{})
+    rows=local.get("batch",{}).get("documents",[])
+    if (data.get("admitted")!=1 or data.get("polls",0)<3 or data.get("attempts")
+            or not 0<data.get("submittedAt",0)<=now-180 or not now-90<data.get("lastPollAt",0)<=now
+            or not clock.get("JobStart") or clock.get("JobEnd") or clock.get("ambiguous") or clock.get("issue")
+            or state.get("phase")!="submitted" or not state.get("importid") or state.get("partial")
+            or state.get("lastevent") not in ("JobStart","JobProgress")
+            or len(rows)!=1 or work.get("deferred") or work.get("ids")!=[rows[0]["id"]]
+            or volume(rows[0])<1_000_000_000):
+        return False
+    # No verifier is busy, so normal admission takes the oldest prepared group.
+    for candidate in ready:
+        group=candidate["local"]["package"]
+        members=candidate["local"]["batch"]["documents"]
+        if (group.get("deferred") or group.get("import",{}).get("phase")!="preparing"
+                or not members or [r["id"] for r in members]!=group.get("ids")
+                or sum(map(volume,members))>CURRENT_BYTES):
+            return False
+    return True
+
+
 def completed_imports(pending):
     """Free look-ahead space only. The parent still owns every pending member."""
     from library_package import CURRENT_ITEMS
@@ -149,6 +182,11 @@ def capacity(job,cursor,states):
     if now<cursor.get("probeafter",0) or window["limit"]+verify["limit"]>=MAX_PACKAGES-2:
         return window["limit"]
     waiting=any(d["step"]=="readback" for d in states)
+    if (window["limit"]==1 and maximum>=2 and cursor.get("largesuccess",0)>0
+            and not vars(job).get("download_paused") and large_in_service(states,now)):
+        window.update(limit=2,success=0)
+        cursor["probeafter"]=now+STEP_SECONDS
+        return 2
     # A full set of independently acknowledged jobs is evidence of admission
     # only. Never count them as completed or infer additional Graph capacity.
     restart=(window["limit"]==1 and not vars(job).get("download_paused")

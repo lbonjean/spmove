@@ -487,6 +487,8 @@ class Trial:
             from import_clock import observe
             observe(self.service_clock,job_id,events)
         issues = [e for e in events if e.get("Event") in ("JobFatalError", "JobError", "JobWarning")]
+        if issues and "service_clock" in vars(self):
+            self.service_clock["issue"]=True
         def summary(event):
             text = str(event.get("Message") or event.get("ErrorMessage") or event.get("ErrorCode") or "unspecified")
             text = re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+|[A-Za-z0-9+/=_-]{24,}", "[redacted]", text)
