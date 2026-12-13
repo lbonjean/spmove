@@ -60,6 +60,8 @@ def download(package):
                            trust_import=state.get("trustImport") is True)
             if blocks is not None and getattr(blocks,"source_responses",None):
                 package.progress["outcomes"][item]["sourceResponses"]=blocks.source_responses
+                if getattr(blocks,"source_resumed",False) is True:
+                    package.progress["outcomes"][item]["sourceResumed"]=True
             child.guard()
             child.report("inventory.json",rows)
         if (rows["siteId"],rows["driveId"],rows["itemId"])!=(site,drive,item):

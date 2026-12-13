@@ -1,4 +1,5 @@
 from io import BytesIO
+from http.client import IncompleteRead
 from unittest import TestCase
 from unittest.mock import Mock,patch
 from urllib.error import HTTPError
@@ -111,7 +112,6 @@ class RangeTests(TestCase):
             ("range",reply(b"abcdefgh",**{"Content-Range":"bytes 7-14/19"})),
             ("range",reply(b"abcdefgh",**{"Content-Range":"bytes 8-15/20"})),
             ("length",reply(b"abc",**{"Content-Range":"bytes 8-15/19"})),
-            ("short",reply(b"ab",**{"Content-Range":"bytes 8-15/19","Content-Length":"8"})),
             ("extra",reply(b"123456789",**{"Content-Range":"bytes 8-15/19","Content-Length":"8"})),
             ("encoding",reply(b"abcdefgh",**{"Content-Encoding":"gzip"})),
             ("status",reply(self.payload,200)),
@@ -126,6 +126,75 @@ class RangeTests(TestCase):
                 self.assertEqual(set(evidence),{"expected","received","complete","reason"})
                 self.assertEqual(self.graph.http.open.call_count,2)
                 self.blocks.finish.assert_not_called()
+
+    def short(self,first=8,count=2):
+        return reply(self.payload[first:first+count],
+                     **{"Content-Range":f"bytes {first}-15/19","Content-Length":str(16-first)})
+
+    def test_short_part_continues_at_first_missing_byte_with_original_boundary(self):
+        parts=self.parts()
+        suffix=reply(self.payload[10:16],**{"Content-Range":"bytes 10-15/19"})
+        self.graph.http.open.side_effect=[parts[0],self.short(),suffix,parts[2]]
+        self.read()
+        self.assertEqual(self.payload,self.content)
+        self.assertTrue(self.blocks.source_resumed)
+        self.assertEqual(self.blocks.source_responses,4)
+        self.assertEqual([c.args[0]._content_interval[1:] for c in self.graph.http.open.call_args_list],
+                         [(0,7),(8,15),(10,15),(16,18)])
+        self.blocks.finish.assert_called_once()
+
+    def test_half_read_is_never_double_counted_and_changed_tag_stops_commit(self):
+        parts=self.parts()
+        first=parts[0]
+        first.read=Mock(side_effect=[self.payload[:1],IncompleteRead(self.payload[1:2])])
+        suffix=reply(self.payload[1:8],**{"Content-Range":"bytes 1-7/19"})
+        self.graph.http.open.side_effect=[first,suffix,*parts[1:]]
+        before=self.graph.metadata.return_value
+        self.graph.metadata.side_effect=[before,dict(before,eTag="changed")]
+        with self.assertRaisesRegex(ValueError,"Source file changed"):
+            self.read()
+        self.assertEqual(self.payload,self.content)
+        self.blocks.finish.assert_not_called()
+
+    def test_second_interruption_or_wrong_suffix_never_triggers_a_third_read(self):
+        for suffix,reason in (
+            (self.short(10),"short"),
+            (reply(self.payload[10:16],**{"Content-Range":"bytes 10-15/20"}),"range"),
+            (reply(self.payload,200),"status"),
+        ):
+            with self.subTest(reason=reason):
+                self.graph.http.open.reset_mock()
+                self.graph.http.open.side_effect=[self.parts()[0],self.short(),suffix]
+                with self.assertRaises(RevisionSizeMismatch) as caught:
+                    self.read()
+                self.assertEqual(caught.exception.transfer["reason"],reason)
+                self.assertEqual(self.graph.http.open.call_count,3)
+                self.blocks.finish.assert_not_called()
+
+    def test_connection_reset_uses_one_continuation_across_all_parts(self):
+        first=self.parts()[0]
+        first.read=Mock(side_effect=ConnectionResetError())
+        self.graph.http.open.side_effect=[first,self.parts()[0],self.short()]
+        with self.assertRaises(RevisionSizeMismatch):
+            self.read()
+        self.assertEqual(self.graph.http.open.call_count,3)
+        self.assertEqual(self.content,self.payload[:10])
+        self.blocks.finish.assert_not_called()
+
+    def test_no_extra_source_request_on_storage_failure_or_quota_notice(self):
+        self.graph.pressure=Mock(low=True)
+        self.graph.http.open.side_effect=[self.parts()[0],self.short()]
+        with self.assertRaises(RevisionSizeMismatch):
+            self.read()
+        self.assertEqual(self.graph.http.open.call_count,2)
+        self.graph.http.open.reset_mock()
+        self.graph.pressure=None
+        self.blocks.write.side_effect=ConnectionResetError()
+        self.graph.http.open.side_effect=self.parts()
+        with self.assertRaises(ConnectionResetError):
+            self.read()
+        self.graph.http.open.assert_called_once()
+        self.blocks.finish.assert_not_called()
 
     def test_throttle_stops_the_stream_without_another_request(self):
         self.graph.pressure=Mock()

@@ -19,18 +19,21 @@ class RevisionSizeMismatch(ValueError):
 
 
 def stream(graph,url,size,blocks):
-    """Use consecutive 4 MiB aligned ranges with a fixed maximum request count."""
+    """Use bounded parts and at most one continuation per file before commit."""
     unit=4*MIB
     span=max(SPAN,((size+MAX_REQUESTS*unit-1)//(MAX_REQUESTS*unit))*unit)
     offset=0
     parts=0
+    last=-1
+    resumed=False
     def mismatch(reason):
         return RevisionSizeMismatch(before_content=False,observation=dict(
             reason=reason,received=offset,expected=size,complete=parts))
 
     while offset<size:
         blocks.guard()
-        last=min(offset+span,size)-1
+        if offset>last:
+            last=min(offset+span,size)-1
         # Ask Graph for a fresh redirect. Only the redirected request carries
         # Range. No signed address survives in the inventory or checkpoint.
         try:
@@ -47,7 +50,7 @@ def stream(graph,url,size,blocks):
             if response.status==206:
                 if headers.get("Content-Range")!=f"bytes {offset}-{last}/{size}":
                     raise mismatch("range")
-            elif response.status==200 and offset==0 and "Content-Range" not in headers:
+            elif response.status==200 and offset==0 and not resumed and "Content-Range" not in headers:
                 # The provider may ignore the initial range and send the
                 # entire file. Accept that response only at its full length.
                 last=size-1
@@ -55,18 +58,31 @@ def stream(graph,url,size,blocks):
                 raise mismatch("status")
             if "Content-Length" in headers and headers["Content-Length"]!=str(last-offset+1):
                 raise mismatch("length")
-            try:
-                while offset<=last:
+            while offset<=last:
+                try:
                     chunk=response.read(min(MIB,last-offset+1))
-                    if not chunk:
-                        raise mismatch("short")
-                    if len(chunk)>last-offset+1:
-                        raise mismatch("extra")
-                    blocks.write(chunk)
-                    offset+=len(chunk)
-                if response.read(1):
+                except (IncompleteRead,ConnectionResetError):
+                    # Bytes not handed to staging are still missing.
+                    break
+                if not chunk:
+                    break
+                if len(chunk)>last-offset+1:
                     raise mismatch("extra")
-            except IncompleteRead:
-                raise mismatch("short") from None
+                blocks.write(chunk)
+                offset+=len(chunk)
+            if offset>last:
+                try:
+                    if response.read(1):
+                        raise mismatch("extra")
+                except (IncompleteRead,ConnectionResetError):
+                    raise mismatch("short") from None
+        if offset<=last:
+            # Keep the original end and all uncommitted blocks. A fresh
+            # redirect must yield exactly the missing suffix as a 206.
+            if resumed or getattr(getattr(graph,"pressure",None),"low",False):
+                raise mismatch("short")
+            resumed=True
+            continue
         parts+=1
-    return parts
+    blocks.source_resumed=resumed
+    return parts+int(resumed)
