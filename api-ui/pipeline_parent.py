@@ -478,7 +478,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 or bool(data["local"]["package"].get("historyStaging"))!=("upgrades" in group)
                 or not selection_valid(data["local"],group["ids"])):
             raise TrialError("PackageIdentityMismatch")
-        if data["step"]=="uncertain" and job.state.get("statusseal"):
+        if data["step"]=="uncertain" and job.state.get("statusseal") and data.get("pollFault")!="HTTP500":
             from package_continuation import resume_poll
             data=resume_poll(job,blob,data)
             if data is None:
@@ -488,6 +488,9 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         states.append(data)
         if data["step"]!="fallback":
             visible["outcomes"].update(data["local"]["outcomes"])
+    if any(d["step"]=="uncertain" and d.get("pollFault")=="HTTP500" for d in states):
+        from package_continuation import withhold_failed_status
+        withhold_failed_status(job,progress,states)
     stages=",".join(d["step"] for d in states)
     import_clock.record(progress["sync"],states)
     signals=[d["limited"] for d in states if d.get("limited")]
@@ -539,7 +542,13 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             progress["outcomes"][key]=dict(local["outcomes"][key],outcome="failed",reason=reason)
             visible["outcomes"][key]=progress["outcomes"][key]
         local=selected_members(local)
-        if data["step"]=="fallback":
+        if data["step"]=="withheld":
+            failure_index.package_issue(cursor,"service","ImportStatusUnavailable",len(local["outcomes"]))
+            for key,result in local["outcomes"].items():
+                retain(job,result)
+                progress["outcomes"][key]=dict(result,outcome="failed",reason="ImportStatusUnavailable")
+                visible["outcomes"][key]=progress["outcomes"][key]
+        elif data["step"]=="fallback":
             # The worker exhausted preparation without any dispatch. Preserve
             # this attempt and never manufacture a second identity for a retry.
             failure_index.package_issue(cursor,data.get("failedStage","preparing"),data.get("error"),len(local["outcomes"]))

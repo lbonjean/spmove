@@ -125,19 +125,27 @@ def retry(job,data,error,pressure):
     if pressure.status:
         code="HTTP"+str(pressure.status)
         delay=str(pressure.delay)
-    if data["step"]=="status" and phase=="submitted":
-        # A status response can fail independently of an accepted import.
+    if data["step"]=="download" or (data["step"]=="status" and phase=="submitted"):
         # Keep a bounded category, never an exception message or a URL.
-        data["pollFault"]=code if code in (
+        field="pollFault" if data["step"]=="status" else "downloadFault"
+        data[field]=code if code in (
             "HTTP400","HTTP401","HTTP403","HTTP404","HTTP408","HTTP409","HTTP429",
             "HTTP500","HTTP502","HTTP503","HTTP504","TimeoutError","URLError","IncompleteRead",
             "KeyError","ValueError","AttributeError","TypeError","JSONDecodeError",
+            "ConnectionAbortedError","BrokenPipeError","RemoteDisconnected","SSLError",
+            "ServiceResponseTimeoutError","HttpResponseError","ResourceNotFoundError",
             "ConnectionResetError","ServiceRequestError","ServiceResponseError") else "Other"
     data["error"]=code if code in ("HTTP429","HTTP503","HTTP403","HTTP404","HTTP409","TimeoutError",
         "ValueError","SourceChangedSincePreview","TrialError","ResourceNotFoundError","KeyError",
         "AttributeError","TypeError","JobEvidenceChanged","MissingImportId","MetadataConnectionLost",
         "URLError","IncompleteRead","ConnectionResetError","ServiceRequestError","ServiceResponseError") else "StageError"
     data["attempts"]=data.get("attempts",0)+1
+    if data["step"]=="status" and phase=="submitted" and code=="HTTP500":
+        # GetMigrationJobProgress explicitly disallows retrying HTTP 500.
+        category=getattr(error,"status_category",None)
+        data["serviceFault"]=category if category in ("JobNotFound","JobStatusExpired") else "Internal"
+        data["step"]="uncertain"
+        return
     if code in ("HTTP429","HTTP503"):
         seconds=max(int(delay) if str(delay).isdecimal() else 0,min(900,30*2**min(5,data["attempts"])))
         data["limited"]=code

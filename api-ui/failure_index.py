@@ -8,7 +8,7 @@ from staging_names import notebook
 
 STAGES = ("download","package","import","preparing","service")
 REASONS = ("HTTP403","HTTP404","HTTP409","HTTP429","HTTP503","TimeoutError","SourceChangedSincePreview",
-           "JobEvidenceChanged","ImportErrors","FatalError","ValueError","StageError")
+           "JobEvidenceChanged","ImportErrors","FatalError","ValueError","StageError","ImportStatusUnavailable")
 
 
 def package_issue(cursor,stage,reason,count):

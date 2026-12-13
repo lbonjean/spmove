@@ -312,6 +312,9 @@ def report(save, progress, phase="preparing", **extra):
         extra.update(downloadsample="",downloaddepth="",downloadempty="",downloadfiles="",downloadready="")
     extra.setdefault("importevent",package.get("import",{}).get("lastevent",""))
     extra.update(queuedpackages=str(cursor.get("queuedpackages",0)),queuedpolls=str(cursor.get("queuedpolls",0)))
+    if cursor.get("withheldImports"):
+        extra["withheldfiles"]=str(sum(r["count"] for r in cursor["withheldImports"].values()))
+        extra["withheldslots"]=str(len(cursor["withheldImports"]))
     save(phase,stage="sync",notebookfailed=failure_index.count(progress,totals["failed"]),stagechecks=checks,timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
          pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
          difffields=cursor.get("difffields",""),issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
@@ -398,6 +401,9 @@ def run(job, save):
     roll_window(job,progress,close_results)
     pipeline_parent.adopt(job,progress)
     if "pipeline" in progress and pipeline_parent.reconcile(job,progress,save):
+        return
+    if (cursor.get("withheldImports") and len(cursor["withheldImports"])>=job.transfer_limits["upload"]):
+        report(save,progress)
         return
     failure_index.catch_up(job,cursor)
     stats = cursor.setdefault("timing",{})

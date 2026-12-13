@@ -1,5 +1,6 @@
 """Run the controlled import against the two explicitly selected SharePoint sites."""
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPException
 import base64
 import hashlib
 import json
@@ -31,6 +32,17 @@ class TrialError(Exception):
         self.code = code
         self.retry_after = retry_after
         super().__init__(code)
+
+
+def status_error_category(response):
+    """Keep only the documented progress error codes, never the error text."""
+    try:
+        body=json.loads(response.read(8192))
+        value=body.get("error",body.get("odata.error",{})).get("code","")
+        code=str(value).partition(",")[0].strip()
+        return {"-2147213145":"JobNotFound","-2147213146":"JobStatusExpired"}.get(code,"Internal")
+    except (ValueError,TypeError,AttributeError,OSError,HTTPException,RecursionError):
+        return "Internal"
 
 
 class Trial:
@@ -95,8 +107,11 @@ class Trial:
             if pressure:
                 pressure.observe(error.code,error.headers,category)
             delay = (error.headers or {}).get("Retry-After", "")
+            failure=TrialError("HTTP" + str(error.code), delay)
+            if operation=="migration-progress" and error.code==500:
+                failure.status_category=status_error_category(error)
             error.close()
-            raise TrialError("HTTP" + str(error.code), delay) from None
+            raise failure from None
 
     def report(self, name, data):
         blob = self.blobs.get_blob_client("jobs", self.job + "/" + name)

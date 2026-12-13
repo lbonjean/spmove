@@ -12,7 +12,7 @@ type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
 type Job=ProgressJob & {job:string,metadataonly?:string,sampled?:string,metadatabytes?:string,sampledstopped?:string,limits?:Limits,downloadactive?:number,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
  currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,fieldwarnings?:string,cleaned?:string,
- revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string,continueRemaining?:boolean,continueStatus?:boolean,unconfirmed?:string}
+ revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string,continueRemaining?:boolean,continueStatus?:boolean,unconfirmed?:string,withheldfiles?:string,withheldslots?:string}
 const user=ref(''), ready=ref(false), busy=ref(false), error=ref(''), notice=ref('')
 const statusError=ref(''), checked=ref(0)
 let refreshId=0, lastShown=0
@@ -203,10 +203,11 @@ onUnmounted(()=>clearInterval(timer))
    <Button type="button" label="Importstatus controleren en doorgaan" :disabled="busy" @click="run(()=>continueStatus(j.job))"/>
   </template>
   <template v-if="j.continueRemaining">
-   <p role="alert">Een afgerond pakket mist bestandsresultaten. De Worker controleert eerst het pakket en de reservering van de doelbibliotheek.</p>
+   <p role="alert">Een pakket mist een bevestigd eindresultaat. De Worker controleert eerst het pakket en de reservering van de doelbibliotheek.</p>
    <Button type="button" label="Resterend werk voortzetten" :disabled="busy" @click="run(()=>continueRemaining(j.job))"/>
   </template>
   <p v-if="Number(j.unconfirmed)">Zonder bevestigd eindresultaat in het afgesloten pakket · {{j.unconfirmed}}. Deze bestanden worden niet opnieuw aangeboden.</p>
+  <p v-if="Number(j.withheldfiles)" role="status">SharePoint kon de importstatus van {{j.withheldfiles}} bestanden niet bevestigen. Ze blijven ongepubliceerd en tellen mee als mislukt. Gereserveerde importplaatsen · {{j.withheldslots}}.</p>
   <Button v-if="['inventory-requested','inventorying'].includes(j.phase)" type="button" severity="danger" outlined
     label="Inventarisatie afbreken" :disabled="busy" @click="run(()=>cancelInventory(j.job))"/>
   <p v-if="j.versioncount!=null && j.phase!=='preview'">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>

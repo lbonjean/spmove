@@ -255,6 +255,12 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** resume only the saved status cursor once for that import ID, keeping prior evidence and the existing verification and publication requirements
 - **AND** refuse approval for an unknown acknowledgement, a modified record, a competing owner or a repeat review
 
+#### Scenario: The service cannot provide progress for an acknowledged package
+- **WHEN** a current-only metadata import has a unique acknowledgement and a status GET returns HTTP 500 before any publication
+- **THEN** stop polling the affected ID, preserve its private evidence and withhold its files as failures with no baseline or publication
+- **AND** keep its submission charged to the configured upload ceiling, continue unrelated work and retain the prior change checkpoint
+- **AND** preserve the stop on an unacknowledged, ambiguous, changed or previously published package
+
 #### Scenario: An already closed source identity reappears during the same direct pass
 - **WHEN** a later change page repeats an identity already reported as failed or conflicted on a closed result page
 - **THEN** retain the original result exactly once and do not read its versions or schedule another copy even after a rename

@@ -172,7 +172,10 @@ def capacity(job,cursor,states):
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
     verify=cursor.setdefault("verifywindow",dict(limit=2,success=0))
     now=int(time())
-    maximum=vars(job).get("transfer_limits",DEFAULT)["upload"]
+    maximum=vars(job).get("transfer_limits",DEFAULT)["upload"]-len(cursor.get("withheldImports",{}))
+    if maximum<=0:
+        window.update(limit=1,success=0)
+        return 0
     window["limit"]=min(maximum,window["limit"])
     if verify["limit"]>MAX_VERIFY:
         # Older leases may still occupy the previous slots. Let them drain

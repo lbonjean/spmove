@@ -11,29 +11,38 @@ from trial_import import TrialError
 
 
 def eligible(state):
-    return (state.get("kind")=="library" and state.get("sync")=="current"
+    return after_review(state) or (state.get("kind")=="library" and state.get("sync")=="current"
             and state.get("phase")=="failed" and state.get("error")=="IncompletePackage"
             and state.get("stage")=="sync" and state.get("versionmode")=="current" and state.get("ended")
             and not state.get("cleaned") and not state.get("sealedpackage"))
 
 
-def status_eligible(state):
+def stopped_poll(state):
     stages=(state.get("pipelinestages") or "").split(",")
     return (state.get("kind")=="library" and state.get("sync")=="current"
             and state.get("phase")=="indeterminate" and state.get("error")=="ChildImportUncertain"
             and state.get("stage")=="sync" and state.get("versionmode")=="current"
             and state.get("ended") and not state.get("cleaned")
             and state.get("parserrestore")!="pending" and stages.count("uncertain")==1
-            and set(stages)<={"uncertain","readback","prepared"})
+            and set(stages)<={"uncertain","readback","prepared","done","fallback"})
 
 
-def pollable(data):
+def after_review(state):
+    return bool(stopped_poll(state) and state.get("statusseal"))
+
+
+def status_eligible(state):
+    return bool(stopped_poll(state) and not state.get("statusseal"))
+
+
+def pollable(data,*,withhold=False):
     """Only GET status for a unique confirmed submission before any publication."""
     local=data["local"]
     work=local["package"]
     service=work["import"]
     return (data["step"]=="uncertain" and data.get("submittedAt",0)>0 and data.get("polls",0)>0
-            and not data.get("terminalObservedAt") and not data.get("statusReview")
+            and not data.get("terminalObservedAt") and (withhold or not data.get("statusReview"))
+            and (data.get("pollFault")=="HTTP500")==withhold
             and not work.get("historyStaging") and not work.get("sampleFailure")
             and service.get("phase")=="submitted" and service.get("trustImport") is True
             and not service.get("partial") and not service.get("cleaned") and not service.get("error")
@@ -42,6 +51,44 @@ def pollable(data):
                     and not result.get("outcome") and not result.get("publishing")
                     and not result.get("reason") and "written" not in result
                     for result in local["outcomes"].values()))
+
+
+def withhold_failed_status(job,progress,states):
+    """Keep acknowledged but unverifiable imports private and charged to the ceiling."""
+    cursor=progress["sync"]
+    if job.state.get("sync")!="current" or cursor.get("mode")!="current":
+        return
+    failed=[d for d in states if d["step"]=="uncertain" and d.get("pollFault")=="HTTP500"]
+    if not failed:
+        return
+    held=cursor.setdefault("withheldImports",{})
+    rows={r["id"]:r for r in progress["batch"]["documents"]}
+    acknowledged=set(held)
+    if len(rows)!=len(progress["batch"]["documents"]):
+        raise TrialError("PackageIdentityMismatch")
+    for data in states:
+        service=data["local"]["package"].get("import",{})
+        if service.get("importid"):
+            identity=str(UUID(service["importid"]))
+            if identity in acknowledged:
+                raise TrialError("PackageIdentityMismatch")
+            acknowledged.add(identity)
+    for data in failed:
+        local=data["local"]
+        service=local["package"]["import"]
+        if (not pollable(data,withhold=True) or not bound(job,data,data["key"])
+                or any(r!=rows.get(r["id"]) or r["id"] in progress["outcomes"]
+                       for r in local["batch"]["documents"])):
+            continue
+        check_dispatch(job,data,set(),status_only=True)
+        seal=digest(data)
+        if job.state.get("withheldseal","").startswith(data["key"]+"/") and (
+                job.state["withheldseal"]!=data["key"]+"/"+seal):
+            raise TrialError("IncompletePackage")
+        # Only the parent copy changes. Never edit or enqueue the package
+        # record, publish a member or use an unconfirmed file as a baseline.
+        held[str(UUID(service["importid"]))]=dict(key=data["key"],seal=seal,count=len(local["package"]["ids"]))
+        data["step"]="withheld"
 
 
 def resume_poll(job,blob,data):
@@ -128,7 +175,7 @@ def check_dispatch(job,data,acknowledged,*,status_only=False):
     acknowledged.add(identity)
 
 
-def inspect(job,*,status_only=False):
+def inspect(job,*,status_only=False,withhold=False):
     """Check the existing claim and exact membership. Never dispatch or write a package."""
     owner=json.loads(job.blobs.get_blob_client("jobs",claim_key(job.state)).download_blob().readall())
     if owner.get("job")!=job.job:
@@ -152,16 +199,17 @@ def inspect(job,*,status_only=False):
         if (not bound(job,data,group["child"]) or seen.intersection(ids) or "upgrades" in group
                 or local["batch"]["documents"]!=[rows[key] for key in ids]):
             raise TrialError("IncompletePackage")
-        if status_only and data["step"] not in ("uncertain","prepared","readback"):
+        if status_only and data["step"] not in ("uncertain","prepared","readback","done","fallback"):
             raise TrialError("IncompletePackage")
-        check_dispatch(job,data,acknowledged,status_only=status_only)
+        check_dispatch(job,data,acknowledged,status_only=status_only and data["step"]=="uncertain")
         seen.update(ids)
         if status_only and data["step"]=="uncertain":
-            if seal or not pollable(data):
+            if (seal or not pollable(data,withhold=withhold) or (withhold and
+                    job.state.get("statusseal")!=data["key"]+"/"+data.get("statusReview",{}).get("seal",""))):
                 raise TrialError("IncompletePackage")
             seal=(data["key"]+"/"+digest(data),len(local["package"]["ids"]))
         if data["step"]=="done" and any(not local["outcomes"][k].get("outcome") for k in local["package"]["ids"]):
-            if seal:
+            if seal or status_only:
                 raise TrialError("IncompletePackage")
             seal=(digest(data),len(missing_results(job,data)))
     if not seal or not seal[1]:
@@ -194,11 +242,15 @@ def continue_remaining(blobs,credential,account,payload):
         raise TrialError("IncompletePackage")
     with control.acquire_lease(lease_duration=60) as lease:
         job=LibraryJob(state,blobs,credential)
-        fingerprint,count=inspect(job,status_only=status_only)
+        withhold=after_review(state)
+        fingerprint,count=inspect(job,status_only=status_only or withhold,withhold=withhold)
         # A stale request or expired lease cannot overwrite a concurrent transition.
         updated=dict(state,phase="preparing",error="",ended="",retryafter="",retries="0")
-        if status_only:
-            updated["statusseal"]=fingerprint
+        if status_only or withhold:
+            if withhold:
+                updated["withheldseal"]=fingerprint
+            else:
+                updated["statusseal"]=fingerprint
             if state.get("parserrestore")=="done" and state.get("parsercontinuation")=="active":
                 updated["parsercontinuation"]=""
         else:

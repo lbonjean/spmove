@@ -235,6 +235,9 @@ def operator_route(req: func.HttpRequest):
                             item["continueStatus"]=True
                         if m.get("unconfirmed"):
                             item["unconfirmed"]=m["unconfirmed"]
+                        if m.get("withheldslots"):
+                            item["withheldslots"]=m["withheldslots"]
+                            item["withheldfiles"]=m["withheldfiles"]
                         if (m.get("phase") in ("preparing","completed") or item.get("continueRemaining")) and m.get("sync"):
                             now = datetime.fromisoformat(m["ended"]).timestamp() if m.get("ended") else time()
                             item.update(rates(m,int(now)))

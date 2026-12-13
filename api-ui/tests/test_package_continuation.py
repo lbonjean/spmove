@@ -141,6 +141,83 @@ class ContinuationTests(TestCase):
         self.assertEqual(stages,["status"])
         self.assertEqual(store.read(self.record)["step"],"status")
 
+    def test_http500_status_never_requeues_or_publishes_and_still_charges_a_slot(self):
+        from pipeline_worker import retry
+        from pipeline_buffer import capacity
+        from copy_pressure import Pressure
+        self.stopped_poll()
+        self.data.update(step="status",attempts=0)
+        retry(self.job,self.data,TrialError("HTTP500"),Pressure())
+        self.assertEqual(self.data["step"],"uncertain")
+        self.assertEqual(self.data["pollFault"],"HTTP500")
+        self.persist()
+        original=self.record.data
+        self.job.state["phase"]="preparing"
+        self.job.transfer_limits["upload"]=2
+        with patch.object(store,"send") as send,patch.object(store,"download_depth",return_value=0), \
+                patch("revision_diagnostics.inspect_closed"),patch.object(parent.buffer,"release"):
+            parent.reconcile(self.job,self.job.progress(),Mock())
+        saved=self.job.progress()
+        self.assertEqual(self.record.data,original)
+        self.assertEqual(set(saved["sync"]["withheldImports"]),{self.work["import"]["importid"]})
+        self.assertEqual(set(saved["outcomes"]),set(self.work["ids"]))
+        for result in saved["outcomes"].values():
+            self.assertEqual((result["outcome"],result["reason"]),("failed","ImportStatusUnavailable"))
+            self.assertNotIn("written",result)
+        self.assertNotIn(self.data["key"],[g["child"] for g in saved["pipeline"]])
+        self.assertFalse(any(self.data["key"] in call.args for call in send.call_args_list))
+        self.assertEqual(capacity(self.job,saved["sync"],[]),1)
+        self.job.transfer_limits["upload"]=1
+        self.assertEqual(capacity(self.job,saved["sync"],[]),0)
+
+    def test_only_documented_status_codes_are_kept(self):
+        from io import BytesIO
+        from trial_import import status_error_category
+        for data,category in [
+                (b'{"error":{"code":"-2147213145, Hidden message","message":"private"}}',"JobNotFound"),
+                (b'{"odata.error":{"code":-2147213146}}',"JobStatusExpired"),
+                (b'{"error":{"code":"private"}}',"Internal"),(b'private',"Internal")]:
+            self.assertEqual(status_error_category(BytesIO(data)),category)
+
+    def test_stopped_review_only_resumes_remaining_members_on_the_known_failure(self):
+        self.stopped_poll()
+        self.request_poll()
+        original=self.control.metadata["statusseal"]
+        self.control.metadata.update(phase="indeterminate",error="ChildImportUncertain",
+                                     ended=self.state["ended"],parsercontinuation="active")
+        self.data["statusReview"]=dict(seal=original.split("/")[1])
+        self.data["pollFault"]="HTTP500"
+        for obj,change in ((self.data,dict(pollFault="HTTP503")),(self.data["statusReview"],dict(seal="other")),
+                           (self.local["outcomes"]["0"],dict(publishing=True))):
+            with patch.dict(obj,change),self.assertRaises(TrialError):
+                self.persist()
+                self.request()
+        self.persist()
+        with self.assertRaises(TrialError):
+            self.request_poll()
+        self.request()
+        self.assertEqual(self.control.metadata["statusseal"],original)
+        self.assertEqual(self.control.metadata["unconfirmed"],"1")
+        self.assertEqual(self.control.metadata["sealedpackage"],"older")
+        self.assertTrue(self.control.metadata["withheldseal"].startswith(self.data["key"]+"/"))
+        self.job.state=self.control.metadata
+        self.data["attempts"]+=1
+        with self.assertRaises(TrialError):
+            continuation.withhold_failed_status(self.job,self.progress,[self.data])
+
+    def test_status_500_cannot_release_an_ambiguous_dispatch_or_lost_publication(self):
+        self.stopped_poll()
+        self.data["pollFault"]="HTTP500"
+        for obj,change in ((self.work["import"],dict(phase="dispatching")),(self.data,dict(terminalObservedAt=1)),
+                (self.local["outcomes"]["0"],dict(previous={"id":"old"})),(self.data,dict(pollFault="HTTP429")),
+                (self.local["outcomes"]["0"],dict(publishing=True)),(self.work["import"],dict(trustImport=False))):
+            with patch.dict(obj,change):
+                continuation.withhold_failed_status(self.job,self.progress,[self.data])
+                self.assertEqual(self.data["step"],"uncertain")
+                self.assertFalse(self.progress["sync"].get("withheldImports"))
+        with self.assertRaises(TrialError):
+            continuation.withhold_failed_status(self.job,self.progress,[self.data,self.data])
+
     def sibling(self,stage):
         key=str(len(self.rows))
         self.rows.append(dict(self.rows[0],id=key,path=key+".txt",workid="0/"+key))
