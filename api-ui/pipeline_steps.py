@@ -333,6 +333,22 @@ def publish(job,progress):
     return 0
 
 
+def first_status_delay(job,data,progress):
+    """Avoid a premature first poll followed by a full minute of waiting."""
+    work=progress["package"]
+    state=work["import"]
+    if (job.state.get("sync")!="current" or state.get("trustImport") is not True
+            or state.get("versionmode")!="current" or data.get("overlapProbe")
+            or data.get("polls") or data.get("attempts") or work.get("historyStaging")):
+        return 15
+    count=len(work["ids"])
+    if count>=180:
+        return 68
+    if count<64 and sum(row["versions"][0]["bytes"] for row in progress["batch"]["documents"])>=90_000_000:
+        return 22
+    return 15
+
+
 def advance(job,data,save):
     from job_worker import cleanup
     progress=selected(data["local"])
@@ -382,7 +398,9 @@ def advance(job,data,save):
             # Never repeat a POST with an unknown acknowledgement.
             return "readback",60
         if state["phase"]=="submitted" and state.get("importid"):
-            return "status",15
+            if "firstStatusDelay" not in data:
+                data["firstStatusDelay"]=first_status_delay(job,data,progress)
+            return "status",data["firstStatusDelay"]
         raise TrialError("MissingImportId")
     if step=="status":
         if state["phase"]=="submitted":

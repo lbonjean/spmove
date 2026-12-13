@@ -374,6 +374,43 @@ class PipelineTests(TestCase):
                 pressure.check()
             self.assertGreaterEqual(pressure.delay,116)
 
+    def test_first_poll_matches_only_the_acknowledged_subset_and_protects_overlap(self):
+        state=dict(trustImport=True,versionmode="current")
+        rows=[dict(id=str(n),versions=[dict(bytes=1024)]) for n in range(182)]
+        work={"ids":[r["id"] for r in rows],"import":state}
+        local=dict(package=work,batch=dict(documents=rows),outcomes={k:{} for k in work["ids"]})
+        self.assertEqual(steps.first_status_delay(self.job,{},local),68)
+        for change in (dict(overlapProbe=True),dict(polls=1),dict(attempts=1)):
+            self.assertEqual(steps.first_status_delay(self.job,change,local),15)
+        with patch.dict(state,trustImport=False):
+            self.assertEqual(steps.first_status_delay(self.job,{},local),15)
+        with patch.dict(self.job.state,sync="history"):
+            self.assertEqual(steps.first_status_delay(self.job,{},local),15)
+        work["deferred"]={str(n):"IncompleteRevision" for n in range(4,182)}
+        work["ids"]=work["ids"][:4]
+        rows[-1]["versions"][0]["bytes"]=150_000_000
+        self.assertEqual(steps.first_status_delay(self.job,{},steps.selected(local)),15)
+        rows[0]["versions"][0]["bytes"]=90_000_000
+        self.assertEqual(steps.first_status_delay(self.job,{},steps.selected(local)),22)
+
+    def test_large_import_waits_in_queue_without_changing_later_status_intervals(self):
+        self.rows[:]=self.rows[:1]
+        self.rows[0]["versions"][0]["bytes"]=230_000_000
+        self.job.transfer_limits=dict(download=3,upload=6,trustImport=True)
+        data=self.group()
+        data["step"]="import"
+        def submit(save):
+            save("dispatching")
+            save("submitted",importid=str(uuid4()))
+        with patch.object(Package,"submit",side_effect=submit) as post,patch("time.sleep") as sleep:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",22))
+            self.assertEqual(data["firstStatusDelay"],22)
+            data["step"]="status"
+            with patch.object(Package,"request",return_value=dict(Logs=[],NextToken="5")):
+                self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            post.assert_called_once()
+            sleep.assert_not_called()
+
     def test_durable_single_file_queue_and_no_sleep(self):
         self.rows[:]=self.rows[:1]
         data=self.group()
