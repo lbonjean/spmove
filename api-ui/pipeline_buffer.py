@@ -368,6 +368,32 @@ def admission_order(job,pending):
     return sorted(pending,key=priority)
 
 
+def can_overlap(job,pending):
+    """One bounded overlap while a full publication window is draining."""
+    from azure.core.exceptions import AzureError
+    now=time()
+    accepted=[d for d in pending if d["step"]=="status"]
+    if len(accepted)!=1 or len(pending)>MAX_PACKAGES-2:
+        return False
+    data=accepted[0]
+    state=data["local"]["package"].get("import",{})
+    if (state.get("phase")!="submitted" or not state.get("importid") or state.get("lastevent")=="JobError"
+            or data.get("polls",0)>=4 or not any(d["step"]=="prepared" for d in pending)):
+        return False
+    checks=[d for d in pending if d["step"] in ("readback","verify")]
+    if (len(checks)!=2*MAX_VERIFY or any(not clean_import(d,now) for d in checks)
+            or any(d.get("due",0)>now or d["local"]["package"]["import"]["phase"]!="verified"
+                   for d in checks if d["step"]=="verify")):
+        return False
+    checked,total,finished=verification_progress(checks)
+    if checked!=total or total<96 or finished*2<total:
+        return False
+    try:
+        return store.deadline(job,"publication-pressure")<=now
+    except (AzureError,ValueError,TypeError,KeyError,OSError):
+        return False
+
+
 def release(job,pending,limit,verify_limit=2):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     used=occupied(pending)
@@ -377,13 +403,15 @@ def release(job,pending,limit,verify_limit=2):
     # set, owner ceiling and shared cooldown remain hard limits.
     keep_flow=(job.state.get("sync")=="current" and not job.state.get("limited")
                and not any(d.get("limited") or d.get("error") for d in pending))
+    overlap=(keep_flow and used==1 and limit>=2 and waiting==verify_limit==MAX_VERIFY
+             and verifying==MAX_VERIFY and can_overlap(job,pending))
     for data in admission_order(job,pending):
         stage=data["step"]
         if stage=="readback" and verifying>=verify_limit:
             continue
         ceiling=limit
         if waiting>=verify_limit:
-            ceiling=1 if keep_flow and waiting+verifying<MAX_PACKAGES-2 else 0
+            ceiling=1+int(overlap) if keep_flow and waiting+verifying<MAX_PACKAGES-2 else 0
         if stage not in WAITING or (stage=="prepared" and used>=min(limit,ceiling)):
             continue
         blob=store.record(job.blobs,job.job,data["key"])

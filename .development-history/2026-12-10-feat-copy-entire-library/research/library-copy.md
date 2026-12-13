@@ -626,3 +626,9 @@ An offline transport test with the installed Azure SDK intercepted one 101,281-b
 Direct packages used the whole coordinator state as a template for every child. This copied timestamps, counters, previous errors and diagnostic strings into the checkpoint hundreds of times. Use an explicit selection of both tenant, app, site and drive bindings, submitter and mapping fields, revision mode and concurrency. Keep the parent and existing child records intact. Freeze verification from the owner's actual transfer settings.
 
 In a local Python 3.12 fixture with 249 verified items and a synthetic 3,855-byte coordinator state, the serialized record fell from 799,644 to 386,802 bytes and the compressed record from 63,532 to 60,312 bytes. Median JSON and gzip CPU per checkpoint fell from 5.59 ms to 3.04 ms over five groups of 20 encodes. This is a local CPU measurement only. All 392 Python tests passed, including validation of child binding and retained author mapping.
+
+## 13 December 2026 — Allow one overlap as the publication backlog drains
+
+The SWA reported three waiting packages, an import ceiling of four and one active lane at 09:51:10, 09:52:21 and 09:53:02 UTC. There was one prepared package at each observation. The middle sample showed an upload with no open status poll. This identifies a scheduling constraint. It does not measure a gap on the SharePoint clock.
+
+Keep the single admission lane during a full verification backlog. Allow a second submission only at the exact three-waiting, three-verified boundary with at least half of 96 or more members already published and one unambiguous active acknowledgement. Suppress overlap when the waiting count grows, pressure is active, status evidence is stale, a member fails, a cooldown cannot be checked or the owner limit precludes it. Local tests exercise the single additional lease and prevent a third admission. All 393 Python tests passed.

@@ -1722,6 +1722,53 @@ class AdmissionOrderTests(TestCase):
         self.assertEqual(admission_order(self.job,pending),[legacy,middle,last,first,self.small])
 
     @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_one_overlap_after_half_of_a_full_verification_window_has_published(self,clock):
+        from pipeline_buffer import release
+        self.job.blobs=Blobs()
+        self.job.job=str(uuid4())
+        active=self.work("status",100)
+        active_state=active["local"]["package"]["import"]
+        active_state.update(phase="submitted",importid=str(uuid4()))
+        checks=[self.work(stage,100) for stage in ["verify"]*3+["readback"]*3]
+        for data in checks:
+            data.update(submittedAt=800,terminalObservedAt=950)
+            data["local"]["package"]["import"].update(importid=str(uuid4()))
+            if data["step"]=="verify":
+                data["local"]["package"]["import"]["phase"]="verified"
+                for n,item in enumerate(data["local"]["outcomes"].values()):
+                    item["import"]=dict(phase="verified")
+                    if n<50:
+                        item.update(outcome="created",written=1024)
+        pending=[active,*checks,self.small,self.other]
+        for data in pending:
+            store.record(self.job.blobs,self.job.job,data["key"]).upload_blob(store.encoded(data))
+        def verify_held(entries=pending,limit=4):
+            release(self.job,entries,limit,3)
+            self.assertEqual(self.small["step"],"prepared")
+            self.assertEqual(self.other["step"],"prepared")
+        verify_held(limit=1)
+        verify_held([*pending,self.work("readback",3)])
+        verify_held([*pending,*[self.work("download",1) for _ in range(6)]])
+        first=checks[0]["local"]["outcomes"]["0"]
+        for record,change in ((self.job.state,dict(sync="history")),(active_state,dict(importid=None)),
+                              (active,dict(polls=4)),(active_state,dict(lastevent="JobError")),
+                              (checks[0],dict(due=1010)),(checks[1],dict(limited="quota")),
+                              (checks[2],dict(error="SharedBackoff")),(first,dict(outcome=None)),
+                              (first,dict(outcome="failed")),(first["import"],dict(phase="preparing")),
+                              (checks[4]["local"]["package"]["import"],dict(partial=True))):
+            with patch.dict(record,change):
+                verify_held()
+        with patch.object(store,"deadline",return_value=1050) as deadline:
+            verify_held()
+            deadline.assert_called_once_with(self.job,"publication-pressure")
+        release(self.job,pending,4,3)
+        self.assertEqual(sum(d["step"]=="import" for d in pending),1)
+        self.assertEqual(next(d["admitted"] for d in pending if d["step"]=="import"),2)
+        release(self.job,pending,4,3)
+        self.assertEqual(sum(d["step"]=="prepared" for d in pending),1)
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
     def test_one_submission_survives_backlog_but_respects_pressure_and_ceiling(self):
         from pipeline_buffer import release
         self.job.blobs=Blobs()
