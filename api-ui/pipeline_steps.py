@@ -5,6 +5,7 @@ from time import time
 from azure.core.exceptions import ResourceNotFoundError
 
 from checkpoint import InventoryBlocks
+import download_check
 from copy_timing import timed
 from graph_metadata import readers
 from library_package import Package, publish_ready
@@ -25,6 +26,7 @@ def download(package):
     if mode=="current" and package.job_owner.state.get("sync")=="current":
         scanned={row["id"]:row for row in package.progress["batch"]["documents"]
                  if not row.get("omission")}
+    buffered=download_check.candidates(scanned,resumed)
     if len(package.members)>1:
         validate_drive(source,package.state["sourcesite"],package.state["sourcedrive"])
     thread=local()
@@ -45,6 +47,8 @@ def download(package):
         try:
             rows=child.saved("inventory.json")
         except ResourceNotFoundError:
+            if item in buffered:
+                return download_check.read(child,reader,scanned[item])
             blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
             rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
                            expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item),
@@ -69,8 +73,7 @@ def download(package):
         if pressure is not None and vars(pressure).get("advisory_until",0)>time():
             return None
         try:
-            fetch(child)
-            return "staged"
+            return fetch(child) or "staged"
         except ValueError as exc:
             code=READ_ERRORS.get(str(exc))
             if not code or mode!="current" or package.job_owner.state.get("sync")!="current":
@@ -79,6 +82,7 @@ def download(package):
     with readers(source) as metadata, ThreadPoolExecutor(max_workers=3) as uploads:
         with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
             results=list(pool.map(isolated,package.members))
+            download_check.finish(package,metadata,results,pool)
     if None in results:
         work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v}
         return max(1,pressure.advisory_until-time())
@@ -141,12 +145,19 @@ def prepare(package):
 def publish(job,progress):
     rows=progress["batch"]["documents"]
     outcomes=progress["outcomes"]
+    pressure=getattr(getattr(job,"guard",None),"pressure",None)
     for i,row in enumerate(rows):
         if outcomes[row["id"]].get("outcome"):
             continue
+        # Respect destination capacity at a durable group boundary. Never
+        # interrupt an in-flight conditional move to obey a soft warning.
+        until=vars(pressure).get("publish_until",0) if pressure is not None else 0
+        if until>time():
+            return max(1,until-time())
         if not publish_ready(job,progress,rows[i:i+3]):
             job.process_document(row,progress)
         job.checkpoint(progress)
+    return 0
 
 
 def advance(job,data,save):
@@ -244,7 +255,9 @@ def advance(job,data,save):
     with timed(package.timing,"verifypublish"):
         from staging_index import publication_index
         job.publication_index=publication_index(package,progress)
-        publish(job,progress)
+        delay=publish(job,progress)
+        if delay:
+            return "verify",delay
     return "done",0
 
 

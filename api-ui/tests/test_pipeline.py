@@ -241,6 +241,76 @@ class PipelineTests(TestCase):
             self.assertEqual(store.download_pause(self.job),225)
             self.assertEqual(store.deadline(self.job),0)
 
+    def test_publication_advisory_stops_at_checkpoint_and_leaves_import_polling_available(self):
+        headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18","RateLimit-Reset":"22"}
+        pressure=worker.SharedPressure(self.job)
+        pressure.publishing=True
+        self.job.guard.pressure=pressure
+        self.rows[:]=self.rows[:3]
+        self.progress["outcomes"]={r["id"]:{} for r in self.rows}
+        calls=[]
+        def move(row,progress):
+            calls.append(row["id"])
+            if len(calls)==1:
+                pressure.observe(200,headers,"destination-write")
+            progress["outcomes"][row["id"]]["outcome"]="created"
+        self.job.process_document=move
+        self.job.checkpoint=Mock()
+        with patch.object(worker,"time",return_value=100) as now,patch.object(store,"time",side_effect=now),patch.object(
+                steps,"time",side_effect=now):
+            self.assertEqual(steps.publish(self.job,self.progress),23)
+            self.assertEqual(calls,["0"])
+            self.job.checkpoint.assert_called_once()
+            self.assertTrue(worker.publication_warning("verify",pressure))
+            self.assertFalse(worker.publication_warning("status",pressure))
+            self.assertEqual(store.deadline(self.job),0)
+            self.assertEqual(store.download_pause(self.job),0)
+            sibling=worker.SharedPressure(self.job)
+            sibling.publishing=True
+            now.return_value=103
+            sibling.check()
+            self.assertEqual(sibling.publish_until,123)
+            sibling.observe(404,headers,"destination-info")
+            self.assertEqual(store.deadline(self.job,"publication-pressure"),123)
+            sibling.observe(200,headers,"source-info")
+            self.assertEqual(store.download_pause(self.job),126)
+            self.assertTrue(worker.publication_warning("verify",sibling))
+            sibling.observe(503,{"Retry-After":"120"},"destination-write")
+            self.assertFalse(worker.publication_warning("verify",sibling))
+            now.return_value=124
+            self.assertEqual(steps.publish(self.job,self.progress),0)
+            self.assertEqual(calls,["0","1","2"])
+
+    def test_queued_advisory_defers_only_verify_then_resumes_with_one_lane(self):
+        data=self.group()
+        data.update(step="verify")
+        key=data["key"]
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        @contextmanager
+        def clients():
+            yield self.blobs,self.job.credential
+        @contextmanager
+        def lock(blob):
+            yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
+        def advance(job,current,save):
+            self.assertEqual(job.state["parallel"],"1")
+            job.guard.pressure.observe(200,{"RateLimit-Limit":"10","RateLimit-Remaining":"1"},"destination-info")
+            return "verify",60
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send"),patch.object(
+                steps,"advance",side_effect=advance) as stage,patch.object(worker,"time",return_value=100) as now,patch.object(
+                store,"time",side_effect=now):
+            store.throttle(self.job,21,"publication-pressure")
+            worker.consume("verify",(self.uid+"/"+key).encode())
+            stage.assert_not_called()
+            self.assertEqual(store.read(blob)["due"],121)
+            now.return_value=122
+            worker.consume("verify",(self.uid+"/"+key).encode())
+            self.assertEqual(store.read(blob)["publicationPauses"],1)
+            self.assertNotIn("limited",store.read(blob))
+            self.assertEqual(store.deadline(self.job),0)
+            self.assertEqual(store.deadline(self.job,"publication-pressure"),182)
+
     def test_existing_import_polls_once_and_returns_to_timer(self):
         import library_document
         self.job.checkpoint=Mock()

@@ -24,19 +24,29 @@ class SharedPressure(Pressure):
         self.advisory_lock=Lock()
         self.advisory_until=0
         self.downloading=False
+        self.publishing=False
+        self.publish_until=0
 
     def observe(self,status,headers,category="other"):
         signal=super().observe(status,headers,category)
-        if status!=200 or self.status or signal not in ("source-info-low","source-content-low"):
+        if self.status or not signal:
+            return
+        # A missing destination at the pre-move check is the expected path.
+        publish=self.publishing and ((200<=status<300 and signal in ("destination-info-low","destination-write-low"))
+                                      or (status==404 and signal=="destination-info-low"))
+        if not publish and (status!=200 or signal not in ("source-info-low","source-content-low")):
             return
         # A long package can outlast the quota window. Notify the coordinator
         # on the first warning instead of admitting more downloads until it ends.
         with self.advisory_lock:
-            if self.advisory_until>time():
+            if (self.publish_until if publish else self.advisory_until)>time():
                 return
             reset=str((headers or {}).get("RateLimit-Reset",""))
             delay=int(reset)+1 if reset.isdecimal() and len(reset)<=3 and int(reset)<=300 else 60
-            self.advisory_until=store.throttle(self.job,max(5,delay),"download-pressure")
+            if publish:
+                self.publish_until=store.throttle(self.job,max(5,delay),"publication-pressure")
+            else:
+                self.advisory_until=store.throttle(self.job,max(5,delay),"download-pressure")
 
     def check(self):
         super().check()
@@ -53,6 +63,9 @@ class SharedPressure(Pressure):
                     elif self.downloading and self.advisory_until<=now:
                         with self.advisory_lock:
                             self.advisory_until=max(self.advisory_until,store.download_pause(self.job))
+                    elif self.publishing and self.publish_until<=now:
+                        with self.advisory_lock:
+                            self.publish_until=max(self.publish_until,store.deadline(self.job,"publication-pressure"))
             super().check()
 
 
@@ -120,6 +133,14 @@ def source_warning(stage, pressure):
             and set(pressure.signals)<={"source-info-low","source-content-low"})
 
 
+def publication_warning(stage,pressure):
+    """Only successful metadata calls and moves have a scoped pause."""
+    return (stage=="verify" and pressure.publishing and pressure.low and not pressure.status
+            and pressure.publish_until>0 and bool(pressure.signals)
+            and set(pressure.signals)<={"source-info-low","source-content-low",
+                                        "destination-info-low","destination-write-low"})
+
+
 def consume(stage,body):
     from job_worker import clients,control_properties
     parent,key=(str(UUID(v)) for v in body.decode().split("/"))
@@ -145,6 +166,7 @@ def consume(stage,body):
                 return
             pressure=SharedPressure(job)
             pressure.downloading=stage=="download"
+            pressure.publishing=stage=="verify" and state.get("sync")=="current"
             guard.pressure=pressure
             if stage=="verify":
                 guard.verify_credential=credential
@@ -153,6 +175,8 @@ def consume(stage,body):
             hard_until=until=store.deadline(job)
             if stage=="download" and until<=time():
                 until=max(until,store.download_pause(job))
+            if pressure.publishing and until<=time():
+                until=max(until,store.deadline(job,"publication-pressure"))
             if until>time():
                 data["due"]=until
             else:
@@ -162,7 +186,8 @@ def consume(stage,body):
                 if hard_until and (data.pop("limited",None) or data.get("error")=="SharedBackoff"):
                     data["error"]=""
                     save(data)
-                if (hard_until and time()-hard_until<300) or (stage=="verify" and store.download_pause(job)>time()):
+                if ((hard_until and time()-hard_until<300) or (stage=="verify" and store.download_pause(job)>time())
+                        or (pressure.publishing and until and time()-until<60)):
                     job.state["parallel"]="1"
                 elif stage=="download" and until and time()-until<60:
                     job.state["parallel"]="2"
@@ -183,13 +208,15 @@ def consume(stage,body):
                     data.update(step=step,due=time()+delay,attempts=0,error="")
                     if stage==step=="download":
                         data["downloadPauses"]=data.get("downloadPauses",0)+1
+                    if stage==step=="verify" and pressure.publish_until:
+                        data["publicationPauses"]=data.get("publicationPauses",0)+1
                     data.pop("limited",None)
                     if source_warning(stage,pressure):
                         # Stop new bulk reads. Allow a finished download to move
                         # on and let already prepared packages use the target.
                         if not pressure.advisory_until:
                             store.throttle(job,60,"download-pressure")
-                    elif pressure.low or pressure.status:
+                    elif (pressure.low or pressure.status) and not publication_warning(stage,pressure):
                         data["limited"]="quota"
                         data["due"]=max(data["due"],store.throttle(job,max(60,pressure.delay)))
                 except ResourceModifiedError:
