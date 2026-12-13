@@ -6,7 +6,6 @@ from uuid import UUID, uuid5
 
 from trial_import import Trial, TrialError
 import library_document
-import staging_names
 from copy_timing import timed
 from copy_pressure import width
 
@@ -35,7 +34,7 @@ def candidates(rows, limit=16):
     return chosen
 
 
-def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS,*,aliases=False):
+def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS):
     """Keep the oldest file first, then fill its remaining space with a close fit.
 
     Only accepted rows consume space. A rejected destination leaves the byte
@@ -85,7 +84,7 @@ def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS,*,aliase
         name=row["path"].rsplit("/",1)[-1].casefold()
         n=len(row["versions"])
         amount=volume(row)
-        if row["path"].casefold() in paths or (name in names and not (aliases and staging_names.eligible(name))):
+        if row["path"].casefold() in paths or name in names:
             continue
         if size+amount>CURRENT_BYTES or count+n>CURRENT_ITEMS:
             continue
@@ -227,7 +226,7 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
             # Large current files travel alone, with the same absence check.
             members=[first] if len(first["versions"])==1 and absent(first) else []
         else:
-            members=current_candidates(rows,absent,limit,aliases=True)
+            members=current_candidates(rows,absent,limit)
     else:
         proposed=candidates(rows,limit or (32 if current else 16))
         if len(proposed)<minimum:

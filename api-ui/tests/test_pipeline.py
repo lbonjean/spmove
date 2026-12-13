@@ -234,7 +234,7 @@ class PipelineTests(TestCase):
             self.assertEqual(self.progress["sync"]["queuedpackages"],1)
             self.assertEqual(len(self.job.progress()["outcomes"]),30)
 
-    def test_refill_repeated_leaves_use_distinct_staging_names_and_original_paths(self):
+    def test_refill_separates_repeated_leaves_and_preserves_old_alias_assignments(self):
         from staging_names import assign
         from uuid import uuid5,UUID
         self.progress["pipeline"]=[]
@@ -245,7 +245,8 @@ class PipelineTests(TestCase):
             self.progress["folders"][str(i)]=dict(id=str(i))
         self.assertTrue(parent.refill(self.job,self.progress))
         group,=self.progress["pipeline"]
-        self.assertEqual(len(group["ids"]),60)
+        self.assertEqual(len(group["ids"]),2)
+        group["ids"]=[r["id"] for r in self.rows]  # Already assigned by the previous deployment.
         data=parent.initial(self.job,self.progress,group)
         self.assertTrue(worker.bound(self.job,data,group["child"]))
         local=data["local"]
@@ -264,9 +265,9 @@ class PipelineTests(TestCase):
         from staging_names import assign,alias
         for leaf in ("a.one","a.onetoc2","a.ONETEMP","noextension"):
             rows=[dict(path=f"{i}/"+leaf,versions=[dict(bytes=10)]) for i in range(2)]
-            self.assertEqual(current_candidates(rows,aliases=True),rows[:1])
+            self.assertEqual(current_candidates(rows),rows[:1])
         rows=[dict(path=path,versions=[dict(bytes=10)]) for path in ("a/name.wav","A/NAME.WAV")]
-        self.assertEqual(current_candidates(rows,aliases=True),rows[:1])
+        self.assertEqual(current_candidates(rows),rows[:1])
         members=[Mock(job=str(uuid4()),state=dict(file="same.wav")) for _ in range(2)]
         members.append(Mock(job=str(uuid4()),state=dict(file=alias(members[1].job,"same.wav"))))
         with self.assertRaisesRegex(ValueError,"Duplicate package identity"):
