@@ -71,11 +71,21 @@ Describe 'Bicep secret deployment inputs' {
         $fixture.captured.destination | Should -BeNullOrEmpty
         $fixture.captured.arguments | Should -Contain 'deploySecrets=false'
         $fixture.captured.arguments | Should -Contain 'deployRbac=false'
+        $fixture.captured.arguments | Should -Contain 'warmTransfer=false'
         $fixture.captured.client | Should -Be $destinationClient
         Should -Invoke Read-Host -Times 0 -Exactly
         Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
         $env:SPMOVE_SOURCE_CLIENT_SECRET | Should -BeExactly $fixture.source
         $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeExactly $fixture.destination
+    }
+
+    It 'enables ready workers independently of secret and role updates' {
+        & $entry @parameters -WarmTransfer
+        $fixture.captured.arguments | Should -Contain 'warmTransfer=true'
+        $fixture.captured.arguments | Should -Contain 'deploySecrets=false'
+        $fixture.captured.arguments | Should -Contain 'deployRbac=false'
+        Should -Invoke Read-Host -Times 0 -Exactly
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
     }
 
     It 'preserves both supplied secrets literally and keeps values out of CLI arguments' {

@@ -7,6 +7,7 @@ param(
     [guid]$SubscriptionId,
     [switch]$DeployRbac,
     [switch]$DeploySecrets,
+    [switch]$WarmTransfer,
     [switch]$NoGhContext
 )
 $ErrorActionPreference = 'Stop'
@@ -55,7 +56,11 @@ try {
     $parameterPath = Join-Path $instancePath 'main.bicepparam'
     $rbac = $DeployRbac.IsPresent.ToString().ToLowerInvariant()
     $secrets = $DeploySecrets.IsPresent.ToString().ToLowerInvariant()
-    $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "deployRbac=$rbac" "deploySecrets=$secrets" --query properties.outputs --only-show-errors --output json
+    $warm = $WarmTransfer.IsPresent.ToString().ToLowerInvariant()
+    if ($WarmTransfer) {
+        Write-Information -InformationAction Continue 'Four billed Flex instances will remain ready until the next deployment without -WarmTransfer.'
+    }
+    $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" --query properties.outputs --only-show-errors --output json
     if ($LASTEXITCODE) { throw 'Azure deployment failed.' }
     $outputs = $result | ConvertFrom-Json
     if ($outputs.destinationTenantId.value -ne $account.tenantId -or !$outputs.workerPrincipalId.value -or !$outputs.workerClientId.value) { throw 'Deployment returned incomplete or unexpected identity information.' }

@@ -63,6 +63,10 @@ The browser receives a durable job ID. A timer enqueues active job IDs. Workers 
 
 ## Worker performance
 
+For a sustained transfer, the optional `-WarmTransfer` switch on `scripts/deploy.ps1` keeps one 2 GB Flex instance ready for each of `process_job`, `copy_download`, `copy_package` and `copy_import`. The operator's package limits and SharePoint backoff still apply. The four instances incur baseline charges while idle. Check regional pricing and preview the infrastructure changes before a trial. Deploy the same instance without the switch to return to on-demand scaling. Publishing code alone leaves this choice unchanged.
+
+To compare the effects, use equivalent hour-long windows and record queue admission to upload start, import coverage from completed SharePoint events, document mix and accepted bytes. An invocation count alone cannot establish continuous import. See [Flex Consumption scaling and billing](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan) and [configuring always-ready counts](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#set-always-ready-instance-counts), checked 2026-12-13.
+
 The deployment creates Application Insights and a Log Analytics workspace in the Worker region. The workspace defaults to 30 days of retention. Check table-specific retention and ingestion costs in Azure Monitor. The connection string is resolved by ARM. No extra role assignments are required by this template for telemetry.
 
 The Functions host reports invocation results and aggregate metrics. Dependency tracing, extended HTTP collection and Live Metrics are disabled. Adaptive sampling targets five telemetry items per second per host instance. Use the private job record for file outcomes and throughput. A successful invocation can schedule a retry and one package can span many invocations.

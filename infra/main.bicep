@@ -10,6 +10,8 @@ param sourceSiteId string
 param storageOperatorIp string = ''
 param deployRbac bool = false
 param deploySecrets bool = false
+@description('Keep one billed Flex instance ready on each queue from coordination through import. Disable after the transfer.')
+param warmTransfer bool = false
 @secure()
 param sourceClientSecret string = ''
 @secure()
@@ -182,7 +184,16 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
         }
       }
       runtime: { name: 'python', version: '3.12' }
-      scaleAndConcurrency: { maximumInstanceCount: 40, instanceMemoryMB: 2048 }
+      scaleAndConcurrency: {
+        maximumInstanceCount: 40
+        instanceMemoryMB: 2048
+        alwaysReady: warmTransfer ? [
+          { name: 'function:process_job', instanceCount: 1 }
+          { name: 'function:copy_download', instanceCount: 1 }
+          { name: 'function:copy_package', instanceCount: 1 }
+          { name: 'function:copy_import', instanceCount: 1 }
+        ] : []
+      }
     }
     siteConfig: {
       minTlsVersion: '1.2'

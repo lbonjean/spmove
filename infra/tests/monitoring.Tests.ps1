@@ -1,4 +1,13 @@
 Describe 'Worker queue scheduling' {
+    It 'keeps dedicated Flex capacity opt-in and limited to the four pre-import queues' {
+        $main = Get-Content -Raw "$PSScriptRoot/../main.bicep"
+        $main | Should -Match 'param warmTransfer bool = false'
+        $main | Should -Match 'alwaysReady: warmTransfer \? \['
+        foreach ($trigger in 'process_job','copy_download','copy_package','copy_import') {
+            $main | Should -Match "name: 'function:$trigger', instanceCount: 1"
+        }
+        [regex]::Matches($main, 'instanceCount: ').Count | Should -Be 4
+    }
     It 'processes one message per queue per instance while packages use internal parallelism' {
         $queues = (Get-Content -Raw "$PSScriptRoot/../../api-ui/host.json" | ConvertFrom-Json).extensions.queues
         $queues.batchSize | Should -Be 1
