@@ -519,11 +519,42 @@ class PipelineTests(TestCase):
         def resolve(job,cursor,progress):
             progress["batch"]=dict(documents=[extra],folders=[],removed=[],end="end")
         with patch("library_sync.resolve_page",resolve):
+            self.job.optional_item.reset_mock()
             self.assertTrue(parent.refill(self.job,self.progress,look_ahead=True))
+            self.job.optional_item.assert_not_called()
         self.assertEqual(len(self.job.progress()["pipeline"]),2)
         self.assertTrue(parent.refill(self.job,self.progress,look_ahead=True))
         self.assertEqual(self.progress["pipeline"][-1]["ids"],["large","fit"])
         self.assertNotIn("end",self.progress["sync"])
+
+    @patch.object(store,"send")
+    def test_empty_backlog_combines_two_delta_pages_before_checking_destination(self,send):
+        self.group()
+        parent.reconcile(self.job,self.progress,self.save)
+        for group in self.progress["pipeline"]:
+            blob=store.record(self.blobs,self.uid,group["child"])
+            data=store.read(blob)
+            data.update(step="status",due=10**11)
+            blob.upload_blob(store.encoded(data),overwrite=True)
+        self.job.transfer_limits=dict(download=1,upload=2)
+        self.progress["batch"]["next"]="first"
+        def resolve(job,cursor,progress):
+            page=cursor["link"]
+            documents=[dict(id=f"{page}-{n}",workid=f"0/{page}-{n}",etag="tag",
+                            path=f"{page}-{n}.txt",versions=[dict(bytes=1024)]) for n in range(200)]
+            progress["batch"]=dict(documents=documents,folders=[],removed=[],next=page+"x")
+        self.job.optional_item.reset_mock()
+        self.job.optional_item.side_effect=lambda path: {"id":"existing"} if path=="first-1.txt" else None
+        with patch("library_sync.resolve_page",side_effect=resolve) as pages:
+            parent.reconcile(self.job,self.progress,self.save)
+        self.assertEqual(pages.call_count,2)
+        group=self.progress["pipeline"][-1]
+        self.assertEqual(len(group["ids"]),249)
+        self.assertNotIn("first-1",group["ids"])
+        self.assertIn("firstx-0",group["ids"])
+        self.assertEqual(self.job.optional_item.call_count,250)
+        self.assertEqual(self.progress["batch"]["next"],"firstxx")
+        self.assertEqual(self.progress["sync"]["page"],0)
 
     @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
     def test_import_continues_during_verification_until_readback_queue_fills(self):

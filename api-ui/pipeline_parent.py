@@ -180,6 +180,14 @@ def refill(job,progress,*,look_ahead=False):
     # Keep protected paths with the serial owner without cutting a package
     # short or probing the same existing file on every refill.
     limit=library_package.CURRENT_ITEMS if job.state.get("sync")=="current" else 100
+    can_extend=look_ahead and not splitting and job.state.get("sync")=="current"
+    if (can_extend and len(available)<limit
+            and sum(map(library_package.volume,available))<library_package.FILL_TARGET):
+        # Even if every path is absent, this page cannot fill the package.
+        # Do not spend destination quota probing a plan we will discard.
+        if buffer.extend(job,progress):
+            return True
+        can_extend=False
     if splitting:
         # A fresh work ID cannot reopen an abandoned package, even after a crash.
         # Mark the attempt before the normal absence check. Existing targets
@@ -195,7 +203,7 @@ def refill(job,progress,*,look_ahead=False):
                 row["serial"]=True
     if not started:
         return False
-    if look_ahead and not splitting and job.state.get("sync")=="current":
+    if can_extend:
         selected=set(scratch["package"]["ids"])
         used=sum(library_package.volume(row) for row in available if row["id"] in selected)
         if len(selected)<limit and used<library_package.FILL_TARGET and buffer.extend(job,progress):
@@ -225,7 +233,7 @@ def initial(job,progress,group):
     return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
 
 
-def reconcile(job,progress,save,*,expanded=False,deadline=None):
+def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
     from library_document import retain
@@ -374,11 +382,13 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
                 # yield the lease before resolving another page or package.
                 job.pipeline_continue=True
                 job.continue_ready=True
-            elif (not progress.get("refillblocked") or merged) and refill(job,progress,look_ahead=not expanded):
+            # One page can supply an empty backlog, a second can fill the gap
+            # between the Graph page size and the package limit.
+            elif (not progress.get("refillblocked") or merged) and refill(job,progress,look_ahead=pages_read<2):
                 grew=len(progress["pipeline"])==len(remaining)
-                return reconcile(job,progress,save,expanded=expanded or grew,deadline=deadline)
-            elif not expanded and buffer.extend(job,progress):
-                return reconcile(job,progress,save,expanded=True,deadline=deadline)
+                return reconcile(job,progress,save,pages_read=pages_read+int(grew),deadline=deadline)
+            elif pages_read==0 and buffer.extend(job,progress):
+                return reconcile(job,progress,save,pages_read=1,deadline=deadline)
             elif not progress.get("refillblocked"):
                 progress["refillblocked"]=True
                 job.checkpoint(progress)
