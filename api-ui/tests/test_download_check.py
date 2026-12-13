@@ -65,12 +65,12 @@ class DownloadCheckTests(TestCase):
         self.work = self.progress["package"]
         self.package = Package(dict(job.state,job=self.work["child"],phase="preparing"),job,self.progress)
 
-    def mail_package(self,trust=True):
+    def mail_package(self,trust=True,extension="EML"):
         for n in range(40,100):
             self.rows.append(dict(self.rows[0],id=str(n),workid=f"0/{n}"))
             self.source.items.append(dict(self.source.items[0],id=str(n)))
         for index,(row,item) in enumerate(zip(self.rows,self.source.items)):
-            row.update(parentcount=100,path=f"dir/mail-{index}.EML")
+            row.update(parentcount=100,path=f"dir/mail-{index}.{extension}")
             item.update(name=row["path"].split("/")[-1],parentReference=dict(id="folder",driveId="src"),
                         lastModifiedBy=dict(user=dict(id="author")),lastModifiedDateTime="2026-01-02T03:04:05Z",
                         publication=dict(level="published",versionId="1.0"))
@@ -268,6 +268,42 @@ class DownloadCheckTests(TestCase):
         self.assertEqual(len(set(self.source.opened)),84)
         self.assertEqual(self.work["revisioncheck"],{"match":3})
         self.assertFalse(any("/items/"+str(i)+"/content" in url for i in range(16) for url in self.source.opened))
+
+    def test_published_png_group_keeps_normal_content_and_independent_version_pilots(self):
+        self.mail_package(extension="PnG")
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(self.work["pngcheck"],dict(requests=1,eligible=100,matched=97))
+        self.assertNotIn("mailcheck",self.work)
+        self.assertEqual(len(self.version_calls()),3)
+        self.assertEqual(len(self.source.opened),100)
+        self.assertEqual(len(self.source.after),2)
+        self.assertTrue(all("downloadUrl" not in url for url in self.source.after))
+        self.assertEqual(self.work["revisioncheck"],{"match":3})
+
+    def test_mixed_file_types_cannot_borrow_pilots_from_each_other(self):
+        self.mail_package(extension="png")
+        for row,item in zip(self.rows[:50],self.source.items):
+            row["path"]=row["path"][:-3]+"htm"
+            item["name"]=row["path"].split("/")[-1]
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.version_calls()),100)
+        self.assertNotIn("pngcheck",self.work)
+        self.assertNotIn("htmcheck",self.work)
+
+    def test_manifest_order_trial_has_no_new_png_optimization(self):
+        self.mail_package(extension="png")
+        self.work["orderTrial"]=True
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.version_calls()),100)
+        self.assertNotIn("pngcheck",self.work)
+
+    def test_html_pilot_disagreement_keeps_all_version_reads(self):
+        self.mail_package(extension="htm")
+        self.source.items[50]["lastModifiedBy"]={"user":{"id":"other"}}
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.version_calls()),100)
+        self.assertEqual(self.work["htmcheck"],dict(requests=1,eligible=100))
+        self.assertEqual(self.work["revisioncheck"],{"match":99,"author":1})
 
     def test_ninth_page_never_authorizes_a_shortcut_for_a_remaining_group(self):
         self.mail_package()

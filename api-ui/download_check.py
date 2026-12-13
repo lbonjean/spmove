@@ -121,19 +121,27 @@ def compare_version(projected,inventory):
     return "match"
 
 
-def mail_versions(package,reader,scanned,buffered,listing=None):
-    """Bound the extra listing to one dense parent in a current metadata-only package."""
+def version_group(row):
+    _,dot,extension=row["path"].casefold().rpartition(".")
+    return {"eml":"mailcheck","png":"pngcheck","htm":"htmcheck"}.get(extension) if dot else None
+
+
+def published_versions(package,reader,scanned,buffered,listing=None):
+    """Keep the pilots and observations within one parent and file type."""
     if (package.state.get("trustImport") is not True or len(buffered)<64
             or package.job_owner.state.get("sync")!="current" or package.state.get("versionmode")!="current"
             or any(member.state.get("trustImport") is not True for member in package.members)):
         return {}
     groups=defaultdict(dict)
     for key,row in scanned.items():
-        if key in buffered and row["path"].casefold().endswith(".eml") and not row.get("omission"):
-            groups[row["deltaparent"]][key]=row
+        if key not in buffered or row.get("omission"):
+            continue
+        kind=version_group(row)
+        if kind and (kind=="mailcheck" or not package.progress["package"].get("orderTrial")):
+            groups[(row["deltaparent"],kind)][key]=row
     if not groups:
         return {}
-    parent,rows=max(groups.items(),key=lambda entry:len(entry[1]))
+    (parent,kind),rows=max(groups.items(),key=lambda entry:len(entry[1]))
     count=max(row["parentcount"] for row in rows.values())
     # A quota pause may leave 64–191 files in a previously dense folder.
     # Use the same minimum density as the bounded buffer selection. The
@@ -146,7 +154,7 @@ def mail_versions(package,reader,scanned,buffered,listing=None):
     fields="id,eTag,file,folder,package,size,remoteItem,publication,lastModifiedBy,lastModifiedDateTime,name,parentReference"
     # Leave room for the original projection if the provider rejects
     # selecting temporary locations on the first listing request.
-    extended=listing is not None and count<=999*(pages-1)
+    extended=kind=="mailcheck" and listing is not None and count<=999*(pages-1)
     items=folder_items(reader,drive,parent,rows,pages,stats,
                        fields+(",sharepointIds,@microsoft.graph.downloadUrl" if extended else ""))
     if extended and not items and stats["requests"]==1:
@@ -159,7 +167,7 @@ def mail_versions(package,reader,scanned,buffered,listing=None):
             present[key]=value
             if extended:
                 listing.offer(key,items[key])
-    record=package.progress["package"].setdefault("mailcheck",{})
+    record=package.progress["package"].setdefault(kind,{})
     for label,value in (("requests",stats["requests"]),("eligible",len(present))):
         record[label]=record.get(label,0)+value
     if extended:
@@ -194,7 +202,8 @@ def finish(package, reader, results, pool, projected=None):
                 totals[field]=totals.get(field,0)+1
         sample.clear()
     if projected:
-        record=package.progress["package"]["mailcheck"]
+        row=next(row for row in package.progress["batch"]["documents"] if row["id"] in projected)
+        record=package.progress["package"][version_group(row)]
         record["matched"]=record.get("matched",0)+len(confirmed)
 
     def commit(position):
