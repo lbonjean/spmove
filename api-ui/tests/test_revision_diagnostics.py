@@ -50,3 +50,36 @@ class SizeChecks(TestCase):
         self.assertEqual(p["sync"],dict(sizechecks={"xlsx":"item-only"}))
         self.assertEqual(p["outcomes"],{})
         job.checkpoint.assert_called_once()
+
+    def test_only_changed_same_path_deferred_files_reenter_planning_once(self):
+        from sync_recovery import refresh_deferred
+        job=Mock(state=dict(sync="current",sourcedrive="drive"))
+        read=job.source.return_value.metadata
+        p=dict(batch=dict(documents=[self.row]),sync=dict(mode="current"),outcomes={"file":{}},refillblocked=True)
+        item=dict(id="file",name="a.xlsx",file={},size=7,eTag="new",parentReference=dict(id="dir",driveId="drive"))
+        for change in (dict(eTag="original"),dict(id="other"),dict(name="other.xlsx"),dict(remoteItem={}),
+                       dict(parentReference=dict(id="dir",driveId="foreign")),dict(size=-1)):
+            with patch.dict(self.row):
+                read.return_value=dict(item,**change)
+                refresh_deferred(job,p)
+                self.assertEqual(self.row["etag"],"original")
+                self.assertEqual(p["outcomes"],{"file":{}})
+        read.reset_mock()
+        for outcome in ({"publishing":True},{"previous":{"id":"target"}},{"import":{"phase":"submitted"}}):
+            with patch.dict(p["outcomes"],file=outcome):
+                refresh_deferred(job,p)
+        with patch.dict(p,pipeline=[dict(ids=["file"])]):
+            refresh_deferred(job,p)
+        read.assert_not_called()
+        read.return_value=item
+        refresh_deferred(job,p)
+        self.assertIn("/drives/drive/root:/folder/a.xlsx?",read.call_args.args[0])
+        self.assertNotIn("refillblocked",p)
+        self.assertEqual(self.row["etag"],"new")
+        self.assertEqual(self.row["versions"],[{"bytes":7}])
+        self.assertEqual(p["outcomes"],{})
+        self.assertNotIn("serial",self.row)
+        self.row.update(serial=True,workid=self.row["workid"]+"/individual")
+        p["outcomes"]["file"]={}
+        refresh_deferred(job,p)
+        read.assert_called_once()

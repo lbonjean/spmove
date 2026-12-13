@@ -164,3 +164,54 @@ def recover_first_page_edits(job, progress):
         present.add(key)
     cursor["editschecked"] = True
     job.checkpoint(progress)
+
+
+def refresh_deferred(job,progress):
+    """Refresh changed rows before the serial tail, only after pre-dispatch isolation."""
+    from urllib.error import HTTPError
+    from source_inventory import GRAPH,segment
+
+    if (job.state.get("sync")!="current" or progress["sync"]["mode"]!="current"
+            or job.state.get("limited") or "package" in progress):
+        return
+    active={key for group in progress.get("pipeline",[]) for key in group["ids"]}
+    batch=progress["batch"]
+    drive=job.state["sourcedrive"]
+    checked=0
+    for row in batch["documents"]:
+        key=row["id"]
+        if (not row.get("serial") or not row.get("workid","").endswith("/individual")
+                or row.get("refreshed") or row.get("deferredchecked") or row.get("omission")
+                or key in active or key in batch.get("removed",[]) or progress["outcomes"].get(key)!={}
+                or len(row["versions"])!=1 or not row.get("etag")):
+            continue
+        if checked>=8:
+            break
+        checked+=1
+        path="/".join(segment(part) for part in row["path"].split("/"))
+        url=GRAPH+"/drives/"+segment(drive)+"/root:/"+path
+        try:
+            item=job.source().metadata(url+"?$select=id,name,eTag,file,remoteItem,size,parentReference")
+        except HTTPError as error:
+            if error.code not in (403,404,409):
+                raise
+            error.close()
+            item={}
+        row["deferredchecked"]=True
+        parent=item.get("parentReference") or {}
+        if (item.get("id")!=key or item.get("name")!=row["path"].rsplit("/",1)[-1]
+                or parent.get("driveId")!=drive or not parent.get("id")
+                or (row.get("deltaparent") and parent["id"]!=row["deltaparent"])
+                or not isinstance(item.get("file"),dict) or item.get("remoteItem") is not None
+                or type(item.get("size")) is not int or item["size"]<0
+                or not item.get("eTag") or item["eTag"]==row["etag"]):
+            continue
+        # The old assignment remains immutable. Any second edit gets the normal
+        # changed-file outcome. Re-enter planning with its target absence check.
+        row.update(refreshed=True,priorETag=row["etag"],etag=item["eTag"],deltaparent=parent["id"],
+                   workid=row["workid"]+"/refresh",versions=[{"bytes":item["size"]}])
+        del row["serial"]
+        del progress["outcomes"][key]
+        progress.pop("refillblocked",None)
+    if checked:
+        job.checkpoint(progress)
