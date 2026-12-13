@@ -155,6 +155,21 @@ class DownloadCheckTests(TestCase):
             self.assertNotIn("deferred",self.work)
             self.assertEqual(len(self.work["ids"]),40)
 
+    def test_bad_version_link_isolates_only_the_affected_member_before_dispatch(self):
+        fetch=self.source.collection
+        def versions(url):
+            if "/items/9/" in url:
+                raise ValueError("IncompleteEnumeration")
+            return fetch(url)
+        self.source.collection=versions
+        assignment=list(self.work["ids"])
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertTrue(pipeline_steps.selection_valid(self.progress,assignment))
+        self.assertEqual(self.work["deferred"],{"9":"IncompleteVersionPage"})
+        self.assertEqual(len(self.work["ids"]),39)
+        self.assertEqual(len(self.source.opened),39)
+        self.assertNotIn("9",self.work["ids"])
+
     def test_hash_mode_and_existing_download_checkpoint(self):
         for child in self.package.members:
             child.state["trustImport"]=False

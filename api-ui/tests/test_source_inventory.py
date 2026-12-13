@@ -234,6 +234,27 @@ class FrozenCurrentTests(unittest.TestCase):
 
 
 class VersionPageTests(unittest.TestCase):
+    def test_literal_drive_separator_is_bound_to_the_same_item_and_cursor(self):
+        from unittest.mock import Mock
+        from source_inventory import SourceGraph, GRAPH
+        graph=SourceGraph.__new__(SourceGraph)
+        root=GRAPH+"/drives/b%21drive/items/id%21x/versions"
+        literal=root.replace("b%21","b!")+"?page=2"
+        first={"value":[{"id":"2.0"}],"@odata.nextLink":literal}
+        graph.metadata=Mock(side_effect=[first,{"value":[{"id":"1.0"}]}])
+        self.assertEqual([x["id"] for x in graph.collection(root)],["2.0","1.0"])
+        graph.metadata.assert_called_with(literal)
+        for bad in (literal.replace("id%21","id!"),literal.replace("b!","c!"),
+                    literal.replace("/versions","/content"),literal+"\r\n"):
+            graph.metadata=Mock(return_value=dict(first,**{"@odata.nextLink":bad}))
+            with self.assertRaisesRegex(ValueError,"IncompleteEnumeration"):
+                list(graph.collection(root))
+            graph.metadata.assert_called_once()
+        graph.metadata=Mock(side_effect=[first,dict(first,**{"@odata.nextLink":root+"?page=2"})])
+        with self.assertRaisesRegex(ValueError,"IncompleteEnumeration"):
+            list(graph.collection(root))
+        self.assertEqual(graph.metadata.call_count,2)
+
     def test_version_readback_rejects_foreign_truncated_or_repeated_continuations(self):
         from unittest.mock import Mock
         from source_inventory import SourceGraph, GRAPH

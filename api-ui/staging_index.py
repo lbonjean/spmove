@@ -95,6 +95,10 @@ def publication_item(index, child, intent, row):
     """A fresh hint can supply only the same item and ETag for a conditional PATCH."""
     if not index or intent["name"] != row["path"].rsplit("/",1)[-1]:
         return None
+    # Image ETags have changed between the listing and the conditional move.
+    # Require the ordinary per-item path check and revalidation when needed.
+    if intent["name"].casefold().endswith((".jpg",".jpeg",".png")):
+        return None
     item = index.get(intent["name"])
     if (not item or item.get("eTag") != child.state.get("destinationetag")
             or item.get("size") != row["versions"][0]["bytes"]

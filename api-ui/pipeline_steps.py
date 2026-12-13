@@ -110,6 +110,7 @@ READ_ERRORS={
     "Revision size changed or transfer was incomplete":"IncompleteRevision",
     "Source file changed during inventory":"RevisionChanged",
     "Missing or duplicate source revisions":"InvalidRevisionList",
+    "IncompleteEnumeration":"IncompleteVersionPage",
     "RevisionIdentityMismatch":"RevisionIdentityMismatch",
     "Invalid source revision timestamp":"InvalidRevisionTimestamp",
 }

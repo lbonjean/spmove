@@ -8,6 +8,47 @@ from revision_diagnostics import observe,inspect_deferred,inspect_closed,refresh
 
 class SizeChecks(TestCase):
     @patch("revision_diagnostics.validate_drive")
+    def test_closed_download_link_check_is_bound_and_reads_only_one_metadata_page(self,validate):
+        from uuid import uuid4,uuid5
+        from copy import deepcopy
+        from source_inventory import GRAPH
+        uid=uuid4()
+        job=Mock(job=str(uid),state=dict(sync="current",sourcesite="site",sourcedrive="b!drive"))
+        row=dict(self.row,workid="2/file",versions=[dict(bytes=200000)])
+        child=str(uuid5(uid,row["workid"]))
+        state=dict(job=child,parent=job.job,package="group",phase="preparing",
+                   sourceitem="file",sourcedrive="b!drive",sourcesite="site")
+        result=dict(outcome="failed",reason="ValueError",child=child,**{"import":state})
+        progress=dict(batch=dict(documents=[row]),sync={},outcomes={"file":result})
+        original=deepcopy(result)
+        job.blobs.get_blob_client.return_value.exists.return_value=False
+        job.source.return_value=self.reader
+        url=GRAPH+"/drives/b%21drive/items/file/versions"
+        self.reader.metadata.side_effect=HTTPError("private",429,"wait",{},None)
+        with self.assertRaises(HTTPError):
+            inspect_closed(job,progress)
+        self.assertEqual(progress["sync"],{})
+        self.reader.metadata.side_effect=None
+        for link,expected in [(url.replace("%21","!")+"?cursor=private","literal-drive"),
+                              ("https://example.invalid/?cursor=private","invalid-link"),
+                              (url+"?cursor=private","exact")]:
+            self.reader.metadata.reset_mock()
+            self.reader.metadata.return_value={"value":[{"id":"1.0"}],"@odata.nextLink":link}
+            progress["sync"]={}
+            inspect_closed(job,progress)
+            inspect_closed(job,progress)
+            self.reader.metadata.assert_called_once_with(url)
+            self.assertEqual(progress["sync"],dict(versionLinkChecks={"group":expected}))
+        self.assertEqual(result,original)
+        self.reader.open.assert_not_called()
+        self.reader.metadata.reset_mock()
+        progress["sync"]={}
+        state["sourcedrive"]="different"
+        inspect_closed(job,progress)
+        self.reader.metadata.assert_not_called()
+        self.assertEqual(progress["sync"],dict(versionLinkChecks={"group":"unbound"}))
+
+    @patch("revision_diagnostics.validate_drive")
     def test_closed_size_diagnosis_is_once_only_and_metadata_only(self,validate):
         job=Mock(state=dict(sync="current",sourcesite="site",sourcedrive="drive"))
         job.source.return_value=self.reader

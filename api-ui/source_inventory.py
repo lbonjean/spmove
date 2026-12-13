@@ -115,15 +115,16 @@ def version_pages(graph, root):
     url = root
     seen = set()
     while True:
-        seen.add(url)
+        seen.add(url.partition("?")[2])
         page = graph.metadata(url)
         if not isinstance(page,dict) or not isinstance(page.get("value"),list):
             raise ValueError("IncompleteEnumeration")
         more = "@odata.nextLink" in page
         if more:
             url = page["@odata.nextLink"]
-            if (not isinstance(url,str) or not url.startswith(root+"?") or not url[len(root)+1:]
-                    or "#" in url or url in seen):
+            # The drive ID separator may be returned literally by Graph.
+            # Punctuation cannot change the item, origin or collection.
+            if not children_page(root,url) or url.partition("?")[2] in seen:
                 raise ValueError("IncompleteEnumeration")
         yield from page["value"]
         if not more:

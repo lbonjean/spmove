@@ -53,6 +53,67 @@ def inspect_closed(job,progress):
             progress["sync"].setdefault("sizechecks",{})[extension]="changed"
         job.checkpoint(progress)
         return
+    inspect_version_link(job,progress)
+
+
+def inspect_version_link(job,progress):
+    """Classify a first-page link once for a closed, unexplained download group."""
+    from uuid import UUID,uuid5
+    from azure.core.exceptions import AzureError
+    from source_inventory import children_page
+    cursor=progress["sync"]
+    checked=cursor.get("versionLinkChecks",{})
+    if job.state.get("sync")!="current" or len(checked)>=4:
+        return
+    groups={}
+    for row in progress["batch"]["documents"]:
+        result=progress["outcomes"].get(row["id"],{})
+        state=result.get("import",{})
+        group=state.get("package")
+        if (result.get("outcome")!="failed" or result.get("reason")!="ValueError"
+                or not group or group in checked or state.get("phase")!="preparing"
+                or state.get("importid") or not row.get("workid") or len(row["versions"])!=1
+                or row["versions"][0]["bytes"]<=128*1024):
+            continue
+        groups.setdefault(group,[]).append((row,result))
+    for group,entries in groups.items():
+        category="no-candidate"
+        try:
+            for row,result in sorted(entries,key=lambda pair:-pair[0]["versions"][0]["bytes"])[:12]:
+                child=str(uuid5(UUID(job.job),row["workid"]))
+                state=result["import"]
+                if (state.get("parent")!=job.job or result.get("child")!=child or state.get("job")!=child
+                        or state.get("sourceitem")!=row["id"] or state.get("sourcedrive")!=job.state["sourcedrive"]
+                        or state.get("sourcesite")!=job.state["sourcesite"]):
+                    category="unbound"
+                    break
+                if job.blobs.get_blob_client("jobs",child+"/inventory.json").exists():
+                    continue
+                source=job.source()
+                drive=job.state["sourcedrive"]
+                validate_drive(source,job.state["sourcesite"],drive)
+                root=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(row["id"])+"/versions"
+                page=source.metadata(root)
+                link=page.get("@odata.nextLink")
+                if not isinstance(page.get("value"),list) or not page["value"]:
+                    category="empty"
+                elif "@odata.nextLink" not in page:
+                    category="single-page"
+                elif not children_page(root,link):
+                    category="invalid-link"
+                else:
+                    category="exact" if link.startswith(root+"?") else "literal-drive"
+                break
+        except HTTPError as error:
+            if error.code in (429,503):
+                raise
+            error.close()
+            category="unavailable"
+        except (AzureError,KeyError,ValueError,TypeError,AttributeError,OSError):
+            category="unknown"
+        cursor.setdefault("versionLinkChecks",{})[group]=category
+        job.checkpoint(progress)
+        return
 
 
 def refresh_candidates(job,progress,rows):

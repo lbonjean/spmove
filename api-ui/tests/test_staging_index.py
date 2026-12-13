@@ -113,5 +113,9 @@ class StagingIndexTests(TestCase):
         self.assertIsNone(lookup())
         child.state.update(trustImport=True,stagedid="0")
         self.assertEqual(lookup(),self.items[0])
+        for name in ("0.JPG","0.jpeg","0.png"):
+            item=dict(self.items[0],name=name)
+            self.assertIsNone(publication_item({name:item},child,dict(self.intent,name=name),
+                                               dict(row,path="sub/"+name)))
         row["path"]="sub/other.txt"
         self.assertIsNone(lookup())
