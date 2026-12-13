@@ -159,3 +159,17 @@ class FrozenCurrentTests(unittest.TestCase):
         for mode,tag in (("current","new"),("history","same"),("current",None)):
             with self.assertRaisesRegex(ValueError,"Invalid scanned"):
                 inventory(source,"site","library","item",mode,expected_etag=tag,scanned=row)
+
+
+class VersionPageTests(unittest.TestCase):
+    def test_version_readback_rejects_foreign_truncated_or_repeated_continuations(self):
+        from unittest.mock import Mock
+        from source_inventory import SourceGraph, GRAPH
+        graph=SourceGraph.__new__(SourceGraph)
+        root=GRAPH+"/drives/library/items/file/versions"
+        for link in (None,"",False,root+"?",root+"?page=2#fragment",root.replace("file","other")+"?page=2",
+                     "https://example.invalid/versions?page=2",root+"?page=2"):
+            graph.metadata=Mock(return_value={"value":[{"id":"1.0"}],"@odata.nextLink":link})
+            with self.assertRaisesRegex(ValueError,"IncompleteEnumeration"):
+                list(graph.collection(root))
+            self.assertEqual(graph.metadata.call_count,2 if link==root+"?page=2" else 1)

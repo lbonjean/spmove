@@ -2,7 +2,7 @@ import json
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 import library_sync as sync
 import replacement
@@ -600,6 +600,9 @@ class SyncTests(TestCase):
     def test_metadata_only_publication_cannot_authorize_unchecked_replacement(self):
         progress,child,_=self.proof_setup()
         child.job=str(uuid4())
+        guid=str(uuid5(UUID(child.job),"file.docx"))
+        self.new["sharepointIds"]["listItemUniqueId"]=guid
+        child.saved.return_value["target"]["fileId"]=guid
         child.state.update(assurance="metadata")
         del child.state["contentproof"]["revision"]["sha256"]
         self.job.publish(self.row,progress,child,None)
@@ -612,6 +615,35 @@ class SyncTests(TestCase):
         self.job.revalidate.assert_called_once()
         self.assertEqual(outcome["outcome"],"conflicted")
         self.assertNotIn("previous",outcome)
+
+    def test_history_rechecks_metadata_child_identity_content_and_label_before_skip_or_upgrade(self):
+        child_id=uuid4()
+        guid=str(uuid5(child_id,"file.docx"))
+        item=dict(self.old,sharepointIds={"listItemUniqueId":guid})
+        self.job.state.update(sync="history",versionmode="history")
+        self.job.optional_item.return_value=item
+        proof=dict(sourceetag="source-tag",destinationid="old",destinationetag="old-tag",
+                   metadataChild=str(child_id),destinationlabel="1.0")
+        def verify(child,existing):
+            child.verified_label="1.0"
+            return True
+        self.job.revalidate=Mock(side_effect=verify)
+        def classify(row,baseline=proof,existing=item):
+            self.job.baseline_blob(row,"current").upload_blob(json.dumps(baseline).encode(),overwrite=True)
+            result={}
+            replacement.classify(self.job,row,existing,result)
+            return result
+        for invalid in ("",None,"bad",str(uuid4())):
+            self.assertEqual(classify(self.row,dict(proof,metadataChild=invalid))["outcome"],"conflicted")
+        self.assertEqual(classify(self.row,existing=self.old)["outcome"],"conflicted")
+        self.job.revalidate.assert_not_called()
+        self.assertEqual(classify(self.row)["previous"]["id"],"old")
+        single=dict(self.row,versions=[dict(label="1.0",bytes=3)])
+        self.assertEqual(classify(single)["outcome"],"skipped")
+        self.assertEqual(classify(single,dict(proof,destinationlabel="2.0"))["outcome"],"conflicted")
+        for changed in (dict(item,eTag="edited"),dict(item,id="moved"),self.old):
+            self.job.optional_item.return_value=changed
+            self.assertEqual(classify(self.row)["outcome"],"conflicted")
 
     def test_metadata_refresh_after_move_rechecks_version_and_stability(self):
         progress,child,_=self.proof_setup()
@@ -719,3 +751,49 @@ class DirectDeltaTests(TestCase):
         row,=progress["batch"]["documents"]
         self.assertEqual(row["path"],"new.docx")
         self.assertNotIn("deltaparent",row)
+
+    def test_history_parallel_reads_keep_order_and_validate_each_revision_page(self):
+        from threading import Barrier
+        barrier=Barrier(4,timeout=4)
+        self.job.state["sync"]="history"
+        self.cursor["mode"]="history"
+        ids=list("dbac")
+        def fetch(url):
+            if url==self.link:
+                return self.page([dict(id=i) for i in ids])
+            key=url.split("/items/")[1].split("?")[0].split("/")[0]
+            if key=="dir":
+                return dict(id=key,folder={},root={})
+            if "/versions" in url:
+                first="?" not in url
+                if first:
+                    barrier.wait()
+                version=dict(id="2.0" if first else "1.1",size=3,lastModifiedBy={"user":{"id":key}},
+                             lastModifiedDateTime="2026-01-01T12:00:00Z")
+                return {"value":[version],**({"@odata.nextLink":url+"?page=2"} if first else {})}
+            if url.endswith("?$select=eTag"):
+                return dict(eTag=key)
+            return dict(self.item,id=key,eTag=key,name=key+".docx")
+        self.source.metadata.side_effect=fetch
+        progress={}
+        sync.resolve_page(self.job,self.cursor,progress)
+        rows=progress["batch"]["documents"]
+        self.assertEqual([r["id"] for r in rows],ids)
+        for row in rows:
+            self.assertEqual([(v["label"],v["authorId"]) for v in row["versions"]],
+                             [("2.0",row["id"]),("1.1",row["id"])])
+        self.job.checkpoint.assert_called_once()
+
+    def test_history_does_not_checkpoint_truncated_versions_or_changed_source(self):
+        self.cursor["mode"]="history"
+        self.job.state["sync"]="history"
+        version=dict(id="1.0",size=3,lastModifiedBy={"user":{"id":"a"}},
+                     lastModifiedDateTime="2026-01-01T12:00:00Z")
+        for extra in ({"@odata.nextLink":None},{}):
+            self.source.metadata.side_effect=[self.page([self.item]),self.item,dict(id="dir",folder={},root={}),
+                                              dict(value=[version],**extra),dict(eTag="changed")]
+            progress={}
+            with self.assertRaisesRegex(ValueError,"IncompleteEnumeration|SourceChanged"):
+                sync.resolve_page(self.job,self.cursor,progress)
+            self.assertNotIn("batch",progress)
+            self.job.checkpoint.assert_not_called()

@@ -34,24 +34,38 @@ def classify(job, row, existing, outcome):
                 and proof.get("destinationid") == existing["id"]
                 and proof.get("destinationetag") == existing["eTag"]):
             continue
-        if proof.get("metadataChild"):
+        if "metadataChild" in proof:
             # A sampled run never supplies unconditional replacement evidence.
             # Compare the live target to its original source digest first.
             from copy import copy
-            from uuid import UUID
+            from uuid import UUID, uuid5
             from trial_import import Trial
+            # The manifest assigned this GUID to exactly one child and leaf.
+            # Refuse a damaged reference before comparing any other inventory.
+            try:
+                child_id=UUID(str(proof["metadataChild"]))
+                actual=UUID(str((existing.get("sharepointIds") or {}).get("listItemUniqueId")))
+            except ValueError:
+                outcome.update(outcome="conflicted",reason="ExistingDestinationUnverified")
+                return
+            if actual!=uuid5(child_id,row["path"].rsplit("/",1)[-1]):
+                outcome.update(outcome="conflicted",reason="ExistingDestinationUnverified")
+                return
             reader=copy(job)
             reader.state=dict(job.state,versionmode="current")
-            child=Trial(dict(reader.state,job=str(UUID(proof["metadataChild"]))),job.blobs,job.credential)
+            child=Trial(dict(reader.state,job=str(child_id)),job.blobs,job.credential)
             try:
                 match=reader.revalidate(child,existing)
             except ResourceNotFoundError:
                 match=False
             after=job.optional_item(row["path"])
-            if (not match or not after or after.get("id")!=existing["id"]
-                    or after.get("eTag")!=existing["eTag"]):
+            label=getattr(child,"verified_label",None)
+            if (not match or not label or (proof.get("destinationlabel") and proof["destinationlabel"]!=label)
+                    or not after or after.get("id")!=existing["id"] or after.get("eTag")!=existing["eTag"]
+                    or (after.get("sharepointIds") or {}).get("listItemUniqueId")!=existing["sharepointIds"]["listItemUniqueId"]):
                 outcome.update(outcome="conflicted",reason="ExistingDestinationUnverified")
                 return
+            proof["destinationlabel"]=label
         same = proof["sourceetag"] == row["etag"]
         if same and (scope == mode or scope == "history"):
             outcome.update(outcome="skipped", reason="")

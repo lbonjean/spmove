@@ -71,10 +71,35 @@ class SourceGraph:
             return json.load(response)
 
     def collection(self, url):
+        if url.endswith("/versions"):
+            yield from version_pages(self,url)
+            return
         while url:
             page = self.metadata(url)
             yield from page["value"]
             url = page.get("@odata.nextLink")
+
+
+def version_pages(graph, root):
+    """Only complete version lists from this exact item may prove a history match."""
+    if not root.startswith(GRAPH + "/drives/") or not root.endswith("/versions"):
+        raise ValueError("IncompleteEnumeration")
+    url = root
+    seen = set()
+    while True:
+        seen.add(url)
+        page = graph.metadata(url)
+        if not isinstance(page,dict) or not isinstance(page.get("value"),list):
+            raise ValueError("IncompleteEnumeration")
+        more = "@odata.nextLink" in page
+        if more:
+            url = page["@odata.nextLink"]
+            if (not isinstance(url,str) or not url.startswith(root+"?") or not url[len(root)+1:]
+                    or "#" in url or url in seen):
+                raise ValueError("IncompleteEnumeration")
+        yield from page["value"]
+        if not more:
+            return
 
 
 def segment(value):

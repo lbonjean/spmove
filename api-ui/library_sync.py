@@ -179,9 +179,14 @@ def resolve_page(job, cursor, progress):
                     documents.append(row)
                 else:
                     raise TrialError("UnsupportedLibraryItem")
-    if cursor["mode"] == "history":
-        for row in documents:
-            row["versions"] = revisions(source, drive, row, "history")
+        if cursor["mode"] == "history":
+            # Use the same bounded readers and retain delta order. No partial
+            # page can be checkpointed if a version list or final ETag fails.
+            for index in range(0,len(documents),4):
+                group = documents[index:index+4]
+                histories = pool.map(lambda row: revisions(reader,drive,row,"history"),group)
+                for row,history in zip(group,histories):
+                    row["versions"] = history
     progress["batch"] = {"documents":documents,"folders":folders,"removed":[i for i in events if events[i]],key:link}
     job.checkpoint(progress)
 

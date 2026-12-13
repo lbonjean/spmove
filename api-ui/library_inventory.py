@@ -1,5 +1,5 @@
 """Read-only, deterministic library selection. No source mutation methods exist here."""
-from source_inventory import GRAPH, segment, utc_instant, revision_identity
+from source_inventory import GRAPH, segment, utc_instant, revision_identity, version_pages
 
 
 def options(mode, limit):
@@ -137,7 +137,7 @@ def tree(graph, drive, limit=None):
 
 def revision_metadata(graph, drive, row, mode):
     base = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(row["id"])
-    versions = list(pages(graph, base + "/versions"))
+    versions = list(version_pages(graph, base + "/versions"))
     if not versions:
         raise ValueError("NoRevisionsReturned")
     if len({v["id"] for v in versions}) != len(versions):
