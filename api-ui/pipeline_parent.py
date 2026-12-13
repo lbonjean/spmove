@@ -9,6 +9,7 @@ import library_package
 from copy_timing import timed
 import history_packages
 import import_clock
+import failure_index
 import pipeline_buffer as buffer
 import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
@@ -384,6 +385,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         if data["step"]=="fallback":
             # The worker exhausted preparation without any dispatch. Preserve
             # this attempt and never manufacture a second identity for a retry.
+            failure_index.package_issue(cursor,data.get("failedStage","preparing"),data.get("error"),len(local["outcomes"]))
             for key,result in local["outcomes"].items():
                 retain(job,result)
                 progress["outcomes"][key]=dict(result,outcome="failed",reason=data.get("error") or "PreparationFailed")
@@ -393,6 +395,9 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         elif data["step"]=="done":
             if any(not item.get("outcome") for item in local["outcomes"].values()):
                 raise TrialError("IncompletePackage")
+            state=local["package"].get("import",{})
+            if state.get("phase")=="failed" and state.get("operation")=="migration-service":
+                failure_index.package_issue(cursor,"service",state.get("error"),len(local["outcomes"]))
             if len(local["outcomes"])==1:
                 result=next(iter(local["outcomes"].values()))
                 if result.get("outcome")=="created" and result.get("written",0)>library_package.CURRENT_BYTES:

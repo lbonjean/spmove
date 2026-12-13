@@ -5,6 +5,24 @@ from failure_index import catch_up, count, record
 
 
 class FailureIndexTests(TestCase):
+    def test_summary_never_merges_packages_or_exposes_private_reasons(self):
+        from failure_index import package_summary,public_issue,package_issue
+        from job_worker import compact_metadata
+        result={"import":dict(package="private-group",phase="preparing"),"reason":"HTTP404","outcome":"failed"}
+        cursor={}
+        other=dict(result,**{"import":dict(package="other",phase="preparing")})
+        self.assertIsNone(package_summary(cursor,[result,other,dict(result,reason="private")]))
+        value=package_summary(cursor,[result]*249+[other])
+        self.assertEqual(value,["preparing","HTTP404",249])
+        metadata=dict(sync="current",kind="library",failed="375",packageissue=value)
+        compact_metadata(metadata)
+        self.assertEqual(public_issue(metadata),dict(stage="preparing",reason="HTTP404",count=249))
+        self.assertIsNone(public_issue(dict(metadata,failed="1")))
+        for value in ('["data","HTTP403",12]','["service","private",25]','["download","HTTP404",true]'):
+            self.assertIsNone(public_issue(dict(metadata,diagnostics='{"packageissue":'+value+'}')))
+        package_issue(cursor,"service","private",8)
+        self.assertEqual(package_summary(cursor,[]),["service","StageError",8])
+
     def test_legacy_pages_are_read_once_and_retry_replaces_previous_failure(self):
         cursor=dict(page=10)
         job=Mock()

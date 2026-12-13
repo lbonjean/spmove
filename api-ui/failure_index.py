@@ -1,5 +1,45 @@
 """Private page references for selective review, without a second source scan."""
+from collections import Counter
+import json
 from azure.core.exceptions import ResourceNotFoundError
+
+
+STAGES = ("download","package","import","preparing","service")
+REASONS = ("HTTP403","HTTP404","HTTP409","HTTP429","HTTP503","TimeoutError","SourceChangedSincePreview",
+           "JobEvidenceChanged","ImportErrors","FatalError","ValueError","StageError")
+
+
+def package_issue(cursor,stage,reason,count):
+    if stage in STAGES and 2 <= count <= 250:
+        cursor["packageissue"] = [stage,reason if reason in REASONS else "StageError",count]
+
+
+def package_summary(cursor,results):
+    # Older workers retained each failure in the open page without a group summary.
+    if "packageissue" not in cursor:
+        groups = Counter()
+        for result in results:
+            if result.get("outcome") != "failed":
+                continue
+            child, reason = result.get("import",{}), result.get("reason")
+            stage = ("preparing" if child.get("phase")=="preparing" and not child.get("importid")
+                     else "service" if child.get("phase")=="failed" and reason in ("ImportErrors","FatalError") else None)
+            if stage and child.get("package") and reason in REASONS:
+                groups[child["package"],stage,reason] += 1
+        for (_,stage,reason),count in groups.items():
+            package_issue(cursor,stage,reason,count)
+    return cursor.get("packageissue")
+
+
+def public_issue(metadata):
+    try:
+        stage,reason,count = json.loads(metadata.get("diagnostics","{}"))["packageissue"]
+        if (stage in STAGES and reason in REASONS and type(count) is int
+                and 2 <= count <= min(int(metadata["failed"]),250)):
+            return dict(stage=stage,reason=reason,count=count)
+    except (ValueError,TypeError,KeyError):
+        pass
+    return None
 
 
 def notebook_delta(documents,outcomes):

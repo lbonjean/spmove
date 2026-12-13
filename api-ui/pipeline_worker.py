@@ -123,7 +123,10 @@ def retry(job,data,error,pressure):
         data["due"]=time()+15*data["attempts"]
         return
     # Fallback is permitted only with proof that no dispatch intent was ever saved.
-    data["step"]="fallback" if phase=="preparing" and data["step"] in ("download","package","import") else "uncertain"
+    if phase=="preparing" and data["step"] in ("download","package","import"):
+        data.update(failedStage=data["step"],step="fallback")
+    else:
+        data["step"]="uncertain"
 
 
 def source_warning(stage, pressure):

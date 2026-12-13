@@ -296,6 +296,8 @@ def report(save, progress, phase="preparing", **extra):
             "SourceChangedSincePreview","PublishedVerificationMismatch","DestinationChangedBeforePublish",
             "VersionSettingsIncompatible","DestinationFolderConflict","HTTP403","HTTP404","HTTP409","HTTP412"}]
     if errors:
+        if issue:=failure_index.package_summary(cursor,results):
+            extra["packageissue"]=issue
         cursor["difffields"] = sync_recovery.differences(progress)
         cursor["issue"] = ",".join(safe) or "Other"
     checks = ",".join(f"{key}={value}" for key,value in sorted(cursor.get("stagechecks",{}).items()))

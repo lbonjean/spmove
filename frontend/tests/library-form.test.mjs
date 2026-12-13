@@ -21,6 +21,13 @@ test('metadata mode excludes random hashing',()=>{
   assert.deepEqual(transferLimits({download:1,upload:4,trustImport:true,sampling:true}),{download:1,upload:4,trustImport:true})
 })
 
+test('package errors explain a portion of the reported failures without adding to them',()=>{
+  const job={failed:'375',packageissue:{stage:'download',reason:'HTTP403',count:249}}
+  assert.equal(failureDetail(job),'Pakketfout bij download · 249 van de 375 mislukkingen · HTTP403')
+  assert.match(failureDetail({...job,notebookfailed:'58'}),/Overige 317.*Pakketfout bij download/)
+  assert.equal(failureDetail({...job,failed:'0'}),'')
+})
+
 test('whole-library defaults, a positive cap and current-only mode produce explicit preview options', () => {
   assert.deepEqual(libraryOptions('history',''),{mode:'history',limit:null});
   assert.deepEqual(libraryOptions('current','10'),{mode:'current',limit:10});

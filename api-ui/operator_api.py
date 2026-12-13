@@ -15,6 +15,7 @@ from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
 
 from job_worker import clients
 import inventory_cancel
+import failure_index
 import transfer_limits
 from source_inventory import GRAPH, SourceGraph, segment
 from trial_import import Trial, TrialError
@@ -228,6 +229,8 @@ def operator_route(req: func.HttpRequest):
                             item.update(rates(m,int(now)))
                             if info:=public_hour(m):
                                 item["servicehour"]=info
+                            if failure:=failure_index.public_issue(m):
+                                item["packageissue"]=failure
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})

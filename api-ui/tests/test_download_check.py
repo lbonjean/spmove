@@ -113,6 +113,48 @@ class DownloadCheckTests(TestCase):
         self.source.metadata.assert_called_once()
         self.assertTrue(all(b.data is None for b in self.blobs.blobs.values()))
 
+    def test_file_read_errors_before_dispatch_keep_healthy_members_and_never_log_the_url(self):
+        open_content=self.source.open
+        versions=self.source.collection
+        metadata=self.source.metadata
+        self.source.listing=self.source.items[1:]
+        def direct(url):
+            if "/items/0?" in url:
+                raise HTTPError("private",404,"private",{},None)
+            return metadata(url)
+        def body(url):
+            if "/items/1/" in url:
+                raise HTTPError("private",403,"private",{},None)
+            return open_content(url)
+        def collection(url):
+            if "/items/2/" in url:
+                return []
+            if "/items/3/" in url:
+                raise HTTPError("private",410,"private",{},None)
+            return versions(url)
+        self.source.open=body
+        self.source.collection=collection
+        self.source.metadata=direct
+        assigned=list(self.work["ids"])
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertTrue(pipeline_steps.selection_valid(self.progress,assigned))
+        self.assertEqual(self.work["ids"],assigned[4:])
+        self.assertEqual(self.work["deferred"],{"0":"SourceItemNotFound","1":"SourceItemForbidden",
+                                                "2":"InvalidRevisionList","3":"SourceItemGone"})
+        self.assertNotIn("private",str(self.progress))
+        for i,child in enumerate(self.package.members):
+            blob=self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat")
+            self.assertEqual(blob.data,None if i<4 else b"abc")
+
+    def test_file_level_throttle_and_transient_errors_never_exclude_a_member(self):
+        for code in (401,429,500,503):
+            self.source.open=Mock(side_effect=HTTPError("private",code,"",{},None))
+            with self.assertRaises(HTTPError) as err:
+                pipeline_steps.download(self.package)
+            self.assertEqual(err.exception.code,code)
+            self.assertNotIn("deferred",self.work)
+            self.assertEqual(len(self.work["ids"]),40)
+
     def test_hash_mode_and_existing_download_checkpoint(self):
         for child in self.package.members:
             child.state["trustImport"]=False

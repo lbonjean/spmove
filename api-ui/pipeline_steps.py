@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import local
 from time import time
+from urllib.error import HTTPError
 from azure.core.exceptions import AzureError, ResourceNotFoundError
 
 from checkpoint import InventoryBlocks
@@ -20,7 +21,7 @@ def download(package):
     pressure=getattr(source,"pressure",None)
     resumed=work.get("downloaded",{})
     if (not set(resumed).issubset(work["ids"]) or
-            any(status not in ("staged",*READ_ERRORS.values()) for status in resumed.values())):
+            any(status not in ("staged",*MEMBER_ERRORS) for status in resumed.values())):
         raise TrialError("InvalidPackageStage")
     scanned = {}
     if mode=="current" and package.job_owner.state.get("sync")=="current":
@@ -76,6 +77,10 @@ def download(package):
             return None
         try:
             return fetch(child) or "staged"
+        except HTTPError as error:
+            if mode!="current" or package.job_owner.state.get("sync")!="current" or len(package.members)<2:
+                raise
+            return download_check.item_error(error)
         except ValueError as exc:
             code=READ_ERRORS.get(str(exc))
             if not code or mode!="current" or package.job_owner.state.get("sync")!="current":
@@ -104,7 +109,11 @@ def download(package):
 READ_ERRORS={
     "Revision size changed or transfer was incomplete":"IncompleteRevision",
     "Source file changed during inventory":"RevisionChanged",
+    "Missing or duplicate source revisions":"InvalidRevisionList",
+    "RevisionIdentityMismatch":"RevisionIdentityMismatch",
+    "Invalid source revision timestamp":"InvalidRevisionTimestamp",
 }
+MEMBER_ERRORS=frozenset(READ_ERRORS.values()) | frozenset(download_check.ITEM_ERRORS.values())
 
 
 def selection_valid(local,assigned):
@@ -119,7 +128,7 @@ def selection_valid(local,assigned):
         return False
     for key,code in deferred.items():
         result=local["outcomes"][key]
-        if (code not in READ_ERRORS.values() or result.get("outcome") or result.get("publishing")
+        if (code not in MEMBER_ERRORS or result.get("outcome") or result.get("publishing")
                 or result.get("previous") or result["import"]["phase"]!="preparing"):
             return False
     return True

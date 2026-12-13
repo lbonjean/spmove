@@ -105,9 +105,11 @@ class PipelineTests(TestCase):
     def test_preparation_failure_is_retained_and_never_redispatched(self):
         data=self.group()
         self.progress["pipeline"]=self.progress["pipeline"][:1]
-        data.update(step="fallback",error="HTTP403")
+        worker.retry(self.job,data,TrialError("HTTP403"),Pressure())
+        self.assertEqual(data["step"],"fallback")
         store.record(self.blobs,self.uid,data["key"]).upload_blob(store.encoded(data))
         self.assertFalse(parent.reconcile(self.job,self.progress,self.save))
+        self.assertEqual(self.save.call_args.kwargs["packageissue"],["download","HTTP403",len(data["local"]["package"]["ids"])])
         for key in data["local"]["package"]["ids"]:
             result=self.progress["outcomes"][key]
             self.assertEqual((result["outcome"],result["reason"]),("failed","HTTP403"))

@@ -42,6 +42,7 @@ export type ProgressJob = {
   downloadempty?: string
   downloadsample?: string
   notebookfailed?: string
+  packageissue?: {stage:'download'|'package'|'import'|'preparing'|'service',reason:string,count:number}
   retryafter?: string
   lastchange?: string
   jobrate?: {documents:number,gb:number}
@@ -120,8 +121,17 @@ export function libraryProgress(job: ProgressJob) {
 export function failureDetail(job: ProgressJob) {
   const notes = Number(job.notebookfailed)
   const failed = Number(job.failed)
-  if (!Number.isSafeInteger(notes) || !Number.isSafeInteger(failed) || notes <= 0 || notes > failed) return ''
-  return `Mislukte bestanden · OneNote-onderdelen ${count(job.notebookfailed)} · Overige ${number.format(failed-notes)}`
+  if (!Number.isSafeInteger(failed) || failed <= 0) return ''
+  const parts=[]
+  if (Number.isSafeInteger(notes) && notes > 0 && notes <= failed)
+    parts.push(`Mislukte bestanden · OneNote-onderdelen ${count(job.notebookfailed)} · Overige ${number.format(failed-notes)}`)
+  const issue=job.packageissue
+  if(issue && issue.count<=failed){
+    const stage={download:'download',package:'pakketopbouw',import:'voorbereiding van de import',
+      preparing:'voorbereiding',service:'SharePoint-import'}[issue.stage]
+    parts.push(`Pakketfout bij ${stage} · ${issue.count} van de ${number.format(failed)} mislukkingen · ${issue.reason}`)
+  }
+  return parts.join('. ')
 }
 
 export function downloadDetail(job: ProgressJob) {

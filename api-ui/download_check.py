@@ -1,5 +1,6 @@
 """Hold small current payloads in memory until a fresh grouped source check."""
 from collections import Counter
+from urllib.error import HTTPError
 
 from dispatch_check import grouped
 from source_inventory import GRAPH, read_revisions, segment, validate_drive
@@ -7,6 +8,15 @@ from source_inventory import GRAPH, read_revisions, segment, validate_drive
 # Bounded independently of the Azure host and package byte target.
 MAX_FILE = 128 * 1024
 MAX_BUFFER = 32 * 1024 * 1024
+ITEM_ERRORS = {403:"SourceItemForbidden", 404:"SourceItemNotFound", 410:"SourceItemGone"}
+
+
+def item_error(error):
+    """Only call inside an individual current-file read after drive validation."""
+    if error.code not in ITEM_ERRORS:
+        raise error
+    error.close()
+    return ITEM_ERRORS[error.code]
 
 
 def candidates(scanned, resumed):
@@ -58,7 +68,10 @@ def finish(package, reader, results, pool):
         item = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(key)
         revision = rows["revisions"][0]
         if position not in checked:
-            after = reader.metadata(item + "?$select=id,eTag,file,size,remoteItem")
+            try:
+                after = reader.metadata(item + "?$select=id,eTag,file,size,remoteItem")
+            except HTTPError as error:
+                return item_error(error)
             if (after.get("id") != key or after.get("eTag") != child.state["sourceetag"]
                     or not isinstance(after.get("file"),dict) or after.get("remoteItem") is not None
                     or type(after.get("size")) is not int or after["size"] != revision["bytes"]):
