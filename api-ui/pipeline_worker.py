@@ -7,7 +7,7 @@ from uuid import UUID,uuid5
 
 from azure.core.exceptions import ResourceModifiedError
 
-from copy_pressure import LocalBackoff, Pressure
+from copy_pressure import LocalBackoff, Pressure, advisory_delay
 from library_job import LibraryJob,claim_key
 import pipeline_store as store
 import pipeline_steps
@@ -41,12 +41,11 @@ class SharedPressure(Pressure):
         with self.advisory_lock:
             if (self.publish_until if publish else self.advisory_until)>time():
                 return
-            reset=str((headers or {}).get("RateLimit-Reset",""))
-            delay=int(reset)+1 if reset.isdecimal() and len(reset)<=3 and int(reset)<=300 else 60
+            delay=advisory_delay(headers)
             if publish:
-                self.publish_until=store.throttle(self.job,max(5,delay),"publication-pressure")
+                self.publish_until=store.throttle(self.job,delay,"publication-pressure")
             else:
-                self.advisory_until=store.throttle(self.job,max(5,delay),"download-pressure")
+                self.advisory_until=store.throttle(self.job,delay,"download-pressure")
 
     def check(self):
         super().check()

@@ -586,3 +586,13 @@ Fourteen completed service intervals from 08:51:31 through 09:03:06 covered 619.
 Test a staggered restart on new packages after successful low-quota responses. The coordinator assigns a pair of three and one readers in creation order, keeping the previous combined budget of four during soft recovery. The assignment is stable per package and the first unpaired small group retains two. Tests cover a partial prior pair, invalid hints, other job modes, live and expired deadlines, owner ceilings and real HTTP rejection. All 384 Python tests passed.
 
 The Worker published successfully at 09:05:45 UTC with all queue triggers registered.
+
+## 13 December 2026 — Coordinator advisory scope
+
+At 09:09 UTC the admission window fell from four to one with no new shared rejection deadline or change to verification width. The service interval ending at 09:10:16 left 51.18 seconds before the next start. The next 249-document group had waited more than 100 seconds for admission by 09:12. The two initial groups tagged with three readers never paused. The next group tagged with one paused three times. This sample does not isolate reader distribution from the admission reduction.
+
+Unlike package workers, the parent set global limited status even on successful source-only advisories. The previous global deadline, already expired for over 40 minutes, then reset import admission to one. The historical parent signal is not available, so this is a confirmed code path and a possible cause of the observed drop. Share a download deadline on successful source-only pressure and keep a bounded category summary on the control record. Actual throttles and mixed signals retain their controls. All 385 Python tests passed.
+
+One isolated 18,693-byte XLSX recorded matching path metadata and matching first version size followed by a content length discrepancy. The service did not receive that file. Keep its failure closed. The cause of the change inside SharePoint is unknown.
+
+Deployment completed at 09:15:34 UTC. At 09:15:46 the control record showed a low source metadata advisory with no global limitation and four occupied reservations. Playwright reported three submissions and one upload. The isolated XLSX later had a different source ETag and size at the same path.

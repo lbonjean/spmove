@@ -7,6 +7,13 @@ class LocalBackoff(HTTPError):
     """Local admission check. No remote request was sent."""
 
 
+def advisory_delay(headers):
+    reset=str((headers or {}).get("RateLimit-Reset",""))
+    if reset.isdecimal() and len(reset)<=3 and int(reset)<=300:
+        return max(5,int(reset)+1)
+    return 60
+
+
 def width(state):
     if state.get("sync") != "current":
         return 4
@@ -56,3 +63,28 @@ class Pressure:
         if self.status:
             raise LocalBackoff("https://graph.microsoft.com",self.status,"Backoff",
                             {"Retry-After":str(self.delay)},None)
+
+
+class CoordinatorPressure(Pressure):
+    """Keep a low source read budget separate from target admission."""
+    def __init__(self,job):
+        super().__init__()
+        self.job=job
+        self.notice_lock=Lock()
+        self.advisory_until=0
+        self.source_only=True
+
+    def observe(self,status,headers,category="other"):
+        signal=super().observe(status,headers,category)
+        if not signal:
+            return
+        if status!=200 or signal not in ("source-info-low","source-content-low"):
+            self.source_only=False
+            return signal
+        from time import time
+        from pipeline_store import throttle
+        with self.notice_lock:
+            if self.advisory_until<=time():
+                self.advisory_until=throttle(self.job,advisory_delay(headers),"download-pressure")
+            self.job.download_paused=True
+        return signal

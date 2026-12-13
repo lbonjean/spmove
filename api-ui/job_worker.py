@@ -73,7 +73,7 @@ def compact_metadata(state):
     if state.get("kind")!="library" or not state.get("sync"):
         return
     diagnostics=json.loads(state.get("diagnostics") or "{}")
-    for key in ("verifyprogress","selection","packagefiles","packagebytes","pressurestage","pipelineerrors","pipelinecheck","packagepolls","importevent","stagechecks","lastimporterror",
+    for key in ("verifyprogress","selection","packagefiles","packagebytes","pressurestage","parentpressure","pipelineerrors","pipelinecheck","packagepolls","importevent","stagechecks","lastimporterror",
                 "pagefolders","blockedfolders","queuedpolls","denieddepth","pathdepth","special",
                 "diffcheck","members","aheadpages","aheadreason","pagedocs","queuedpackages"):
         if key in state:
@@ -117,7 +117,7 @@ def run_job(job_id):
                     raise ResourceModifiedError("Job lease lost")
 
             trial.guard = guard
-            from copy_pressure import Pressure, choose, width
+            from copy_pressure import CoordinatorPressure, Pressure, choose, width
             from copy_timing import Delivery
             delivery = None
             pressure = Pressure()
@@ -131,7 +131,11 @@ def run_job(job_id):
                     trial.check_cancel(force=True)
                 if phase in TERMINAL and not state.get("ended"):
                     values["ended"] = datetime.now(timezone.utc).isoformat()
-                if pressure.low and not state.get("limited"):
+                if isinstance(pressure,CoordinatorPressure) and pressure.signals:
+                    values["parentpressure"]=dict(pressure.signals)
+                scoped=(isinstance(pressure,CoordinatorPressure) and pressure.source_only
+                        and pressure.advisory_until and not pressure.status)
+                if pressure.low and not scoped and not state.get("limited") and not values.get("limited"):
                     values.update(limited="quota",parallel=str(max(1,width(state)//2)))
                 if delivery is not None:
                     values.update(delivery.snapshot())
@@ -243,6 +247,7 @@ def run_job(job_id):
                     trial.pipeline_enabled = bool(state.get("sync") and os.environ.get("AzureWebJobsStorage__accountName"))
                     if delivery is not None and trial.pipeline_enabled:
                         from graph_metadata import DestinationReads
+                        guard.pressure = pressure = CoordinatorPressure(trial)
                         pressure.destination_reads = DestinationReads()
                         try:
                             trial.step(save)

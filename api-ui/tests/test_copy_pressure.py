@@ -37,6 +37,37 @@ class PressureTests(TestCase):
             limit.check()
         self.assertEqual(error.exception.headers["Retry-After"],"125")
 
+    def test_only_successful_coordinator_source_warnings_preserve_import_capacity(self):
+        import json
+        low={"RateLimit-Limit":"100","RateLimit-Remaining":"18","RateLimit-Reset":"27"}
+        for extra,expected in [(None,""),((200,"destination-info"),"quota"),((403,"source-info"),"quota")]:
+            state=dict(sync="current",phase="preparing",kind="library",job=str(uuid4()),
+                       site="https://target.sharepoint.com/sites/test",parallel="8",created="7")
+            blobs=Blobs()
+            blobs.create_container("spmove-job-"+state["job"],metadata=state)
+            @contextmanager
+            def clients():
+                yield blobs,Mock()
+            def attempt(job,save):
+                for _ in range(8):
+                    job.guard.pressure.observe(200,low,"source-info")
+                if extra:
+                    job.guard.pressure.observe(extra[0],low,extra[1])
+                self.assertTrue(job.download_paused)
+                save("preparing",importlimit="4")
+            with patch.dict("os.environ",AzureWebJobsStorage__accountName="test"),patch(
+                    "pipeline_store.throttle",return_value=10**11) as throttle,patch(
+                    "job_worker.clients",clients),patch.object(LibraryJob,"step",autospec=True,side_effect=attempt):
+                run_job(state["job"])
+            throttle.assert_called_once()
+            self.assertEqual(throttle.call_args.args[1:],(28,"download-pressure"))
+            self.assertEqual(throttle.call_args.args[0].job,state["job"])
+            saved=blobs.get_container_client("spmove-job-"+state["job"]).metadata
+            self.assertEqual(saved.get("limited",""),expected)
+            self.assertEqual(saved["parallel"],"4" if expected else "8")
+            self.assertEqual(json.loads(saved["diagnostics"])["parentpressure"]["source-info-low"],
+                             9 if extra and extra[0]==403 else 8)
+
     def test_job_backs_off_and_stops_promotion_for_both_sides(self):
         for code in (429,503):
             with self.subTest(code=code):
@@ -49,6 +80,7 @@ class PressureTests(TestCase):
                     yield blobs,Mock()
                 def attempt(job,save):
                     self.assertIs(job.guard.pressure.destination_reads,reads.return_value)
+                    job.guard.pressure.observe(200,{"RateLimit-Limit":"100","RateLimit-Remaining":"5"},"destination-info")
                     job.guard.pressure.observe(code,{"Retry-After":"225"})
                     job.guard.pressure.check()
                 before=datetime.now(timezone.utc)
