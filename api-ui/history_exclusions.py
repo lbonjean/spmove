@@ -69,6 +69,8 @@ def load(job,progress):
         collect(index,previous.saved(f"sync/results/{index['next']}.json"))
         if monotonic()>=deadline:
             job.checkpoint(progress)
+            job.exclusion_continue=True
+            job.continue_ready=True
             return False
     counts=Counter(result for result,path in index["items"].values())
     if any(counts[key]!=index["expected"][key] for key in CLOSED):

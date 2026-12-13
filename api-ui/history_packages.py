@@ -59,7 +59,11 @@ def plan(job,progress,rows,settings):
                 # The source snapshot may have aged during earlier imports.
                 # Only a fresh check and the ordinary destination proof permit a skip.
                 url=GRAPH+"/drives/"+segment(job.state["sourcedrive"])+"/items/"+segment(key)
-                item=job.source().metadata(url+"?$select=id,eTag")
+                source=job.source()
+                pressure=getattr(source,"pressure",None)
+                reads=vars(pressure).get("source_reads") if pressure else None
+                url+="?$select=id,eTag"
+                item=reads.metadata(source,url) if reads else source.metadata(url)
                 if item.get("id")==key and row.get("etag") and item.get("eTag")==row["etag"]:
                     progress["outcomes"][key]=outcome
                     continue

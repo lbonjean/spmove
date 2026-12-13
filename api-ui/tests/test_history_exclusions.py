@@ -52,6 +52,7 @@ class HistoryExclusionTests(TestCase):
         progress=dict(sync=dict(page=0,mode="history",exclusions=index))
         with patch.object(exclusions,"monotonic",side_effect=[0,50]):
             self.assertFalse(exclusions.load(self.job,progress))
+        self.assertTrue(self.job.exclusion_continue and self.job.continue_ready)
         saved=self.job.progress()
         self.assertEqual(saved["sync"]["exclusions"]["next"],1)
         self.assertTrue(exclusions.load(self.job,saved))

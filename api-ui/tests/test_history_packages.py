@@ -127,6 +127,31 @@ class HistoryPackagesTests(TestCase):
         self.assertEqual(self.job.optional_item.call_count,34)
         self.assertEqual(self.job.progress()["sync"]["skipped"],34)
 
+    def test_skip_reuses_live_source_reader_and_rejects_changed_etag(self):
+        self.singles()
+        source=self.job.source.return_value
+        reads=Mock()
+        source.pressure=Mock(source_reads=reads)
+        reads.metadata.side_effect=[dict(id="0",eTag="src-tag"),dict(id="1",eTag="changed")]
+        self.assertFalse(self.plan())
+        self.assertEqual(list(self.progress["outcomes"]),["0"])
+        self.assertEqual(self.progress["outcomes"]["0"]["outcome"],"skipped")
+        self.assertEqual(reads.metadata.call_count,2)
+        reads.metadata.assert_called_with(source,"https://graph.microsoft.com/v1.0/drives/src/items/1?$select=id,eTag")
+        source.metadata.assert_not_called()
+
+    def test_folder_deadline_continues_history_only_without_a_package(self):
+        for active in (False,True):
+            with self.subTest(active=active):
+                if active:
+                    self.progress["package"]=dict(child="busy")
+                self.job.checkpoint(self.progress)
+                self.job.continue_ready=False
+                with patch.object(sync,"claim_destination"),patch.object(
+                        sync,"apply_folders",return_value=False),patch.object(parent,"adopt"):
+                    sync.run(self.job,Mock())
+                self.assertEqual(self.job.continue_ready,not active)
+
     def test_source_change_after_snapshot_prevents_history_skip(self):
         self.singles()
         self.job.source.return_value.metadata.side_effect=None

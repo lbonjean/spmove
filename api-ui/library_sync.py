@@ -409,6 +409,8 @@ def run(job, save):
             return
         with copy_timing.timed(stats,"folders"):
             if not apply_folders(job,progress,deadline,save):
+                if job.state.get("sync")=="history" and "package" not in progress:
+                    job.continue_ready=True
                 return
         if pipeline_parent.resume_tail(job,progress):
             pipeline_parent.reconcile(job,progress,save)

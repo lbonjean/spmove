@@ -82,6 +82,10 @@ def compact_metadata(state):
         state["diagnostics"]=json.dumps(diagnostics,separators=(",",":"))
 
 
+def history_progress(state):
+    return sum(int(state.get(key) or 0) for key in ("created","updated","skipped","scannedfolders"))
+
+
 def run_job(job_id):
     with clients() as (blobs, credential):
         control = blobs.get_container_client("spmove-job-" + str(UUID(job_id)))
@@ -134,7 +138,8 @@ def run_job(job_id):
                 if isinstance(pressure,CoordinatorPressure) and pressure.signals:
                     values["parentpressure"]=dict(pressure.signals)
                 scoped=isinstance(pressure,CoordinatorPressure) and pressure.download_only
-                if pressure.low and not scoped and not state.get("limited") and not values.get("limited"):
+                if (state.get("sync")=="current" and pressure.low and not scoped
+                        and not state.get("limited") and not values.get("limited")):
                     values.update(limited="quota",parallel=str(max(1,width(state)//2)))
                 if delivery is not None:
                     values.update(delivery.snapshot())
@@ -237,6 +242,10 @@ def run_job(job_id):
             try:
                 if state.get("kind") == "library":
                     initial_count = int(state.get("created") or 0)
+                    history = phase in ACTIVE and state.get("sync") == "history"
+                    if history:
+                        before = history_progress(state)
+                        guard.pressure = pressure
                     if phase in ACTIVE and state.get("sync") == "current":
                         delivery = Delivery(state)
                         changes = choose(state)
@@ -244,27 +253,35 @@ def run_job(job_id):
                             save(phase,**changes)
                             trial.state.update(changes)
                     trial.pipeline_enabled = bool(state.get("sync") and os.environ.get("AzureWebJobsStorage__accountName"))
-                    if delivery is not None and trial.pipeline_enabled:
-                        from graph_metadata import DestinationReads
-                        guard.pressure = pressure = CoordinatorPressure(trial)
+                    if (delivery is not None or history) and trial.pipeline_enabled:
+                        from graph_metadata import DestinationReads, SourceReads
+                        if history:
+                            pressure.source_reads = SourceReads()
+                        else:
+                            guard.pressure = pressure = CoordinatorPressure(trial)
                         pressure.destination_reads = DestinationReads()
                         try:
                             trial.step(save)
                         finally:
                             pressure.destination_reads.close()
                             del pressure.destination_reads
+                            if history:
+                                pressure.source_reads.close()
+                                del pressure.source_reads
                     else:
                         trial.step(save)
                     # The output binding sends one UUID only after the finally block
                     # releases the lease. The timer still recovers lost deliveries.
                     ready_notice=(vars(trial).get("prepared_notice") is True
                                   and isinstance(pressure,CoordinatorPressure) and pressure.download_only)
-                    if (delivery and getattr(trial,"continue_ready",False)
+                    progressed = (delivery is not None and (int(state.get("created") or 0) > initial_count
+                                  or getattr(trial,"pipeline_continue",False) is True))
+                    if history and not state.get("pipelinestages"):
+                        progressed = history_progress(state)>before or vars(trial).get("exclusion_continue") is True
+                    if (progressed and getattr(trial,"continue_ready",False)
                             and state["phase"] == "preparing" and not state.get("packagephase")
                             and not state.get("retryafter") and not state.get("limited")
-                            and not pressure.status and (not pressure.low or ready_notice) and not lost.is_set()
-                            and (int(state.get("created") or 0) > initial_count
-                                 or getattr(trial,"pipeline_continue",False) is True)):
+                            and not pressure.status and (not pressure.low or ready_notice) and not lost.is_set()):
                         return True
                 elif phase in ("requested", "preparing"):
                     save("preparing")
