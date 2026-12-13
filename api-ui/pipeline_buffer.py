@@ -226,6 +226,35 @@ def extend(job,progress):
     return True
 
 
+def admission_order(job,pending):
+    """Overlap one large import with a busy verifier. Preserve the readback queue."""
+    from library_package import CURRENT_BYTES, volume
+    preferred=None
+    busy=False
+    if job.state.get("sync")=="current" and not job.state.get("limited"):
+        for data in pending:
+            local=data.get("local",{})
+            work=local.get("package",{})
+            ids=work.get("ids",[])
+            rows=local.get("batch",{}).get("documents",[])
+            if data.get("limited") or data.get("error") or data["step"]=="uncertain":
+                preferred=None
+                break
+            if data["step"] in ("readback","verify") and sum(not local["outcomes"][k].get("outcome") for k in ids)>=32:
+                busy=True
+            if len(ids)!=1 or len(rows)!=1 or volume(rows[0])<=CURRENT_BYTES:
+                continue
+            if data["step"] in (*IN_FLIGHT,"readback","verify"):
+                preferred=None
+                break
+            if (preferred is None and data["step"]=="prepared" and rows[0]["id"]==ids[0]
+                    and not work.get("deferred") and work.get("import",{}).get("phase")=="preparing"):
+                preferred=data
+    # Stable sorting preserves all other package order. Once a singleton is
+    # admitted it blocks another priority turn until its verification finishes.
+    return sorted(pending,key=lambda d:(d["step"]!="readback",not (busy and d is preferred)))
+
+
 def release(job,pending,limit,verify_limit=2):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     used=occupied(pending)
@@ -233,7 +262,7 @@ def release(job,pending,limit,verify_limit=2):
     waiting=sum(d["step"]=="readback" for d in pending)
     # First allocate readback capacity. Already submitted jobs can finish even
     # when all verifiers are busy. Keep the readback backlog bounded.
-    for data in sorted(pending,key=lambda d:d["step"]!="readback"):
+    for data in admission_order(job,pending):
         stage=data["step"]
         if stage=="readback" and verifying>=verify_limit:
             continue

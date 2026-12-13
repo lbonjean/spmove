@@ -1086,3 +1086,63 @@ class SelectedThroughputTests(TestCase):
             with patch.dict(obj,change):
                 self.assertFalse(buffer.verified_backlog([active],1))
                 self.assertEqual(buffer.capacity(job,{},[dict(active,step="done")]),1)
+
+
+class AdmissionOrderTests(TestCase):
+    def setUp(self):
+        self.job=Mock(state={"sync":"current"})
+        self.small=self.work("prepared",50)
+        self.large=self.work("prepared",1,1_908_647_936)
+        self.other=self.work("prepared",1,805_037_908)
+        self.busy=self.work("verify",100)
+
+    def work(self,stage,count,size=1024):
+        ids=[str(i) for i in range(count)]
+        rows=[dict(id=k,versions=[dict(bytes=size)]) for k in ids]
+        package={"ids":ids,"import":{"phase":"preparing" if stage=="prepared" else "imported"}}
+        return dict(step=stage,key=str(uuid4()),local=dict(package=package,batch=dict(documents=rows),
+                                                         outcomes={k:{} for k in ids}))
+
+    def test_only_one_large_import_moves_ahead_of_small_packages(self):
+        from pipeline_buffer import admission_order
+        waiting=self.work("readback",5)
+        pending=[self.small,self.large,self.other,self.busy,waiting]
+        self.assertEqual(admission_order(self.job,pending),[waiting,self.large,self.small,self.other,self.busy])
+        self.assertIs(pending[0],self.small)
+        self.busy["step"]="readback"
+        self.assertEqual(admission_order(self.job,pending),[self.busy,waiting,self.large,self.small,self.other])
+        self.busy["step"]="verify"
+        for stage in ("import","status","readback","verify"):
+            self.large["step"]=stage
+            self.assertEqual(admission_order(self.job,pending),sorted(pending,key=lambda d:d["step"]!="readback"))
+
+    def test_fifo_without_busy_verifier_or_when_limited(self):
+        from pipeline_buffer import admission_order
+        pending=[self.small,self.large,self.busy]
+        for state in (dict(sync="history"),dict(sync="changes"),dict(sync="current",limited="quota")):
+            self.job.state=state
+            self.assertEqual(admission_order(self.job,pending),pending)
+        self.job.state={"sync":"current"}
+        self.assertEqual(admission_order(self.job,pending[:2]),pending[:2])
+        self.busy["error"]="SharedBackoff"
+        self.assertEqual(admission_order(self.job,pending),pending)
+        del self.busy["error"]
+        for result in list(self.busy["local"]["outcomes"].values())[:69]:
+            result["outcome"]="created"
+        self.assertEqual(admission_order(self.job,pending),pending)
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    def test_priority_does_not_bypass_import_or_readback_ceiling(self):
+        from pipeline_buffer import release
+        self.job.blobs=Blobs()
+        self.job.job=str(uuid4())
+        pending=[self.small,self.large,self.other,self.busy]
+        for data in pending:
+            store.record(self.job.blobs,self.job.job,data["key"]).upload_blob(store.encoded(data))
+        release(self.job,pending+[self.work("readback",3)],1,1)
+        self.assertEqual(self.large["step"],"prepared")
+        release(self.job,pending,1,1)
+        self.assertEqual(self.large["step"],"import")
+        release(self.job,pending,1,1)
+        self.assertEqual(self.small["step"],"prepared")
+        self.assertEqual(self.other["step"],"prepared")
