@@ -229,19 +229,19 @@ The job owner MAY opt into random SHA-256 spot checks for new current-only files
 - **THEN** permit a private operator review bound to the exact stop marker revision to restore the existing sampling choice
 - **AND** retain the original evidence and invalidate the review on any new stop
 
-### Requirement: Recover an omitted image from a closed import
+### Requirement: Keep imports moving and diagnose closed failures
 
-A current-only job MAY retry a missing JPEG once as a new, isolated package when a terminal SharePoint import reports exactly one omission. The worker SHALL retain the old evidence and require full verification of the new import.
+The worker SHALL prioritize continuous SharePoint imports within the owner ceilings, provider backoff and bounded working set. The rehearsal target is 50 decimal GB per hour. The system SHALL retain failed outcomes for cause analysis and SHALL NOT schedule repair imports for closed failures.
 
-#### Scenario: Confirmed omission
-- **WHEN** all siblings have been published and the failed member has no publication intent or prior destination
-- **AND** the original source path, identity and ETag still match and both the staging path and expected SharePoint file UUID return 404
-- **AND** the final path is absent before and after the checks
-- **THEN** checkpoint a fresh singleton identity before notification and keep the failure counted until resolved
+#### Scenario: Ready packages with a verification backlog
+- **WHEN** a current-copy job has a prepared package, no active import, spare working capacity and no quota pause
+- **THEN** allow one import even if the usual verification backlog is full
+- **AND** keep verification bounded and count uncertain submissions against the ceiling
 
-#### Scenario: Inconclusive evidence
-- **WHEN** an import result is uncertain, an identity differs, a destination is present or recovery was already attempted
-- **THEN** do not issue another import for the omission
+#### Scenario: A file fails
+- **WHEN** a file has a terminal failure or conflict
+- **THEN** preserve that outcome and the evidence, continue eligible siblings and diagnose the cause without reopening the file
+- **AND** allow in-flight transport retries and reconciliation of uncertain submissions without repeating an import
 
 ### Requirement: Explicit import and metadata trust
 The owner SHALL be able to select import and metadata trust for a direct current, changes or history job at submission or during execution. This explicit choice supersedes the content comparison and sampling requirements for newly admitted work only. The default SHALL remain full content verification. The system SHALL distinguish metadata-only creations and updates from hashed results.

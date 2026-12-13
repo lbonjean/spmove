@@ -73,7 +73,7 @@ def dispatch_jobs(timer: func.TimerRequest, work: func.Out[List[str]]):
     with clients() as (blobs, _):
         pending = [row.metadata["job"] for row in blobs.list_containers(
             name_starts_with="spmove-job-", include_metadata=True)
-                   if row.metadata.get("phase") in ACTIVE or row.metadata.get("parserrestore") == "pending" or sync_recovery.retry_path(row.metadata) or sync_recovery.due(row.metadata) or retired_stage.due(row.metadata) or due(row.metadata) or recheck_inventory(row.metadata) or cleanup_due(row.metadata, datetime.now(timezone.utc))]
+                   if row.metadata.get("phase") in ACTIVE or row.metadata.get("parserrestore") == "pending" or sync_recovery.due(row.metadata) or retired_stage.due(row.metadata) or due(row.metadata) or recheck_inventory(row.metadata) or cleanup_due(row.metadata, datetime.now(timezone.utc))]
         if pending:
             work.set(pending)
 

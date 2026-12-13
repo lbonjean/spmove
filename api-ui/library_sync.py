@@ -17,11 +17,8 @@ import graph_metadata
 import library_document
 import library_package
 import sync_recovery
-import staging_recheck
 import pipeline_parent
-import missing_import
 import pipeline_buffer
-import publication_audit
 from library_inventory import component, compatible, revisions
 from library_job import DestinationReader, claim_destination
 from source_inventory import GRAPH, segment
@@ -339,13 +336,6 @@ def run(job, save):
     if job.state.get("parserrestore") == "pending":
         from parser_trial import parser
         parser(job, True)
-        if job.state.get("parserretry") == "waiting":
-            from sync_recovery import retry_mismatches
-            if "package" in progress and not library_package.advance(job,progress):
-                report(save,progress)
-                return
-            retry_mismatches(job,progress)
-            report(save,progress,parserretry="done")
     if (not vars(job).get("transfer_limits",{}).get("trustImport") and not job.state.get("notebookroots") and "onetoc2=" in job.state.get("difffields","")
             and job.state.get("sync") == "current"):
         from notebook_check import check
@@ -385,9 +375,10 @@ def run(job, save):
             with copy_timing.timed(stats,"delta"):
                 resolve_page(job,cursor,progress)
             report(save,progress)
-        sync_recovery.recover_first_page_edits(job,progress)
-        staging_recheck.backfill(job,progress)
         batch, outcomes = progress["batch"], progress["outcomes"]
+        if pipeline_parent.seed_download(job,progress):
+            pipeline_parent.reconcile(job,progress,save)
+            return
         with copy_timing.timed(stats,"folders"):
             if not apply_folders(job,progress,deadline,save):
                 return
@@ -409,8 +400,7 @@ def run(job, save):
             if outcomes.get(identity,{}).get("outcome") == "indeterminate":
                 report(save,progress,"indeterminate",error=outcomes[identity].get("reason","ChildImportUncertain"))
                 return
-            if (outcomes.get(identity,{}).get("outcome") and not sync_recovery.refresh_changed(job,progress,row)
-                    and not publication_audit.retry_rename(job,progress,row)):
+            if outcomes.get(identity,{}).get("outcome"):
                 continue
             ensure_folder(job,progress,row["path"].rpartition("/")[0])
             if not compatible([row],settings,cursor["mode"]):
@@ -431,9 +421,6 @@ def run(job, save):
                     if not outcomes.get(identity,{}).get("outcome"):
                         job.process_document(row,progress)
             job.checkpoint(progress)
-            if sync_recovery.refresh_changed(job,progress,row):
-                report(save,progress)
-                return
             result = outcomes[identity].get("outcome")
             if result == "indeterminate":
                 report(save,progress,"indeterminate",error=outcomes[identity].get("reason","ChildImportUncertain"))
@@ -445,13 +432,6 @@ def run(job, save):
                 return
         if any(o.get("outcome") == "indeterminate" for o in outcomes.values()):
             report(save, progress, "indeterminate", error="ChildImportUncertain")
-            return
-        if staging_recheck.revisit(job,progress):
-            job.checkpoint(progress)
-            report(save,progress)
-            return
-        if missing_import.schedule(job,progress):
-            pipeline_parent.reconcile(job,progress,save)
             return
         job.report(f"sync/results/{cursor['page']}.json",dict(outcomes=pipeline_buffer.complete_results(job,outcomes), warnings=progress["warnings"],
                     removed=batch["removed"], documents=batch["documents"], folders=batch["folders"]))

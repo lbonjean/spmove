@@ -6,7 +6,6 @@ from uuid import UUID
 from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
 
 import library_package
-import missing_import
 import pipeline_buffer as buffer
 import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
@@ -18,6 +17,23 @@ def can_split(job,row):
     # marked serial by the planner never receive it.
     return (row.get("serial") and row.get("workid","").endswith("/serial")
             and "/split/" not in row["workid"] and job.state.get("sync")=="current")
+
+
+def seed_download(job,progress):
+    """Start a current package before processing unrelated folder attributes."""
+    batch=progress["batch"]
+    if (getattr(job,"pipeline_enabled",False) is not True or job.state.get("sync")!="current"
+            or job.state.get("limited") or "package" in progress or "pipeline" in progress
+            or progress["outcomes"] or not batch["documents"] or batch.get("seeded")
+            or batch.get("processed",0)>=len(batch["folders"])):
+        return False
+    batch["seeded"]=True
+    progress["pipeline"]=[]
+    try:
+        return refill(job,progress)
+    finally:
+        if not progress["pipeline"]:
+            del progress["pipeline"]
 
 
 def resume_tail(job,progress):
@@ -125,10 +141,6 @@ def adopt(job,progress):
 def refill(job,progress,*,look_ahead=False):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
     from library_sync import ensure_folder
-    if missing_import.schedule(job,progress):
-        return True
-    from legacy_download import recover
-    recover(job,progress)
     prepared=duplicates=unprepared=oversize=0
     active={key for group in progress["pipeline"] for key in group["ids"]}
     rows=progress["batch"]["documents"]
@@ -293,7 +305,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     previous_verify=cursor.get("verifywindow",{}).get("limit",2)
     limit=buffer.capacity(job,cursor,states)
     verify_limit=cursor["verifywindow"]["limit"]
-    rows={r["id"]:r for r in progress["batch"]["documents"]}
     merged=False
     for data in states:
         if data["step"] in (*store.STAGES,*buffer.WAITING,"uncertain"):
@@ -303,24 +314,18 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         if local["package"].get("sampleFailure"):
             cursor["sampledstopped"]="yes"
         retain(job,local["package"])
-        for key in local["package"].get("deferred",{}):
-            # No manifest ever included this member. A fresh identity isolates
-            # its original evidence and forces a guarded individual attempt.
+        for key,reason in local["package"].get("deferred",{}).items():
             retain(job,local["outcomes"][key])
-            row=rows[key]
-            row.update(serial=True,workid=row["workid"]+"/individual")
-            progress["outcomes"][key]={}
+            progress["outcomes"][key]=dict(local["outcomes"][key],outcome="failed",reason=reason)
+            visible["outcomes"][key]=progress["outcomes"][key]
         local=selected_members(local)
         if data["step"]=="fallback":
-            for result in local["outcomes"].values():
+            # The worker exhausted preparation without any dispatch. Preserve
+            # this attempt and never manufacture a second identity for a retry.
+            for key,result in local["outcomes"].items():
                 retain(job,result)
-            # Never reuse an abandoned staging identity or submit a partially prepared manifest.
-            for key in local["package"]["ids"]:
-                row=rows[key]
-                if row.get("omission"):
-                    progress["outcomes"][key]=dict(outcome="failed",reason="ImportErrors")
-                else:
-                    row.update(serial=True,workid=row["workid"]+"/serial")
+                progress["outcomes"][key]=dict(result,outcome="failed",reason=data.get("error") or "PreparationFailed")
+                visible["outcomes"][key]=progress["outcomes"][key]
         elif data["step"]=="done":
             if any(not item.get("outcome") for item in local["outcomes"].values()):
                 raise TrialError("IncompletePackage")
@@ -361,22 +366,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 audit(job,progress)
             from revision_diagnostics import inspect_deferred
             inspect_deferred(job,progress)
-            from sync_recovery import refresh_deferred
-            refresh_deferred(job,progress)
-        if (first_pass and not cooling and not job.state.get("limited") and len(remaining)==len(pending)
-                and sum(d["step"] in ("readback","verify") for d in pending)<verify_limit
-                and monotonic()<deadline):
-            from staging_recheck import recover_idle
-            # Drain legacy package-wide failures within a bounded spare interval.
-            # Do not delay new admission or hold the coordinator for a large file.
-            recovery_deadline=min(deadline,monotonic()+7)
-            for _ in range(6):
-                if monotonic()>=recovery_deadline:
-                    break
-                recovered=recover_idle(job,progress)
-                if recovered is None:
-                    break
-                visible["outcomes"][recovered]=progress["outcomes"][recovered]
         if (len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
                 and not buffer.reserve_source_capacity(pending,limit)
@@ -397,6 +386,13 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 progress["refillblocked"]=True
                 job.checkpoint(progress)
         batch=progress["batch"]
+        # The coordinator is the sole folder writer. Spend only a short slice
+        # on attributes after notifying every eligible stage and refilling.
+        if (job.state.get("sync")=="current" and not cooling and not job.state.get("limited")
+                and len(remaining)==len(pending) and batch.get("processed",0)<len(batch["folders"])
+                and monotonic()+2<deadline and any(d["step"] in ("import","status","verify") for d in pending)):
+            from library_sync import apply_folders
+            apply_folders(job,progress,min(deadline,monotonic()+6),lambda *args,**kwargs:None)
         details.update(selection=batch.get("selection",{}),
                        packagefiles=[len(d["local"]["package"]["ids"]) for d in pending],
                        packagebytes=[sum(v["bytes"] for r in d["local"]["batch"]["documents"]

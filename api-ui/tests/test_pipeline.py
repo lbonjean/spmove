@@ -73,6 +73,24 @@ class PipelineTests(TestCase):
         self.assertFalse(parent.plan(self.job,self.progress,self.rows))
         self.assertEqual(self.progress["outcomes"],{})
 
+    def test_start_download_before_unrelated_folder_fields_without_retrying(self):
+        self.progress["batch"]["folders"]=[dict(path="unrelated")]
+        self.assertTrue(parent.seed_download(self.job,self.progress))
+        self.assertEqual(len(self.job.progress()["pipeline"]),1)
+        self.assertFalse(parent.seed_download(self.job,self.progress))
+        self.assertNotIn("processed",self.progress["batch"])
+
+    def test_preparation_failure_is_retained_and_never_redispatched(self):
+        data=self.group()
+        self.progress["pipeline"]=self.progress["pipeline"][:1]
+        data.update(step="fallback",error="HTTP403")
+        store.record(self.blobs,self.uid,data["key"]).upload_blob(store.encoded(data))
+        self.assertFalse(parent.reconcile(self.job,self.progress,self.save))
+        for key in data["local"]["package"]["ids"]:
+            result=self.progress["outcomes"][key]
+            self.assertEqual((result["outcome"],result["reason"]),("failed","HTTP403"))
+        self.assertNotIn("pipeline",self.job.progress())
+
     def test_foreign_member_fails_binding(self):
         data=self.group()
         data["local"]["outcomes"]["0"]["import"]["destdrive"]="foreign"
@@ -596,7 +614,7 @@ class PipelineTests(TestCase):
         self.assertEqual(self.progress["sync"]["page"],0)
 
     @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
-    def test_import_continues_during_verification_until_readback_queue_fills(self):
+    def test_import_lane_remains_live_during_verification_backlog(self):
         import pipeline_buffer as buffer
         def add(stage,phase):
             key=str(uuid4())
@@ -610,7 +628,7 @@ class PipelineTests(TestCase):
         pending.remove(prepared)
         pending.extend([add("prepared","preparing"),add("readback","imported"),add("readback","imported")])
         buffer.release(self.job,pending,1)
-        self.assertEqual([d["step"] for d in pending],["verify","verify","prepared","readback","readback"])
+        self.assertEqual([d["step"] for d in pending],["verify","verify","import","readback","readback"])
         pending.pop(0)
         buffer.release(self.job,pending,1)
         self.assertEqual([d["step"] for d in pending],["verify","import","verify","readback"])
@@ -633,7 +651,7 @@ class PipelineTests(TestCase):
 
     @patch.object(store,"send")
     @patch("staging_recheck.recover_idle",return_value=None)
-    def test_idle_recovery_respects_verification_capacity_and_cooldown(self,recover,send):
+    def test_idle_capacity_never_reopens_a_failed_document(self,recover,send):
         self.group()
         parent.reconcile(self.job,self.progress,self.save)
         recover.reset_mock()
@@ -659,7 +677,7 @@ class PipelineTests(TestCase):
             data["step"]="status"
             blob.upload_blob(store.encoded(data),overwrite=True)
         parent.reconcile(self.job,self.progress,self.save)
-        recover.assert_called_once_with(self.job,self.progress)
+        recover.assert_not_called()
 
     def test_large_current_files_get_disjoint_singletons_and_existing_target_stays_serial(self):
         for row in self.rows[:4]:
@@ -976,8 +994,9 @@ class PipelineTests(TestCase):
         data["step"]="done"
         store.record(self.blobs,self.uid,data["key"]).upload_blob(store.encoded(data))
         self.assertFalse(parent.reconcile(self.job,self.progress,self.save))
-        self.assertEqual(self.progress["outcomes"][first],{})
-        self.assertTrue(self.rows[0]["workid"].endswith("/individual"))
+        self.assertEqual(self.progress["outcomes"][first]["outcome"],"failed")
+        self.assertEqual(self.progress["outcomes"][first]["reason"],"IncompleteRevision")
+        self.assertFalse(self.rows[0]["workid"].endswith("/individual"))
         self.assertEqual(sum(r.get("outcome")=="created" for r in self.progress["outcomes"].values()),len(assigned)-1)
 
     def test_download_errors_outside_known_read_failures_never_shrink_a_package(self):
@@ -1059,16 +1078,11 @@ class LegacySplitTests(TestCase):
         for row in self.rows:
             row.update(workid=row["workid"]+"/serial",serial=True)
 
-    def test_isolated_download_gets_new_work_and_preserves_existing_targets(self):
+    def test_legacy_failed_download_stays_closed_on_refill(self):
         self.blob.upload_blob(store.encoded(self.data))
-        self.job.optional_item.side_effect=lambda path:path=="file-3.txt"
-        self.assertTrue(parent.refill(self.job,self.progress))
-        group,=self.progress["pipeline"]
-        self.assertNotEqual(group["child"],self.groupid)
-        self.assertEqual(len(group["ids"]),7)
-        self.assertNotIn("3",group["ids"])
-        self.assertTrue(self.rows[3]["serial"])
-        self.assertTrue(worker.bound(self.job,parent.initial(self.job,self.progress,group),group["child"]))
+        self.assertFalse(parent.refill(self.job,self.progress))
+        self.assertEqual(self.progress["pipeline"],[])
+        self.assertTrue(all(row["serial"] for row in self.rows))
         self.assertEqual(store.read(self.blob)["step"],"fallback")
 
     def test_reject_ambiguous_dispatch_or_stale_assignment(self):
@@ -1171,17 +1185,20 @@ class AdmissionOrderTests(TestCase):
         self.assertEqual(admission_order(self.job,pending),pending)
 
     @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
-    def test_priority_does_not_bypass_import_or_readback_ceiling(self):
+    def test_one_submission_survives_backlog_but_respects_pressure_and_ceiling(self):
         from pipeline_buffer import release
         self.job.blobs=Blobs()
         self.job.job=str(uuid4())
         pending=[self.small,self.large,self.other,self.busy]
         for data in pending:
             store.record(self.job.blobs,self.job.job,data["key"]).upload_blob(store.encoded(data))
-        release(self.job,pending+[self.work("readback",3)],1,1)
+        backlog=pending+[self.work("readback",3)]
+        with patch.dict(self.job.state,limited="quota"):
+            release(self.job,backlog,1,1)
         self.assertEqual(self.large["step"],"prepared")
-        release(self.job,pending,1,1)
+        release(self.job,backlog,4,1)
         self.assertEqual(self.large["step"],"import")
+        self.assertEqual(self.small["step"],"prepared")
         release(self.job,pending,1,1)
         self.assertEqual(self.small["step"],"prepared")
         self.assertEqual(self.other["step"],"prepared")

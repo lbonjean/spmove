@@ -260,13 +260,18 @@ def release(job,pending,limit,verify_limit=2):
     used=occupied(pending)
     verifying=sum(d["step"]=="verify" for d in pending)
     waiting=sum(d["step"]=="readback" for d in pending)
-    # First allocate readback capacity. Already submitted jobs can finish even
-    # when all verifiers are busy. Keep the readback backlog bounded.
+    # Reserve one submission lane while verification is busy. The working
+    # set, owner ceiling and shared cooldown remain hard limits.
+    keep_flow=(job.state.get("sync")=="current" and not job.state.get("limited")
+               and not any(d.get("limited") or d.get("error") for d in pending))
     for data in admission_order(job,pending):
         stage=data["step"]
         if stage=="readback" and verifying>=verify_limit:
             continue
-        if stage not in WAITING or (stage=="prepared" and (used>=limit or waiting>=verify_limit)):
+        ceiling=limit
+        if waiting>=verify_limit:
+            ceiling=1 if keep_flow and waiting+verifying<MAX_PACKAGES-2 else 0
+        if stage not in WAITING or (stage=="prepared" and used>=min(limit,ceiling)):
             continue
         blob=store.record(job.blobs,job.job,data["key"])
         with store.locked(blob) as lock:
