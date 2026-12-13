@@ -29,6 +29,8 @@ export type ProgressJob = {
   failed?: string
   verification?: {checked:number,total:number,finished:number} | null
   uploading?: number
+  packaging?: number
+  flowpause?: 'shared'|'source'
   submitted?: number
   awaitingverification?: number
   importactive?: string
@@ -44,6 +46,7 @@ export type ProgressJob = {
   lastchange?: string
   jobrate?: {documents:number,gb:number}
   hourrate?: {documents:number,gb:number}
+  servicehour?: {confirmed:number,longestGap:number}
 }
 
 const number = new Intl.NumberFormat('nl-BE')
@@ -56,7 +59,14 @@ export function publicationRate(job:ProgressJob) {
     return gb+' GB/u · '+speed.format(rate.documents)+' documenten/min'
   }
   const hour=job.hourrate ? format(job.hourrate) : 'nog geen volledig meetuur'
-  return 'Afgelopen uur · '+hour+'\nHele opdracht · '+format(job.jobrate)
+  let text='Afgelopen uur · '+hour+'\nHele opdracht · '+format(job.jobrate)
+  if(job.servicehour){
+    const {confirmed,longestGap}=job.servicehour
+    const coverage=Math.floor(confirmed*1000/3600)/10
+    text+='\nUur tot de laatste bevestigde import · SharePoint actief gedurende minstens '+speed.format(coverage)+'%'
+    if(longestGap)text+=' · langste periode zonder bevestigde activiteit '+number.format(longestGap)+' s'
+  }
+  return text
 }
 
 const count = (value?: string) => number.format(Number(value || 0))
@@ -122,7 +132,10 @@ export function downloadDetail(job: ProgressJob) {
     ? ` · leeg bij metingen sinds ${Math.floor(Number(job.downloadempty)/60)} min` : ''
   const stamp = new Date(Number(job.downloadsample)*1000).toLocaleTimeString('nl-BE')
   const imports = job.importlimit ? ` · importpakketten in behandeling ${count(job.importactive)}/${count(job.importlimit)} · wachtend ${count(job.importwaiting)}` : ''
-  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten · klaar voor import ${count(job.downloadready)} documenten${imports}`
+  const preparing = job.packaging ? ` · pakketten in opbouw ${job.packaging}` : ''
+  const pause = job.flowpause==='source' ? ' Bronquotum laag bij deze meting. Nieuwe downloads wachten.'
+    : job.flowpause==='shared' ? ' Gedeelde wachttijd actief bij deze meting.' : ''
+  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten${preparing} · klaar voor import ${count(job.downloadready)} documenten${imports}${pause}`
 }
 
 export type Limits = {download:number,upload:number,revision?:string,sampling?:boolean,trustImport?:boolean}

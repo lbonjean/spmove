@@ -1545,7 +1545,7 @@ class VerificationProgressTests(TestCase):
     def test_only_selected_verification_members_contribute_and_diagnostics_stay_private(self):
         import pipeline_buffer
         from job_worker import compact_metadata
-        from operator_api import verification_counts
+        from operator_api import verification_counts,flow_pause
         local=dict(package=dict(ids=[1,2,3]),outcomes={
             1:{"import":{"phase":"verified"},"outcome":"created"},
             2:{"import":{"phase":"mismatch"}},
@@ -1553,8 +1553,10 @@ class VerificationProgressTests(TestCase):
             4:{"import":{"phase":"verified"}}})
         values=pipeline_buffer.verification_progress([dict(step="verify",local=local),dict(step="readback",local=local)])
         self.assertEqual(values,[2,3,1])
-        state=dict(kind="library",sync="current",verifyprogress=values,pipelinecheck="private")
+        state=dict(kind="library",sync="current",verifyprogress=values,pipelinecheck="private",flowpause="source")
         compact_metadata(state)
+        self.assertEqual(flow_pause(state),"source")
+        self.assertIsNone(flow_pause(dict(diagnostics='{"flowpause":"private"}')))
         self.assertEqual(verification_counts(state),dict(checked=2,total=3,finished=1))
         for value in ("invalid",'{"verifyprogress":[1,2,3]}','{"verifyprogress":["private",3,1]}'):
             self.assertIsNone(verification_counts(dict(diagnostics=value)))

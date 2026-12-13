@@ -3,6 +3,7 @@ import base64
 from datetime import datetime
 from time import time
 from publication_rate import rates
+from import_clock import public_hour
 import json
 import os
 import urllib.error
@@ -167,6 +168,16 @@ def pilot_issue(blobs, credential, account, job):
                 userModified=bool((info.get("lastModifiedBy") or {}).get("user")))
 
 
+def flow_pause(metadata):
+    try:
+        pause=json.loads(metadata.get("diagnostics","{}"))["flowpause"]
+        if pause in ("shared","source"):
+            return pause
+    except (ValueError,TypeError,KeyError):
+        pass
+    return None
+
+
 def verification_counts(metadata):
     try:
         counts=json.loads(metadata.get("diagnostics","{}"))["verifyprogress"]
@@ -204,6 +215,9 @@ def operator_route(req: func.HttpRequest):
                             item["limits"]=transfer_limits.load(blobs,m["job"])[0]
                             stages=(m.get("pipelinestages") or "").split(",")
                             item["downloadactive"]=stages.count("download")
+                            item["packaging"]=stages.count("package")
+                            if m.get("downloadsample") and (pause:=flow_pause(m)):
+                                item["flowpause"]=pause
                             item["uploading"]=stages.count("import")
                             item["submitted"]=stages.count("status")
                             item["awaitingverification"]=stages.count("readback")
@@ -212,6 +226,8 @@ def operator_route(req: func.HttpRequest):
                         if m.get("phase") in ("preparing","completed") and m.get("sync"):
                             now = datetime.fromisoformat(m["ended"]).timestamp() if m.get("ended") else time()
                             item.update(rates(m,int(now)))
+                            if info:=public_hour(m):
+                                item["servicehour"]=info
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})

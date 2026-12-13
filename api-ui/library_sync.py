@@ -15,6 +15,7 @@ import folder_metadata
 import failure_index
 import history_exclusions
 import history_packages
+import import_clock
 import graph_metadata
 import library_document
 import library_package
@@ -262,6 +263,7 @@ def field_warnings(warnings):
 
 def report(save, progress, phase="preparing", **extra):
     cursor = progress["sync"]
+    extra["servicehour"]=import_clock.hour(cursor)
     results = list(progress["outcomes"].values())
     if "exclusions" in cursor:
         extra["previouslyclosed"]=str(len(cursor["exclusions"].get("seen",{})))

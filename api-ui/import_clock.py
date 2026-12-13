@@ -1,5 +1,6 @@
 """Keep only service clock boundaries from the existing migration progress poll."""
-from datetime import datetime
+from datetime import datetime, timedelta
+import json
 from uuid import UUID
 
 
@@ -26,3 +27,71 @@ def observe(clock, job_id, events):
     points = [clock[key] for key in ("JobQueued", "JobStart", "JobEnd") if key in clock]
     if points != sorted(points):
         clock["ambiguous"] = True
+
+
+HOUR = 3_600_000
+
+
+def milliseconds(value):
+    # An arbitrary origin in the service's own clock, independent of host TZ.
+    return (datetime.fromisoformat(value) - datetime(2000, 1, 1)) // timedelta(milliseconds=1)
+
+
+def record(cursor, states):
+    """Union completed service intervals. Replaying a checkpoint adds no time."""
+    intervals = []
+    for data in states:
+        clock = data.get("serviceClock")
+        if not clock or clock.get("ambiguous") or data["step"] not in ("readback", "verify", "done", "staged"):
+            continue
+        try:
+            start, end = milliseconds(clock["JobStart"]), milliseconds(clock["JobEnd"])
+        except (KeyError, ValueError, TypeError):
+            continue
+        if start < end:
+            intervals.append([start, end])
+    if not intervals:
+        return
+    window = cursor.setdefault("serviceWindow", {})
+    intervals.extend(window.get("ranges", []))
+    intervals.sort()
+    first = min(window.get("first", intervals[0][0]), intervals[0][0])
+    cutoff = max(end for _, end in intervals) - HOUR
+    merged = []
+    for start, end in intervals:
+        if end <= cutoff:
+            continue
+        if merged and start <= merged[-1][1]:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([max(start, cutoff), end])
+    # Suppress the metric until any discarded range has aged out.
+    if len(merged) > 256:
+        window["discarded"] = merged[-257][1]
+    window.update(first=first, ranges=merged[-256:])
+
+
+def hour(cursor):
+    window = cursor.get("serviceWindow", {})
+    ranges = window.get("ranges")
+    if not ranges:
+        return None
+    previous = ranges[-1][1] - HOUR
+    if previous < max(window["first"], window.get("discarded", window["first"])):
+        return None
+    busy = gap = 0
+    for start, end in ranges:
+        busy += end - start
+        gap = max(gap, start - previous)
+        previous = end
+    return [busy // 1000, (gap + 999) // 1000]
+
+
+def public_hour(metadata):
+    try:
+        busy, gap = json.loads(metadata.get("diagnostics", "{}"))["servicehour"]
+        if type(busy) is int and type(gap) is int and min(busy, gap) >= 0 and busy + gap <= 3600:
+            return dict(confirmed=busy, longestGap=gap)
+    except (ValueError, KeyError, TypeError):
+        pass
+    return None

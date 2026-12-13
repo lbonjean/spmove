@@ -73,7 +73,7 @@ def compact_metadata(state):
     if state.get("kind")!="library" or not state.get("sync"):
         return
     diagnostics=json.loads(state.get("diagnostics") or "{}")
-    for key in ("verifyprogress","selection","packagefiles","packagebytes","pressurestage","parentpressure","pipelineerrors","pipelinecheck","packagepolls","importevent","stagechecks","lastimporterror",
+    for key in ("servicehour","flowpause","verifyprogress","selection","packagefiles","packagebytes","pressurestage","parentpressure","pipelineerrors","pipelinecheck","packagepolls","importevent","stagechecks","lastimporterror",
                 "pagefolders","blockedfolders","queuedpolls","denieddepth","pathdepth","special",
                 "diffcheck","members","aheadpages","aheadreason","pagedocs","queuedpackages"):
         if key in state:

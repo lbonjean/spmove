@@ -266,3 +266,9 @@ The SWA SHALL show decimal GB per hour and documents per minute over the entire 
 #### Scenario: Reload during copying
 - **WHEN** the operator reopens the job
 - **THEN** retain server measurements, include waiting time and withhold the hourly reading until a complete hour is available
+
+#### Scenario: Confirmed activity during a service hour
+- **WHEN** completed, unambiguous SharePoint import events span an hour
+- **THEN** show the fraction of the hour ending at the latest observed completion with confirmed activity, counting overlapping intervals once
+- **AND** show the longest gap in confirmation, without treating queued work or delayed polling as evidence of activity
+- **AND** distinguish a sampled source download pause from a shared cooldown and show packages under construction

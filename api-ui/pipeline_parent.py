@@ -8,6 +8,7 @@ from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
 import library_package
 from copy_timing import timed
 import history_packages
+import import_clock
 import pipeline_buffer as buffer
 import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
@@ -333,6 +334,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         if data["step"]!="fallback":
             visible["outcomes"].update(data["local"]["outcomes"])
     stages=",".join(d["step"] for d in states)
+    import_clock.record(progress["sync"],states)
     signals=[d["limited"] for d in states if d.get("limited")]
     until=store.deadline(job)
     cooling=until>time()
@@ -468,6 +470,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                        aheadreason=batch.get("aheadreason","end" if "end" in batch else ""),
                        aheadpages=str(batch.get("ahead",0)))
         details.update(buffer.sample(job,pending))
+        details["flowpause"]="shared" if cooling else "source" if vars(job).get("download_paused") else ""
         if not cooling:
             check_preparation(job,pending,limit,started)
         report(save,visible,pipelinestages=",".join(d["step"] for d in pending),**details)

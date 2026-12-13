@@ -13,6 +13,9 @@ test('publication rates survive reloads and distinguish full hour from job avera
   assert.equal(publicationRate({...job,hourrate:{documents:0,gb:0}}),'Afgelopen uur · 0 GB/u · 0 documenten/min\nHele opdracht · 1,5 GB/u · 13 documenten/min')
   assert.match(publicationRate({jobrate:{documents:1,gb:0.001}}),/< 0,01 GB/)
   assert.equal(publicationRate({}),'')
+  assert.match(publicationRate({...job,servicehour:{confirmed:3599,longestGap:1}}),/99,9%.*activiteit 1 s/)
+  assert.match(publicationRate({...job,servicehour:{confirmed:3600,longestGap:0}}),/100%$/)
+  assert.doesNotMatch(publicationRate(job),/bevestigde import/)
 })
 test('metadata mode excludes random hashing',()=>{
   assert.deepEqual(transferLimits({download:1,upload:4,trustImport:true,sampling:true}),{download:1,upload:4,trustImport:true})
@@ -86,6 +89,8 @@ test('queue distinguishes zero, unavailable and staged work for this job', () =>
   assert.match(downloadDetail({...job,importlimit:'3',importactive:'2',importwaiting:'8'}),/in behandeling 2\/3 · wachtend 8/)
   assert.equal(downloadDetail({...job,phase:'completed'}),'')
   assert.equal(downloadDetail({phase:'preparing'}),'')
+  assert.match(downloadDetail({...job,packaging:2,flowpause:'source'}),/in opbouw 2 .*Bronquotum laag/)
+  assert.match(downloadDetail({...job,flowpause:'shared'}),/Gedeelde wachttijd/)
 })
 
 test('transfer settings have separate integer ceilings and no extra fields',()=>{
