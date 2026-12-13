@@ -121,9 +121,19 @@ def compare_version(projected,inventory):
     return "match"
 
 
-def version_group(row):
-    _,dot,extension=row["path"].casefold().rpartition(".")
-    return {"eml":"mailcheck","png":"pngcheck","htm":"htmcheck"}.get(extension) if dot else None
+def version_extension(row):
+    """Keep the exact suffix in memory only. Notebook parts and links stay individual."""
+    stem,_,extension=row["path"].rsplit("/",1)[-1].rpartition(".")
+    if (not stem or not extension.isascii() or not extension.isalnum()
+            or not extension[0].isalpha() or len(extension)>16):
+        return None
+    extension=extension.lower()
+    if extension not in ("one","onepkg","onetoc","onetoc2","onetemp","url","lnk","aspx"):
+        return extension
+
+
+def version_counter(extension):
+    return {"eml":"mailcheck","png":"pngcheck","htm":"htmcheck"}.get(extension,"filecheck")
 
 
 def published_versions(package,reader,scanned,buffered,listing=None):
@@ -136,12 +146,13 @@ def published_versions(package,reader,scanned,buffered,listing=None):
     for key,row in scanned.items():
         if key not in buffered or row.get("omission"):
             continue
-        kind=version_group(row)
-        if kind and (kind=="mailcheck" or not package.progress["package"].get("orderTrial")):
-            groups[(row["deltaparent"],kind)][key]=row
+        extension=version_extension(row)
+        if extension and (extension=="eml" or not package.progress["package"].get("orderTrial")):
+            groups[(row["deltaparent"],extension)][key]=row
     if not groups:
         return {}
-    (parent,kind),rows=max(groups.items(),key=lambda entry:len(entry[1]))
+    (parent,extension),rows=max(groups.items(),key=lambda entry:len(entry[1]))
+    kind=version_counter(extension)
     count=max(row["parentcount"] for row in rows.values())
     # A quota pause may leave 64–191 files in a previously dense folder.
     # Use the same minimum density as the bounded buffer selection. The
@@ -203,7 +214,7 @@ def finish(package, reader, results, pool, projected=None):
         sample.clear()
     if projected:
         row=next(row for row in package.progress["batch"]["documents"] if row["id"] in projected)
-        record=package.progress["package"][version_group(row)]
+        record=package.progress["package"][version_counter(version_extension(row))]
         record["matched"]=record.get("matched",0)+len(confirmed)
 
     def commit(position):

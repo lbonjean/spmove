@@ -290,6 +290,40 @@ class DownloadCheckTests(TestCase):
         self.assertNotIn("pngcheck",self.work)
         self.assertNotIn("htmcheck",self.work)
 
+    def test_dense_regular_files_keep_content_checks_and_fixed_statistics(self):
+        self.mail_package(extension="Feat")
+        self.source.items[19]["publication"]["versionId"]="2.0"
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.version_calls()),4)
+        self.assertEqual(len(self.source.opened),100)
+        self.assertEqual(self.work["filecheck"],dict(requests=1,eligible=99,matched=96))
+        self.assertEqual(self.work["revisioncheck"],{"match":3,"label":1})
+        self.assertFalse(any("feat" in k.lower() for k in self.work))
+        self.assertFalse(any("downloadUrl" in url for url in self.source.after))
+
+    def test_general_statistics_never_pool_pilots_across_different_extensions(self):
+        self.mail_package(extension="dll")
+        for row,item in zip(self.rows[:50],self.source.items):
+            row["path"]=row["path"][:-3]+"dic"
+            item["name"]=row["path"].split("/")[-1]
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.version_calls()),100)
+        self.assertNotIn("filecheck",self.work)
+
+    def test_no_version_projection_for_special_or_ambiguous_suffixes(self):
+        from download_check import version_extension
+        for leaf in ("x.One","x.onetoc2","x.ONETEMP","x.onepkg","x.url","x.lnk","x.aspx",
+                     "x","x.",".conf","x.001","x.jß","x.part-one","x."+"n"*17):
+            self.assertIsNone(version_extension({"path":"dir.with.dot/"+leaf}))
+
+    def test_ordinary_file_pilot_disagreement_leaves_each_version_call_intact(self):
+        self.mail_package(extension="iid")
+        self.source.items[99]["lastModifiedDateTime"]="2026-01-03T03:04:05Z"
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.version_calls()),100)
+        self.assertEqual(self.work["filecheck"],dict(requests=1,eligible=100))
+        self.assertEqual(self.work["revisioncheck"],{"match":99,"time":1})
+
     def test_manifest_order_trial_has_no_new_png_optimization(self):
         self.mail_package(extension="png")
         self.work["orderTrial"]=True
@@ -400,7 +434,7 @@ class DownloadCheckTests(TestCase):
             blob = self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat")
             self.assertEqual(blob.data,b"abc")
 
-    def test_published_projection_is_measured_but_does_not_replace_versions_or_persist_raw_fields(self):
+    def test_unreliable_projection_keeps_all_version_reads_and_never_persists_raw_fields(self):
         for n in range(40,70):
             self.rows.append(dict(self.rows[0],id=str(n),workid=f"0/{n}",path=f"dir/{n}.txt"))
             self.source.items.append(dict(self.source.items[0],id=str(n)))
@@ -422,10 +456,13 @@ class DownloadCheckTests(TestCase):
         initialize(job,self.progress,self.rows)
         work=self.progress["package"]
         package=Package(dict(job.state,job=work["child"],phase="preparing",trustImport=True),job,self.progress)
+        self.source.collection=Mock(wraps=self.source.collection)
         self.assertEqual(pipeline_steps.download(package),0)
         self.assertEqual(len(self.source.opened),70)
-        self.assertEqual(len(self.source.after),1)
-        self.assertIn("publication",self.source.after[0])
+        self.assertEqual(len(self.version_calls()),70)
+        self.assertEqual(work["filecheck"],dict(requests=1,eligible=65))
+        self.assertEqual(len(self.source.after),2)
+        self.assertTrue(all("publication" in url for url in self.source.after))
         self.assertEqual(work["revisioncheck"],dict(draft=1,label=1,time=1,author=1,missing=1,
                                                     identity=1,incomplete=1,match=63))
         self.assertNotIn("private-value",str(self.progress))
