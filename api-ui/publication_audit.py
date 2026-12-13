@@ -1,9 +1,11 @@
 """Read-only comparison of current files after an acknowledged staging rename."""
+from datetime import datetime, timedelta
+from time import monotonic
 from urllib.error import HTTPError, URLError
 from uuid import UUID, uuid5
 
 from azure.core.exceptions import AzureError
-from source_inventory import SourceGraph,inventory
+from source_inventory import SourceGraph,inventory,utc_instant
 from staging_names import alias,eligible
 from trial_import import Trial,TrialError
 from version_comparison import compare_selected
@@ -38,12 +40,27 @@ def observe(job,row,result):
     after=job.optional_item(row["path"])
     if not after or (after["id"],after.get("eTag"))!=(before["id"],before["eTag"]):
         return "changed"
-    source=child.saved("inventory.json")["revisions"]
+    inventory_record=child.saved("inventory.json")
+    source=inventory_record["revisions"]
+    if (inventory_record.get("itemId")!=row["id"] or inventory_record.get("siteId")!=state["sourcesite"]
+            or inventory_record.get("driveId")!=state["sourcedrive"] or len(source)!=1
+            or source[0]["sha256"]!=state["contentproof"]["revision"].get("sha256")
+            or intent.get("driveId")!=state["destdrive"] or intent.get("siteId")!=state["destsite"]):
+        return "identity"
     resolved=child.saved("resolutions.json")
     diff=compare_selected(source,observed,resolved,"current")["differences"]
     fields=sorted({d["field"] for d in diff})
     same=all(v["sha256"]==source[0]["sha256"] and v["bytes"]==source[0]["bytes"] for v in observed)
+    # A stable content tag alone cannot rule out an edit to other fields.
+    # Retain exact live ETag and check the revision time against the interval
+    # between the staged comparison and closure of the original package.
+    from pipeline_store import record
+    start=job.blobs.get_blob_client("jobs",ident+"/comparison.json").get_blob_properties().creation_time
+    end=record(job.blobs,job.job,state["package"]).get_blob_properties().last_modified
+    instant=datetime.fromisoformat(utc_instant(observed[0]["utc"]))
     return dict(count=len(observed),fields=fields,same=same,
+                etag=before["eTag"],during=start-timedelta(seconds=1)<=instant<=end+timedelta(seconds=1),
+                label=observed[0]["label"]==state["contentproof"]["revision"]["label"],
                 original=compare_selected(source,observed[-1:],resolved,"current")["verified"],
                 current=compare_selected(source,observed[:1],resolved,"current")["verified"],
                 unchangedtag=before.get("cTag")==state["contentproof"].get("ctag"))
@@ -52,10 +69,13 @@ def observe(job,row,result):
 def audit(job,progress):
     if job.state.get("sync")!="current":
         return
+    checks=0
+    deadline=monotonic()+6
     for row in progress["batch"]["documents"]:
         result=progress["outcomes"].get(row["id"],{})
+        prior=result.get("postaudit")
         if (result.get("reason")!="PublishedVerificationMismatch" or result.get("previous")
-                or not result.get("moveobserved") or "postaudit" in result
+                or not result.get("moveobserved") or (prior is not None and (not isinstance(prior,dict) or "etag" in prior))
                 or result.get("import",{}).get("phase")!="verified"):
             continue
         try:
@@ -69,5 +89,54 @@ def audit(job,progress):
         except (AzureError,ValueError,TypeError,KeyError,IndexError,URLError,TimeoutError):
             observation="unknown"
         result["postaudit"]=observation
+        checks+=1
+        if checks>=4 or monotonic()>=deadline:
+            break
+    if checks:
         job.checkpoint(progress)
-        return
+
+
+def retry_rename(job,progress,row):
+    """Retry only this pass's confirmed, byte-identical rename with timestamp drift."""
+    result=progress["outcomes"].get(row["id"],{})
+    if (result.get("reason")!="PublishedVerificationMismatch" or result.get("outcome")!="failed"
+            or result.get("previous") or not result.get("moveobserved") or not result.get("publishing")
+            or job.state.get("sync")!="current" or job.state.get("versionmode")!="current"
+            or "pipeline" in progress or "package" in progress or not progress.get("inline")
+            or row.get("renameRetry") or row["id"] in progress["batch"].get("removed",[])):
+        return False
+    audit_result=result.get("postaudit")
+    state=result.get("import",{})
+    proof=state.get("contentproof",{})
+    tag=state.get("destinationetag","")
+    # Only the single observed transition from the verified staging revision
+    # is eligible. Always use the actual observed ETag for the conditional move.
+    if (not isinstance(audit_result,dict) or not tag.endswith(',1"') or proof.get("etag")!=tag
+            or audit_result.get("etag")!=tag[:-2]+'2"' or audit_result.get("count")!=1
+            or audit_result.get("fields")!=["utc"] or state.get("phase")!="verified"
+            or not state.get("package") or not proof.get("ctag") or not proof.get("id")
+            or not all(audit_result.get(k) is True for k in ("unchangedtag","same","during","label"))
+            or len(proof.get("revision",{}).get("sha256",""))!=64
+            or any(other.get("renameRetry") and progress["outcomes"].get(other["id"],{}).get("outcome")!="updated"
+                   for other in progress["batch"]["documents"])):
+        return False
+    # Refresh the immutable child and live path evidence before any new work.
+    # A subsequent edit is guarded independently by the standard swap protocol.
+    try:
+        if observe(job,row,result)!=audit_result:
+            return False
+    except (TrialError,HTTPError) as error:
+        if error.code in ("HTTP429","HTTP503",429,503):
+            raise
+        if isinstance(error,HTTPError):
+            error.close()
+        return False
+    except (AzureError,ValueError,TypeError,KeyError,IndexError,URLError,TimeoutError):
+        return False
+    job.report("sync/renamed/"+str(UUID(result["child"]))+".json",dict(row=row,result=result))
+    row.update(renameRetry=result["child"],serial=True,workid=row["workid"]+"/original-leaf")
+    child=str(uuid5(UUID(job.job),row["workid"]))
+    progress["outcomes"][row["id"]]=dict(child=child,retrying="failed",priorreason=result["reason"],
+        previous=dict(id=proof["id"],etag=audit_result["etag"]))
+    job.checkpoint(progress)
+    return True

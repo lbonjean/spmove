@@ -21,6 +21,7 @@ import staging_recheck
 import pipeline_parent
 import missing_import
 import pipeline_buffer
+import publication_audit
 from library_inventory import component, compatible, revisions
 from library_job import DestinationReader, claim_destination
 from source_inventory import GRAPH, segment
@@ -408,7 +409,8 @@ def run(job, save):
             if outcomes.get(identity,{}).get("outcome") == "indeterminate":
                 report(save,progress,"indeterminate",error=outcomes[identity].get("reason","ChildImportUncertain"))
                 return
-            if outcomes.get(identity,{}).get("outcome") and not sync_recovery.refresh_changed(job,progress,row):
+            if (outcomes.get(identity,{}).get("outcome") and not sync_recovery.refresh_changed(job,progress,row)
+                    and not publication_audit.retry_rename(job,progress,row)):
                 continue
             ensure_folder(job,progress,row["path"].rpartition("/")[0])
             if not compatible([row],settings,cursor["mode"]):
