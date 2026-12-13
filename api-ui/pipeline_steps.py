@@ -211,6 +211,38 @@ def cleanup_current(job,progress):
     work["batchedCleanup"]=len(children)
 
 
+def recover_publication(job,progress,pressure):
+    """Recheck a source-only restriction between completed publication groups."""
+    import pipeline_store as store
+    deadline=vars(job).get("resume_publication_at")
+    if not deadline or time()<deadline:
+        return
+    state=progress.get("package",{}).get("import",{})
+    if (job.state.get("sync")!="current" or job.state.get("parallel")!="1"
+            or state.get("phase")!="verified" or not state.get("importid")
+            or state.get("partial") or state.get("trustImport") is not True
+            or not pressure or pressure.status or pressure.publish_until):
+        vars(job).pop("resume_publication_at",None)
+        return
+    # A peer may have extended the original advisory or received a rejection.
+    now=time()
+    hard=store.deadline(job)
+    if hard and now-hard<300:
+        del job.resume_publication_at
+        return
+    publication=store.deadline(job,"publication-pressure")
+    if publication and now-publication<60:
+        del job.resume_publication_at
+        return
+    source=max(store.download_pause(job),pressure.advisory_until)
+    if source>now:
+        job.resume_publication_at=source
+        return
+    job.state["parallel"]="2"
+    del job.resume_publication_at
+    progress["package"]["resumedPublication"]=True
+
+
 def publish(job,progress):
     rows=progress["batch"]["documents"]
     outcomes=progress["outcomes"]
@@ -223,6 +255,7 @@ def publish(job,progress):
         until=vars(pressure).get("publish_until",0) if pressure is not None else 0
         if until>time():
             return max(1,until-time())
+        recover_publication(job,progress,pressure)
         if not publish_ready(job,progress,rows[i:i+3]):
             job.process_document(row,progress)
         job.checkpoint(progress)

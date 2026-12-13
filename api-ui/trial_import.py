@@ -239,8 +239,11 @@ class Trial:
                     destination = dict(target, itemNumber=target["itemNumber"] + number, name=leaf,
                                        fileId=str(uuid5(UUID(child.job), child.state["file"])))
                     documents.append((destination, *payload))
-                    child.report("intent.json", dict(driveId=drive["id"], folderId=folder["id"], name=leaf,
-                                                      siteId=graph_site["id"], target=destination))
+                queued_current=(getattr(self,"prepared_package",False) and mode=="current"
+                                and self.state.get("sync")=="current")
+                save_intents(members,documents,drive["id"],folder["id"],graph_site["id"],parallel=queued_current)
+                if queued_current:
+                    self.progress["package"]["firstNumber"]=target["itemNumber"]
                 for name, xml in package_manifests(documents, mode=mode).items():
                     blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)
                     try:
@@ -692,6 +695,25 @@ def prepare_current(members, source, api, settings, stats=None):
     with timed(stats,"authors"):
         return [child.prepare_source(source,api,settings,lambda *a,**k: None,groups[i%lanes][i//lanes])
                 for i,child in enumerate(members)]
+
+def save_intents(members,documents,drive,folder,site,*,parallel):
+    """Keep ordered manifest inputs and join all immutable evidence writes before dispatch."""
+    def save(pair):
+        child,document=pair
+        target=document[0]
+        if getattr(child,"guard",None):
+            child.guard()
+        child.report("intent.json",dict(driveId=drive,folderId=folder,name=target["name"],siteId=site,target=target))
+    pairs=zip(members,documents,strict=True)
+    if parallel and len(members)>=8:
+        if len(set(child.job for child in members))!=len(members):
+            raise TrialError("InvalidPackageMembers")
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(save,pairs))
+    else:
+        for pair in pairs:
+            save(pair)
+
 
 def prepared_evidence(members):
     """Read immutable private evidence in member order before provisioning."""

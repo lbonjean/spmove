@@ -40,6 +40,30 @@ class PipelineTests(TestCase):
         self.assertTrue(parent.plan(self.job,self.progress,self.rows))
         return parent.initial(self.job,self.progress,self.progress["pipeline"][0])
 
+    def test_parallel_intents_preserve_order_and_block_a_changed_record(self):
+        from trial_import import save_intents
+        from threading import Barrier
+        data=self.group()
+        local=data["local"]
+        members=[Trial(o["import"],self.blobs,self.job.credential) for o in local["outcomes"].values()]
+        documents=[(dict(itemNumber=i+1,name=child.state["file"]),) for i,child in enumerate(members)]
+        barrier=Barrier(4,timeout=5)
+        for child in members[:4]:
+            child.guard=barrier.wait
+        save_intents(members,documents,"drive","folder","site",parallel=True)
+        for child,doc in zip(members,documents):
+            self.assertEqual(child.saved("intent.json"),dict(driveId="drive",folderId="folder",siteId="site",
+                                                             name=doc[0]["name"],target=doc[0]))
+        for child in members:
+            child.guard=None
+        save_intents(members,documents,"drive","folder","site",parallel=False)
+        documents[7][0]["itemNumber"]=9000
+        with self.assertRaisesRegex(TrialError,"JobEvidenceChanged"):
+            save_intents(members,documents,"drive","folder","site",parallel=True)
+        self.assertEqual(members[7].saved("intent.json")["target"]["itemNumber"],8)
+        with self.assertRaisesRegex(TrialError,"InvalidPackageMembers"):
+            save_intents([members[1],*members[1:]],documents,"drive","folder","site",parallel=True)
+
     def test_new_package_inherits_identity_and_mapping_without_coordinator_reports(self):
         private=dict(sourceclient=str(uuid4()),destclient=str(uuid4()),upn="demo@example.invalid",
                      authormapjob=str(uuid4()),parallel="6")
@@ -420,6 +444,59 @@ class PipelineTests(TestCase):
             self.assertNotIn("limited",store.read(blob))
             self.assertEqual(store.deadline(self.job),0)
             self.assertEqual(store.deadline(self.job,"publication-pressure"),182)
+
+    def test_clean_publication_rechecks_short_source_pause_only_at_its_deadline(self):
+        data=self.group()
+        data.update(step="verify",verifyadmitted=1)
+        local=data["local"]
+        work=local["package"]
+        work["import"]=dict(phase="verified",importid=str(uuid4()),trustImport=True)
+        pressure=worker.SharedPressure(self.job)
+        pressure.publishing=True
+        with patch.object(worker,"time",return_value=1000) as now,patch.object(steps,"time",side_effect=now),patch.object(
+                store,"time",side_effect=now):
+            store.throttle(self.job,21,"download-pressure")
+            worker.set_parallel(self.job,data,pressure,0,0)
+            self.assertEqual(self.job.state["parallel"],"1")
+            self.assertEqual(self.job.resume_publication_at,1021)
+            with patch.object(store,"deadline") as deadline:
+                steps.recover_publication(self.job,local,pressure)
+                deadline.assert_not_called()
+            now.return_value=1021
+            store.throttle(self.job,12,"download-pressure")
+            steps.recover_publication(self.job,local,pressure)
+            self.assertEqual(self.job.state["parallel"],"1")
+            self.assertEqual(self.job.resume_publication_at,1033)
+            now.return_value=1033
+            steps.recover_publication(self.job,local,pressure)
+            self.assertEqual(self.job.state["parallel"],"2")
+            self.assertNotIn("resume_publication_at",vars(self.job))
+            self.assertTrue(work["resumedPublication"])
+            with patch.object(store,"deadline") as deadline:
+                steps.recover_publication(self.job,local,pressure)
+                deadline.assert_not_called()
+
+    def test_publication_does_not_accelerate_through_destination_or_shared_backoff(self):
+        data=self.group()
+        data.update(step="verify",verifyadmitted=1)
+        local=data["local"]
+        work=local["package"]
+        work["import"]=dict(phase="verified",importid=str(uuid4()),trustImport=True)
+        pressure=worker.SharedPressure(self.job)
+        pressure.publishing=True
+        with patch.object(worker,"time",return_value=1000),patch.object(steps,"time",return_value=1000):
+            for hard,until in ((702,702),(0,963)):
+                worker.set_parallel(self.job,data,pressure,hard,until)
+                self.assertEqual(self.job.state["parallel"],"1")
+                self.assertNotIn("resume_publication_at",vars(self.job))
+            for hard,publish,change in ((750,0,{}),(0,1060,{}),(0,950,{}),(0,0,{"partial":True}),
+                                        (0,0,{"trustImport":False}),(0,0,{"phase":"dispatching"})):
+                self.job.resume_publication_at=998
+                with patch.object(store,"deadline",side_effect=[hard,publish]),patch.dict(work["import"],change):
+                    steps.recover_publication(self.job,local,pressure)
+                self.assertEqual(self.job.state["parallel"],"1")
+                self.assertNotIn("resume_publication_at",vars(self.job))
+                self.assertNotIn("resumedPublication",work)
 
     def test_clean_current_verification_reuses_private_records_only_within_one_delivery(self):
         self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
@@ -1784,6 +1861,56 @@ class PipelineTests(TestCase):
             store.throttle(self.job,240)
             self.assertEqual(store.deadline(self.job),340)
 
+    def test_target_warning_waits_before_new_import_but_keeps_acknowledged_polls_active(self):
+        data=self.group()
+        data.update(step="import")
+        key=data["key"]
+        work=data["local"]["package"]
+        work["import"]=dict(phase="preparing")
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18","RateLimit-Reset":"27"}
+        @contextmanager
+        def clients():
+            yield self.blobs,self.job.credential
+        @contextmanager
+        def lock(_):
+            yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
+        def advance(job,current,save):
+            if current["step"]=="status":
+                return "status",60
+            pressure=job.guard.pressure
+            pressure.observe(200,headers,"destination-info")
+            pressure.observe(201,headers,"destination-write")
+            self.assertFalse(worker.publication_warning("import",pressure))
+            current["local"]["package"]["import"].update(phase="submitted",importid=str(uuid4()))
+            return "status",15
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send"),patch.object(
+                steps,"advance",side_effect=advance) as stage,patch.object(worker,"time",return_value=1000) as now,patch.object(
+                store,"time",side_effect=now):
+            body=(self.uid+"/"+key).encode()
+            store.throttle(self.job,21,"publication-pressure")
+            worker.consume("import",body)
+            stage.assert_not_called()
+            self.assertEqual(store.read(blob)["due"],1021)
+            now.return_value=1021
+            worker.consume("import",body)
+            self.assertNotIn("limited",store.read(blob))
+            self.assertEqual(store.read(blob)["due"],1036)
+            self.assertEqual(store.deadline(self.job),0)
+            self.assertEqual(store.deadline(self.job,"publication-pressure"),1049)
+            now.return_value=1036
+            worker.consume("status",body)
+            self.assertEqual(stage.call_count,2)
+            self.assertEqual(store.read(blob)["due"],1096)
+            for code,category in ((429,"destination-info"),(503,"destination-write"),(403,"destination-info"),
+                                  (200,"destination-sharepoint"),(200,"source-info")):
+                pressure=worker.SharedPressure(self.job)
+                pressure.admitting=True
+                pressure.observe(200,headers,"destination-info")
+                pressure.observe(code,headers,category)
+                self.assertFalse(worker.publication_warning("import",pressure,True))
+
     def test_expired_backoff_clears_on_progress_but_preserves_new_pressure(self):
         data=self.group()
         data.update(limited="HTTP429",error="HTTP429",attempts=1,due=150,resumeReaders=3)
@@ -1938,6 +2065,7 @@ class VerificationProgressTests(TestCase):
         state=dict(kind="library",sync="current",verifyprogress=values,pipelinecheck="private",flowpause="source")
         compact_metadata(state)
         self.assertEqual(flow_pause(state),"source")
+        self.assertEqual(flow_pause(dict(diagnostics='{"flowpause":"destination"}')),"destination")
         self.assertIsNone(flow_pause(dict(diagnostics='{"flowpause":"private"}')))
         self.assertEqual(verification_counts(state),dict(checked=2,total=3,finished=1))
         for value in ("invalid",'{"verifyprogress":[1,2,3]}','{"verifyprogress":["private",3,1]}'):

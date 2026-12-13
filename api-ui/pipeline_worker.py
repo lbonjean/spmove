@@ -25,6 +25,8 @@ class SharedPressure(Pressure):
         self.advisory_until=0
         self.downloading=False
         self.publishing=False
+        self.admitting=False
+        self.unscoped_target=False
         self.publish_until=0
 
     def observe(self,status,headers,category="other"):
@@ -32,8 +34,12 @@ class SharedPressure(Pressure):
         if self.status or not signal:
             return
         # A missing destination at the pre-move check is the expected path.
-        publish=self.publishing and ((200<=status<300 and signal in ("destination-info-low","destination-write-low"))
-                                      or (status==404 and signal=="destination-info-low"))
+        publish=((self.publishing or self.admitting) and 200<=status<300
+                 and signal in ("destination-info-low","destination-write-low"))
+        if self.publishing and status==404 and signal=="destination-info-low":
+            publish=True
+        if self.admitting and not publish:
+            self.unscoped_target=True
         if not publish and (status!=200 or signal not in ("source-info-low","source-content-low")):
             return
         # A long package can outlast the quota window. Notify the coordinator
@@ -136,12 +142,40 @@ def source_warning(stage, pressure):
             and set(pressure.signals)<={"source-info-low","source-content-low"})
 
 
-def publication_warning(stage,pressure):
+def publication_warning(stage,pressure,acknowledged=False):
     """Only successful metadata calls and moves have a scoped pause."""
+    if stage=="import":
+        return (acknowledged and pressure.admitting and not pressure.unscoped_target
+                and pressure.low and not pressure.status and pressure.publish_until>0
+                and bool(pressure.signals) and set(pressure.signals)<={"destination-info-low","destination-write-low"})
     return (stage=="verify" and pressure.publishing and pressure.low and not pressure.status
             and pressure.publish_until>0 and bool(pressure.signals)
             and set(pressure.signals)<={"source-info-low","source-content-low",
                                         "destination-info-low","destination-write-low"})
+
+
+def set_parallel(job,data,pressure,hard_until,until):
+    """Keep hard and destination recovery separate from a short source pause."""
+    stage=data["step"]
+    now=time()
+    if ((hard_until and now-hard_until<300) or (pressure.publishing and until and now-until<60)):
+        job.state["parallel"]="1"
+    elif stage=="download" and until and now-until<60:
+        lanes=data.get("resumeReaders")
+        if type(lanes) is int and lanes in (1,3) and job.state["sync"]=="current":
+            job.state["parallel"]=str(lanes)
+        else:
+            job.state["parallel"]="2"
+    elif stage=="verify":
+        source_until=store.download_pause(job)
+        if source_until>now:
+            job.state["parallel"]="1"
+            if pressure.publishing:
+                # This setting lives for this lease only. A complete package
+                # can take several minutes while the pause has seconds left.
+                job.resume_publication_at=source_until
+        else:
+            job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"
 
 
 def consume(stage,body):
@@ -170,6 +204,8 @@ def consume(stage,body):
             pressure=SharedPressure(job)
             pressure.downloading=stage=="download"
             pressure.publishing=stage=="verify" and state.get("sync")=="current"
+            pressure.admitting=(stage=="import" and state.get("sync")=="current"
+                                and data["local"]["package"].get("import",{}).get("phase")=="preparing")
             guard.pressure=pressure
             if stage=="verify":
                 guard.verify_credential=credential
@@ -178,7 +214,7 @@ def consume(stage,body):
             hard_until=until=store.deadline(job)
             if stage=="download" and until<=time():
                 until=max(until,store.download_pause(job))
-            if pressure.publishing and until<=time():
+            if (pressure.publishing or pressure.admitting) and until<=time():
                 until=max(until,store.deadline(job,"publication-pressure"))
             if until>time():
                 data["due"]=until
@@ -189,19 +225,7 @@ def consume(stage,body):
                 if hard_until and (data.pop("limited",None) or data.get("error")=="SharedBackoff"):
                     data["error"]=""
                     save(data)
-                if ((hard_until and time()-hard_until<300) or (stage=="verify" and store.download_pause(job)>time())
-                        or (pressure.publishing and until and time()-until<60)):
-                    job.state["parallel"]="1"
-                elif stage=="download" and until and time()-until<60:
-                    # The coordinator pairs complementary budgets. On an
-                    # actual rejection the single-reader branch above wins.
-                    lanes=data.get("resumeReaders")
-                    if type(lanes) is int and lanes in (1,3) and state["sync"]=="current":
-                        job.state["parallel"]=str(lanes)
-                    else:
-                        job.state["parallel"]="2"
-                elif stage=="verify":
-                    job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"
+                set_parallel(job,data,pressure,hard_until,until)
                 try:
                     if stage=="verify" and state.get("sync")=="current":
                         from graph_metadata import DestinationReads, SourceReads
@@ -230,7 +254,8 @@ def consume(stage,body):
                         # on and let already prepared packages use the target.
                         if not pressure.advisory_until:
                             store.throttle(job,60,"download-pressure")
-                    elif (pressure.low or pressure.status) and not publication_warning(stage,pressure):
+                    elif (pressure.low or pressure.status) and not publication_warning(stage,pressure,
+                            step=="status" and bool(data["local"]["package"].get("import",{}).get("importid"))):
                         data["limited"]="quota"
                         data["due"]=max(data["due"],store.throttle(job,max(60,pressure.delay)))
                 except ResourceModifiedError:

@@ -7,7 +7,7 @@ from source_inventory import GRAPH, children_page, segment
 MIN_PER_PAGE = 8
 
 
-def grouped(reader,members,progress,*,after_download=False):
+def grouped(reader,members,progress,*,after_download=False,observations=None):
     """Return only exact item observations. Missing, changed or ambiguous entries require a direct read."""
     rows={r["id"]:r for r in progress["batch"]["documents"]}
     groups=defaultdict(dict)
@@ -32,7 +32,7 @@ def grouped(reader,members,progress,*,after_download=False):
         if not all(type(count) is int and len(expected)<=count<=999*limit for count in counts):
             continue
         sizes={k:rows[k]["versions"][0]["bytes"] for k in expected} if after_download else None
-        checked.update(matches(reader,drive,parent,expected,limit,stats,sizes))
+        checked.update(matches(reader,drive,parent,expected,limit,stats,sizes,observations))
     stats["matched"]=len(checked)
     if after_download:
         totals=progress["package"].setdefault("downloadcheck",dict(requests=0,matched=0))
@@ -43,9 +43,20 @@ def grouped(reader,members,progress,*,after_download=False):
     return checked
 
 
-def matches(reader,drive,parent,expected,limit,stats,sizes=None):
+def matches(reader,drive,parent,expected,limit,stats,sizes=None,observations=None):
     fields="id,eTag,file,size,remoteItem" if sizes is not None else "id,eTag"
-    found=folder_items(reader,drive,parent,expected,limit,stats,fields)
+    if observations is not None and sizes is not None and len(expected)>=32:
+        # Compare the published item projection with the separately read
+        # current versions. This observation never grants a publication.
+        extra=",publication,lastModifiedBy,lastModifiedDateTime,name,parentReference"
+        used=stats["requests"]
+        found=folder_items(reader,drive,parent,expected,limit,stats,fields+extra)
+        if found:
+            observations.update(found)
+        elif stats["requests"]-used<limit:
+            found=folder_items(reader,drive,parent,expected,limit-(stats["requests"]-used),stats,fields)
+    else:
+        found=folder_items(reader,drive,parent,expected,limit,stats,fields)
     return {index for key,(index,tag) in expected.items() if key in found and found[key].get("eTag")==tag
             and (sizes is None or (isinstance(found[key].get("file"),dict)
                                    and type(found[key].get("size")) is int and found[key]["size"]==sizes[key]))}

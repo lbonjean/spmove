@@ -24,6 +24,27 @@ class StagingIndexTests(TestCase):
         self.intent=dict(name="0.txt",driveId="dst",folderId="folder",siteId="site",
                          target=dict(fileId=self.items[0]["sharepointIds"]["listItemUniqueId"]))
 
+    def test_number_observation_requires_complete_guid_binding_and_original_order(self):
+        from uuid import UUID,uuid5
+        from staging_index import observe_numbers
+        members=self.pending[:8]
+        work=dict(firstNumber=880,ids=[str(n) for n in range(8)])
+        self.package.progress={"package":work}
+        index={}
+        for n,(_,child) in enumerate(members):
+            child.state["sourceitem"]=str(n)
+            identity=str(uuid5(UUID(child.job),child.state["file"]))
+            index[n]={"sharepointIds":dict(listItemId=str(880+n+(100 if n==5 else 0)),listItemUniqueId=identity)}
+        observe_numbers(self.package,members[:-1],index)
+        observe_numbers(self.package,list(reversed(members)),index)
+        for change in (dict(listItemUniqueId=str(uuid4())),dict(listItemId="880"),dict(listItemId="bad")):
+            with patch.dict(index[1]["sharepointIds"],change):
+                observe_numbers(self.package,members,index)
+        self.assertNotIn("renumbered",work)
+        observe_numbers(self.package,members,dict(reversed(index.items())))
+        self.assertEqual(work["renumbered"],1)
+        self.assertEqual(work["ids"],[str(n) for n in range(8)])
+
     def test_paged_folder_read_never_transfers_unverified_identity_or_aliases(self):
         self.package.request.side_effect=[{"value":self.items[:200],"@odata.nextLink":self.next},
                                           {"value":self.items[200:]}]

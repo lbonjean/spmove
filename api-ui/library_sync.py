@@ -250,7 +250,7 @@ def apply_folders(job, progress, deadline, save):
 
     with graph_metadata.readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
         for index in range(batch.get("processed",0),len(batch["folders"]),4):
-            if time.monotonic() >= deadline:
+            if time.monotonic() >= deadline or (progress.get("pipeline") and vars(job).get("destination_paused")):
                 job.checkpoint(progress)
                 report(save,progress)
                 return False

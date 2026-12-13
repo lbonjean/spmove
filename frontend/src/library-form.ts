@@ -30,7 +30,7 @@ export type ProgressJob = {
   verification?: {checked:number,total:number,finished:number} | null
   uploading?: number
   packaging?: number
-  flowpause?: 'shared'|'source'
+  flowpause?: 'shared'|'source'|'destination'
   submitted?: number
   importwait?: {seconds:number,event:'pending'|'JobQueued'|'JobStart'|'JobProgress'|'JobWarning'|'JobError'}
   awaitingverification?: number
@@ -145,6 +145,7 @@ export function downloadDetail(job: ProgressJob) {
   const imports = job.importlimit ? ` · importpakketten in behandeling ${count(job.importactive)}/${count(job.importlimit)} · wachtend ${count(job.importwaiting)}` : ''
   const preparing = job.packaging ? ` · pakketten in opbouw ${job.packaging}` : ''
   const pause = job.flowpause==='source' ? ' Bronquotum laag bij deze meting. Nieuwe downloads wachten.'
+    : job.flowpause==='destination' ? ' Doelquotum laag bij deze meting. Nieuwe imports en publicaties wachten. Statuscontroles lopen door.'
     : job.flowpause==='shared' ? ' Gedeelde wachttijd actief bij deze meting.' : ''
   const wait = job.importwait
   const event = wait && {pending:'nog geen melding',JobQueued:'in de wachtrij',JobStart:'gestart',

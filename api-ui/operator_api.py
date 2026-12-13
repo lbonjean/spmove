@@ -173,7 +173,7 @@ def pilot_issue(blobs, credential, account, job):
 def flow_pause(metadata):
     try:
         pause=json.loads(metadata.get("diagnostics","{}"))["flowpause"]
-        if pause in ("shared","source"):
+        if pause in ("shared","source","destination"):
             return pause
     except (ValueError,TypeError,KeyError):
         pass

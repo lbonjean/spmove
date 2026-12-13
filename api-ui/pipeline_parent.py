@@ -230,6 +230,8 @@ def refill(job,progress,*,look_ahead=False,pending=()):
         if parent not in progress["folders"] and prepared<12:
             ensure_folder(job,progress,parent)
             prepared+=1
+            if vars(job).get("destination_paused"):
+                return False
         folder=progress["folders"].get(parent)
         if not folder or folder.get("blocked"):
             unprepared+=1
@@ -391,6 +393,9 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     cooling=until>time()
     if first_pass:
         job.download_paused=store.download_pause(job)>time()
+        if job.state.get("sync")=="current" and vars(job).get("pipeline_enabled") is True:
+            job.queue_coordinator=True
+            job.destination_paused=store.deadline(job,"publication-pressure")>time()
     download_paused=vars(job).get("download_paused",False)
     if cooling:
         job.state.update(limited=next(iter(signals),"quota"),parallel="2")
@@ -475,7 +480,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 if previous.get("stage")!=stage or time()-previous["at"]>=60:
                     store.send(job.credential,job.job,key,stage)
                     notified[key]=dict(stage=stage,at=time())
-        if first_pass and not cooling and not job.state.get("limited"):
+        if first_pass and not cooling and not job.state.get("limited") and not vars(job).get("destination_paused"):
             from import_diagnostics import review
             from notebook_check import inspect_stopped_section
             review(job,progress)
@@ -490,7 +495,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 inspect_closed(job,progress)
                 if not vars(job).get("transfer_limits",{}).get("trustImport"):
                     inspect_deferred(job,progress)
-        if (not download_paused and len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
+        if (not download_paused and not vars(job).get("destination_paused")
+                and len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
                 and not buffer.reserve_source_capacity(pending,limit)
                 and not cooling and not job.state.get("limited") and len(remaining)==len(pending)):
@@ -504,6 +510,10 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             elif (not progress.get("refillblocked") or merged) and refill(job,progress,look_ahead=pages_read<2,pending=pending):
                 grew=len(progress["pipeline"])==len(remaining)
                 return reconcile(job,progress,save,pages_read=pages_read+int(grew),deadline=deadline)
+            elif vars(job).get("destination_paused"):
+                # A successful folder operation triggered an advisory. Leave
+                # remaining candidates eligible after the target reset.
+                progress.pop("refillblocked",None)
             elif pages_read==0 and buffer.extend(job,progress,pending):
                 return reconcile(job,progress,save,pages_read=1,deadline=deadline)
             elif not progress.get("refillblocked"):
@@ -512,7 +522,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         batch=progress["batch"]
         # The coordinator is the sole folder writer. Spend only a short slice
         # on attributes after notifying every eligible stage and refilling.
-        if (not download_paused and job.state.get("sync")=="current" and not cooling and not job.state.get("limited")
+        if (not download_paused and not vars(job).get("destination_paused")
+                and job.state.get("sync")=="current" and not cooling and not job.state.get("limited")
                 and len(remaining)==len(pending) and batch.get("processed",0)<len(batch["folders"])
                 and monotonic()+2<deadline and any(d["step"] in ("import","status","verify") for d in pending)):
             from library_sync import apply_folders
@@ -527,7 +538,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                        aheadpages=str(batch.get("ahead",0)))
         details.update(buffer.sample(job,pending))
         details["importwait"]=import_clock.oldest(pending,time())
-        details["flowpause"]="shared" if cooling else "source" if vars(job).get("download_paused") else ""
+        details["flowpause"]=("shared" if cooling else "destination" if vars(job).get("destination_paused")
+                              else "source" if vars(job).get("download_paused") else "")
         if not cooling:
             check_preparation(job,pending,limit,started)
         report(save,visible,pipelinestages=",".join(d["step"] for d in pending),**details)
@@ -536,6 +548,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     progress.pop("refillblocked",None)
     progress.pop("adopted",None)
     del progress["pipeline"]
+    job.queue_coordinator=False
     if not cooling and not job.state.get("limited"):
         from import_diagnostics import review
         review(job,progress)

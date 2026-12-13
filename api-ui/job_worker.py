@@ -137,7 +137,7 @@ def run_job(job_id):
                     values["ended"] = datetime.now(timezone.utc).isoformat()
                 if isinstance(pressure,CoordinatorPressure) and pressure.signals:
                     values["parentpressure"]=dict(pressure.signals)
-                scoped=isinstance(pressure,CoordinatorPressure) and pressure.download_only
+                scoped=isinstance(pressure,CoordinatorPressure) and (pressure.download_only or pressure.destination_only)
                 if (state.get("sync")=="current" and pressure.low and not scoped
                         and not state.get("limited") and not values.get("limited")):
                     values.update(limited="quota",parallel=str(max(1,width(state)//2)))

@@ -69,6 +69,37 @@ class PressureTests(TestCase):
             self.assertEqual(json.loads(saved["diagnostics"])["parentpressure"]["source-info-low"],
                              9 if extra and extra[0]==403 else 8)
 
+    def test_coordinator_scopes_only_successful_graph_target_warnings_in_a_live_pipeline(self):
+        low={"RateLimit-Limit":"100","RateLimit-Remaining":"18","RateLimit-Reset":"27"}
+        for active,extra,expected in [(False,None,"quota"),(True,None,""),(True,(200,"source-info"),"quota"),
+                                       (True,(403,"destination-info"),"quota"),(True,(200,"destination-sharepoint"),"quota")]:
+            state=dict(sync="current",phase="preparing",kind="library",job=str(uuid4()),
+                       site="https://target.sharepoint.com/sites/test",parallel="8",created="7")
+            blobs=Blobs()
+            blobs.create_container("spmove-job-"+state["job"],metadata=state)
+            @contextmanager
+            def clients():
+                yield blobs,Mock()
+            def attempt(job,save):
+                job.queue_coordinator=active
+                job.guard.pressure.observe(200,low,"destination-info")
+                job.guard.pressure.observe(201,low,"destination-write")
+                if extra:
+                    job.guard.pressure.observe(extra[0],low,extra[1])
+                self.assertEqual(vars(job).get("destination_paused",False),active)
+                save("preparing",importlimit="4")
+            with patch.dict("os.environ",AzureWebJobsStorage__accountName="test"),patch(
+                    "pipeline_store.throttle",return_value=10**11) as throttle,patch(
+                    "job_worker.clients",clients),patch.object(LibraryJob,"step",autospec=True,side_effect=attempt):
+                run_job(state["job"])
+            if active:
+                self.assertEqual(throttle.call_args_list[0].args[1:],(28,"publication-pressure"))
+            else:
+                throttle.assert_not_called()
+            saved=blobs.get_container_client("spmove-job-"+state["job"]).metadata
+            self.assertEqual(saved.get("limited",""),expected)
+            self.assertEqual(saved["parallel"],"4" if expected else "8")
+
     def test_job_backs_off_and_stops_promotion_for_both_sides(self):
         for code in (429,503):
             with self.subTest(code=code):

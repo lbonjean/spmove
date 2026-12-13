@@ -73,22 +73,35 @@ class CoordinatorPressure(Pressure):
         self.notice_lock=Lock()
         self.advisory_until=0
         self.source_only=True
+        self.publish_until=0
+        self.target_only=True
 
     @property
     def download_only(self):
         return bool(self.source_only and self.advisory_until and not self.status)
 
+    @property
+    def destination_only(self):
+        return bool(self.target_only and self.publish_until and not self.status)
+
     def observe(self,status,headers,category="other"):
         signal=super().observe(status,headers,category)
         if not signal:
             return
-        if status!=200 or signal not in ("source-info-low","source-content-low"):
-            self.source_only=False
-            return signal
         from time import time
         from pipeline_store import throttle
         with self.notice_lock:
-            if self.advisory_until<=time():
-                self.advisory_until=throttle(self.job,advisory_delay(headers),"download-pressure")
-            self.job.download_paused=True
+            if status==200 and signal in ("source-info-low","source-content-low"):
+                self.target_only=False
+                if self.advisory_until<=time():
+                    self.advisory_until=throttle(self.job,advisory_delay(headers),"download-pressure")
+                self.job.download_paused=True
+            elif (200<=status<300 and signal in ("destination-info-low","destination-write-low")
+                    and vars(self.job).get("queue_coordinator") is True):
+                self.source_only=False
+                if self.publish_until<=time():
+                    self.publish_until=throttle(self.job,advisory_delay(headers),"publication-pressure")
+                self.job.destination_paused=True
+            else:
+                self.source_only=self.target_only=False
         return signal

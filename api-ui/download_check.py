@@ -3,7 +3,7 @@ from collections import Counter
 from urllib.error import HTTPError
 
 from dispatch_check import grouped, MIN_PER_PAGE
-from source_inventory import GRAPH, read_revisions, segment, validate_drive
+from source_inventory import GRAPH, read_revisions, revision_author, segment, utc_instant, validate_drive
 
 # Bounded independently of the Azure host and package byte target.
 MAX_FILE = 128 * 1024
@@ -54,12 +54,49 @@ def read(child, reader, row):
     return dict(siteId=site,driveId=drive,itemId=key,revisions=revisions)
 
 
+def compare_observation(item,row,inventory):
+    """Compare two live Graph views. Only the aggregate category is retained."""
+    ref=item.get("parentReference")
+    if (item.get("id")!=row["id"] or item.get("name")!=row["path"].rsplit("/",1)[-1]
+            or item.get("eTag")!=row["etag"] or not isinstance(item.get("file"),dict)
+            or type(item.get("size")) is not int or item["size"]!=row["versions"][0]["bytes"]
+            or "remoteItem" in item or not isinstance(ref,dict)
+            or ref.get("driveId")!=inventory["driveId"] or ref.get("id")!=row["deltaparent"]):
+        return "identity"
+    facet=item.get("publication")
+    if not isinstance(facet,dict) or not facet.get("versionId"):
+        return "missing"
+    if facet.get("level")!="published" or facet.get("checkedOutBy"):
+        return "draft"
+    version=inventory["revisions"][0]
+    if facet["versionId"]!=version["label"]:
+        return "label"
+    try:
+        if utc_instant(item["lastModifiedDateTime"])!=version["utc"]:
+            return "time"
+        if revision_author(item)!=version["authorId"]:
+            return "author"
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
+        return "incomplete"
+    return "match"
+
+
 def finish(package, reader, results, pool):
     indices = [i for i,result in enumerate(results) if isinstance(result,dict)]
     if not indices:
         return
     members = [package.members[i] for i in indices]
-    checked = grouped(reader,members,package.progress,after_download=True)
+    sample={} if len(members)>=64 and package.state.get("trustImport") is True else None
+    checked = grouped(reader,members,package.progress,after_download=True,observations=sample)
+    if sample:
+        totals=package.progress["package"].setdefault("revisioncheck",{})
+        for i in indices:
+            row=package.progress["batch"]["documents"][i]
+            key=results[i]["itemId"]
+            if key in sample and key==row["id"]:
+                field=compare_observation(sample[key],row,results[i])
+                totals[field]=totals.get(field,0)+1
+        sample.clear()
 
     def commit(position):
         index = indices[position]

@@ -80,6 +80,41 @@ class DownloadCheckTests(TestCase):
             blob = self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat")
             self.assertEqual(blob.data,b"abc")
 
+    def test_published_projection_is_measured_but_does_not_replace_versions_or_persist_raw_fields(self):
+        for n in range(40,70):
+            self.rows.append(dict(self.rows[0],id=str(n),workid=f"0/{n}",path=f"dir/{n}.txt"))
+            self.source.items.append(dict(self.source.items[0],id=str(n)))
+        for row,item in zip(self.rows,self.source.items):
+            row["parentcount"]=70
+            item.update(name=row["path"].split("/")[-1],parentReference=dict(id="folder",driveId="src"),
+                        lastModifiedBy=dict(user=dict(id="author")),lastModifiedDateTime="2026-01-02T03:04:05Z",
+                        publication=dict(level="published",versionId="1.0"))
+            item["@microsoft.graph.downloadUrl"]="private-value"
+        self.source.items[0]["publication"]["level"]="checkout"
+        self.source.items[1]["publication"]["versionId"]="2.0"
+        self.source.items[2]["lastModifiedDateTime"]="2026-01-02T03:04:06Z"
+        self.source.items[3]["lastModifiedBy"]["user"]["id"]="other"
+        del self.source.items[4]["publication"]
+        self.source.items[5]["parentReference"]["driveId"]="foreign"
+        self.source.items[6]["lastModifiedBy"]="malformed"
+        job=self.package.job_owner
+        self.progress["outcomes"]={}
+        initialize(job,self.progress,self.rows)
+        work=self.progress["package"]
+        package=Package(dict(job.state,job=work["child"],phase="preparing",trustImport=True),job,self.progress)
+        self.assertEqual(pipeline_steps.download(package),0)
+        self.assertEqual(len(self.source.opened),70)
+        self.assertEqual(len(self.source.after),1)
+        self.assertIn("publication",self.source.after[0])
+        self.assertEqual(work["revisioncheck"],dict(draft=1,label=1,time=1,author=1,missing=1,
+                                                    identity=1,incomplete=1,match=63))
+        self.assertNotIn("private-value",str(self.progress))
+        self.assertNotIn("private-value",str([b.data for b in self.blobs.blobs.values()]))
+        for child in package.members:
+            revision=child.saved("inventory.json")["revisions"][0]
+            self.assertEqual(revision["authorId"],"author")
+            self.assertEqual(revision["label"],"1.0")
+
     def test_changed_omitted_and_partial_observations_require_direct_check(self):
         self.source.items[1]["eTag"]="changed"
         self.source.items[2]["size"]=4

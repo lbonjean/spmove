@@ -98,6 +98,7 @@ test('queue distinguishes zero, unavailable and staged work for this job', () =>
   assert.equal(downloadDetail({phase:'preparing'}),'')
   assert.match(downloadDetail({...job,packaging:2,flowpause:'source'}),/in opbouw 2 .*Bronquotum laag/)
   assert.match(downloadDetail({...job,flowpause:'shared'}),/Gedeelde wachttijd/)
+  assert.match(downloadDetail({...job,flowpause:'destination'}),/Doelquotum laag.*Statuscontroles lopen door/)
   const importwait={seconds:391,event:'JobWarning'}
   assert.match(downloadDetail({...job,submitted:1,importwait}),/wacht 6 min op de eindstatus.*waarschuwing/)
   assert.doesNotMatch(downloadDetail({...job,submitted:0,importwait}),/eindstatus/)
