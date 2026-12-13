@@ -36,6 +36,18 @@ def occupied(pending):
                d["local"]["package"].get("import",{}).get("phase")=="dispatching") for d in pending)
 
 
+def import_outcomes(local):
+    """Only submitted members measure import capacity. Deferred work stays pending."""
+    work=local.get("package",{})
+    if not work.get("deferred"):
+        return local["outcomes"]
+    from pipeline_steps import selection_valid
+    assigned=[row["id"] for row in local["batch"]["documents"]]
+    if set(assigned)!=set(local["outcomes"]) or not selection_valid(local,assigned):
+        return {}
+    return {key:local["outcomes"][key] for key in work["ids"]}
+
+
 def verified_backlog(states,limit):
     """Probe from durable publications at the current width, never pending moves."""
     active=[d for d in states if d["step"]=="verify"]
@@ -45,7 +57,7 @@ def verified_backlog(states,limit):
     for data in active:
         package=data["local"]["package"]
         state=package.get("import",{})
-        outcomes=data["local"]["outcomes"]
+        outcomes=import_outcomes(data["local"])
         if (state.get("phase")!="verified" or state.get("partial") or package.get("sampleFailure")
                 or not state.get("importid") or not outcomes
                 or any(row.get("outcome") not in (None,"created") or row["import"]["phase"]!="verified"
@@ -76,8 +88,10 @@ def capacity(job,cursor,states):
     done=[d for d in states if d["step"]=="done"]
     for data in done:
         local=data["local"]
-        if (not local["outcomes"] or any(o.get("outcome")!="created" for o in local["outcomes"].values())
-                or local.get("package",{}).get("import",{}).get("partial")):
+        outcomes=import_outcomes(local)
+        if (not outcomes or any(o.get("outcome")!="created" for o in outcomes.values())
+                or local.get("package",{}).get("import",{}).get("partial")
+                or local.get("package",{}).get("sampleFailure")):
             # Do not cancel work already accepted by SharePoint.
             window.update(limit=max(1,window["limit"]-1),success=0)
             verify.update(success=0)

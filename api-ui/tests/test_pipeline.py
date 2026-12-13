@@ -1009,3 +1009,27 @@ class VerificationProgressTests(TestCase):
         self.assertEqual(verification_counts(state),dict(checked=2,total=3,finished=1))
         for value in ("invalid",'{"verifyprogress":[1,2,3]}','{"verifyprogress":["private",3,1]}'):
             self.assertIsNone(verification_counts(dict(diagnostics=value)))
+
+
+class SelectedThroughputTests(TestCase):
+    def test_only_confirmed_deferred_rows_are_excluded_from_ramp(self):
+        import pipeline_buffer as buffer
+        job=Mock(state=dict(sync="current"))
+        ids=list(range(24))
+        results={i:{"import":{"phase":"verified"},"outcome":"created","written":i} for i in ids}
+        results[24]={"import":{"phase":"preparing"}}
+        work={"import":dict(phase="verified",importid=str(uuid4())),"ids":ids,"deferred":{24:"IncompleteRevision"}}
+        local=dict(package=work,outcomes=results,sync=dict(mode="current"),
+                   batch=dict(documents=[dict(id=i) for i in range(25)]))
+        active=dict(step="verify",verifyadmitted=1,admitted=2,local=local)
+        self.assertTrue(buffer.verified_backlog([active],1))
+        cursor=dict(verifywindow=dict(limit=1,success=0))
+        self.assertEqual(buffer.capacity(job,cursor,[dict(active,step="done")]),2)
+        self.assertEqual(cursor["verifywindow"]["success"],1)
+        self.assertNotIn("outcome",results[24])
+        for obj,change in ((results[0],dict(outcome="failed")),(results[24],dict(publishing=True)),
+                           (work,dict(sampleFailure=True)),(work,dict(deferred={24:"unknown"})),
+                           (work["import"],dict(partial=True))):
+            with patch.dict(obj,change):
+                self.assertFalse(buffer.verified_backlog([active],1))
+                self.assertEqual(buffer.capacity(job,{},[dict(active,step="done")]),1)
