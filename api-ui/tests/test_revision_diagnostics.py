@@ -142,7 +142,8 @@ class PreassignmentLengthTests(TestCase):
         candidates[1].update(sizeChecked=True,lengthObservation="unknown")
         self.progress["outcomes"]["2"]=dict(outcome="failed")
         self.progress["pipeline"]=[dict(ids=["3"])]
-        refresh_candidates(self.job,self.progress,candidates)
+        waiting=refresh_candidates(self.job,self.progress,candidates)
+        self.assertEqual(waiting,{str(i) for i in range(19,25)})
         self.reader.metadata.assert_not_called()
         self.assertEqual(self.reader.open.call_count,16)
         self.assertEqual(counts,dict(checked=48,refreshed=6,same=42))
@@ -167,14 +168,50 @@ class PreassignmentLengthTests(TestCase):
 
     def test_extended_checks_stop_on_low_yield_quota_or_elapsed_budget(self):
         self.progress["sync"]["lengthChecks"]=dict(checked=64,refreshed=1)
-        refresh_candidates(self.job,self.progress,[dict(self.row)])
+        self.assertEqual(refresh_candidates(self.job,self.progress,[dict(self.row)]),set())
         self.progress["sync"]["lengthChecks"]["refreshed"]=2
         self.reader.pressure=Mock(low=True)
-        refresh_candidates(self.job,self.progress,[dict(self.row)])
+        self.assertEqual(refresh_candidates(self.job,self.progress,[dict(self.row)]),{"file"})
         self.reader.pressure=None
         with patch("revision_diagnostics.monotonic",side_effect=[0,3.01]):
-            refresh_candidates(self.job,self.progress,[dict(self.row)])
+            self.assertEqual(refresh_candidates(self.job,self.progress,[dict(self.row)]),{"file"})
         self.reader.open.assert_not_called()
+
+    def test_after_a_quota_reset_only_the_independent_metadata_read_remains(self):
+        counts=self.progress["sync"]["lengthChecks"]=dict(checked=32,refreshed=6)
+        self.reader.pressure=Mock(low=False)
+        def part(*args,**kwargs):
+            self.reader.pressure.low=True
+            return self.body(206,{"Content-Range":"bytes 0-0/5"})
+        self.reader.open.side_effect=part
+        self.assertEqual(refresh_candidates(self.job,self.progress,[self.row]),{"file"})
+        self.reader.metadata.assert_not_called()
+        self.assertEqual(self.row["pendingLength"],5)
+        self.assertEqual(self.row["etag"],"original")
+        self.assertEqual(self.row["preflightPage"],2)
+        self.progress["sync"]["page"]+=1
+        self.reader.pressure.low=False
+        self.reader.metadata.return_value=dict(self.item,eTag="new",size=5)
+        self.assertEqual(refresh_candidates(self.job,self.progress,[self.row]),set())
+        self.reader.open.assert_called_once()
+        self.reader.metadata.assert_called_once()
+        self.assertEqual(self.row["etag"],"new")
+        self.assertNotIn("pendingLength",self.row)
+        self.assertNotIn("preflightPage",self.row)
+        self.assertEqual(self.row["workid"],"2/file")
+        self.assertEqual(counts,dict(checked=33,refreshed=7,deferred=0))
+
+    def test_only_eligible_unassigned_candidates_wait_during_a_source_hold(self):
+        self.progress["sync"]["lengthChecks"]=dict(checked=33,refreshed=6)
+        self.job.download_paused=True
+        self.progress["pipeline"]=[dict(ids=["active"])]
+        self.progress["outcomes"]["closed"]=dict(outcome="failed")
+        rows=[dict(self.row,id=k,workid=f"2/{k}") for k in ("active","closed","unread","ok","other")]
+        rows[3]["lengthObservation"]="same"
+        rows[4]["path"]="other.txt"
+        self.assertEqual(refresh_candidates(self.job,self.progress,rows),{"unread"})
+        self.reader.open.assert_not_called()
+        self.reader.metadata.assert_not_called()
 
 
 class SizeChecks(TestCase):

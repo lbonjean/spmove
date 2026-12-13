@@ -147,12 +147,15 @@ def transfer_length(reader,drive,key):
 def check_transfer(reader,drive,row,url):
     """A size discrepancy before assignment needs an independent path observation."""
     try:
-        size=transfer_length(reader,drive,row["id"])
+        # If the first response itself reached the quota guard, retain only
+        # the length. The next coordinator still needs a fresh path read.
+        size=row.get("pendingLength") or transfer_length(reader,drive,row["id"])
         if not size:
             return "unknown"
         if size==row["versions"][0]["bytes"]:
             return "same"
         if getattr(getattr(reader,"pressure",None),"low",False):
+            row["pendingLength"]=size
             return "deferred"
         current=reader.metadata(url)
     except HTTPError as error:
@@ -172,10 +175,17 @@ def check_transfer(reader,drive,row,url):
 
 def measure_candidate(reader,job,row,url,counts):
     validate_drive(reader,job.state["sourcesite"],job.state["sourcedrive"])
+    pending=bool(row.get("pendingLength"))
     result=check_transfer(reader,job.state["sourcedrive"],row,url)
-    counts["checked"]=counts.get("checked",0)+1
+    if result!="deferred":
+        row.pop("pendingLength",None)
+    if pending:
+        counts["deferred"]=max(0,counts.get("deferred",0)-1)
+    else:
+        counts["checked"]=counts.get("checked",0)+1
     counts[result]=counts.get(result,0)+1
     row.update(sizeChecked=True,lengthObservation=result)
+    return result
 
 
 def refresh_candidates(job,progress,rows):
@@ -183,8 +193,8 @@ def refresh_candidates(job,progress,rows):
     cursor=progress["sync"]
     affected={ext for ext,status in cursor.get("sizechecks",{}).items() if status=="changed"}
     if (not affected or job.state.get("sync")!="current" or cursor.get("mode")!="current"
-            or vars(job).get("download_paused") or job.state.get("limited") or "package" in progress):
-        return
+            or "package" in progress):
+        return set()
     active={key for group in progress.get("pipeline",[]) for key in group["ids"]}
     drive=job.state["sourcedrive"]
     prior=cursor.get("lengthChecks",{})
@@ -194,33 +204,42 @@ def refresh_candidates(job,progress,rows):
     deadline=monotonic()+3
     checked=0
     probes=0
+    waiting=set()
+    paused=bool(job.state.get("limited"))
     for row in rows:
         key=row["id"]
+        pending=row.get("lengthObservation")=="deferred" and bool(row.get("pendingLength"))
         if (key in active or key in progress["outcomes"] or key in cursor.get("closedIds",{})
                 or not row.get("deltaparent")
                 or not row.get("etag") or row.get("serial") or row.get("omission")
-                or row.get("lengthObservation") or len(row["versions"])!=1
-                or row.get("workid")!=str(cursor["page"])+"/"+key
+                or (row.get("lengthObservation") and not pending) or len(row["versions"])!=1
+                or row.get("workid")!=str(row.get("preflightPage",cursor["page"]))+"/"+key
                 or row["path"].casefold().rsplit(".",1)[-1] not in affected):
             continue
         eligible=(0<row["versions"][0]["bytes"]<=4*1024*1024
                   and row["path"].casefold().endswith((".xlsx",".docx",".xlsm",".msg"))
                   and vars(job).get("transfer_limits",{}).get("trustImport") is True)
-        if row.get("sizeChecked") and not (proven and eligible and row.get("sizeObservation")=="same"):
+        if row.get("sizeChecked") and not pending and not (proven and eligible and row.get("sizeObservation")=="same"):
             continue
-        if checked>=(16 if proven else 8) or monotonic()>=deadline or vars(job).get("download_paused"):
-            break
+        if (paused or checked>=(16 if proven else 8) or monotonic()>=deadline
+                or vars(job).get("download_paused")):
+            if (proven and eligible) or pending:
+                waiting.add(key)
+            continue
         checked+=1
         path="/".join(segment(part) for part in row["path"].split("/"))
         url=GRAPH+"/drives/"+segment(drive)+"/root:/"+path+"?$select=id,name,eTag,file,remoteItem,size,parentReference"
         try:
             reader=job.source()
-            if proven and eligible:
+            if (proven and eligible) or pending:
                 # The drive-bound delta already supplied the original identity.
                 # Only a different transferred length needs another path read.
                 if getattr(getattr(reader,"pressure",None),"low",False):
-                    break
-                measure_candidate(reader,job,row,url,cursor["lengthChecks"])
+                    paused=True
+                    waiting.add(key)
+                    continue
+                if measure_candidate(reader,job,row,url,cursor["lengthChecks"])=="deferred":
+                    waiting.add(key)
                 continue
             item=reader.metadata(url)
         except HTTPError as error:
@@ -242,11 +261,20 @@ def refresh_candidates(job,progress,rows):
                 counts=cursor.setdefault("lengthChecks",{})
                 if counts.get("checked",0)<32:
                     probes+=1
-                    measure_candidate(reader,job,row,url,counts)
+                    if measure_candidate(reader,job,row,url,counts)=="deferred":
+                        waiting.add(key)
             continue
         # No work identity has been dispatched. Plan with the current size,
         # keeping the usual post-download, dispatch and publication checks.
         row.update(sizeObservation="refreshed",priorETag=row["etag"],etag=item["eTag"],versions=[{"bytes":item["size"]}])
+    for row in rows:
+        if row["id"] in waiting:
+            # A rolling window can seal other work before this check runs.
+            # Preserve the assignment identity without rebasing any work ID.
+            row.setdefault("preflightPage",cursor["page"])
+        else:
+            row.pop("preflightPage",None)
+    return waiting
 
 
 def observe(reader,drive,row):

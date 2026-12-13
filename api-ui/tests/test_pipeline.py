@@ -2478,6 +2478,37 @@ class PipelineTests(TestCase):
         self.assertNotIn("1",self.progress["outcomes"])
         self.assertEqual(len(self.progress["batch"]["documents"]),2)
 
+    def test_paused_first_member_does_not_hold_unrelated_downloads_or_reuse_its_id(self):
+        from uuid import UUID,uuid5
+        self.job.transfer_limits=dict(download=1,upload=4,trustImport=True)
+        self.progress["sync"]["sizechecks"]=dict(xlsx="changed")
+        self.rows[:]=self.rows[:3]
+        with patch.object(parent,"refresh_candidates",return_value={"0"}):
+            data=self.group()
+        keys=data["local"]["package"]["ids"]
+        self.assertEqual(set(keys),{"1","2"})
+        self.assertEqual(data["key"],str(uuid5(UUID(self.uid),"package/0/"+keys[0])))
+        self.assertNotIn("0",self.progress["outcomes"])
+        self.assertNotIn("0",data["local"]["outcomes"])
+        self.assertFalse(vars(self.job).get("preflight_wait"))
+
+    def test_full_source_hold_leaves_the_group_unassigned_until_another_invocation(self):
+        self.job.transfer_limits=dict(download=1,upload=4,trustImport=True)
+        self.progress["sync"].update(sizechecks=dict(xlsx="changed"),lengthChecks=dict(checked=33,refreshed=5))
+        self.rows[:]=[dict(id="f",path="file.xlsx",workid="0/f",etag="original",versions=[dict(bytes=2000)],
+                          deltaparent="p",parentcount=1)]
+        self.job.download_paused=True
+        self.assertFalse(parent.plan(self.job,self.progress,self.rows))
+        self.assertTrue(self.job.preflight_wait)
+        self.assertNotIn("pipeline",self.progress)
+        self.assertNotIn("f",self.progress["outcomes"])
+        self.assertNotIn("serial",self.rows[0])
+        self.job.__dict__.pop("preflight_wait")
+        self.job.download_paused=False
+        with patch.object(parent,"refresh_candidates",return_value=set()):
+            self.assertTrue(parent.plan(self.job,self.progress,self.rows))
+        self.assertEqual(self.progress["pipeline"][0]["ids"],["f"])
+
     def test_mixed_and_legacy_downloads_do_not_receive_a_second_lead(self):
         self.job.transfer_limits=dict(download=3,upload=4,trustImport=True)
         self.rows[:]=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",

@@ -86,6 +86,29 @@ class SyncTests(TestCase):
                 sync.checked_link("src",url)
         self.assertEqual(sync.start(self.job)["link"],state["end"])
 
+    def test_paused_preflight_checkpoints_without_entering_serial_copy(self):
+        cursor=sync.start(self.job)
+        cursor["sizechecks"]={"docx":"changed"}
+        self.job.checkpoint(dict(sync=cursor,inline=True,outcomes={},warnings={},
+            folders={"":{"id":"root","created":False}},
+            batch=dict(folders=[],removed=[],documents=[dict(self.row,workid="0/doc",
+                deltaparent="root",versions=[{"bytes":3}])],end="unused")))
+        self.job.pipeline_enabled=True
+        self.job.process_document=Mock()
+        def held(job,progress,rows):
+            job.preflight_wait=True
+            rows[0]["pendingLength"]=4
+            return False
+        with patch.object(sync.pipeline_parent,"plan",side_effect=held), \
+                patch.object(sync.library_package,"start") as start:
+            sync.run(self.job,self.save)
+        start.assert_not_called()
+        self.job.process_document.assert_not_called()
+        saved=self.job.progress()
+        self.assertEqual(saved["batch"]["documents"][0]["pendingLength"],4)
+        self.assertEqual(saved["outcomes"],{})
+        self.assertEqual(self.save.call_args.args,("preparing",))
+
     def test_closed_ids_remain_closed_on_later_pages_but_deletions_stay_visible(self):
         first=self.url
         def metadata(url):

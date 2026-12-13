@@ -93,26 +93,34 @@ def select_package(planner,progress,scratch,rows,limit,skip_existing,*,prefer_ba
 def check_selection(job,progress,scratch,rows):
     """Check only the tentative group, before persisting any assignment."""
     if job.state.get("sync")!="current" or not progress["sync"].get("sizechecks"):
-        return
+        return True
     by_id={row["id"]:row for row in rows}
     keys=scratch["package"]["ids"]
     chosen=[by_id[key] for key in keys]
-    refresh_candidates(job,progress,chosen)
-    # A size increase can put an otherwise full draft over the byte limit.
-    # Keep the lead that defines the package ID. Leave excess members
-    # unassigned for ordinary selection with their new, validated sizes.
+    waiting=refresh_candidates(job,progress,chosen) or set()
+    # Keep unchecked candidates unassigned through quota resets. The other
+    # files may proceed, even if a different lead now defines the draft ID.
+    # A size increase can also put a full draft over the byte limit.
     kept=[]
     size=0
     for row in chosen:
         key=row["id"]
         amount=library_package.volume(row)
-        if kept and size+amount>library_package.CURRENT_BYTES:
+        if key in waiting or (kept and size+amount>library_package.CURRENT_BYTES):
             del scratch["outcomes"][key]
             continue
         scratch["outcomes"][key]["import"]["sourceetag"]=row["etag"]
         kept.append(key)
         size+=amount
-    keys[:]=kept
+    if not kept:
+        del scratch["package"]
+        job.preflight_wait=True
+        return False
+    if kept[0]!=keys[0]:
+        library_package.initialize(job,scratch,[by_id[k] for k in kept])
+    else:
+        keys[:]=kept
+    return True
 
 
 def plan(job,progress,rows):
@@ -158,7 +166,8 @@ def plan(job,progress,rows):
                 break
         if not select_package(planner,progress,scratch,available,limit,current,prefer_batch=prefer_batch):
             break
-        check_selection(job,progress,scratch,available)
+        if not check_selection(job,progress,scratch,available):
+            break
         group=scratch.pop("package")
         selected.append(group)
         prefer_batch=(current and buffer.download_limit(job)==2 and group["ids"]==[available[0]["id"]]
@@ -308,8 +317,8 @@ def refill(job,progress,*,look_ahead=False,pending=()):
                 row["serial"]=True
     if not started:
         return False
-    if not splitting:
-        check_selection(job,progress,scratch,available)
+    if not splitting and not check_selection(job,progress,scratch,available):
+        return False
     if can_extend:
         selected=set(scratch["package"]["ids"])
         chosen=[row for row in available if row["id"] in selected]
@@ -600,10 +609,11 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             elif (not progress.get("refillblocked") or merged) and refill(job,progress,look_ahead=pages_read<2,pending=pending):
                 grew=len(progress["pipeline"])==len(remaining)
                 return reconcile(job,progress,save,pages_read=pages_read+int(grew),deadline=deadline)
-            elif vars(job).get("destination_paused"):
-                # A successful folder operation triggered an advisory. Leave
-                # remaining candidates eligible after the target reset.
+            elif vars(job).get("destination_paused") or vars(job).get("preflight_wait"):
+                # Leave unchecked work eligible at the next admission.
                 progress.pop("refillblocked",None)
+                if vars(job).get("preflight_wait"):
+                    job.checkpoint(progress)
             elif pages_read==0 and buffer.extend(job,progress,pending):
                 return reconcile(job,progress,save,pages_read=1,deadline=deadline)
             elif not progress.get("refillblocked"):

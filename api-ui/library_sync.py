@@ -500,6 +500,12 @@ def run(job, save):
                     if pipeline_parent.plan(job,progress,remaining):
                         pipeline_parent.reconcile(job,progress,save)
                         return
+                    if vars(job).get("preflight_wait"):
+                        # A source pause held the entire draft. Do not send
+                        # the same rows down the unguarded serial path.
+                        job.checkpoint(progress)
+                        report(save,progress)
+                        return
                     started = library_package.start(job,progress,remaining)
                 if started and not library_package.advance(job,progress):
                     report(save,progress)
