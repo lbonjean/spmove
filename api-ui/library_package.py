@@ -1,5 +1,6 @@
 """Combine small, absent documents in a single isolated Migration API submission."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from time import monotonic
 from urllib.error import HTTPError
 from urllib.parse import quote
 from uuid import UUID, uuid5
@@ -132,6 +133,14 @@ class Package(Trial):
             # Only after JobEnd. Each child has its own HTTP opener and evidence
             # prefix. The lease owner alone updates the durable checkpoint.
             lanes = vars(self).get("lanes",4)
+            # Only read-only observations after a clean JobEnd may be grouped.
+            # Drain and checkpoint any completed peers before propagating errors.
+            state=self.progress["package"].get("import",{})
+            grouped=(vars(self).get("prepared_package") and state.get("phase")=="imported"
+                     and state.get("sync")=="current" and state.get("trustImport") is True
+                     and state.get("importid") and not state.get("partial"))
+            interval=24 if grouped else lanes
+            last=monotonic()
             with ThreadPoolExecutor(max_workers=lanes) as pool:
                 queue = iter(pending)
                 active = {}
@@ -161,9 +170,10 @@ class Package(Trial):
                                 work["listed"]=work.get("listed",0)+1
                             state.update(values)
                         completed += 1
-                        if completed == lanes:
+                        if completed == interval or (grouped and monotonic()-last>=10):
                             self.job_owner.checkpoint(self.progress)
                             completed = 0
+                            last=monotonic()
                 if completed:
                     self.job_owner.checkpoint(self.progress)
                 if errors:

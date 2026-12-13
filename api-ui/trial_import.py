@@ -107,7 +107,21 @@ class Trial:
                 raise TrialError("JobEvidenceChanged") from None
 
     def saved(self, name):
-        return json.loads(self.blobs.get_blob_client("jobs", self.job + "/" + name).download_blob().readall())
+        # The same immutable records are read during staging checks and final
+        # publication. Only the leased verifier supplies this in-memory store.
+        evidence = getattr(getattr(self,"guard",None),"publication_evidence",None)
+        records = None
+        if (isinstance(evidence,dict) and self.state.get("package")==evidence["package"]
+                and self.state.get("trustImport") is True and name in ("intent.json","inventory.json")):
+            records = evidence["records"]
+            key = (self.job,name)
+            if key in records:
+                return json.loads(records[key])
+        raw = self.blobs.get_blob_client("jobs", self.job + "/" + name).download_blob().readall()
+        result = json.loads(raw)
+        if records is not None and len(raw)<=16384:
+            records[key]=raw
+        return result
 
     def submit(self, save):
         stats = getattr(self,"timing",None)

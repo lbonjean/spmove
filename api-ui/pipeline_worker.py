@@ -206,9 +206,14 @@ def consume(stage,body):
                         from graph_metadata import DestinationReads, SourceReads
                         pressure.destination_reads=DestinationReads()
                         pressure.source_reads=SourceReads()
+                        state_import=data["local"]["package"].get("import",{})
+                        if (state_import.get("phase")=="imported" and state_import.get("importid")
+                                and state_import.get("trustImport") is True and not state_import.get("partial")):
+                            guard.publication_evidence=dict(package=key,records={})
                         try:
                             step,delay=pipeline_steps.advance(job,data,save)
                         finally:
+                            vars(guard).pop("publication_evidence",None)
                             pressure.source_reads.close()
                             pressure.destination_reads.close()
                     else:

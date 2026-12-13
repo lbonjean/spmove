@@ -372,6 +372,86 @@ class PipelineTests(TestCase):
             self.assertEqual(store.deadline(self.job),0)
             self.assertEqual(store.deadline(self.job,"publication-pressure"),182)
 
+    def test_clean_current_verification_reuses_private_records_only_within_one_delivery(self):
+        self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
+        self.rows[:]=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",versions=[dict(bytes=3)])
+                      for n in range(249)]
+        data=self.group()
+        data.update(step="verify")
+        key=data["key"]
+        local=data["local"]
+        state=dict(local["outcomes"]["0"]["import"],job=key,phase="imported",importid=str(uuid4()))
+        local["package"]["import"]=state
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        guard=Mock()
+        probes=[]
+        for result in local["outcomes"].values():
+            trial=Trial(result["import"],self.blobs,self.job.credential)
+            for name,value in (("intent.json",dict(driveId="dst",folderId="f",name="doc",target=dict(fileId=trial.job))),
+                               ("inventory.json",dict(revisions=[dict(bytes=3)]))):
+                trial.report(name,value)
+                record=self.blobs.get_blob_client("jobs",trial.job+"/"+name)
+                record.download_blob=Mock(wraps=record.download_blob)
+                probes.append(record.download_blob)
+        @contextmanager
+        def clients():
+            yield self.blobs,self.job.credential
+        @contextmanager
+        def lock(blob):
+            yield guard,Mock()
+        def advance(job,current,save):
+            package=Package(state,job,current["local"])
+            package.prepared_package=True
+            package.lanes=3
+            job.checkpoint=Mock()
+            for child in package.members:
+                child.request=Mock(return_value=dict(id=child.job,eTag="v",size=3,
+                                                     sharepointIds=dict(listItemUniqueId=child.job)))
+            with patch("staging_index.attach"),patch("library_package.monotonic",return_value=0):
+                package.read_back(Mock())
+            self.assertEqual(job.checkpoint.call_count,11)
+            for result in current["local"]["outcomes"].values():
+                child=Trial(result["import"],job.blobs,job.credential)
+                child.guard=job.guard
+                self.assertEqual(child.state["phase"],"verified")
+                self.assertEqual(child.saved("intent.json")["target"]["fileId"],child.job)
+                child.saved("inventory.json")["revisions"].clear()
+                self.assertEqual(child.saved("inventory.json")["revisions"],[dict(bytes=3)])
+            self.assertEqual(sum(p.call_count for p in probes),498)
+            self.assertNotIn("publication_evidence",json.dumps(current))
+            return "done",0
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(
+                store,"send"),patch.object(steps,"advance",side_effect=advance) as stage:
+            worker.consume("verify",(self.uid+"/"+key).encode())
+            stage.assert_called_once()
+            self.assertEqual(stage.call_args.args[1]["step"],"done")
+        self.assertNotIn("publication_evidence",vars(guard))
+        trial.guard=guard
+        trial.saved("inventory.json")
+        self.assertEqual(sum(p.call_count for p in probes),499)
+
+    def test_metadata_checkpoints_flush_slow_and_interrupted_reads(self):
+        data=self.group()
+        local=data["local"]
+        state=dict(local["outcomes"]["0"]["import"],job=data["key"],phase="imported",
+                   importid=str(uuid4()),trustImport=True)
+        local["package"]["import"]=state
+        package=Package(state,self.job,local)
+        package.prepared_package=True
+        package.lanes=1
+        self.job.checkpoint=Mock()
+        for child in package.members:
+            child.read_back=Mock(side_effect=lambda record,recovering:record("verified"))
+        package.members[3].read_back.side_effect=TrialError("HTTP429")
+        with patch("staging_index.attach"),patch("library_package.monotonic",side_effect=[0,5,11,11,12,13]),self.assertRaisesRegex(
+                TrialError,"HTTP429"):
+            package.read_back(self.save)
+        self.assertEqual(self.job.checkpoint.call_count,2)
+        self.save.assert_not_called()
+        package.members[4].read_back.assert_not_called()
+        self.assertEqual(sum(o["import"]["phase"]=="verified" for o in local["outcomes"].values()),3)
+
     def test_existing_import_polls_once_and_returns_to_timer(self):
         import library_document
         self.job.checkpoint=Mock()
