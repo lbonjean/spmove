@@ -231,6 +231,8 @@ def operator_route(req: func.HttpRequest):
                                 item["verification"]=verification_counts(m)
                         if package_continuation.eligible(m):
                             item["continueRemaining"]=True
+                        if package_continuation.status_eligible(m):
+                            item["continueStatus"]=True
                         if m.get("unconfirmed"):
                             item["unconfirmed"]=m["unconfirmed"]
                         if (m.get("phase") in ("preparing","completed") or item.get("continueRemaining")) and m.get("sync"):

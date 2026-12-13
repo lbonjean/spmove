@@ -125,6 +125,14 @@ def retry(job,data,error,pressure):
     if pressure.status:
         code="HTTP"+str(pressure.status)
         delay=str(pressure.delay)
+    if data["step"]=="status" and phase=="submitted":
+        # A status response can fail independently of an accepted import.
+        # Keep a bounded category, never an exception message or a URL.
+        data["pollFault"]=code if code in (
+            "HTTP400","HTTP401","HTTP403","HTTP404","HTTP408","HTTP409","HTTP429",
+            "HTTP500","HTTP502","HTTP503","HTTP504","TimeoutError","URLError","IncompleteRead",
+            "KeyError","ValueError","AttributeError","TypeError","JSONDecodeError",
+            "ConnectionResetError","ServiceRequestError","ServiceResponseError") else "Other"
     data["error"]=code if code in ("HTTP429","HTTP503","HTTP403","HTTP404","HTTP409","TimeoutError",
         "ValueError","SourceChangedSincePreview","TrialError","ResourceNotFoundError","KeyError",
         "AttributeError","TypeError","JobEvidenceChanged","MissingImportId","MetadataConnectionLost",

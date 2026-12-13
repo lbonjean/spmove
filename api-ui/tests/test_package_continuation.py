@@ -56,6 +56,91 @@ class ContinuationTests(TestCase):
     def request(self,owner="test"):
         return continuation.continue_remaining(self.blobs,self.job.credential,dict(id=owner),dict(job=self.key))
 
+    def request_poll(self,owner="test"):
+        return continuation.continue_remaining(self.blobs,self.job.credential,dict(id=owner),
+                                               dict(job=self.key,statusOnly=True))
+
+    def stopped_poll(self):
+        self.control.metadata.update(phase="indeterminate",error="ChildImportUncertain",
+            pipelinestages="uncertain,prepared",parsercontinuation="active",parserretry="done",
+            parserrestore="done",sealedpackage="older",unconfirmed="1")
+        self.data=parent.initial(self.job,self.progress,self.progress["pipeline"][0])
+        self.data.update(step="uncertain",attempts=4,submittedAt=50,polls=4,error="StageError")
+        self.local=self.data["local"]
+        self.work=self.local["package"]
+        self.work["import"]=dict(self.local["outcomes"]["0"]["import"],phase="submitted",
+                                  job=self.data["key"],importid=str(uuid4()),cursor="8")
+        self.persist()
+        self.sibling("prepared")
+
+    def test_owner_resumes_only_the_same_status_cursor_and_preserves_prior_seal(self):
+        from contextlib import contextmanager
+        import pipeline_steps
+        self.stopped_poll()
+        before=self.record.data
+        service=self.work["import"].copy()
+        with self.assertRaises(PermissionError):
+            self.request_poll("other")
+        with self.assertRaises(TrialError):
+            self.request()
+        self.assertEqual(self.request_poll(),dict(job=self.key,statusOnly=True))
+        with self.assertRaises(TrialError):
+            self.request_poll()
+        self.assertEqual(self.record.data,before)
+        self.job.state=self.control.metadata.copy()
+        self.assertEqual(self.job.state["sealedpackage"],"older")
+        self.assertEqual(self.job.state["unconfirmed"],"1")
+        self.assertEqual(self.job.state["parsercontinuation"],"")
+        self.assertEqual(self.job.state["phase"],"preparing")
+        @contextmanager
+        def lock(blob):
+            yield Mock(),lambda data:blob.upload_blob(store.encoded(data),overwrite=True)
+        with patch.object(store,"locked",lock),patch("library_package.Package.submit") as submit, \
+                patch("library_package.Package.verify") as verify:
+            data=continuation.resume_poll(self.job,self.record,store.read(self.record))
+            self.assertEqual(data["step"],"status")
+            self.assertEqual(data["local"]["package"]["import"],service)
+            self.assertEqual(data["statusReview"]["attempts"],4)
+            self.assertEqual(store.read(self.record),data)
+            with patch.object(pipeline_steps,"diagnose_wait",return_value="pending"):
+                self.assertEqual(pipeline_steps.advance(self.job,data,Mock()),("status",60))
+            verify.assert_called_once()
+            submit.assert_not_called()
+            data["step"]="uncertain"
+            self.assertEqual(continuation.resume_poll(self.job,self.record,data)["step"],"uncertain")
+
+    def test_status_review_rejects_any_missing_acknowledgement_or_published_member(self):
+        self.stopped_poll()
+        for obj,change in ((self.data,dict(terminalObservedAt=60)),(self.data,dict(polls=0)),
+                (self.work["import"],dict(importid="")),(self.work["import"],dict(phase="dispatching")),
+                (self.work["import"],dict(desttenant="other")),(self.work["import"],dict(trustImport=False)),
+                (self.local["outcomes"]["0"],dict(written=0)),(self.local["outcomes"]["1"],dict(publishing=True)),
+                (self.data,dict(statusReview={"attempts":4})),(self.control.metadata,dict(parserrestore="pending"))):
+            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(TrialError):
+                self.persist()
+                self.request_poll()
+        self.persist()
+        self.request_poll()
+        self.job.state=self.control.metadata.copy()
+        self.data["local"]["package"]["import"]["cursor"]="9"
+        with self.assertRaises(TrialError):
+            continuation.resume_poll(self.job,self.record,self.data)
+
+    def test_coordinator_schedules_only_status_for_the_approved_acknowledgement(self):
+        from contextlib import contextmanager
+        self.stopped_poll()
+        self.request_poll()
+        self.job.state=self.control.metadata.copy()
+        @contextmanager
+        def lock(blob):
+            yield Mock(),lambda data:blob.upload_blob(store.encoded(data),overwrite=True)
+        with patch.object(store,"locked",lock),patch.object(store,"send") as send, \
+                patch.object(store,"download_depth",return_value=0),patch("revision_diagnostics.inspect_closed"):
+            parent.reconcile(self.job,self.job.progress(),Mock())
+        stages=[call.args[3] for call in send.call_args_list if len(call.args)>3 and call.args[2]==self.data["key"]]
+        self.assertEqual(stages,["status"])
+        self.assertEqual(store.read(self.record)["step"],"status")
+
     def sibling(self,stage):
         key=str(len(self.rows))
         self.rows.append(dict(self.rows[0],id=key,path=key+".txt",workid="0/"+key))

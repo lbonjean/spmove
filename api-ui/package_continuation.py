@@ -1,4 +1,4 @@
-"""Continue untouched work after an older filtered package lost a terminal result."""
+"""Owner-controlled continuations for sealed results and acknowledged status checks."""
 import json
 from uuid import UUID
 
@@ -15,6 +15,58 @@ def eligible(state):
             and state.get("phase")=="failed" and state.get("error")=="IncompletePackage"
             and state.get("stage")=="sync" and state.get("versionmode")=="current" and state.get("ended")
             and not state.get("cleaned") and not state.get("sealedpackage"))
+
+
+def status_eligible(state):
+    stages=(state.get("pipelinestages") or "").split(",")
+    return (state.get("kind")=="library" and state.get("sync")=="current"
+            and state.get("phase")=="indeterminate" and state.get("error")=="ChildImportUncertain"
+            and state.get("stage")=="sync" and state.get("versionmode")=="current"
+            and state.get("ended") and not state.get("cleaned")
+            and state.get("parserrestore")!="pending" and stages.count("uncertain")==1
+            and set(stages)<={"uncertain","readback","prepared"})
+
+
+def pollable(data):
+    """Only GET status for a unique confirmed submission before any publication."""
+    local=data["local"]
+    work=local["package"]
+    service=work["import"]
+    return (data["step"]=="uncertain" and data.get("submittedAt",0)>0 and data.get("polls",0)>0
+            and not data.get("terminalObservedAt") and not data.get("statusReview")
+            and not work.get("historyStaging") and not work.get("sampleFailure")
+            and service.get("phase")=="submitted" and service.get("trustImport") is True
+            and not service.get("partial") and not service.get("cleaned") and not service.get("error")
+            and not data.get("serviceClock",{}).get("JobEnd")
+            and all(result["import"].get("phase")=="preparing" and not result.get("previous")
+                    and not result.get("outcome") and not result.get("publishing")
+                    and not result.get("reason") and "written" not in result
+                    for result in local["outcomes"].values()))
+
+
+def resume_poll(job,blob,data):
+    """The owner approved one exact record. Keep the ID, cursor and poll evidence."""
+    from pipeline_store import locked
+    import time
+    seal=job.state.get("statusseal")
+    if not seal or data["step"]!="uncertain" or not seal.startswith(data["key"]+"/"):
+        return data
+    if data.get("statusReview"):
+        return data
+    if (seal!=data["key"]+"/"+digest(data) or not pollable(data) or not bound(job,data,data["key"])):
+        raise TrialError("IncompletePackage")
+    with locked(blob) as lease:
+        if not lease:
+            return None
+        _,persist=lease
+        if read(blob)!=data:
+            raise TrialError("IncompletePackage")
+        job.guard()
+        data["statusReview"]=dict(seal=digest(data),attempts=data.get("attempts",0),
+                                  polls=data["polls"],error=data.get("error",""))
+        data.update(step="status",attempts=0,error="",due=time.time())
+        persist(data)
+    return data
 
 
 def missing_results(job,data):
@@ -43,7 +95,7 @@ def missing_results(job,data):
     return missing
 
 
-def check_dispatch(job,data,acknowledged):
+def check_dispatch(job,data,acknowledged,*,status_only=False):
     """Keep accepted imports on the status or verification path across a restart."""
     stage=data["step"]
     service=data["local"]["package"].get("import",{})
@@ -53,6 +105,9 @@ def check_dispatch(job,data,acknowledged):
     if (service.get("job")!=data["key"] or service.get("parent")!=job.job
             or any(service.get(k)!=job.state[k] for k in ("site","sourcedrive","destdrive","versionmode"))):
         raise TrialError("IncompletePackage")
+    if status_only and any(service.get(k)!=job.state.get(k) for k in
+                           ("submitter","sourcesite","destsite","sourcetenant","desttenant")):
+        raise TrialError("IncompletePackage")
     if phase=="preparing" and stage in ("download","package","ready","prepared","import","fallback"):
         if service.get("importid") or data.get("submittedAt"):
             raise TrialError("IncompletePackage")
@@ -60,6 +115,8 @@ def check_dispatch(job,data,acknowledged):
     # A worker can persist the service response before changing its queue stage.
     allowed={"import":("submitted",),"status":("submitted","imported","failed"),
              "readback":("imported",),"verify":("imported","verified"),"done":("verified","failed")}
+    if status_only:
+        allowed={"uncertain":("submitted",),"readback":("imported",)}
     if phase not in allowed.get(stage,()):
         raise TrialError("IncompletePackage")
     try:
@@ -71,7 +128,7 @@ def check_dispatch(job,data,acknowledged):
     acknowledged.add(identity)
 
 
-def inspect(job):
+def inspect(job,*,status_only=False):
     """Check the existing claim and exact membership. Never dispatch or write a package."""
     owner=json.loads(job.blobs.get_blob_client("jobs",claim_key(job.state)).download_blob().readall())
     if owner.get("job")!=job.job:
@@ -95,8 +152,14 @@ def inspect(job):
         if (not bound(job,data,group["child"]) or seen.intersection(ids) or "upgrades" in group
                 or local["batch"]["documents"]!=[rows[key] for key in ids]):
             raise TrialError("IncompletePackage")
-        check_dispatch(job,data,acknowledged)
+        if status_only and data["step"] not in ("uncertain","prepared","readback"):
+            raise TrialError("IncompletePackage")
+        check_dispatch(job,data,acknowledged,status_only=status_only)
         seen.update(ids)
+        if status_only and data["step"]=="uncertain":
+            if seal or not pollable(data):
+                raise TrialError("IncompletePackage")
+            seal=(data["key"]+"/"+digest(data),len(local["package"]["ids"]))
         if data["step"]=="done" and any(not local["outcomes"][k].get("outcome") for k in local["package"]["ids"]):
             if seal:
                 raise TrialError("IncompletePackage")
@@ -116,7 +179,9 @@ def close_unconfirmed(job,data):
 
 def continue_remaining(blobs,credential,account,payload):
     from job_worker import control_properties
-    if not isinstance(payload,dict) or set(payload)!={"job"} or not isinstance(payload["job"],str):
+    if (not isinstance(payload,dict) or set(payload) not in ({"job"},{"job","statusOnly"})
+            or ("statusOnly" in payload and payload["statusOnly"] is not True)
+            or not isinstance(payload["job"],str)):
         raise PermissionError
     key=str(UUID(payload["job"]))
     control=blobs.get_container_client("spmove-job-"+key)
@@ -124,13 +189,21 @@ def continue_remaining(blobs,credential,account,payload):
     state=props.metadata
     if state.get("job")!=key or state.get("submitter")!=account["id"]:
         raise PermissionError
-    if not eligible(state):
+    status_only=status_eligible(state)
+    if bool(status_only)!=payload.get("statusOnly",False) or not (eligible(state) or status_only):
         raise TrialError("IncompletePackage")
     with control.acquire_lease(lease_duration=60) as lease:
         job=LibraryJob(state,blobs,credential)
-        fingerprint,count=inspect(job)
+        fingerprint,count=inspect(job,status_only=status_only)
         # A stale request or expired lease cannot overwrite a concurrent transition.
-        updated=dict(state,phase="preparing",sealedpackage=fingerprint,unconfirmed=str(count),
-                     error="",ended="",retryafter="",retries="0")
+        updated=dict(state,phase="preparing",error="",ended="",retryafter="",retries="0")
+        if status_only:
+            updated["statusseal"]=fingerprint
+            if state.get("parserrestore")=="done" and state.get("parsercontinuation")=="active":
+                updated["parsercontinuation"]=""
+        else:
+            updated.update(sealedpackage=fingerprint,unconfirmed=str(count))
         control.set_container_metadata(updated,lease=lease,etag=props.etag,match_condition=MatchConditions.IfNotModified)
+    if status_only:
+        return dict(job=key,statusOnly=True)
     return dict(job=key,unconfirmed=count)

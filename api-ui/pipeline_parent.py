@@ -478,6 +478,13 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 or bool(data["local"]["package"].get("historyStaging"))!=("upgrades" in group)
                 or not selection_valid(data["local"],group["ids"])):
             raise TrialError("PackageIdentityMismatch")
+        if data["step"]=="uncertain" and job.state.get("statusseal"):
+            from package_continuation import resume_poll
+            data=resume_poll(job,blob,data)
+            if data is None:
+                # Another delivery still holds the lease. Leave the parent
+                # preparing for the next timer delivery.
+                return True
         states.append(data)
         if data["step"]!="fallback":
             visible["outcomes"].update(data["local"]["outcomes"])

@@ -249,6 +249,12 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** bind the continuation to the exact private package record, retain its original evidence and count unconfirmed files as failures without replaying them
 - **AND** allow only the remaining work to continue, rejecting ambiguous submissions, changed records and competing requests
 
+#### Scenario: A status request fails after the service accepted the import
+- **WHEN** a current-only job stops after polling one acknowledged import and its operator requests a status review
+- **THEN** confirm the original library reservation, exact work records, unique service identities and absence of any publication or terminal event for that package
+- **AND** resume only the saved status cursor once for that import ID, keeping prior evidence and the existing verification and publication requirements
+- **AND** refuse approval for an unknown acknowledgement, a modified record, a competing owner or a repeat review
+
 #### Scenario: An already closed source identity reappears during the same direct pass
 - **WHEN** a later change page repeats an identity already reported as failed or conflicted on a closed result page
 - **THEN** retain the original result exactly once and do not read its versions or schedule another copy even after a rename

@@ -12,7 +12,7 @@ type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
 type Job=ProgressJob & {job:string,metadataonly?:string,sampled?:string,metadatabytes?:string,sampledstopped?:string,limits?:Limits,downloadactive?:number,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
  currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,fieldwarnings?:string,cleaned?:string,
- revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string,continueRemaining?:boolean,unconfirmed?:string}
+ revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string,continueRemaining?:boolean,continueStatus?:boolean,unconfirmed?:string}
 const user=ref(''), ready=ref(false), busy=ref(false), error=ref(''), notice=ref('')
 const statusError=ref(''), checked=ref(0)
 let refreshId=0, lastShown=0
@@ -122,6 +122,12 @@ async function continueRemaining(job:string){
  notice.value='De Worker gaat verder vanaf de opgeslagen voortgang.'
  await refresh()
 }
+async function continueStatus(job:string){
+ if(!window.confirm('De bestaande import-ID opnieuw controleren en de opdracht voortzetten? Het pakket wordt niet opnieuw ingediend.'))return
+ await api('continue',{job,statusOnly:true})
+ notice.value='De Worker controleert de status bij SharePoint. Alleen een bevestigde import mag door naar de eindcontrole.'
+ await refresh()
+}
 async function cancelInventory(job:string){
  if(!window.confirm('Inventarisatie afbreken? Je moet daarna opnieuw inventariseren. Er worden geen documenten gekopieerd.'))return
  await api('cancel',{job})
@@ -192,6 +198,10 @@ onUnmounted(()=>clearInterval(timer))
   <p v-if="j.error==='FullSyncRequired'||j.error==='DeltaExpiredFullSyncRequired'">Start een volledige ronde voor een nieuw wijzigingspunt.</p>
   <p>{{j.versionmode==='current'?'Alleen de huidige versie':'Alle versies'}} · {{j.limit?'maximaal '+j.limit+' documenten':'alle documenten'}}</p>
   <LibraryProgress :job="displayProgress(j)" :checked="checked" />
+  <template v-if="j.continueStatus">
+   <p role="alert">De statuscontrole van een import is onderbroken. De Worker controleert eerst de oorspronkelijke opdracht en doelbibliotheek.</p>
+   <Button type="button" label="Importstatus controleren en doorgaan" :disabled="busy" @click="run(()=>continueStatus(j.job))"/>
+  </template>
   <template v-if="j.continueRemaining">
    <p role="alert">Een afgerond pakket mist bestandsresultaten. De Worker controleert eerst het pakket en de reservering van de doelbibliotheek.</p>
    <Button type="button" label="Resterend werk voortzetten" :disabled="busy" @click="run(()=>continueRemaining(j.job))"/>
