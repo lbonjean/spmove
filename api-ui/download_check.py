@@ -93,7 +93,7 @@ def compare_version(projected,inventory):
     return "match"
 
 
-def mail_versions(package,reader,scanned,buffered):
+def mail_versions(package,reader,scanned,buffered,listing=None):
     """Bound the extra listing to one dense parent in a current metadata-only package."""
     if (package.state.get("trustImport") is not True or len(buffered)<64
             or package.job_owner.state.get("sync")!="current" or package.state.get("versionmode")!="current"
@@ -115,16 +115,27 @@ def mail_versions(package,reader,scanned,buffered):
         return {}
     drive=package.state["sourcedrive"]
     stats=dict(requests=0)
+    fields="id,eTag,file,folder,package,size,remoteItem,publication,lastModifiedBy,lastModifiedDateTime,name,parentReference"
+    # Leave room for the original projection if the provider rejects
+    # selecting temporary locations on the first listing request.
+    extended=listing is not None and count<=999*(pages-1)
     items=folder_items(reader,drive,parent,rows,pages,stats,
-                       "id,eTag,file,folder,package,size,remoteItem,publication,lastModifiedBy,lastModifiedDateTime,name,parentReference")
+                       fields+(",sharepointIds,@microsoft.graph.downloadUrl" if extended else ""))
+    if extended and not items and stats["requests"]==1:
+        items=folder_items(reader,drive,parent,rows,pages-1,stats,fields)
+        extended=False
     present={}
     for key,row in rows.items():
         _,value=projected_version(items.get(key,{}),row,drive)
         if value and value["id"]=="1.0":
             present[key]=value
+            if extended:
+                listing.offer(key,items[key])
     record=package.progress["package"].setdefault("mailcheck",{})
     for label,value in (("requests",stats["requests"]),("eligible",len(present))):
         record[label]=record.get(label,0)+value
+    if extended:
+        record["locations"]=record.get("locations",0)+len(listing.paths)
     return present if len(present)>=64 else {}
 
 

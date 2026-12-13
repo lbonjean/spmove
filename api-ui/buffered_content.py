@@ -6,8 +6,7 @@ from io import BytesIO
 import re
 from time import monotonic
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlsplit
-
+from listed_content import Listing
 from source_inventory import GRAPH, SourceGraph, _client_context, segment
 
 _ORDINARY = object()
@@ -16,10 +15,11 @@ _ORDINARY = object()
 class BufferedReader:
     """One reader per download thread. Only the Graph connection gets a bearer."""
 
-    def __init__(self, source, host, allowed):
+    def __init__(self, source, host, allowed, listing):
         self.source = source
         self.host = host
         self.allowed = allowed
+        self.listing = listing
         self.metadata = source.metadata
         self.collection = source.collection
         self._validated_drive = source._validated_drive
@@ -108,6 +108,13 @@ class BufferedReader:
         if self.disabled:
             return self.source.open(url)
         size = self.allowed[url]
+        path = self.listing.take(url)
+        if path:
+            result = self.receive(self.host, path, size)
+            if result is not _ORDINARY:
+                self.counts["listed"] += 1
+                return result
+            # Never follow a redirect from the temporary location.
         result = self.receive("graph.microsoft.com", url.removeprefix("https://graph.microsoft.com"), size)
         if result is _ORDINARY:
             return self.ordinary(url)
@@ -116,19 +123,16 @@ class BufferedReader:
             return result
         # A fresh signed path is used for this file only. Never copy a Graph
         # header, forward a host redirect, or persist the temporary location.
-        try:
-            target = urlsplit(result)
-        except ValueError:
-            raise ValueError("Invalid content redirect") from None
-        if (target.scheme != "https" or not target.netloc or "@" in target.netloc
-                or not target.path.startswith("/") or target.path.startswith("//")
-                or "#" in result or "\\" in result or not result.isascii()
+        # Avoid putting a signed location in urllib.parse's URL cache.
+        target = re.fullmatch(r"https://([a-z0-9.-]+)(/(?!/)[^#\\]*)",result,re.IGNORECASE)
+        if (not target or not result.isascii()
                 or any(ord(c) <= 32 or ord(c) == 127 for c in result)):
             raise ValueError("Invalid content redirect")
-        if target.netloc.lower() != self.host:
+        if target[1].lower() != self.host:
             return self.ordinary(url)
+        self.listing.observe(url,target[2])
         self.counts["redirected"] += 1
-        content = self.receive(self.host, target.path + ("?" + target.query if target.query else ""), size)
+        content = self.receive(self.host, target[2], size)
         return self.ordinary(url) if content is _ORDINARY else content
 
 
@@ -147,14 +151,17 @@ def readers(package, source, buffered, scanned):
     base = GRAPH + "/drives/" + segment(drive) + "/items/"
     allowed = {base + segment(key) + "/content": scanned[key]["versions"][0]["bytes"] for key in buffered}
     readers = []
+    listing = Listing(host,base)
 
     def bind(reader):
-        bounded = BufferedReader(reader, host, allowed)
+        bounded = BufferedReader(reader, host, allowed, listing)
         readers.append(bounded)
         return bounded
+    bind.listing = listing
     try:
         yield bind
     finally:
+        listing.clear()
         totals = Counter(package.progress["package"].get("transfers", {}))
         for reader in readers:
             reader.close()

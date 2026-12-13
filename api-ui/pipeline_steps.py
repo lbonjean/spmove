@@ -104,7 +104,8 @@ def download(package):
             work["bufferWidth"]=lanes
         with ThreadPoolExecutor(max_workers=lanes) as pool:
             with timed(package.timing,"mailprojection"):
-                hints=download_check.mail_versions(package,metadata,scanned,buffered)
+                listing=bind.listing if bind else None
+                hints=download_check.mail_versions(package,metadata,scanned,buffered,listing)
             pilots={}
             if hints:
                 # Read three actual payloads with the ordinary versions API.
@@ -118,10 +119,16 @@ def download(package):
                         and download_check.compare_version(hints[key],value)=="match"
                         for key,value in pilots.items())):
                     projected={key:value for key,value in hints.items() if key not in pilots}
+                    if listing:
+                        listing.activate(chosen)
+            if listing and not listing.active:
+                listing.clear()
             def remaining(child):
                 key=child.state["sourceitem"]
                 return pilots[key] if key in pilots else isolated(child)
             results=list(pool.map(remaining,package.members))
+            if listing:
+                listing.clear()
             download_check.finish(package,metadata,results,pool,projected)
     if None in results:
         work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v}

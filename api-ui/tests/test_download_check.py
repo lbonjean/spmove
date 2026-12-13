@@ -130,6 +130,103 @@ class DownloadCheckTests(TestCase):
             self.assertNotIn(secret,str(self.progress))
             self.assertNotIn(secret,str([b.data for b in self.blobs.blobs.values()]))
 
+    def run_listed_mail(self,*,different_pilot=False,unsupported=False,throttle=False,changed=False):
+        from contextlib import nullcontext
+        from urllib.error import HTTPError
+        from source_inventory import SourceGraph
+        from test_buffered_content import Response,HOST,SITE
+        from test_listed_content import path,item
+        self.package.job_owner.state["sourcesite"]=SITE
+        self.mail_package()
+        graph=SourceGraph.__new__(SourceGraph)
+        graph.side="source"
+        graph.token="fixture-token"
+        graph._validated_drive=(SITE,"src")
+        self.package.job_owner._source=graph
+        self.package.buffer_lanes=3
+        metadata=Mock()
+        metadata.collection=self.source.collection
+        self.gets=[]
+        self.payloads=[]
+        def connect(origin,**kwargs):
+            sock=Mock()
+            def receive():
+                request=sock.request.call_args
+                address=request.args[1]
+                if origin==HOST:
+                    self.assertFalse(request.kwargs["headers"])
+                    self.payloads.append(address)
+                    if throttle and "tempauth=temporary" in address:
+                        failed=Response(429,b"never expose",location="https://invalid")
+                        failed.headers.update({"Retry-After":"120"})
+                        return failed
+                    return Response(200,b"abc")
+                self.assertEqual(origin,"graph.microsoft.com")
+                self.assertNotIn("tempauth",address)
+                key=address.split("/")[-2]
+                self.gets.append(key)
+                if different_pilot and key=="50":
+                    key="49"
+                return Response(302,location="https://"+HOST+path(key,"independent"))
+            sock.getresponse.side_effect=receive
+            return sock
+        def read(url):
+            if url.endswith("/versions"):
+                return dict(value=self.source.collection(url))
+            if "@microsoft.graph.downloadUrl" in url:
+                if unsupported:
+                    raise HTTPError("",400,"",{},None)
+                return dict(value=[dict(row,**item(row["id"])) for row in self.source.items])
+            if changed and "/children?" in url:
+                self.source.items[22]["eTag"]="new"
+            return self.source.metadata(url)
+        metadata.metadata.side_effect=read
+        with patch.object(pipeline_steps,"readers",return_value=nullcontext(metadata)),patch(
+                "buffered_content.HTTPSConnection",side_effect=connect):
+            return pipeline_steps.download(self.package)
+
+    def test_verified_listing_removes_97_redirect_requests_without_exporting_secrets(self):
+        self.assertEqual(self.run_listed_mail(),0)
+        self.assertEqual(sorted(self.gets),["0","50","99"])
+        self.assertEqual(len(self.version_calls()),3)
+        self.assertEqual(len(self.payloads),100)
+        self.assertEqual(self.work["transfers"]["listed"],97)
+        self.assertEqual(self.work["mailcheck"]["matched"],97)
+        self.assertEqual(self.work["downloadcheck"]["matched"],100)
+        self.assertEqual(self.work["ids"],[str(i) for i in range(100)])
+        for secret in ("tempauth","download.aspx","fixture-token","@microsoft.graph.downloadUrl"):
+            self.assertNotIn(secret,str(self.progress))
+            self.assertNotIn(secret,str([b.data for b in self.blobs.blobs.values()]))
+
+    def test_nonmatching_pilot_keeps_all_content_gets_on_graph(self):
+        self.assertEqual(self.run_listed_mail(different_pilot=True),0)
+        self.assertEqual(len(self.gets),100)
+        self.assertEqual(len(self.payloads),100)
+        self.assertNotIn("listed",self.work["transfers"])
+
+    def test_direct_transfer_still_holds_back_a_changed_member_before_staging(self):
+        self.assertEqual(self.run_listed_mail(changed=True),0)
+        self.assertEqual(self.work["transfers"]["listed"],97)
+        self.assertEqual(self.work["deferred"],{"22":"RevisionChanged"})
+        self.assertNotIn("22",self.work["ids"])
+
+    def test_unsupported_content_projection_keeps_the_older_version_optimization(self):
+        self.assertEqual(self.run_listed_mail(unsupported=True),0)
+        self.assertEqual(self.work["mailcheck"]["requests"],2)
+        self.assertEqual(len(self.gets),100)
+        self.assertEqual(len(self.version_calls()),3)
+        self.assertEqual(len(self.payloads),100)
+
+    def test_direct_transfer_429_preserves_retry_after_without_reopening_a_graph_location(self):
+        from urllib.error import HTTPError
+        with self.assertRaises(HTTPError) as raised:
+            self.run_listed_mail(throttle=True)
+        self.assertEqual(raised.exception.code,429)
+        self.assertEqual(raised.exception.headers,{"Retry-After":"120"})
+        self.assertEqual(len(self.gets),3)
+        self.assertNotIn("tempauth",str(raised.exception))
+        self.assertNotIn("tempauth",str(self.progress))
+
     def test_mail_uses_two_exact_listings_and_three_independent_revisions_without_reordering(self):
         self.mail_package()
         self.assertEqual(pipeline_steps.download(self.package),0)
