@@ -399,6 +399,14 @@ class JobTests(unittest.TestCase):
             job.publish(row,progress,child,None)
         self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
         self.assertEqual(progress["outcomes"]["doc"]["conflictStage"],"moveHTTP409")
+        progress["outcomes"]["doc"]={}
+        with patch.object(LibraryJob,"request",side_effect=[
+                {"id":"stage","eTag":"verified-stage-etag","sharepointIds":{"listItemUniqueId":file_id}},
+                TrialError("HTTP400")]) as request:
+            with self.assertRaisesRegex(TrialError,"HTTP400"):
+                job.publish(row,progress,child,None)
+            self.assertEqual(request.call_count,2)
+            self.assertEqual(progress["outcomes"]["doc"],dict(failureStage="publish-new-file"))
         with patch.object(LibraryJob,"request",return_value={"id":"stage","eTag":"externally-edited","sharepointIds":{"listItemUniqueId":file_id}}) as request:
             with self.assertRaisesRegex(TrialError,"VerifiedStagingChanged"):
                 job.publish(row,progress,child,None)

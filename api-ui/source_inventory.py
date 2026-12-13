@@ -17,6 +17,10 @@ from uuid import UUID
 GRAPH = "https://graph.microsoft.com/v1.0"
 
 
+class MetadataConnectionLost(urllib.error.URLError):
+    """A fixed-origin Graph GET lost its connection without an HTTP response."""
+
+
 class RevisionSizeMismatch(ValueError):
     """Keep the original classification while identifying the first divergent read."""
 
@@ -359,7 +363,14 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
     if expected_etag and before["eTag"] != expected_etag:
         raise ValueError("Source file changed during inventory")
     rows=read_revisions(graph,item,before,mode,buffer=buffer,current_blocks=current_blocks,trust_import=trust_import)
-    after = graph.metadata(metadata)
+    try:
+        after = graph.metadata(metadata)
+    except MetadataConnectionLost:
+        # Preserve the in-flight block stream for one fresh GET. Never retry
+        # HTTP failures here or finalize anything without the original checks.
+        if current_blocks is None or mode!="current" or not expected_etag or before["size"]<4*1024*1024:
+            raise
+        after = graph.metadata(metadata)
     if (after["eTag"] != before["eTag"] or ((scanned is not None or staged_item is not None) and
             (after.get("id")!=item_id or "file" not in after or after.get("size")!=before["size"]))):
         raise ValueError("Source file changed during inventory")

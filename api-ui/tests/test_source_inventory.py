@@ -27,6 +27,37 @@ class Source:
 
 
 class InventoryTests(unittest.TestCase):
+    def test_only_disconnected_large_postcheck_can_repeat_without_restreaming(self):
+        from unittest.mock import Mock
+        from urllib.error import HTTPError
+        from source_inventory import MetadataConnectionLost
+        data=b"a"*(4*1024*1024+1)
+        row=dict(id="item",etag="same",versions=[dict(bytes=len(data))])
+        item=dict(id="item",eTag="same",file={},size=len(data))
+        lost=MetadataConnectionLost("disconnected")
+        for responses,error in (([lost,item],None),([lost,dict(item,eTag="other")],ValueError),
+                                ([lost,lost],MetadataConnectionLost),
+                                ([HTTPError("private",429,"",{},None)],HTTPError)):
+            graph=Source()
+            graph.collection=Mock(side_effect=[[dict(id="library")],
+                [dict(id="1.0",size=len(data),lastModifiedBy=dict(user=dict(id="user")),
+                      lastModifiedDateTime="2026-03-01T10:00:00Z")]])
+            graph.open=Mock(return_value=io.BytesIO(data))
+            graph.metadata=Mock(side_effect=responses)
+            blocks=Mock()
+            def read():
+                return inventory(graph,"site","library","item","current",current_blocks=blocks,
+                                 scanned=row,expected_etag="same",trust_import=True)
+            if error:
+                with self.assertRaises(error):
+                    read()
+                blocks.finish.assert_not_called()
+            else:
+                self.assertEqual(read()["revisions"][0]["bytes"],len(data))
+                blocks.finish.assert_called_once()
+            self.assertEqual(graph.metadata.call_count,len(responses))
+            graph.open.assert_called_once()
+
     def test_transfer_readers_share_only_verified_tls_configuration(self):
         import ssl
         from urllib.request import HTTPSHandler,Request

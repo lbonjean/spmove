@@ -107,7 +107,8 @@ def retry(job,data,error,pressure):
         delay=str(pressure.delay)
     data["error"]=code if code in ("HTTP429","HTTP503","HTTP403","HTTP404","HTTP409","TimeoutError",
         "ValueError","SourceChangedSincePreview","TrialError","ResourceNotFoundError","KeyError",
-        "AttributeError","TypeError","JobEvidenceChanged","MissingImportId") else "StageError"
+        "AttributeError","TypeError","JobEvidenceChanged","MissingImportId","MetadataConnectionLost",
+        "URLError","IncompleteRead","ConnectionResetError","ServiceRequestError","ServiceResponseError") else "StageError"
     data["attempts"]=data.get("attempts",0)+1
     if code in ("HTTP429","HTTP503"):
         seconds=max(int(delay) if str(delay).isdecimal() else 0,min(900,30*2**min(5,data["attempts"])))

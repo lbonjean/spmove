@@ -744,6 +744,6 @@ def verify_before_dispatch(source,members,progress=None):
         verify((0,members[0]))
         return
     with readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
-        from dispatch_check import grouped
-        checked = grouped(reader,members,progress) if progress is not None and len(members)>=32 else set()
+        from dispatch_check import grouped, MIN_PER_PAGE
+        checked = grouped(reader,members,progress) if progress is not None and len(members)>=MIN_PER_PAGE else set()
         list(pool.map(verify,(pair for pair in enumerate(members) if pair[0] not in checked)))

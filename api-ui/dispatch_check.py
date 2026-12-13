@@ -4,6 +4,8 @@ from urllib.error import HTTPError
 
 from source_inventory import GRAPH, children_page, segment
 
+MIN_PER_PAGE = 8
+
 
 def grouped(reader,members,progress,*,after_download=False):
     """Return only exact item observations. Missing, changed or ambiguous entries require a direct read."""
@@ -21,7 +23,7 @@ def grouped(reader,members,progress,*,after_download=False):
     checked=set()
     for (drive,parent),expected in sorted(groups.items(),key=lambda entry:-len(entry[1])):
         # A soft pause can leave only a fraction of a dense group downloaded.
-        limit=min(8-stats["requests"],len(expected)//(4 if after_download else 16))
+        limit=min(8-stats["requests"],len(expected)//(4 if after_download else MIN_PER_PAGE))
         if not limit:
             break
         # A previous parent lookup supplies a cost hint only. Old checkpoints

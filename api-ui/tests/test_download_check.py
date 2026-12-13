@@ -173,4 +173,20 @@ class DownloadCheckTests(TestCase):
         rows["3"]["parentcount"]=20000
         rows["4"]["serial"]=True
         self.assertEqual(download_check.candidates(rows,{}),set(rows)-{"1","2","3","4"})
-        self.assertEqual(download_check.candidates(rows,{str(i) for i in range(20)}),set())
+        self.assertEqual(download_check.candidates(rows,{str(i) for i in range(33)}),set())
+
+    def test_small_tail_requires_enough_members_per_page_and_checks_size_before_commit(self):
+        rows={r["id"]:r for r in self.rows}
+        self.work["downloaded"]={str(i):"staged" for i in range(32)}
+        for row in self.rows:
+            row["parentcount"]=1000
+        self.assertEqual(download_check.candidates(rows,self.work["downloaded"]),set())
+        for row in self.rows:
+            row["parentcount"]=999
+        self.source.items[33]["size"]=4
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(self.work["downloadcheck"],dict(requests=1,matched=7))
+        self.assertEqual(len(self.source.after),2)
+        self.assertEqual(self.work["deferred"],{"33":"RevisionChanged"})
+        child=self.package.members[33]
+        self.assertIsNone(self.blobs.get_blob_client("jobs",child.job+"/inventory.json").data)

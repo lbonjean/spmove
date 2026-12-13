@@ -2,7 +2,7 @@
 from collections import Counter
 from urllib.error import HTTPError
 
-from dispatch_check import grouped
+from dispatch_check import grouped, MIN_PER_PAGE
 from source_inventory import GRAPH, read_revisions, segment, validate_drive
 
 # Bounded independently of the Azure host and package byte target.
@@ -27,15 +27,15 @@ def candidates(scanned, resumed):
         parent = row.get("deltaparent")
         count = row.get("parentcount")
         if (key in resumed or not parent or row.get("serial") or not row.get("etag")
-                or type(count) is not int or not 32 <= count <= 8 * 999 or len(row["versions"]) != 1):
+                or type(count) is not int or not MIN_PER_PAGE <= count <= 8 * 999 or len(row["versions"]) != 1):
             continue
         size = row["versions"][0]["bytes"]
         if type(size) is int and 0 <= size <= min(MAX_FILE, remaining):
             remaining -= size
             selected[key] = parent
             groups[parent] += 1
-    return {key for key,parent in selected.items() if groups[parent] >= 32
-            and scanned[key]["parentcount"] <= 999 * (groups[parent] // 16)}
+    return {key for key,parent in selected.items() if groups[parent] >= MIN_PER_PAGE
+            and scanned[key]["parentcount"] <= 999 * (groups[parent] // MIN_PER_PAGE)}
 
 
 def read(child, reader, row):

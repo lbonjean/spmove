@@ -80,6 +80,16 @@ class DispatchCheckTests(TestCase):
             self.assertCountEqual(calls,[r["id"] for r in self.items])
             self.assertEqual(self.work["sourcecheck"]["matched"],0)
 
+    def test_small_group_requires_direct_confirmation_of_missing_member(self):
+        for row in self.progress["batch"]["documents"][:8]:
+            row["parentcount"]=999
+        self.source.metadata.side_effect=[dict(value=self.items[:7]),dict(eTag="changed")]
+        with self.assertRaisesRegex(TrialError,"SourceChangedSincePreview") as error:
+            verify_before_dispatch(self.source,self.members[:8],self.progress)
+        self.assertEqual(error.exception.member_index,7)
+        self.assertEqual(self.work["sourcecheck"],dict(requests=1,matched=7))
+        self.source.metadata.assert_called_with(GRAPH+"/drives/drive/items/7?$select=eTag")
+
     def test_throttle_is_never_replaced_by_individual_checks(self):
         self.source.metadata.side_effect=HTTPError(GRAPH,429,"quota",{},None)
         with self.assertRaises(HTTPError):

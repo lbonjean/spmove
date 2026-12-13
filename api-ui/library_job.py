@@ -623,6 +623,8 @@ class LibraryJob(Trial):
                     outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish",
                                    conflictStage="move"+error.code)
                     return
+                if error.code=="HTTP400":
+                    outcome["failureStage"]="publish-new-file"
                 raise
             if (not previous and self.state.get("sync")=="current" and child.state.get("package")
                     and confirmed_move(moved,staged,self.state["destdrive"],parent,row["path"].rsplit("/",1)[-1],wanted)):

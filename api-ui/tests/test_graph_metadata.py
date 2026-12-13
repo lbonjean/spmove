@@ -8,6 +8,20 @@ from source_inventory import GRAPH, SourceGraph
 
 class MetadataTests(unittest.TestCase):
     @patch("graph_metadata.HTTPSConnection")
+    def test_disconnect_is_distinguishable_from_http_failure_without_recording_endpoint(self,connect):
+        from http.client import RemoteDisconnected
+        from source_inventory import MetadataConnectionLost
+        source=SourceGraph.__new__(SourceGraph)
+        source.token="fixture"
+        conn=connect.return_value
+        conn.getresponse.side_effect=RemoteDisconnected("private")
+        with readers(source) as graph:
+            with self.assertRaises(MetadataConnectionLost) as err:
+                graph.metadata(GRAPH+"/items/private")
+            self.assertNotIn("private",str(err.exception))
+            conn.close.assert_called_once()
+
+    @patch("graph_metadata.HTTPSConnection")
     def test_long_content_read_discards_idle_graph_socket_before_postcheck(self,connect):
         source=SourceGraph.__new__(SourceGraph)
         source.token="fixture"

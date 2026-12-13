@@ -6,7 +6,7 @@ from threading import local
 from time import monotonic
 from urllib.error import HTTPError, URLError
 
-from source_inventory import GRAPH, SourceGraph
+from source_inventory import GRAPH, MetadataConnectionLost, SourceGraph
 
 
 class Reader:
@@ -45,6 +45,9 @@ class Reader:
                 return result
         except HTTPError:
             raise
+        except (ConnectionResetError,BrokenPipeError) as exc:
+            connection.close()
+            raise MetadataConnectionLost("Graph connection lost") from exc
         except (HTTPException, OSError) as exc:
             connection.close()
             raise URLError("Graph read interrupted") from exc
