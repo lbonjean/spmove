@@ -7,6 +7,23 @@ from source_inventory import GRAPH, SourceGraph
 
 
 class MetadataTests(unittest.TestCase):
+    @patch("graph_metadata.HTTPSConnection")
+    def test_long_content_read_discards_idle_graph_socket_before_postcheck(self,connect):
+        source=SourceGraph.__new__(SourceGraph)
+        source.token="fixture"
+        connection=connect.return_value
+        response=connection.getresponse.return_value.__enter__.return_value
+        response.status=200
+        response.read.return_value=b'{"eTag":"original"}'
+        with readers(source) as graph,patch("graph_metadata.monotonic") as clock:
+            clock.return_value=1
+            graph.metadata(GRAPH+"/items/a/versions")
+            clock.return_value=210
+            self.assertEqual(graph.metadata(GRAPH+"/items/a"),{"eTag":"original"})
+            connection.close.assert_called_once()
+            self.assertEqual(connection.request.call_count,2)
+            self.assertEqual(connection.request.call_args.args,("GET","/v1.0/items/a"))
+
     def test_parallel_destination_membership_only_reuses_success_within_delivery(self):
         from concurrent.futures import ThreadPoolExecutor
         from unittest.mock import Mock

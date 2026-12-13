@@ -6,6 +6,25 @@ from source_inventory import GRAPH, segment
 from trial_import import TrialError
 
 
+def continue_parser(job,save):
+    """Re-establish only a prior scoped parser session after a sealed continuation."""
+    state=job.state
+    if (state.get("sync")!="current" or state.get("phase")!="preparing" or not state.get("sealedpackage")
+            or state.get("parserretry")!="done" or state.get("parsercontinuation") in ("active","external")):
+        return
+    if state.get("parserrestore")=="done":
+        if parser(job):
+            # Another owner already disabled parsing. Never take ownership of that setting.
+            save("preparing",parsercontinuation="external")
+            return
+        save("preparing",parserrestore="pending",parsercontinuation="starting")
+        state.update(parserrestore="pending",parsercontinuation="starting")
+    if state.get("parserrestore")=="pending" and state.get("parsercontinuation")=="starting":
+        parser(job,True)
+        save("preparing",parsercontinuation="active")
+        state["parsercontinuation"]="active"
+
+
 def parser(job, desired=None):
     state = job.state
     listing = job.request("parser-list", GRAPH + "/drives/" + segment(state["destdrive"]) + "/list?$select=id")

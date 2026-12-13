@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from http.client import HTTPSConnection, HTTPException
 import json
 from threading import local
+from time import monotonic
 from urllib.error import HTTPError, URLError
 
 from source_inventory import GRAPH, SourceGraph
@@ -21,6 +22,11 @@ class Reader:
             self.thread.connection = HTTPSConnection("graph.microsoft.com", timeout=90)
             self.connections.append(self.thread.connection)
         connection = self.thread.connection
+        # A long content stream can leave the separate metadata connection
+        # idle for minutes before the mandatory post-download ETag check.
+        if hasattr(self.thread,"last_read") and monotonic()-self.thread.last_read>=45:
+            connection.close()
+            del self.thread.last_read
         pressure = getattr(self.source,"pressure",None)
         if pressure:
             pressure.check()
@@ -34,7 +40,9 @@ class Reader:
                     connection.close()
                     # Never follow redirects or expose response bodies in telemetry.
                     raise HTTPError(GRAPH, response.status, "Metadata read failed", response.headers, None)
-                return json.loads(response.read())
+                result=json.loads(response.read())
+                self.thread.last_read=monotonic()
+                return result
         except HTTPError:
             raise
         except (HTTPException, OSError) as exc:

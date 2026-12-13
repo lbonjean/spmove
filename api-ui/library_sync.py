@@ -322,6 +322,9 @@ def report(save, progress, phase="preparing", **extra):
 
 def run(job, save):
     claim_destination(job.blobs,job.state)
+    if job.state.get("sealedpackage"):
+        from parser_trial import continue_parser
+        continue_parser(job,save)
     if getattr(job,"pipeline_enabled",False) is True:
         import transfer_limits
         job.transfer_limits=transfer_limits.load(job.blobs,job.job)[0]
