@@ -26,6 +26,7 @@ class SharedPressure(Pressure):
         self.downloading=False
         self.publishing=False
         self.admitting=False
+        self.preparing=False
         self.unscoped_target=False
         self.unscoped_service=False
         self.service_until=0
@@ -34,6 +35,12 @@ class SharedPressure(Pressure):
     def observe(self,status,headers,category="other"):
         signal=super().observe(status,headers,category)
         if self.status or not signal:
+            return
+        if self.preparing:
+            if 200<=status<300 and signal=="destination-sharepoint-low":
+                self.service_until=max(self.service_until,time()+advisory_delay(headers))
+            else:
+                self.unscoped_service=True
             return
         # A missing destination at the pre-move check is the expected path.
         publish=((self.publishing or self.admitting) and 200<=status<300
@@ -172,8 +179,24 @@ def admitted_service_warning(job,data,pressure):
             or not set(pressure.signals)<={"source-info-low","source-content-low","destination-sharepoint-low",
                                           "destination-info-low","destination-write-low"}):
         return False
-    # Source advisories already pause bulk reads. The SharePoint deadline
-    # applies to polling and author resolution as well as target publication.
+    return pause_service(job,data,pressure)
+
+
+def prepared_service_warning(job,data,pressure):
+    """A completed preparation has no dispatch to acknowledge."""
+    state=data["local"]["package"].get("import",{})
+    if (not pressure.preparing or not pressure.service_until or pressure.unscoped_service
+            or pressure.status or not pressure.low or data["step"]!="prepared"
+            or job.state.get("sync")!="current" or state.get("phase")!="preparing"
+            or state.get("importid") or state.get("partial") or state.get("error")
+            or set(pressure.signals)!={"destination-sharepoint-low"}):
+        return False
+    return pause_service(job,data,pressure)
+
+
+def pause_service(job,data,pressure):
+    # Respect the same target reset across preparation, admission, polling
+    # and publication. Source reads still obey their own quota and hard pauses.
     remaining=pressure.service_until-time()
     if remaining>0:
         deadline=store.throttle(job,remaining,"service-pressure")
@@ -251,6 +274,7 @@ def consume(stage,body):
                 return
             pressure=SharedPressure(job)
             pressure.downloading=stage=="download"
+            pressure.preparing=stage=="package" and state.get("sync")=="current"
             pressure.publishing=stage=="verify" and state.get("sync")=="current"
             pressure.admitting=(stage=="import" and state.get("sync")=="current"
                                 and data["local"]["package"].get("import",{}).get("phase")=="preparing")
@@ -305,6 +329,7 @@ def consume(stage,body):
                         if not pressure.advisory_until:
                             store.throttle(job,60,"download-pressure")
                     elif ((pressure.low or pressure.status) and not admitted_service_warning(job,data,pressure)
+                            and not prepared_service_warning(job,data,pressure)
                             and not publication_warning(stage,pressure,
                                 step=="status" and bool(data["local"]["package"].get("import",{}).get("importid")))):
                         data["limited"]="quota"

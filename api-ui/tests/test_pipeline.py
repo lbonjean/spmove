@@ -2121,6 +2121,101 @@ class PipelineTests(TestCase):
                 pressure.observe(code,headers,category)
                 self.assertFalse(worker.publication_warning("import",pressure,True))
 
+    def test_expired_preparation_advisory_allows_one_upload_during_backlog(self):
+        from pipeline_buffer import active_limit,capacity,release
+        data=self.group()
+        data.update(step="prepared",preparedAt=900,due=960,limited="quota",attempts=0,error="",
+                    pressurecounts={"package-destination-sharepoint-low":1})
+        data["local"]["package"]["import"]=dict(phase="preparing")
+        for change in (dict(step="import"),dict(step="package"),dict(limited="HTTP429"),
+                       dict(pressurestage="package"),dict(due=1001),dict(attempts=1),dict(error="failure"),
+                       dict(pressurecounts={"package-destination-sharepoint-low":1,"download-source-info-low":1})):
+            self.assertTrue(active_limit(self.job,dict(data,**change),1000))
+        self.assertTrue(active_limit(self.job,data,959))
+        self.assertFalse(active_limit(self.job,data,960))
+        self.assertEqual(data["limited"],"quota")
+        blob=store.record(self.blobs,self.uid,data["key"])
+        blob.upload_blob(store.encoded(data))
+        cursor=dict(importwindow=dict(limit=1,success=0),verifywindow=dict(limit=1,success=0),probeafter=1200)
+        done=dict(package={"import":{"phase":"imported"},"ids":[]},outcomes={})
+        pending=[dict(step="verify",local=done),dict(step="readback",local=done),data]
+        @contextmanager
+        def lock(_):
+            yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
+        with patch("pipeline_buffer.time",return_value=1000),patch.object(store,"locked",lock):
+            self.assertEqual(capacity(self.job,cursor,pending),1)
+            self.assertEqual(cursor["probeafter"],1200)
+            with patch.dict(self.job.state,limited="quota"):
+                release(self.job,pending,1,1)
+                self.assertEqual(data["step"],"prepared")
+            release(self.job,pending,1,1)
+            self.assertEqual(store.read(blob)["step"],"import")
+            self.assertEqual(data["admitted"],1)
+
+    def test_completed_preparation_scopes_only_successful_service_warnings(self):
+        data=self.group()
+        data.update(step="package")
+        key=data["key"]
+        data["local"]["package"]["import"]=dict(phase="preparing")
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18","RateLimit-Reset":"27"}
+        @contextmanager
+        def clients():
+            yield self.blobs,self.job.credential
+        @contextmanager
+        def lock(_):
+            yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
+        def advance(job,current,save):
+            pressure=job.guard.pressure
+            pressure.observe(200,headers,"destination-sharepoint")
+            pressure.observe(201,{**headers,"RateLimit-Reset":"58"},"destination-sharepoint")
+            return "prepared",0
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send"),patch.object(
+                steps,"advance",side_effect=advance) as stage,patch.object(worker,"time",return_value=1000) as now,patch.object(
+                store,"time",side_effect=now):
+            body=(self.uid+"/"+key).encode()
+            worker.consume("package",body)
+            saved=store.read(blob)
+            self.assertTrue(saved["serviceAdvisory"])
+            self.assertEqual(saved["step"],"prepared")
+            self.assertNotIn("limited",saved)
+            self.assertEqual(saved["due"],1059)
+            self.assertEqual(store.deadline(self.job),0)
+            self.assertEqual(store.download_pause(self.job),0)
+            self.assertEqual(store.deadline(self.job,"publication-pressure"),1059)
+            self.assertEqual(store.deadline(self.job,"service-pressure"),1059)
+            now.return_value=1028
+            for step in ("package","status","import","verify"):
+                blob.upload_blob(store.encoded(dict(saved,step=step,due=1027)),overwrite=True)
+                worker.consume(step,body)
+                self.assertEqual(stage.call_count,1)
+                self.assertEqual(store.read(blob)["due"],1059)
+
+    def test_no_scoped_pause_for_mixed_or_rejected_or_unfinished_preparation(self):
+        data=self.group()
+        data.update(step="prepared",due=0)
+        state=dict(phase="preparing")
+        data["local"]["package"]["import"]=state
+        headers={"RateLimit-Limit":"100","RateLimit-Remaining":"16"}
+        for code,category in ((503,"destination-sharepoint"),(429,"destination-sharepoint"),
+                              (403,"destination-sharepoint"),(200,"source-info"),(200,"destination-info")):
+            pressure=worker.SharedPressure(self.job)
+            pressure.preparing=True
+            pressure.observe(200,headers,"destination-sharepoint")
+            pressure.observe(code,headers,category)
+            self.assertFalse(worker.prepared_service_warning(self.job,data,pressure))
+        pressure=worker.SharedPressure(self.job)
+        pressure.preparing=True
+        pressure.observe(200,headers,"destination-sharepoint")
+        for change in (dict(phase="dispatching"),dict(importid="unknown"),dict(partial=True),dict(error="failure")):
+            with patch.dict(state,change):
+                self.assertFalse(worker.prepared_service_warning(self.job,data,pressure))
+        with patch.dict(self.job.state,sync="history"):
+            self.assertFalse(worker.prepared_service_warning(self.job,data,pressure))
+        self.assertFalse(worker.prepared_service_warning(self.job,dict(data,step="package"),pressure))
+        self.assertEqual(store.deadline(self.job,"service-pressure"),0)
+
     def test_acknowledged_service_advisory_respects_each_reset_and_delays_status(self):
         data=self.group()
         data.update(step="import")

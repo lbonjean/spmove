@@ -152,6 +152,21 @@ def completed_imports(pending):
     return frozenset(members)
 
 
+def active_limit(job,data,now):
+    """An old prepared record cannot observe expiry until admitted to upload."""
+    if not data.get("limited"):
+        return False
+    work=data.get("local",{}).get("package",{})
+    state=work.get("import",{})
+    return not (job.state.get("sync")=="current" and data["limited"]=="quota"
+                and data.get("step")=="prepared" and not data.get("attempts")
+                and not data.get("error") and not data.get("pressurestage")
+                and data.get("preparedAt") and data.get("due") and 0<data["preparedAt"]<=data["due"]<=now
+                and set(data.get("pressurecounts",{}))=={"package-destination-sharepoint-low"}
+                and state.get("phase")=="preparing" and not state.get("importid")
+                and not state.get("partial") and not state.get("error"))
+
+
 def capacity(job,cursor,states):
     """Probe acknowledged imports separately from verified publications."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
@@ -164,7 +179,7 @@ def capacity(job,cursor,states):
         # before probing for more capacity in either stage.
         verify.update(limit=MAX_VERIFY,success=0)
         cursor["probeafter"]=max(now+STEP_SECONDS,cursor.get("probeafter",0))
-    if job.state.get("limited") or any(d.get("limited") for d in states):
+    if job.state.get("limited") or any(active_limit(job,d,now) for d in states):
         for slot in (window,verify):
             slot.update(limit=1,success=0)
         cursor["probeafter"]=now+300
@@ -496,8 +511,9 @@ def release(job,pending,limit,verify_limit=2):
     waiting=sum(d["step"]=="readback" for d in pending)
     # Reserve one submission lane while verification is busy. The working
     # set, owner ceiling and shared cooldown remain hard limits.
+    now=time()
     keep_flow=(job.state.get("sync")=="current" and not job.state.get("limited")
-               and not any(d.get("limited") or d.get("error") for d in pending))
+               and not any(active_limit(job,d,now) or d.get("error") for d in pending))
     overlap=(keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY and waiting in (MAX_VERIFY,MAX_VERIFY+1)
              and verifying==MAX_VERIFY and can_overlap(job,pending))
     for data in admission_order(job,pending):
