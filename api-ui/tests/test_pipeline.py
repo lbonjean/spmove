@@ -2089,6 +2089,75 @@ class PipelineTests(TestCase):
                 pressure.observe(code,headers,category)
                 self.assertFalse(worker.publication_warning("import",pressure,True))
 
+    def test_acknowledged_service_advisory_respects_each_reset_and_delays_status(self):
+        data=self.group()
+        data.update(step="import")
+        key=data["key"]
+        data["local"]["package"]["import"]=dict(phase="preparing")
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18","RateLimit-Reset":"27"}
+        @contextmanager
+        def clients():
+            yield self.blobs,self.job.credential
+        @contextmanager
+        def lock(_):
+            yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
+        def advance(job,current,save):
+            if current["step"]=="status":
+                return "status",60
+            pressure=job.guard.pressure
+            pressure.observe(200,headers,"source-info")
+            pressure.observe(200,{**headers,"RateLimit-Reset":"81"},"destination-sharepoint")
+            current["local"]["package"]["import"].update(phase="submitted",importid=str(uuid4()))
+            return "status",15
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send"),patch.object(
+                steps,"advance",side_effect=advance) as stage,patch.object(worker,"time",return_value=1000) as now,patch.object(
+                store,"time",side_effect=now):
+            body=(self.uid+"/"+key).encode()
+            worker.consume("import",body)
+            saved=store.read(blob)
+            self.assertTrue(saved["serviceAdvisory"])
+            self.assertNotIn("limited",saved)
+            self.assertEqual(saved["due"],1082)
+            self.assertEqual(store.deadline(self.job),0)
+            self.assertEqual(store.download_pause(self.job),1028)
+            self.assertEqual(store.deadline(self.job,"publication-pressure"),1082)
+            self.assertEqual(store.deadline(self.job,"service-pressure"),1082)
+            # Another package with an earlier status or preparation message
+            # must observe the same service reset before making a call.
+            now.return_value=1030
+            for step in ("package","status"):
+                blob.upload_blob(store.encoded(dict(saved,step=step,due=1029)),overwrite=True)
+                worker.consume(step,body)
+                self.assertEqual(stage.call_count,1)
+                self.assertEqual(store.read(blob)["due"],1082)
+            now.return_value=1082
+            worker.consume("status",body)
+            self.assertEqual(stage.call_count,2)
+            self.assertEqual(store.read(blob)["due"],1142)
+
+    def test_service_pause_needs_confirmed_admission_and_only_successful_signals(self):
+        data=self.group()
+        data.update(step="status",due=0)
+        state=dict(phase="submitted",importid=str(uuid4()))
+        data["local"]["package"]["import"]=state
+        headers={"RateLimit-Limit":"100","RateLimit-Remaining":"16"}
+        for code,category in ((503,"destination-sharepoint"),(429,"source-info"),(403,"destination-sharepoint"),
+                              (200,"other"),(404,"destination-info"),(403,"source-info")):
+            pressure=worker.SharedPressure(self.job)
+            pressure.admitting=True
+            pressure.observe(200,headers,"destination-sharepoint")
+            pressure.observe(code,headers,category)
+            self.assertFalse(worker.admitted_service_warning(self.job,data,pressure))
+        pressure=worker.SharedPressure(self.job)
+        pressure.admitting=True
+        pressure.observe(200,headers,"destination-sharepoint")
+        for change in (dict(phase="dispatching"),dict(importid=None),dict(partial=True),dict(error="ImportErrors")):
+            with patch.dict(state,change):
+                self.assertFalse(worker.admitted_service_warning(self.job,data,pressure))
+        self.assertEqual(store.deadline(self.job,"service-pressure"),0)
+
     def test_expired_backoff_clears_on_progress_but_preserves_new_pressure(self):
         data=self.group()
         data.update(limited="HTTP429",error="HTTP429",attempts=1,due=150,resumeReaders=3)

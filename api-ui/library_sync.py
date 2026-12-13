@@ -320,6 +320,39 @@ def report(save, progress, phase="preparing", **extra):
          **{k:str(v) for k,v in totals.items()},**extra)
 
 
+def close_results(job,cursor,batch,outcomes,warnings):
+    """Write an immutable result page and account for its terminal members."""
+    job.report(f"sync/results/{cursor['page']}.json",dict(outcomes=pipeline_buffer.complete_results(job,outcomes), warnings=warnings,
+                removed=batch["removed"], documents=batch["documents"], folders=batch["folders"]))
+    index = cursor["review"]
+    if not index.get("incomplete") and index["next"] == cursor["page"]:
+        failure_index.record(index,batch["documents"],outcomes)
+    failure_index.remember_closed(cursor,outcomes)
+    retained=[result for result in outcomes.values() if result.get("import") and not result["import"].get("cleaned")]
+    if len(retained)>8:
+        # Only independent, immutable private retention markers. Join all
+        # writes before the parent can checkpoint any counters or cursor.
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            list(pool.map(lambda value:library_document.retain(job,value),retained))
+    else:
+        for result in retained:
+            library_document.retain(job,result)
+    for outcome in outcomes.values():
+        cursor[outcome["outcome"]] += 1
+        if outcome["outcome"] in ("created","updated"):
+            if outcome.get("contentverified")=="metadata":
+                cursor["metadataonly"]=cursor.get("metadataonly",0)+1
+                cursor["metadatabytes"]=cursor.get("metadatabytes",0)+outcome["written"]
+            if outcome.get("sampled"):
+                cursor["sampled"]=cursor.get("sampled",0)+1
+            cursor["writtenbytes"] += outcome.get("written",0)
+    cursor["folders"] += len(batch["folders"])
+    cursor["deleted"] += len(batch["removed"])
+    cursor["fieldwarnings"] += field_warnings(warnings)
+    cursor["warnings"] += len(warnings)
+    cursor["page"] += 1
+
+
 def run(job, save):
     claim_destination(job.blobs,job.state)
     if job.state.get("sealedpackage"):
@@ -357,6 +390,8 @@ def run(job, save):
             job.state.update(limited="",parallel="2")
             save("preparing",limited="",parallel="2")
     pipeline_buffer.seal_creations(job,progress)
+    from pipeline_window import roll_window
+    roll_window(job,progress,close_results)
     pipeline_parent.adopt(job,progress)
     if "pipeline" in progress and pipeline_parent.reconcile(job,progress,save):
         return
@@ -480,27 +515,7 @@ def run(job, save):
         if any(o.get("outcome") == "indeterminate" for o in outcomes.values()):
             report(save, progress, "indeterminate", error="ChildImportUncertain")
             return
-        job.report(f"sync/results/{cursor['page']}.json",dict(outcomes=pipeline_buffer.complete_results(job,outcomes), warnings=progress["warnings"],
-                    removed=batch["removed"], documents=batch["documents"], folders=batch["folders"]))
-        index = cursor["review"]
-        if not index.get("incomplete") and index["next"] == cursor["page"]:
-            failure_index.record(index,batch["documents"],outcomes)
-        failure_index.remember_closed(cursor,outcomes)
-        for outcome in outcomes.values():
-            library_document.retain(job,outcome)
-            cursor[outcome["outcome"]] += 1
-            if outcome["outcome"] in ("created","updated"):
-                if outcome.get("contentverified")=="metadata":
-                    cursor["metadataonly"]=cursor.get("metadataonly",0)+1
-                    cursor["metadatabytes"]=cursor.get("metadatabytes",0)+outcome["written"]
-                if outcome.get("sampled"):
-                    cursor["sampled"]=cursor.get("sampled",0)+1
-                cursor["writtenbytes"] += outcome.get("written",0)
-        cursor["folders"] += len(batch["folders"])
-        cursor["deleted"] += len(batch["removed"])
-        cursor["fieldwarnings"] += field_warnings(progress["warnings"])
-        cursor["warnings"] += len(progress["warnings"])
-        cursor["page"] += 1
+        close_results(job,cursor,batch,outcomes,progress["warnings"])
         if "end" in batch:
             cursor["end"] = batch["end"]
         else:

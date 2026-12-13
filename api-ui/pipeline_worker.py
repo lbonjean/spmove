@@ -27,6 +27,8 @@ class SharedPressure(Pressure):
         self.publishing=False
         self.admitting=False
         self.unscoped_target=False
+        self.unscoped_service=False
+        self.service_until=0
         self.publish_until=0
 
     def observe(self,status,headers,category="other"):
@@ -40,6 +42,10 @@ class SharedPressure(Pressure):
             publish=True
         if self.admitting and not publish:
             self.unscoped_target=True
+            if 200<=status<300 and signal=="destination-sharepoint-low":
+                self.service_until=max(self.service_until,time()+advisory_delay(headers))
+            elif status!=200 or signal not in ("source-info-low","source-content-low"):
+                self.unscoped_service=True
         if not publish and (status!=200 or signal not in ("source-info-low","source-content-low")):
             return
         # A long package can outlast the quota window. Notify the coordinator
@@ -154,6 +160,28 @@ def publication_warning(stage,pressure,acknowledged=False):
                                         "destination-info-low","destination-write-low"})
 
 
+def admitted_service_warning(job,data,pressure):
+    """Keep both tenant deadlines for a successful, acknowledged submission."""
+    state=data["local"]["package"].get("import",{})
+    if (not pressure.admitting or not pressure.service_until or pressure.unscoped_service
+            or pressure.status or not pressure.low or data["step"]!="status"
+            or state.get("phase")!="submitted" or not state.get("importid")
+            or state.get("partial") or state.get("error")
+            or "destination-sharepoint-low" not in pressure.signals
+            or not set(pressure.signals)<={"source-info-low","source-content-low","destination-sharepoint-low",
+                                          "destination-info-low","destination-write-low"}):
+        return False
+    # Source advisories already pause bulk reads. The SharePoint deadline
+    # applies to polling and author resolution as well as target publication.
+    remaining=pressure.service_until-time()
+    if remaining>0:
+        deadline=store.throttle(job,remaining,"service-pressure")
+        store.throttle(job,max(0,deadline-time()),"publication-pressure")
+        data["due"]=max(data["due"],deadline)
+    data["serviceAdvisory"]=True
+    return True
+
+
 def set_parallel(job,data,pressure,hard_until,until):
     """Keep hard and destination recovery separate from a short source pause."""
     stage=data["step"]
@@ -220,6 +248,8 @@ def consume(stage,body):
             hard_until=until=store.deadline(job)
             if stage=="download" and until<=time():
                 until=max(until,store.download_pause(job))
+            if stage in ("package","status") and state.get("sync")=="current" and until<=time():
+                until=max(until,store.deadline(job,"service-pressure"))
             if (pressure.publishing or pressure.admitting) and until<=time():
                 until=max(until,store.deadline(job,"publication-pressure"))
             if until>time():
@@ -260,8 +290,9 @@ def consume(stage,body):
                         # on and let already prepared packages use the target.
                         if not pressure.advisory_until:
                             store.throttle(job,60,"download-pressure")
-                    elif (pressure.low or pressure.status) and not publication_warning(stage,pressure,
-                            step=="status" and bool(data["local"]["package"].get("import",{}).get("importid"))):
+                    elif ((pressure.low or pressure.status) and not admitted_service_warning(job,data,pressure)
+                            and not publication_warning(stage,pressure,
+                                step=="status" and bool(data["local"]["package"].get("import",{}).get("importid")))):
                         data["limited"]="quota"
                         data["due"]=max(data["due"],store.throttle(job,max(60,pressure.delay)))
                 except ResourceModifiedError:

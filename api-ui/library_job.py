@@ -262,15 +262,17 @@ class LibraryJob(Trial):
              currentcompatible="yes" if compatible(documents, settings, "current") else "no",
              compatible="yes" if compatible(documents, settings, self.state["versionmode"]) else "no")
 
-    def optional_item(self, path):
+    def optional_item(self, path, *, expand_versions=False):
         base = GRAPH + "/drives/" + segment(self.state["destdrive"])
         url = base + ("/root:/" + "/".join(segment(p) for p in path.split("/")) if path else "/root")
         fields = "?$select=id,name,eTag,cTag,size,file,folder,sharepointIds,parentReference"
+        if expand_versions:
+            fields += "&$expand=versions"
         try:
             try:
                 return self.request("destination-path", url + fields)
             except TrialError as error:
-                if error.code != "HTTP403" or not path or not self.state.get("sync"):
+                if error.code != "HTTP403" or expand_versions or not path or not self.state.get("sync"):
                     raise
                 # Resolve one segment relative to a verified parent. Never treat a
                 # forbidden path as absent or reuse the ID of a moved parent.
@@ -650,7 +652,13 @@ class LibraryJob(Trial):
             else:
                 outcome["fullcheck"]="audit"
         verified = reused or self.revalidate(child, existing, publication=not previous and staged is not None)
-        after = self.optional_item(row["path"])
+        probe=vars(self).get("version_probe")
+        if (probe and verified and acknowledged and not previous and child.state.get("trustImport") is True
+                and vars(child).get("verified_metadata")):
+            from import_metadata import compare_expansion
+            after=compare_expansion(self,row["path"],child,existing,wanted,probe)
+        else:
+            after = self.optional_item(row["path"])
         if verified and after and after["id"] == existing["id"] and after["eTag"] != existing["eTag"]:
             # A post-move metadata update can advance the ETag again. Repeat
             # the audit check only if content continuity has never been lost.

@@ -393,6 +393,7 @@ def publish_ready(job,progress,rows):
         worker.guard = job.guard
         worker.publication_times = metrics[identity]
         worker.publication_index = vars(job).get("publication_index")
+        worker.version_probe = vars(job).get("version_probe")
         worker._source = source.independent_reader()
         # The owner already persisted all publication intents. This path can
         # only publish the verified child and never submit or park another file.

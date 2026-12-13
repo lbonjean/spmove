@@ -60,4 +60,59 @@ def matches(child, item, drive):
     child.metadata_fields=",".join(sorted({d["field"] for d in result["differences"]}))
     if result["verified"] and mode == "current" and len(observed)==1:
         child.verified_label = observed[0]["label"]
+        child.verified_metadata = observed[0]
     return result["verified"]
+
+
+def expanded_revision(item):
+    """Only one unpaged, initial published revision can qualify."""
+    if not isinstance(item,dict) or any("nextlink" in k.lower() for k in item):
+        return "incomplete",None
+    versions=item.get("versions")
+    if not isinstance(versions,list):
+        return "absent",None
+    if len(versions)!=1:
+        return "count",None
+    version=versions[0]
+    if (not isinstance(version,dict) or version.get("id")!="1.0"
+            or type(version.get("size")) is not int or version["size"]!=item.get("size")):
+        return "label-or-size",None
+    try:
+        return "complete",dict(label=version["id"],bytes=version["size"],authorId=revision_author(version),
+                               utc=utc_instant(version["lastModifiedDateTime"]))
+    except (ValueError,TypeError,KeyError,AttributeError):
+        return "metadata",None
+
+
+def compare_expansion(job,path,child,existing,wanted,stats):
+    """Measure the expanded final path projection after an independent check."""
+    from trial_import import TrialError
+    # Called only by the leased verifier. The lock protects counts, never I/O.
+    lock,counts=stats
+    with lock:
+        probe=counts.get("requests",0)<3 and not any(k.startswith("HTTP") for k in counts)
+        if probe:
+            counts["requests"]=counts.get("requests",0)+1
+    if not probe:
+        return job.optional_item(path)
+    try:
+        after=job.optional_item(path,expand_versions=True)
+    except TrialError as error:
+        if error.code not in ("HTTP400","HTTP403","HTTP405","HTTP501"):
+            raise
+        after=None
+        status=error.code
+    else:
+        status,revision=expanded_revision(after)
+        if (not isinstance(after,dict) or after.get("id")!=existing.get("id") or after.get("eTag")!=existing.get("eTag")
+                or not isinstance(after.get("sharepointIds"),dict) or after["sharepointIds"].get("listItemUniqueId")!=wanted):
+            status="identity"
+            after=None
+        elif revision:
+            status="match" if revision==vars(child).get("verified_metadata") else "different"
+    with lock:
+        counts[status]=counts.get(status,0)+1
+    if after is None:
+        return job.optional_item(path)
+    return {k:after[k] for k in ("id","name","eTag","cTag","size","file","folder","sharepointIds","parentReference")
+            if k in after}

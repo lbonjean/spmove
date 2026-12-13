@@ -408,6 +408,11 @@ def advance(job,data,save):
     with timed(package.timing,"verifypublish"):
         from staging_index import publication_index
         job.publication_index=publication_index(package,progress)
+        if (job.state.get("sync")=="current" and state.get("versionmode")=="current"
+                and state.get("importid") and state.get("trustImport") is True and not state.get("partial")
+                and state.get("cleaned")=="yes" and len(work["ids"])>=64):
+            from threading import Lock
+            job.version_probe=(Lock(),work.setdefault("expandedCheck",{}))
         delay=publish(job,progress)
         if delay:
             return "verify",delay

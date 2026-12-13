@@ -36,6 +36,47 @@ class TrustTests(TestCase):
         job.transfer_limits.clear()
         self.assertIs(progress["outcomes"]["one"]["import"]["trustImport"],True)
 
+    def test_expanded_final_path_probe_is_bounded_and_only_records_counts(self):
+        from threading import Lock
+        from concurrent.futures import ThreadPoolExecutor
+        from import_metadata import compare_expansion
+        job=LibraryJob(self.state,Mock(),Mock())
+        self.child.request=Mock(return_value=dict(value=[self.version]))
+        self.assertTrue(job.revalidate(self.child,self.item))
+        expanded=dict(self.item,versions=[self.version],**{"@microsoft.graph.downloadUrl":"private"})
+        def response(_,url):
+            return expanded if "$expand=versions" in url else self.item
+        job.request=Mock(side_effect=response)
+        wanted=self.item["sharepointIds"]["listItemUniqueId"]
+        stats=(Lock(),{})
+        def check(_):
+            return compare_expansion(job,"path",self.child,self.item,wanted,stats)
+        with ThreadPoolExecutor(4) as pool:
+            results=list(pool.map(check,range(40)))
+        self.assertTrue(all(item==self.item for item in results))
+        self.assertEqual(stats[1],dict(requests=3,match=3))
+        self.assertEqual(job.request.call_count,40)
+        self.assertEqual(sum("$expand=versions" in call.args[1] for call in job.request.call_args_list),3)
+
+    def test_expansion_cannot_replace_the_final_identity_check_or_ignore_a_limit(self):
+        from threading import Lock
+        from import_metadata import compare_expansion, expanded_revision
+        job=LibraryJob(self.state,Mock(),Mock())
+        wanted=self.item["sharepointIds"]["listItemUniqueId"]
+        for data in ({},{"versions":[]},{"versions":[self.version,self.version]},
+                     {"versions":[self.version],"versions@odata.nextLink":"private"},
+                     {"versions":[dict(self.version,lastModifiedBy={})]},
+                     {"versions":[dict(self.version,id="2.0")]},{"versions":[dict(self.version,size=4)]}):
+            self.assertIsNone(expanded_revision(dict(self.item,**data))[1])
+        for value in (None,dict(self.item,eTag="different"),dict(self.item,id="other"),TrialError("HTTP400")):
+            job.optional_item=Mock(side_effect=[value,self.item])
+            self.assertIs(compare_expansion(job,"p",self.child,self.item,wanted,(Lock(),{})),self.item)
+            self.assertEqual(job.optional_item.call_count,2)
+        job.optional_item=Mock(side_effect=TrialError("HTTP429"))
+        with self.assertRaisesRegex(TrialError,"HTTP429"):
+            compare_expansion(job,"p",self.child,self.item,wanted,(Lock(),{}))
+        self.assertEqual(job.optional_item.call_count,1)
+
     def test_source_transfer_has_no_content_hash(self):
         graph=Mock()
         graph.collection.return_value=[self.version]
