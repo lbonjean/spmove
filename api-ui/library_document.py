@@ -7,6 +7,16 @@ from trial_import import Trial, TrialError
 from copy_timing import timed
 
 
+def import_context(state):
+    """Keep live coordinator statistics and errors out of new direct imports."""
+    if not state.get("sync"):
+        return state
+    fields = ("site", "sourcetenant", "desttenant", "sourceclient", "destclient",
+              "sourcesite", "destsite", "sourcedrive", "destdrive", "submitter", "upn",
+              "authormapjob", "mapalias", "mapobject", "maplogin", "sync", "versionmode", "parallel")
+    return {key:state[key] for key in fields if key in state}
+
+
 def advance(job, progress, outcome, initial, factory=None):
     from job_worker import cleanup
     state = outcome.setdefault("import", initial)

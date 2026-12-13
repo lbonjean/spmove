@@ -444,7 +444,7 @@ class LibraryJob(Trial):
             if outcome.get("outcome"):
                 return
         child_id = str(uuid5(UUID(self.job), row.get("workid", row["id"])))
-        initial = dict(self.state, job=child_id, kind="library-document", parent=self.job, phase="requested",
+        initial = dict(library_document.import_context(self.state), job=child_id, kind="library-document", parent=self.job, phase="requested",
             sourceitem=row["id"], sourceetag=row["etag"], file=quote(row["path"].rsplit("/", 1)[-1], safe=""), encodedfile="yes")
         for key in ("ended", "selected", "selectedbytes", "compatible", "scanned", "cleaned"):
             initial.pop(key, None)

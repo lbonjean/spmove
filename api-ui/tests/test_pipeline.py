@@ -40,6 +40,22 @@ class PipelineTests(TestCase):
         self.assertTrue(parent.plan(self.job,self.progress,self.rows))
         return parent.initial(self.job,self.progress,self.progress["pipeline"][0])
 
+    def test_new_package_inherits_identity_and_mapping_without_coordinator_reports(self):
+        private=dict(sourceclient=str(uuid4()),destclient=str(uuid4()),upn="demo@example.invalid",
+                     authormapjob=str(uuid4()),parallel="6")
+        reports=dict(diagnostics="not member evidence",ratewindow="x"*1344,created="700",timing="download=100",
+                     limited="",error="old",packagephase="submitted",cleaned="yes",sampledstopped="yes")
+        self.job.state.update(**private,**reports)
+        self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
+        data=self.group()
+        self.assertTrue(worker.bound(self.job,data,data["key"]))
+        for result in data["local"]["outcomes"].values():
+            state=result["import"]
+            self.assertEqual({k:state[k] for k in private},private)
+            self.assertFalse(set(state).intersection(reports))
+            self.assertTrue(state["trustImport"])
+        self.assertEqual({k:self.job.state[k] for k in reports},reports)
+
     def test_isolated_members_and_recover_missing_notification_before_merging(self):
         self.group()
         plans=self.progress["pipeline"]
