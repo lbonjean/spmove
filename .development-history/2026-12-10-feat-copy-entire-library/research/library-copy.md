@@ -316,3 +316,9 @@ From 23:07:52 UTC on Dec 12 to 00:08:01 UTC on Dec 13, the SWA job counters move
 ### Isolated import omissions, 2026-12-13
 
 Three JPEGs belonged to separate closed packages of 102, 65 and 34 members. Each had one reported error, one fewer file than requested and successful publication of every other member. The error category alone cannot establish absence. Check both the staging path and intended SharePoint file ID for explicit absence, bracket this with final-path checks and require unchanged source identity and revision. Persist a single separate assignment under the coordinator lease. Force SHA-256 verification and preserve the original closed records. The Worker deployment completed at 00:13:38 UTC.
+
+### Destination change markers
+
+[Graph hashes](https://learn.microsoft.com/en-us/graph/api/resources/hashes?view=graph-rest-1.0) documents quickXorHash as a change marker. For a new unsampled metadata-only publication, compare the Graph marker returned with the ETag-bound staging read against both final reads when the move advances cTag. Require stable final cTag, size, identity and revision audit. A mismatched staging marker, missing move acknowledgement or changed checksum cannot qualify. Keep the metadata-only baseline and require full checks before any future replacement. No new HTTP calls or cryptographic assurance are implied.
+
+Before this rollout, Application Insights showed mean invocation durations over approximately 30 minutes of 35.3 seconds for verification, 30.9 for import, 23.4 for download, 10.5 for polling and 4.0 for packaging. These measurements include different batch sizes and retry paths. They cannot be added to estimate per-document latency.

@@ -1,5 +1,6 @@
 """Durable library preview and new-file copy using verified, isolated document imports."""
 from concurrent.futures import ThreadPoolExecutor
+import base64
 import gzip
 import hashlib
 import json
@@ -21,6 +22,17 @@ import folder_metadata
 import library_batches
 import library_document
 import replacement
+
+def quick_xor(item):
+    """Graph change marker only. Never count it as a cryptographic check."""
+    try:
+        value=item["file"]["hashes"]["quickXorHash"]
+        if isinstance(value,str) and len(value)==28 and len(base64.b64decode(value,validate=True))==20:
+            return value
+    except (KeyError,TypeError,ValueError):
+        pass
+    return None
+
 
 SCAN_BATCHES = 4
 
@@ -454,8 +466,16 @@ class LibraryJob(Trial):
                 or child.state.get("phase")!="verified" or not proof.get("ctag")
                 or not proof.get("etag") or proof["etag"]!=staged.get("eTag")
                 or not final.get("eTag") or not proof.get("id")
-                or any(item.get("id")!=proof["id"] or item.get("cTag")!=proof["ctag"]
-                       for item in (staged,final))):
+                or staged.get("cTag")!=proof["ctag"] or not final.get("cTag")
+                or any(item.get("id")!=proof["id"] for item in (staged,final))):
+            return False
+        # The staging ETag binds this read to the verified revision. For an
+        # unselected metadata check the move may advance the content tag.
+        before,after=quick_xor(staged),quick_xor(final)
+        if before and after and before!=after:
+            return False
+        if final["cTag"]!=proof["ctag"] and (child.state.get("assurance")!="metadata"
+                or not before or before!=after or staged.get("size")!=final.get("size")):
             return False
         observed=proof["revision"]
         if final.get("size")!=observed["bytes"] or (child.state.get("assurance")!="metadata"
@@ -500,7 +520,7 @@ class LibraryJob(Trial):
         staged = None
         if not existing:
             staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
-                                  "?$select=id,eTag,cTag,sharepointIds")
+                                  "?$select=id,eTag,cTag,size,file,sharepointIds")
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
                 raise TrialError("StagedIdentityMismatch")
             if not child.state.get("destinationetag") or not staged.get("eTag"):
@@ -565,7 +585,8 @@ class LibraryJob(Trial):
             outcome.update(outcome="failed", reason="PublishedVerificationMismatch")
             return
         if reused:
-            if after.get("cTag")!=existing["cTag"] or after.get("size")!=existing["size"]:
+            if (after.get("cTag")!=existing["cTag"] or after.get("size")!=existing["size"]
+                    or (quick_xor(existing) and quick_xor(after)!=quick_xor(existing))):
                 outcome.update(outcome="failed",reason="PublishedVerificationMismatch")
                 return
             outcome["contentverified"]=("metadata" if child.state.get("assurance")=="metadata"

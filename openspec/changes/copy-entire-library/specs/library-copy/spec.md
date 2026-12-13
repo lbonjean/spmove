@@ -209,6 +209,11 @@ The job owner MAY opt into random SHA-256 spot checks for new current-only files
 - **THEN** allow conditional publication and verify stable identity, content marker and audit metadata at the final path
 - **AND** report metadata-only publications separately from hashed publications and require full original hash verification before a later skip or replacement
 
+#### Scenario: A move advances the content tag outside the sample
+- **WHEN** a new unsampled metadata-only file retains its verified staging ETag before an acknowledged move and the final content tag advances
+- **THEN** accept a matching valid Graph quickXorHash across staging and both stable final reads as the content marker only with unchanged identity, size and audited revision
+- **AND** keep the metadata-only designation and full verification requirement for later replacement or skip
+
 #### Scenario: Content continuity cannot be established
 - **WHEN** the content marker is missing or changes during publication, or the move acknowledgement was lost
 - **THEN** require full destination readback before recording success

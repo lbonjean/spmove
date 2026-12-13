@@ -518,6 +518,34 @@ class SyncTests(TestCase):
         self.assertEqual(child.verified_label,"1.0")
         self.assertEqual(progress["outcomes"]["doc"]["outcome"],"created")
 
+    def test_only_unsampled_metadata_can_use_a_stable_graph_hash_across_a_move(self):
+        progress,child,_=self.proof_setup()
+        staged=dict(self.new,file={"hashes":{"quickXorHash":"A"*27+"="}})
+        final=dict(staged,cTag="advanced")
+        self.assertFalse(self.job.unchanged_content(child,staged,final))
+        child.state.update(assurance="metadata")
+        self.assertTrue(self.job.unchanged_content(child,staged,final))
+        for change in (dict(file={}),dict(file={"hashes":{"quickXorHash":"!"*28}}),
+                       dict(file={"hashes":{"quickXorHash":"B"*26+"A="}}),
+                       dict(cTag=None),dict(size=4),dict(id="other")):
+            self.assertFalse(self.job.unchanged_content(child,staged,dict(final,**change)))
+        self.assertFalse(self.job.unchanged_content(child,dict(staged,eTag="changed"),final))
+
+    def test_metadata_only_publication_requires_matching_marker_on_second_read(self):
+        for changed in (False,True):
+            progress,child,_=self.proof_setup()
+            child.state.update(assurance="metadata")
+            child.job="child"
+            self.new.update(file={"hashes":{"quickXorHash":"A"*27+"="}})
+            final=dict(self.new,cTag="advanced",eTag="final")
+            self.job.optional_item.side_effect=[final,dict(final,file={}) if changed else final]
+            self.job.publish(self.row,progress,child,None)
+            self.job.revalidate.assert_not_called()
+            result=progress["outcomes"]["doc"]
+            self.assertEqual(result["outcome"],"failed" if changed else "created")
+            if not changed:
+                self.assertEqual(result["contentverified"],"metadata")
+
     def test_changed_marker_metadata_or_history_requires_full_readback(self):
         progress,child,version=self.proof_setup()
         for change in (dict(cTag="different"),dict(cTag=None),dict(size=4),dict(id="other")):
