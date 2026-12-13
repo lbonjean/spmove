@@ -218,3 +218,17 @@ The job owner MAY opt into random SHA-256 spot checks for new current-only files
 - **AND** all original package members were fully verified and created
 - **THEN** permit a private operator review bound to the exact stop marker revision to restore the existing sampling choice
 - **AND** retain the original evidence and invalidate the review on any new stop
+
+### Requirement: Recover an omitted image from a closed import
+
+A current-only job MAY retry a missing JPEG once as a new, isolated package when a terminal SharePoint import reports exactly one omission. The worker SHALL retain the old evidence and require full verification of the new import.
+
+#### Scenario: Confirmed omission
+- **WHEN** all siblings have been published and the failed member has no publication intent or prior destination
+- **AND** the original source path, identity and ETag still match and both the staging path and expected SharePoint file UUID return 404
+- **AND** the final path is absent before and after the checks
+- **THEN** checkpoint a fresh singleton identity before notification and keep the failure counted until resolved
+
+#### Scenario: Inconclusive evidence
+- **WHEN** an import result is uncertain, an identity differs, a destination is present or recovery was already attempted
+- **THEN** do not issue another import for the omission

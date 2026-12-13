@@ -19,6 +19,7 @@ import library_package
 import sync_recovery
 import staging_recheck
 import pipeline_parent
+import missing_import
 import pipeline_buffer
 from library_inventory import component, compatible, revisions
 from library_job import DestinationReader, claim_destination
@@ -419,6 +420,9 @@ def run(job, save):
         if staging_recheck.revisit(job,progress):
             job.checkpoint(progress)
             report(save,progress)
+            return
+        if missing_import.schedule(job,progress):
+            pipeline_parent.reconcile(job,progress,save)
             return
         job.report(f"sync/results/{cursor['page']}.json",dict(outcomes=pipeline_buffer.complete_results(job,outcomes), warnings=progress["warnings"],
                     removed=batch["removed"], documents=batch["documents"], folders=batch["folders"]))

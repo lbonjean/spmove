@@ -23,7 +23,7 @@ def eligible(row, result):
                    and not state.get("error") and not state.get("destinationetag"))))))
 
 
-def inspect(job, row, result):
+def inspect(job, row, result, *, missing_only=False):
     state = result["import"]
     identity = str(uuid5(UUID(job.job),row["workid"]))
     if (state.get("job") != identity or result.get("child") != identity or state.get("parent") != job.job
@@ -53,6 +53,16 @@ def inspect(job, row, result):
         return "identity"
     url = (GRAPH+"/drives/"+segment(state["destdrive"])+"/items/"+segment(intent["folderId"])+
            ":/"+segment(name)+"?$select=id,eTag,sharepointIds,parentReference")
+    if missing_only:
+        for missing_url in (url,job.site+"/_api/web/GetFileById('"+expected+"')?$select=UniqueId"):
+            try:
+                job.request("missing-import",missing_url)
+            except TrialError as error:
+                if error.code!="HTTP404":
+                    raise
+            else:
+                return "present"
+        return "missing" if job.optional_item(row["path"]) is None else "occupied"
     item = job.request("recheck-stage",url)
     if (not item.get("id") or item.get("sharepointIds",{}).get("listItemUniqueId") != expected or not item.get("eTag")
             or item.get("parentReference",{}).get("id") != intent["folderId"]):

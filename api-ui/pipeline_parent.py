@@ -6,6 +6,7 @@ from uuid import UUID
 from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
 
 import library_package
+import missing_import
 import pipeline_buffer as buffer
 import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
@@ -124,6 +125,8 @@ def adopt(job,progress):
 def refill(job,progress,*,look_ahead=False):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
     from library_sync import ensure_folder
+    if missing_import.schedule(job,progress):
+        return True
     prepared=duplicates=unprepared=oversize=0
     active={key for group in progress["pipeline"] for key in group["ids"]}
     rows=progress["batch"]["documents"]
@@ -213,6 +216,8 @@ def initial(job,progress,group):
                batch=dict(documents=rows),outcomes={},warnings={},
                sync=dict(mode=progress["sync"]["mode"],timing={}))
     library_package.initialize(job,local,rows)
+    if len(rows)==1 and rows[0].get("omission"):
+        local["outcomes"][rows[0]["id"]]["retrying"]="failed"
     if local["package"] != dict(ids=group["ids"],child=group["child"]):
         raise TrialError("PackageIdentityMismatch")
     return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
@@ -302,7 +307,10 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
             # Never reuse an abandoned staging identity or submit a partially prepared manifest.
             for key in local["package"]["ids"]:
                 row=rows[key]
-                row.update(serial=True,workid=row["workid"]+"/serial")
+                if row.get("omission"):
+                    progress["outcomes"][key]=dict(outcome="failed",reason="ImportErrors")
+                else:
+                    row.update(serial=True,workid=row["workid"]+"/serial")
         elif data["step"]=="done":
             if any(not item.get("outcome") for item in local["outcomes"].values()):
                 raise TrialError("IncompletePackage")

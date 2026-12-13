@@ -175,7 +175,7 @@ def advance(job,data,save):
         return "readback",0
     if step!="verify":
         raise TrialError("InvalidPackageStage")
-    if state["phase"]=="imported":
+    if state["phase"]=="imported" and not any(r.get("omission") for r in progress["batch"]["documents"]):
         import sample_check
         if sample_check.prepare(job,package,data,save)=="retry":
             return "verify",30
