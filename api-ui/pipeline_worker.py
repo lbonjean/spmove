@@ -212,6 +212,18 @@ def set_parallel(job,data,pressure,hard_until,until):
             job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"
 
 
+def overlap_notice(data):
+    """Only the first healthy status event of a flagged sole import."""
+    if (not data.get("overlapProbe") or data.get("admitted")!=1 or data.get("polls")!=1
+            or data.get("limited") or data.get("error")):
+        return False
+    state=data["local"]["package"].get("import",{})
+    clock=data.get("serviceClock",{})
+    return (state.get("phase")=="submitted" and bool(state.get("importid"))
+            and state.get("lastevent") in ("JobStart","JobProgress")
+            and bool(clock.get("JobStart")) and not any(clock.get(k) for k in ("JobEnd","ambiguous","issue")))
+
+
 def consume(stage,body):
     from job_worker import clients,control_properties
     parent,key=(str(UUID(v)) for v in body.decode().split("/"))
@@ -224,6 +236,7 @@ def consume(stage,body):
             data=store.read(blob)
             if data["step"]!=stage or data["due"]>time():
                 return
+            first_poll=stage=="status" and not data.get("polls")
             state=control_properties(blobs,blobs.get_container_client("spmove-job-"+parent)).metadata
             if (state.get("job")!=parent or state.get("phase")!="preparing" or state.get("kind")!="library"
                     or state.get("sync") not in ("current","changes","history")):
@@ -307,7 +320,8 @@ def consume(stage,body):
             save(data)
         if data["step"] in store.STAGES:
             store.send(credential,parent,key,data["step"],data["due"]-time())
-        # A new acknowledgement can open another slot. A status poll alone
-        # provides no additional admission evidence.
-        if data["step"] not in store.STAGES or (stage,data["step"]) in (("download","package"),("import","status")):
+        # A marked first service observation can make a bounded overlap
+        # eligible. The coordinator must check the live publication backlog.
+        if (data["step"] not in store.STAGES or (stage,data["step"]) in (("download","package"),("import","status"))
+                or (first_poll and data["step"]=="status" and overlap_notice(data))):
             store.send(credential,parent)

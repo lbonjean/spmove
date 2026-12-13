@@ -52,9 +52,16 @@ def matches(child, item, drive):
                 child.metadata_fallback="list-version-author"
             observed.append(dict(label=label,bytes=size,authorId=author,utc=instant))
             child.metadata_fields="version-list"
-        child.metadata_fields="comparison"
-        mode = child.state["versionmode"]
-        result = compare_selected(source, observed, child.saved("resolutions.json"), mode, metadata_only=True)
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return False
+    return compare_observed(child,source,observed)
+
+
+def compare_observed(child,source,observed):
+    child.metadata_fields="comparison"
+    mode=child.state["versionmode"]
+    try:
+        result=compare_selected(source,observed,child.saved("resolutions.json"),mode,metadata_only=True)
     except (ValueError, KeyError, TypeError, AttributeError):
         return False
     child.metadata_fields=",".join(sorted({d["field"] for d in result["differences"]}))
@@ -71,7 +78,7 @@ def expanded_revision(item):
     versions=item.get("versions")
     if not isinstance(versions,list):
         return "absent",None
-    if len(versions)!=1:
+    if len(versions)!=1 or item.get("versions@odata.count",1)!=1:
         return "count",None
     version=versions[0]
     if (not isinstance(version,dict) or version.get("id")!="1.0"
@@ -84,9 +91,26 @@ def expanded_revision(item):
         return "metadata",None
 
 
+def read_expansion(job,path,existing,wanted):
+    from trial_import import TrialError
+    try:
+        after=job.optional_item(path,expand_versions=True)
+    except TrialError as error:
+        if error.code not in ("HTTP400","HTTP403","HTTP405","HTTP501"):
+            raise
+        return error.code,None,None
+    if (not isinstance(after,dict) or after.get("id")!=existing.get("id") or after.get("eTag")!=existing.get("eTag")
+            or not isinstance(after.get("sharepointIds"),dict) or after["sharepointIds"].get("listItemUniqueId")!=wanted):
+        return "identity",None,None
+    status,revision=expanded_revision(after)
+    # Never carry expanded records or download URLs into a publication record.
+    safe={k:after[k] for k in ("id","name","eTag","cTag","size","file","folder","sharepointIds","parentReference",
+                               "remoteItem","package") if k in after}
+    return status,revision,safe
+
+
 def compare_expansion(job,path,child,existing,wanted,stats):
     """Measure the expanded final path projection after an independent check."""
-    from trial_import import TrialError
     # Called only by the leased verifier. The lock protects counts, never I/O.
     lock,counts=stats
     with lock:
@@ -95,24 +119,39 @@ def compare_expansion(job,path,child,existing,wanted,stats):
             counts["requests"]=counts.get("requests",0)+1
     if not probe:
         return job.optional_item(path)
-    try:
-        after=job.optional_item(path,expand_versions=True)
-    except TrialError as error:
-        if error.code not in ("HTTP400","HTTP403","HTTP405","HTTP501"):
-            raise
-        after=None
-        status=error.code
-    else:
-        status,revision=expanded_revision(after)
-        if (not isinstance(after,dict) or after.get("id")!=existing.get("id") or after.get("eTag")!=existing.get("eTag")
-                or not isinstance(after.get("sharepointIds"),dict) or after["sharepointIds"].get("listItemUniqueId")!=wanted):
-            status="identity"
-            after=None
-        elif revision:
-            status="match" if revision==vars(child).get("verified_metadata") else "different"
+    status,revision,after=read_expansion(job,path,existing,wanted)
+    if revision:
+        status="match" if revision==vars(child).get("verified_metadata") else "different"
     with lock:
         counts[status]=counts.get(status,0)+1
-    if after is None:
-        return job.optional_item(path)
-    return {k:after[k] for k in ("id","name","eTag","cTag","size","file","folder","sharepointIds","parentReference")
-            if k in after}
+    return after or job.optional_item(path)
+
+
+def combined_check(job,path,child,existing,wanted,stats):
+    """Combine the final path and version reads only on a fresh current move."""
+    from staging_names import notebook
+    if (job.state.get("sync")!="current" or job.state.get("versionmode")!="current"
+            or child.state.get("trustImport") is not True or child.state.get("versionmode")!="current"
+            or child.state.get("phase")!="verified" or child.state.get("parent")!=job.job
+            or not child.state.get("package") or child.state.get("partial") or notebook(path)):
+        return None
+    lock,counts=stats
+    with lock:
+        if counts.get("requests")!=3 or counts.get("match")!=3 or counts.get("disagreed") or counts.get("fallback"):
+            return None
+    _,revision,after=read_expansion(job,path,existing,wanted)
+    parent=after.get("parentReference") if after else None
+    if (not revision or not isinstance(parent,dict) or parent.get("driveId")!=job.state["destdrive"]
+            or not parent.get("id") or parent["id"]!=existing["parentReference"]["id"]
+            or not isinstance(after.get("file"),dict) or "remoteItem" in after or "folder" in after or "package" in after
+            or after.get("name")!=path.rsplit("/",1)[-1] or type(after.get("size")) is not int
+            or after["size"]!=existing["size"] or not after.get("cTag") or after["cTag"]!=existing["cTag"]):
+        with lock:
+            counts["fallback"]=counts.get("fallback",0)+1
+        return None
+    source=child.saved("inventory.json")["revisions"]
+    verified=compare_observed(child,source,[revision])
+    key="combined" if verified else "disagreed"
+    with lock:
+        counts[key]=counts.get(key,0)+1
+    return verified,after

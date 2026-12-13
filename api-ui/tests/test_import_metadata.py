@@ -77,6 +77,101 @@ class TrustTests(TestCase):
             compare_expansion(job,"p",self.child,self.item,wanted,(Lock(),{}))
         self.assertEqual(job.optional_item.call_count,1)
 
+    def test_three_matching_independent_reads_allow_one_final_request_for_new_moves_only(self):
+        from threading import Lock
+        from import_metadata import combined_check, compare_expansion
+        job=LibraryJob(dict(self.state,job=str(uuid4())),Mock(),Mock())
+        self.child.state.update(phase="verified",parent=job.job,package=str(uuid4()))
+        moved=dict(self.item,name="doc",parentReference=dict(id="p",driveId="dst"),cTag="new")
+        expanded=dict(moved,versions=[self.version],**{"@microsoft.graph.downloadUrl":"private"})
+        wanted=self.item["sharepointIds"]["listItemUniqueId"]
+        counts={}
+        stats=(Lock(),counts)
+        job.optional_item=Mock(return_value=expanded)
+        self.child.request=Mock(return_value={"value":[self.version]})
+        for n in range(249):
+            result=combined_check(job,"folder/doc",self.child,moved,wanted,stats)
+            if n<3:
+                self.assertIsNone(result)
+                self.assertTrue(job.revalidate(self.child,moved))
+                self.assertEqual(compare_expansion(job,"folder/doc",self.child,moved,wanted,stats),moved)
+            else:
+                self.assertEqual(result,(True,moved))
+        self.assertEqual(counts,dict(requests=3,match=3,combined=246))
+        self.assertEqual(self.child.request.call_count,3)
+        self.assertEqual(job.optional_item.call_count,249)
+        self.assertEqual(self.child.verified_label,"1.0")
+        for key,value in (("parent","other"),("partial",True),("package",None),("phase","imported"),
+                          ("trustImport",False),("versionmode","history")):
+            with patch.dict(self.child.state,{key:value}):
+                self.assertIsNone(combined_check(job,"folder/doc",self.child,moved,wanted,stats))
+        with patch.dict(job.state,sync="changes"):
+            self.assertIsNone(combined_check(job,"folder/doc",self.child,moved,wanted,stats))
+        self.assertIsNone(combined_check(job,"doc.one",self.child,moved,wanted,stats))
+        self.assertEqual(job.optional_item.call_count,249)
+
+    def test_combined_read_demands_one_complete_bound_version_and_rejects_bad_metadata(self):
+        from threading import Lock
+        from import_metadata import combined_check
+        job=LibraryJob(dict(self.state,job=str(uuid4())),Mock(),Mock())
+        self.child.state.update(phase="verified",parent=job.job,package=str(uuid4()))
+        moved=dict(self.item,name="doc",parentReference=dict(id="p",driveId="dst"),cTag="new")
+        expanded=dict(moved,versions=[self.version])
+        wanted=self.item["sharepointIds"]["listItemUniqueId"]
+        for change in (dict(id="other"),dict(cTag="other"),dict(eTag="other"),dict(name="foreign"),
+                       dict(parentReference=dict(id="x",driveId="dst")),dict(parentReference=dict(id="p",driveId="other")),
+                       dict(remoteItem={}),dict(folder={}),dict(package={}),dict(file=None),dict(size=6),
+                       dict(sharepointIds={"listItemUniqueId":str(uuid4())}),dict(versions=[]),
+                       {"versions@odata.nextLink":"private"},{"versions@odata.count":2},
+                       dict(versions=[dict(self.version,lastModifiedBy={})])):
+            counts=dict(requests=3,match=3)
+            job.optional_item=Mock(return_value=dict(expanded,**change))
+            for _ in range(2):
+                self.assertIsNone(combined_check(job,"folder/doc",self.child,moved,wanted,(Lock(),counts)))
+            self.assertEqual(counts["fallback"],1)
+            self.assertEqual(job.optional_item.call_count,1)
+        for change,field in ((dict(lastModifiedBy={"user":{"id":"foreign"}}),"authorId"),
+                              (dict(lastModifiedDateTime="2026-01-02T00:00:00Z"),"utc")):
+            counts=dict(requests=3,match=3)
+            job.optional_item=Mock(return_value=dict(expanded,versions=[dict(self.version,**change)]))
+            self.assertEqual(combined_check(job,"doc",self.child,moved,wanted,(Lock(),counts)),(False,moved))
+            self.assertEqual(self.child.metadata_fields,field)
+            self.assertEqual(counts["disagreed"],1)
+
+    def test_move_with_combined_confirmation_records_baseline_only_on_full_success(self):
+        from threading import Lock
+        job=LibraryJob(dict(self.state,job=str(uuid4())),Mock(),Mock())
+        job.version_probe=(Lock(),dict(requests=3,match=3))
+        child=self.child
+        child.state.update(phase="verified",parent=job.job,package=str(uuid4()),lastInPackage=False,
+                           destinationetag="before")
+        child.request=Mock(side_effect=AssertionError("unexpected additional read"))
+        row=dict(path="folder/doc",id="source",etag="original",versions=[dict(bytes=5)])
+        moved=dict(self.item,name="doc",parentReference=dict(id="p",driveId="dst"),cTag="new")
+        staged=dict(self.item,eTag="before")
+        target=Mock()
+        job.baseline_blob=Mock(return_value=target)
+        for conflict in (False,True):
+            job.request=Mock(side_effect=[staged,moved])
+            version=dict(self.version,lastModifiedBy={"user":{"id":"foreign"}}) if conflict else self.version
+            job.optional_item=Mock(return_value=dict(moved,versions=[version]))
+            outcome={"import":child.state}
+            progress=dict(inline=True,folders={"folder":{"id":"p"}},outcomes={"source":outcome})
+            job.publish(row,progress,child,None)
+            job.optional_item.assert_called_once_with("folder/doc",expand_versions=True)
+            self.assertEqual(job.request.call_args.kwargs,dict(method="PATCH",etag="before"))
+            self.assertIn("conflictBehavior=fail",job.request.call_args.args[1])
+            self.assertTrue(outcome["moveobserved"])
+            if conflict:
+                self.assertEqual(outcome["reason"],"PublishedVerificationMismatch")
+                self.assertNotIn("written",outcome)
+                self.assertEqual(outcome["import"]["fields"],"authorId")
+            else:
+                self.assertEqual((outcome["outcome"],outcome["contentverified"],outcome["written"]),("created","metadata",5))
+        target.upload_blob.assert_called_once()
+        self.assertIn(b'"destinationlabel": "1.0"',target.upload_blob.call_args.args[0])
+        self.assertNotIn(b'versions',target.upload_blob.call_args.args[0])
+
     def test_source_transfer_has_no_content_hash(self):
         graph=Mock()
         graph.collection.return_value=[self.version]

@@ -2158,6 +2158,42 @@ class PipelineTests(TestCase):
                 self.assertFalse(worker.admitted_service_warning(self.job,data,pressure))
         self.assertEqual(store.deadline(self.job,"service-pressure"),0)
 
+    @patch.object(store,"send")
+    @patch.object(parent,"time",return_value=1000)
+    def test_schedule_a_single_owner_recheck_after_the_actual_recovery_deadline(self,now,send):
+        cursor=self.progress["sync"]
+        cursor.update(importwindow=dict(limit=1,success=1),verifywindow=dict(limit=2,success=0),probeafter=1018)
+        self.job.transfer_limits=dict(download=2,upload=4)
+        item=dict(phase="submitted",importid=str(uuid4()))
+        active=dict(step="status",local=dict(package={"import":item}))
+        pending=[active,dict(step="prepared"),dict(step="prepared")]
+        for obj,change in ((self.job.state,dict(sync="history")),(self.job.state,dict(limited="HTTP429")),
+                           (vars(self.job),dict(download_paused=True)),(vars(self.job),dict(destination_paused=True)),
+                           (cursor,dict(probeafter=1061)),(cursor,dict(probeafter=999)),(item,dict(lastevent="JobError")),
+                           (active,dict(polls=4)),(active,dict(step="import")),(item,dict(importid=None)),
+                           (self.job.transfer_limits,dict(upload=1)),(pending[1],dict(step="download"))):
+            with patch.dict(obj,change):
+                parent.schedule_probe(self.job,self.progress,pending)
+        send.assert_not_called()
+        parent.schedule_probe(self.job,self.progress,pending)
+        saved=self.job.progress()
+        self.assertEqual(saved["sync"]["scheduledProbe"],1018)
+        self.assertEqual(saved["sync"]["importwindow"],dict(limit=1,success=1))
+        parent.schedule_probe(self.job,saved,pending)
+        send.assert_called_once_with(self.job.credential,self.uid,delay=18)
+
+    def test_first_healthy_poll_can_request_only_a_marked_overlap_recheck(self):
+        item=dict(phase="submitted",lastevent="JobProgress",importid=str(uuid4()))
+        clock=dict(JobStart="start")
+        data=dict(overlapProbe=True,admitted=1,polls=1,serviceClock=clock,local=dict(package={"import":item}))
+        self.assertTrue(worker.overlap_notice(data))
+        for obj,change in ((item,dict(phase="imported")),(item,dict(lastevent="JobError")),(item,dict(importid=None)),
+                           (data,dict(polls=2)),(data,dict(admitted=2)),(data,dict(overlapProbe=False)),
+                           (data,dict(limited="quota")),(data,dict(error="SharedBackoff")),
+                           (clock,dict(ambiguous=True)),(clock,dict(issue=True)),(clock,dict(JobEnd="end"))):
+            with patch.dict(obj,change):
+                self.assertFalse(worker.overlap_notice(data))
+
     def test_expired_backoff_clears_on_progress_but_preserves_new_pressure(self):
         data=self.group()
         data.update(limited="HTTP429",error="HTTP429",attempts=1,due=150,resumeReaders=3)

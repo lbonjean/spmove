@@ -353,6 +353,34 @@ def check_preparation(job,pending,limit,started):
             return
 
 
+def schedule_probe(job,progress,pending):
+    """Recheck a sole acknowledged import at the next permitted probe."""
+    cursor=progress["sync"]
+    due=cursor.get("probeafter",0)
+    remaining=due-time()
+    if (job.state.get("sync")!="current" or job.state.get("limited")
+            or not 0<remaining<=60 or cursor.get("scheduledProbe")==due
+            or cursor["importwindow"]["limit"]!=1 or buffer.occupied(pending)!=1
+            or vars(job).get("transfer_limits",{}).get("upload",1)<2
+            or vars(job).get("destination_paused") or vars(job).get("download_paused")
+            or sum(d["step"]=="prepared" for d in pending)<2
+            or sum(d["step"]=="readback" for d in pending)>=cursor["verifywindow"]["limit"]
+            or any(d.get("error") or d.get("limited") for d in pending)):
+        return
+    active=next((d for d in pending if d["step"]=="status"),None)
+    if not active or active.get("polls",0)>=4:
+        return
+    state=active["local"]["package"].get("import",{})
+    if (state.get("phase")!="submitted" or not state.get("importid") or state.get("lastevent")=="JobError"
+            or state.get("partial") or state.get("error")):
+        return
+    # This wake-up carries only the parent ID. It cannot grant an import
+    # reservation or alter the status poll interval. Timer recovery remains.
+    cursor["scheduledProbe"]=due
+    job.checkpoint(progress)
+    store.send(job.credential,job.job,delay=max(4,due-time()))
+
+
 def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
@@ -483,6 +511,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 if previous.get("stage")!=stage or time()-previous["at"]>=60:
                     store.send(job.credential,job.job,key,stage)
                     notified[key]=dict(stage=stage,at=time())
+        if not cooling and len(remaining)==len(pending):
+            schedule_probe(job,progress,pending)
         if first_pass and not cooling and not job.state.get("limited") and not vars(job).get("destination_paused"):
             from import_diagnostics import review
             from notebook_check import inspect_stopped_section

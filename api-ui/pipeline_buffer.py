@@ -526,6 +526,10 @@ def release(job,pending,limit,verify_limit=2):
             else:
                 used+=1
                 current.update(step="import",admitted=used,admittedAt=time())
+                if (keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY
+                        and waiting in (MAX_VERIFY,MAX_VERIFY+1)
+                        and any(d is not data and d["step"]=="prepared" for d in pending)):
+                    current["overlapProbe"]=True
             save(current)
             data.update(current)
 
