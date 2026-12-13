@@ -936,6 +936,30 @@ class PipelineTests(TestCase):
         self.job.download_paused=False
         self.assertEqual(buffer.capacity(self.job,cursor,states),2)
 
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_recent_clean_import_can_overlap_upload_while_waiting_for_publication(self,clock):
+        import pipeline_buffer as buffer
+        cursor=dict(importwindow=dict(limit=1,success=0),probeafter=1000)
+        state=dict(phase="imported",importid=str(uuid4()))
+        group=dict(step="readback",admitted=1,submittedAt=865,terminalObservedAt=991,
+                   local=dict(package={"import":state},outcomes={"a":{"import":{"phase":"preparing"}}}))
+        active=dict(step="status",local=dict(package={"import":dict(phase="submitted",importid=str(uuid4()))}))
+        states=[active,group,dict(step="prepared")]
+        for change in (dict(submittedAt=600),dict(terminalObservedAt=860),dict(error="SharedBackoff"),dict(admitted=2)):
+            with patch.dict(group,change):
+                self.assertEqual(buffer.capacity(self.job,cursor,states),1)
+        with patch.dict(group["local"]["outcomes"]["a"],outcome="failed"):
+            self.assertEqual(buffer.capacity(self.job,cursor,states),1)
+        self.assertEqual(buffer.capacity(self.job,cursor,states+[dict(step="readback")]),1)
+        with patch.dict(state,partial=True):
+            self.assertEqual(buffer.capacity(self.job,cursor,states),1)
+        self.job.download_paused=True
+        self.assertEqual(buffer.capacity(self.job,cursor,states),1)
+        self.job.download_paused=False
+        self.assertEqual(buffer.capacity(self.job,cursor,states),2)
+        self.assertEqual(cursor["importwindow"]["success"],0)
+        self.assertNotIn("outcome",group["local"]["outcomes"]["a"])
+
     def test_pre_dispatch_split_can_restart_empty_pipeline_without_claiming_submitted_rows(self):
         for row in self.rows:
             row.update(serial=True,workid=row["workid"]+"/serial")

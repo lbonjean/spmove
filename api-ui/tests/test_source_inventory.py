@@ -27,6 +27,15 @@ class Source:
 
 
 class InventoryTests(unittest.TestCase):
+    def test_known_size_mismatch_never_requests_content(self):
+        from unittest.mock import Mock
+        graph=Source()
+        graph.open=Mock()
+        with self.assertRaisesRegex(ValueError,"Revision size changed"):
+            inventory(graph,"site","library","item",mode="current",expected_etag="same",
+                      scanned=dict(id="item",etag="same",versions=[dict(bytes=3)]))
+        graph.open.assert_not_called()
+
     def test_staged_path_lookup_preserves_full_history_hashing_and_live_postcheck(self):
         from unittest.mock import Mock
         item=dict(id="item",file={},size=7,eTag="same")

@@ -3,7 +3,7 @@ from unittest import TestCase
 from unittest.mock import Mock,patch
 from urllib.error import HTTPError
 
-from revision_diagnostics import observe,inspect_deferred,inspect_closed
+from revision_diagnostics import observe,inspect_deferred,inspect_closed,refresh_candidates
 
 
 class SizeChecks(TestCase):
@@ -19,9 +19,10 @@ class SizeChecks(TestCase):
                               (dict(current,remoteItem={}),"unconfirmed")]:
             self.reader.metadata.return_value=item
             result=dict(outcome="failed",reason="IncompleteRevision")
-            p=dict(batch=dict(documents=[self.row]),outcomes={"file":result})
+            p=dict(batch=dict(documents=[self.row]),outcomes={"file":result},sync={})
             inspect_closed(job,p)
             inspect_closed(job,p)
+            self.assertEqual(p["sync"].get("sizechecks",{}),{"xlsx":"changed"} if expected=="changed-size" else {})
             self.assertEqual(result,dict(outcome="failed",reason="IncompleteRevision",sourceAudit=expected))
         self.reader.open.assert_not_called()
         self.assertEqual(job.checkpoint.call_count,4)
@@ -30,6 +31,34 @@ class SizeChecks(TestCase):
         with self.assertRaises(HTTPError):
             inspect_closed(job,p)
         self.assertNotIn("sourceAudit",result)
+
+    def test_only_affected_pending_rows_are_refreshed_at_the_exact_path(self):
+        job=Mock(state=dict(sync="current",sourcedrive="drive"))
+        row=dict(self.row,serial=False,workid="2/file",deltaparent="dir")
+        p=dict(sync=dict(mode="current",page=2),outcomes={})
+        read=job.source.return_value.metadata
+        refresh_candidates(job,p,[row])
+        p["sync"]["sizechecks"]={"xlsx":"changed"}
+        for change in (dict(outcomes={"file":{"outcome":"failed"}}),dict(pipeline=[dict(ids=["file"])])):
+            refresh_candidates(job,dict(p,**change),[row])
+        for change in (dict(serial=True),dict(workid="2/file/individual"),dict(path="new.pdf"),dict(omission=True)):
+            refresh_candidates(job,p,[dict(row,**change)])
+        read.assert_not_called()
+        item=dict(self.item,name="a.xlsx",eTag="fresh",size=5,parentReference=dict(id="dir",driveId="drive"))
+        for change in (dict(id="other"),dict(name="b.xlsx"),dict(remoteItem={}),dict(size=-1),
+                       dict(parentReference=dict(id="other",driveId="drive")),dict(eTag="original")):
+            read.return_value=dict(item,**change)
+            candidate=dict(row)
+            refresh_candidates(job,p,[candidate])
+            self.assertEqual(candidate["etag"],"original")
+        read.reset_mock()
+        read.return_value=item
+        refresh_candidates(job,p,[row])
+        refresh_candidates(job,p,[row])
+        read.assert_called_once()
+        self.assertIn("/drives/drive/root:/folder/a.xlsx?",read.call_args.args[0])
+        self.assertEqual((row["etag"],row["priorETag"],row["versions"]),("fresh","original",[{"bytes":5}]))
+        self.assertEqual(p["outcomes"],{})
 
     def setUp(self):
         self.row=dict(id="file",path="folder/a.xlsx",etag="original",versions=[dict(bytes=3)],

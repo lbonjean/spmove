@@ -69,6 +69,23 @@ def verified_backlog(states,limit):
     return proven
 
 
+def recent_import(data,now):
+    """A clean JobEnd can justify overlap while publication is still pending."""
+    if data["step"] not in ("readback","verify") or data.get("admitted")!=1:
+        return False
+    local=data.get("local",{})
+    package=local.get("package",{})
+    state=package.get("import",{})
+    return (bool(local.get("outcomes")) and bool(data.get("submittedAt"))
+            and now-300<data["submittedAt"]<=data.get("terminalObservedAt",0)<=now
+            and state.get("phase") in ("imported","verified") and bool(state.get("importid"))
+            and not state.get("partial") and not state.get("error")
+            and not package.get("sampleFailure") and not package.get("deferred")
+            and all(result.get("outcome") in (None,"created")
+                    and result.get("import",{}).get("phase") not in ("failed","mismatch")
+                    for result in local["outcomes"].values()))
+
+
 def capacity(job,cursor,states):
     """Probe acknowledged imports separately from verified publications."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
@@ -105,8 +122,10 @@ def capacity(job,cursor,states):
     waiting=any(d["step"]=="readback" for d in states)
     # A full set of independently acknowledged jobs is evidence of admission
     # only. Never count them as completed or infer additional Graph capacity.
-    restart=(window["limit"]==1 and window["success"]>=1 and not vars(job).get("download_paused"))
-    if (not waiting and (restart or window["limit"]>=2) and window["limit"]<maximum
+    restart=(window["limit"]==1 and not vars(job).get("download_paused")
+             and (window["success"]>=1 or any(recent_import(d,now) for d in states)))
+    room=not waiting or (restart and sum(d["step"]=="readback" for d in states)<verify["limit"])
+    if (room and (restart or window["limit"]>=2) and window["limit"]<maximum
             and any(d["step"]=="prepared" for d in states)
             and not any(d.get("error") or d["step"] in ("uncertain","fallback") or
                         d.get("local",{}).get("package",{}).get("import",{}).get("partial")

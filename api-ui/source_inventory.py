@@ -266,12 +266,12 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
     rows = []
     for index, version in enumerate(versions):
         label = version["id"]
+        if index == 0 and version["size"] != before["size"]:
+            raise ValueError("Revision size changed or transfer was incomplete")
         author = revision_identity(graph, item, version)
         instant = utc_instant(version["lastModifiedDateTime"])
         url = item + ("/content" if index == 0 else f"/versions/{segment(label)}/content")
         if trust_import and current_blocks is None and (buffer is None or version["size"] > min(buffer["remaining"],4*1024*1024)):
-            if index == 0 and version["size"] != before["size"]:
-                raise ValueError("Revision size changed or transfer was incomplete")
             rows.append(dict(label=label,utc=instant,bytes=version["size"],trustImport=True,**author))
             continue  # stage_revision streams these directly from the source.
         digest = None if trust_import else hashlib.sha256()
@@ -291,7 +291,7 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
         if cached is not None and size == version["size"]:
             buffer["payloads"][url] = bytes(cached)
             buffer["remaining"] -= size
-        if size != version["size"] or (index == 0 and size != before["size"]):
+        if size != version["size"]:
             raise ValueError("Revision size changed or transfer was incomplete")
         rows.append(dict(label=label, utc=instant,
                          bytes=size, **(dict(trustImport=True) if trust_import else dict(sha256=digest.hexdigest())), **author))

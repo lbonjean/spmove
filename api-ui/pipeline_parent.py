@@ -9,6 +9,7 @@ import library_package
 import pipeline_buffer as buffer
 import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
+from revision_diagnostics import refresh_candidates
 from trial_import import TrialError
 
 
@@ -74,6 +75,8 @@ def plan(job,progress,rows):
     used=set()
     current=job.state.get("sync")=="current"
     limit=library_package.CURRENT_ITEMS
+    if current:
+        refresh_candidates(job,progress,rows[:limit])
     if not current:
         limit=min(250,(len(rows)+1)//2) if len(rows)>=48 else min(len(rows),250)
     for _ in range(min(2,buffer.download_limit(job))):
@@ -207,6 +210,8 @@ def refill(job,progress,*,look_ahead=False):
         for row in available:
             row["workid"]+="/split/1"
             row.pop("serial")
+    elif job.state.get("sync")=="current":
+        refresh_candidates(job,progress,available[:limit])
     started=library_package.start(planner,scratch,available,limit=limit,skip_existing=True)
     if splitting:
         for row in available:

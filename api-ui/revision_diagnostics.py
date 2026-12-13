@@ -48,8 +48,54 @@ def inspect_closed(job,progress):
         except (KeyError,ValueError,TypeError,IndexError,OSError):
             evidence="unknown"
         result["sourceAudit"]=evidence
+        extension=row["path"].casefold().rsplit(".",1)[-1]
+        if evidence=="changed-size" and extension in ("docx","xlsx","xlsm","msg"):
+            progress["sync"].setdefault("sizechecks",{})[extension]="changed"
         job.checkpoint(progress)
         return
+
+
+def refresh_candidates(job,progress,rows):
+    """Recheck a bounded set of unassigned delta rows with observed size drift."""
+    cursor=progress["sync"]
+    affected={ext for ext,status in cursor.get("sizechecks",{}).items() if status=="changed"}
+    if (not affected or job.state.get("sync")!="current" or cursor.get("mode")!="current"
+            or vars(job).get("download_paused") or job.state.get("limited") or "package" in progress):
+        return
+    active={key for group in progress.get("pipeline",[]) for key in group["ids"]}
+    drive=job.state["sourcedrive"]
+    checked=0
+    for row in rows:
+        key=row["id"]
+        if (key in active or key in progress["outcomes"] or not row.get("deltaparent")
+                or not row.get("etag") or row.get("serial") or row.get("omission")
+                or row.get("sizeChecked") or len(row["versions"])!=1
+                or row.get("workid")!=str(cursor["page"])+"/"+key
+                or row["path"].casefold().rsplit(".",1)[-1] not in affected):
+            continue
+        if checked>=8:
+            break
+        checked+=1
+        path="/".join(segment(part) for part in row["path"].split("/"))
+        url=GRAPH+"/drives/"+segment(drive)+"/root:/"+path+"?$select=id,name,eTag,file,remoteItem,size,parentReference"
+        try:
+            item=job.source().metadata(url)
+        except HTTPError as error:
+            if error.code not in (400,403,404,409,414):
+                raise
+            error.close()
+            continue
+        row["sizeChecked"]=True
+        parent=item.get("parentReference") or {}
+        if (item.get("id")!=key or item.get("name")!=row["path"].rsplit("/",1)[-1]
+                or parent.get("driveId")!=drive or parent.get("id")!=row["deltaparent"]
+                or not isinstance(item.get("file"),dict) or "remoteItem" in item
+                or type(item.get("size")) is not int or item["size"]<0
+                or not item.get("eTag") or item["eTag"]==row["etag"]):
+            continue
+        # No work identity has been dispatched. Plan with the current size,
+        # keeping the usual post-download, dispatch and publication checks.
+        row.update(priorETag=row["etag"],etag=item["eTag"],versions=[{"bytes":item["size"]}])
 
 
 def observe(reader,drive,row):
