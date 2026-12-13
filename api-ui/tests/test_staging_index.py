@@ -1,0 +1,83 @@
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from library_package import verify_member
+from source_inventory import GRAPH
+from staging_index import attach, listing, take_observation
+from trial_import import Trial, TrialError
+
+
+class StagingIndexTests(TestCase):
+    def setUp(self):
+        self.package=Mock(state=dict(destdrive="dst",phase="imported",versionmode="current",importid="ok"))
+        self.package.prepared_package=True
+        self.package.saved.return_value={"id":"folder"}
+        self.items=[dict(id=str(n),name=f"{n}.txt",file={},size=3,eTag="v1",cTag="content",
+                         parentReference=dict(id="folder",driveId="dst"),
+                         sharepointIds=dict(listItemUniqueId=str(uuid4()))) for n in range(249)]
+        self.children=[Trial(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",
+                                  versionmode="current",file=item["name"],package="pkg"),Mock(),Mock())
+                       for item in self.items]
+        self.pending=[({},child) for child in self.children]
+        self.next=GRAPH+"/drives/dst/items/folder/children?$skiptoken=next"
+        self.intent=dict(name="0.txt",driveId="dst",folderId="folder",siteId="site",
+                         target=dict(fileId=self.items[0]["sharepointIds"]["listItemUniqueId"]))
+
+    def test_paged_folder_read_never_transfers_unverified_identity_or_aliases(self):
+        self.package.request.side_effect=[{"value":self.items[:200],"@odata.nextLink":self.next},
+                                          {"value":self.items[200:]}]
+        self.children[1].metadata_only=True
+        self.children[2].state["file"]="section.one"
+        attach(self.package,self.pending)
+        self.assertEqual(self.package.request.call_count,2)
+        self.assertEqual(take_observation(self.children[0],self.intent),self.items[0])
+        self.assertIsNone(take_observation(self.children[0],self.intent))
+        for child in self.children[1:3]:
+            self.assertNotIn("staged_observation",vars(child))
+        for change in (dict(name="alias"),dict(folderId="other"),dict(driveId="other"),
+                       dict(target=dict(fileId=str(uuid4())))):
+            self.children[0].staged_observation=self.items[0]
+            self.assertIsNone(take_observation(self.children[0],dict(self.intent,**change)))
+
+    def test_duplicate_foreign_and_untrusted_continuations_fall_back_without_following(self):
+        first=self.items[0]
+        for page in ({"value":[first,first]}, {"value":[dict(first,remoteItem={"id":"x"})]},
+                     {"value":[dict(first,parentReference=dict(id="other",driveId="dst"))]},
+                     {"value":[first],"@odata.nextLink":"https://other.invalid/token"},
+                     {"value":[first],"@odata.nextLink":GRAPH+"/drives/other/items/folder/children?x"}):
+            self.package.request=Mock(return_value=page)
+            self.assertEqual(listing(self.package),{})
+            self.package.request.assert_called_once()
+        self.package.request=Mock(side_effect=TrialError("HTTP429"))
+        with self.assertRaises(TrialError):
+            attach(self.package,self.pending)
+        self.package.state["partial"]=True
+        attach(self.package,self.pending)
+        self.package.request.assert_called_once()
+
+    def test_staged_listing_still_hashes_and_retries_drift_once_using_direct_lookup(self):
+        child=self.children[0]
+        child.guard=Mock()
+        child.guard.pressure.destination_reads=Mock()
+        row=dict(label="1.0",authorId="author",utc="2026-01-01T00:00:00Z",sha256="a"*64,bytes=3)
+        records={"intent.json":self.intent,"inventory.json":{"revisions":[row]},
+                 "resolutions.json":{"1.0":{"destinationAuthorId":"author"}}}
+        child.saved=Mock(side_effect=records.__getitem__)
+        child.report=Mock()
+        child.request=Mock(return_value=dict(self.items[0],eTag="fresh"))
+        self.package.request.return_value={"value":self.items}
+        with patch("trial_import.inventory") as read:
+            attach(self.package,self.pending)
+            read.return_value={"revisions":[dict(row,sha256="b"*64)]}
+            result=verify_member(child)
+            self.assertEqual(result["phase"],"mismatch")
+            child.request.assert_not_called()
+            self.assertEqual(read.call_args.kwargs["staged_item"],self.items[0])
+            attach(self.package,self.pending)
+            read.side_effect=[ValueError("Source file changed during inventory"),{"revisions":[row]}]
+            result=verify_member(child)
+            self.assertEqual(result["phase"],"verified")
+            self.assertEqual(result["destinationetag"],"fresh")
+            self.assertNotIn("listed",result)
+            child.request.assert_called_once()

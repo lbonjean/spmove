@@ -477,7 +477,11 @@ class Trial:
                  checkout=str(bool(settings["ForceCheckout"])).lower())
         source = self.saved("inventory.json")
         resolved = self.saved("resolutions.json")
-        item = self.request("destination-item", GRAPH + "/drives/" + segment(intent["driveId"]) +
+        from staging_index import take_observation
+        item = None if recovering else take_observation(self,intent)
+        self.used_listing = item is not None
+        if item is None:
+            item = self.request("destination-item", GRAPH + "/drives/" + segment(intent["driveId"]) +
                             "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
                             "?$select=id,eTag,cTag,size,sharepointIds,file")
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
@@ -501,7 +505,15 @@ class Trial:
         if (reads is not None and not recovering and isinstance(item.get("file"),dict)
                 and item.get("eTag") and type(item.get("size")) is int):
             reads.validate(graph,self.credential,intent["siteId"],intent["driveId"])
-            dest = inventory(graph, intent["siteId"], intent["driveId"], item["id"], staged_item=item)
+            try:
+                dest = inventory(graph, intent["siteId"], intent["driveId"], item["id"], staged_item=item)
+            except ValueError as error:
+                if not self.used_listing or str(error) not in (
+                        "Revision size changed or transfer was incomplete","Source file changed during inventory"):
+                    raise
+                # The folder view may predate a SharePoint metadata refresh.
+                # Consume the hint only once and repeat with a fresh path read.
+                return self.read_back(save)
         else:
             dest = inventory(graph, intent["siteId"], intent["driveId"], item["id"])
         result = compare_selected(source["revisions"], dest["revisions"], resolved, self.state.get("versionmode", "history"))

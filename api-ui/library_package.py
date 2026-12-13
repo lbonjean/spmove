@@ -123,6 +123,8 @@ class Package(Trial):
                     self.job_owner.checkpoint(self.progress)
                 child.read_back(record,recovering=True)
         elif pending:
+            from staging_index import attach
+            attach(self,pending)
             # Only after JobEnd. Each child has its own HTTP opener and evidence
             # prefix. The lease owner alone updates the durable checkpoint.
             lanes = vars(self).get("lanes",4)
@@ -136,7 +138,11 @@ class Package(Trial):
                         if error is not None:
                             errors.append(error)
                         else:
-                            state.update(future.result())
+                            values=future.result()
+                            if values.pop("listed",False):
+                                work=self.progress["package"]
+                                work["listed"]=work.get("listed",0)+1
+                            state.update(values)
                     self.job_owner.checkpoint(self.progress)
                     if errors:
                         raise errors[0]
@@ -149,6 +155,8 @@ def verify_member(child):
         result.update(data,phase=phase)
     try:
         child.read_back(record,recovering=False)
+        if vars(child).get("used_listing") is True:
+            result["listed"]=True
     except TrialError as error:
         if (error.code != "HTTP404" or child.operation != "destination-item"
                 or getattr(child,"partial_import",False) is not True):
