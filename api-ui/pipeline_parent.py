@@ -127,6 +127,8 @@ def refill(job,progress,*,look_ahead=False):
     from library_sync import ensure_folder
     if missing_import.schedule(job,progress):
         return True
+    from legacy_download import recover
+    recover(job,progress)
     prepared=duplicates=unprepared=oversize=0
     active={key for group in progress["pipeline"] for key in group["ids"]}
     rows=progress["batch"]["documents"]

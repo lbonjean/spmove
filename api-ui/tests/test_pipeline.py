@@ -944,3 +944,49 @@ class PipelineTests(TestCase):
         ready[0]=dict(step="verify",pressurestage="download")
         self.assertTrue(buffer.reserve_source_capacity(ready,2))
         self.assertFalse(buffer.reserve_source_capacity(ready[1:],2))
+
+
+class LegacySplitTests(TestCase):
+    def setUp(self):
+        fixture=PipelineTests()
+        fixture.setUp()
+        self.job,self.progress=fixture.job,fixture.progress
+        self.rows=fixture.rows
+        del self.rows[8:]
+        for row in self.rows:
+            row.update(workid=row["workid"]+"/serial/split/1")
+        self.data=fixture.group()
+        self.data.update(step="fallback",error="ValueError")
+        self.groupid=self.data["key"]
+        self.blob=store.record(fixture.blobs,fixture.uid,self.groupid)
+        state=self.data["local"]["outcomes"]["0"]["import"]
+        self.data["local"]["package"]["import"]=dict(state,job=self.groupid,phase="preparing")
+        self.progress["pipeline"]=[]
+        from copy import deepcopy
+        self.data=deepcopy(self.data)
+        for row in self.rows:
+            row.update(workid=row["workid"]+"/serial",serial=True)
+
+    def test_isolated_download_gets_new_work_and_preserves_existing_targets(self):
+        self.blob.upload_blob(store.encoded(self.data))
+        self.job.optional_item.side_effect=lambda path:path=="file-3.txt"
+        self.assertTrue(parent.refill(self.job,self.progress))
+        group,=self.progress["pipeline"]
+        self.assertNotEqual(group["child"],self.groupid)
+        self.assertEqual(len(group["ids"]),7)
+        self.assertNotIn("3",group["ids"])
+        self.assertTrue(self.rows[3]["serial"])
+        self.assertTrue(worker.bound(self.job,parent.initial(self.job,self.progress,group),group["child"]))
+        self.assertEqual(store.read(self.blob)["step"],"fallback")
+
+    def test_reject_ambiguous_dispatch_or_stale_assignment(self):
+        from legacy_download import recover
+        for target,change in ((self.data,dict(step="import")),(self.data,dict(error="HTTP429")),
+                              (self.data["local"]["package"]["import"],dict(importid="accepted")),
+                              (self.data["local"]["outcomes"]["3"],dict(publishing=True)),
+                              (self.rows[4],dict(etag="changed"))):
+            with patch.dict(target,change):
+                self.progress["batch"].pop("checkedfallback",None)
+                self.blob.upload_blob(store.encoded(self.data),overwrite=True)
+                recover(self.job,self.progress)
+                self.assertTrue(all(r["serial"] for r in self.rows))
