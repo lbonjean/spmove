@@ -329,9 +329,51 @@ class RangeTests(TestCase):
         self.graph.http.open.side_effect=[self.parts()[0],RemoteDisconnected("private"),RemoteDisconnected("private")]
         with self.assertRaises(RevisionSizeMismatch) as caught:
             self.read()
-        self.assertEqual(caught.exception.transfer,dict(reason="disconnected",received=8,expected=19,complete=1))
+        self.assertEqual(caught.exception.transfer,dict(reason="disconnected",received=8,expected=19,complete=1,
+                                                       first="graph",last="graph",continuations=1))
         self.assertEqual(self.graph.http.open.call_count,3)
         self.blocks.finish.assert_not_called()
+
+    def test_only_the_hop_is_saved_after_a_redirect_and_source_disconnect(self):
+        def disconnected(request,**kwargs):
+            DownloadRedirect().redirect_request(request,None,302,"",{},
+                "https://tenant.sharepoint.com/download?tempauth=private")
+            raise RemoteDisconnected("secret")
+        self.graph.http.open.side_effect=disconnected
+        with self.assertRaises(RevisionSizeMismatch) as caught:
+            self.read()
+        self.assertEqual(caught.exception.transfer,dict(reason="disconnected",received=0,expected=19,
+                          complete=0,first="site",last="site",continuations=1))
+        self.blocks.finish.assert_not_called()
+
+    def test_queued_resume_uses_only_missing_bytes_between_two_fresh_source_checks(self):
+        self.blocks.source_start=8
+        self.graph.http.open.side_effect=self.parts()[1:]
+        inventory(self.graph,self.site,"d!","file",mode="current",trust_import=True,expected_etag="same",
+                  current_blocks=self.blocks,scanned=dict(id="file",etag="same",versions=[dict(bytes=19)]))
+        self.assertEqual(self.graph.metadata.call_count,2)
+        self.assertEqual([c.args[0]._content_interval[1:] for c in self.graph.http.open.call_args_list],
+                         [(8,15),(16,18)])
+        self.assertEqual(self.payload[8:],self.content)
+        self.assertTrue(self.blocks.source_resumed)
+        self.blocks.finish.assert_called_once()
+
+    def test_queued_resume_does_not_read_changed_content_or_accept_a_full_response(self):
+        self.blocks.source_start=8
+        cohort=dict(id="file",etag="same",versions=[dict(bytes=19)])
+        for change in (dict(id="new"),dict(eTag="new"),dict(size=18),dict(file=None)):
+            self.graph.metadata.return_value=dict(dict(file={},eTag="same",size=19,id="file"),**change)
+            with self.assertRaisesRegex(ValueError,"Source file changed"):
+                inventory(self.graph,self.site,"d!","file",mode="current",trust_import=True,
+                          expected_etag="same",current_blocks=self.blocks,scanned=cohort)
+        self.graph.http.open.assert_not_called()
+        self.graph.metadata.return_value=dict(file={},eTag="same",size=19,id="file")
+        self.graph.http.open.return_value=reply(self.payload,200)
+        with self.assertRaises(RevisionSizeMismatch):
+            inventory(self.graph,self.site,"d!","file",mode="current",trust_import=True,
+                      expected_etag="same",current_blocks=self.blocks,scanned=cohort)
+        self.blocks.finish.assert_not_called()
+        self.assertFalse(self.content)
 
     def test_header_and_body_interruption_share_the_same_budget(self):
         self.graph.http.open.side_effect=[self.parts()[0],self.short(),RemoteDisconnected()]

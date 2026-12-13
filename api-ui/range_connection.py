@@ -59,7 +59,8 @@ class RangeConnection:
             response=self.connection.getresponse()
         except (ConnectionResetError,BrokenPipeError):
             self.close()
-            raise ConnectionResetError("Interrupted content range") from None
+            from source_ranges import HeaderDisconnect
+            raise HeaderDisconnect("direct") from None
         except (HTTPException,OSError,ValueError):
             self.close()
             raise URLError("Interrupted content range") from None

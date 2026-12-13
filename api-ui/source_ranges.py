@@ -11,6 +11,13 @@ MAX_REQUESTS=16
 MAX_CONTINUATIONS=6
 
 
+class HeaderDisconnect(ConnectionResetError):
+    """Keep only the fixed network hop, never the temporary location."""
+    def __init__(self, hop):
+        super().__init__("Interrupted source connection")
+        self.hop=hop if hop in ("graph","site","direct") else "unknown"
+
+
 class RevisionSizeMismatch(ValueError):
     """Keep the original classification while identifying the first divergent read."""
 
@@ -35,22 +42,33 @@ def stream(graph,url,size,blocks):
     """Keep contiguous bytes through isolated transport losses before commit."""
     unit=4*MIB
     span=max(SPAN,((size+MAX_REQUESTS*unit-1)//(MAX_REQUESTS*unit))*unit)
-    offset=0
+    delayed="source_start" in vars(blocks)
+    offset=vars(blocks).get("source_start",0)
+    used=vars(blocks).get("source_used",0)
+    if type(offset) is not int or not 0<=offset<size or offset%unit:
+        raise ValueError("Invalid source checkpoint")
     parts=0
     last=-1
     resumes=0
-    last_resume=None
+    last_resume=offset if delayed else None
+    first_loss=None
+    hop=None
     ranged=size>=MIN_SIZE
     def mismatch(reason):
-        return RevisionSizeMismatch(before_content=False,observation=dict(
-            reason=reason,received=offset,expected=size,complete=parts))
+        proof=dict(reason=reason,received=offset,expected=size,complete=parts)
+        if first_loss:
+            proof.update(first=first_loss,last=hop,continuations=used+resumes)
+        if delayed:
+            proof["delayed"]=True
+        return RevisionSizeMismatch(before_content=False,observation=proof)
 
     def reconnect(reason):
-        nonlocal resumes,last_resume
+        nonlocal resumes,last_resume,first_loss
+        first_loss=first_loss or hop
         # A long video may make substantial progress between network losses.
         # Never try a failing offset twice, spin or restart from zero.
         pressure=getattr(graph,"pressure",None)
-        if (resumes>=MAX_CONTINUATIONS
+        if (used+resumes>=MAX_CONTINUATIONS
                 or (last_resume is not None and offset-last_resume<8*MIB)
                 or getattr(pressure,"low",False) or getattr(pressure,"status",0)):
             raise mismatch(reason) from None
@@ -74,9 +92,10 @@ def stream(graph,url,size,blocks):
                 response=graph.open(url,interval=(offset,last))
             else:
                 response=graph.open(url)
-        except ConnectionResetError:
+        except ConnectionResetError as error:
             # RemoteDisconnected before the response headers used to
             # restart the entire package, including every completed part.
+            hop=error.hop if isinstance(error,HeaderDisconnect) else "unknown"
             reconnect("disconnected")
             continue
         except HTTPError as error:
@@ -120,9 +139,10 @@ def stream(graph,url,size,blocks):
         if offset<=last:
             # Keep the original end and all uncommitted blocks. A fresh
             # redirect must yield exactly the missing suffix as a 206.
+            hop="body"
             reconnect("short")
             continue
         parts+=1
-    blocks.source_resumed=bool(resumes)
-    blocks.source_continuations=resumes
+    blocks.source_resumed=bool(resumes or delayed)
+    blocks.source_continuations=used+resumes
     return parts+resumes

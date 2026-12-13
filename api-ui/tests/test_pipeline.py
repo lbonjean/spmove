@@ -2071,6 +2071,43 @@ class PipelineTests(TestCase):
         self.assertEqual(work["ids"],ids)
         self.assertNotIn("deferred",work)
 
+    def test_incomplete_stream_gets_one_delayed_delivery_before_becoming_a_failure(self):
+        self.job.state["parallel"]="1"
+        self.job.transfer_limits=dict(download=2,upload=3,trustImport=True)
+        data=self.group()
+        work=data["local"]["package"]
+        keys=list(work["ids"])
+        self.job.source=Mock()
+        self.job.source.return_value.pressure=worker.SharedPressure(self.job)
+        self.job.source.return_value.collection.return_value=[{"id":"src"}]
+        seen=[]
+        def read(reader,site,drive,item,**kwargs):
+            seen.append(item)
+            if item in keys[:2] and (seen.count(item)==1 or item==keys[1]):
+                raise steps.RevisionSizeMismatch(before_content=False,observation=dict(
+                    reason="disconnected",received=0,complete=0,expected=8_300_000))
+            if item==keys[0]:
+                self.assertEqual(kwargs["current_blocks"].source_start,0)
+            if item==keys[2]:
+                raise steps.RevisionSizeMismatch(before_content=False,observation=dict(
+                    reason="range",received=0,complete=0,expected=8_300_000))
+            return dict(siteId=site,driveId=drive,itemId=item,revisions=[dict(label="1.0",bytes=8_300_000)])
+        with patch.object(steps,"inventory",side_effect=read),patch.object(Trial,"stage_private"),patch.object(
+                Package,"submit") as submit:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("download",30))
+            self.assertEqual(set(work["pausedReads"]),set(keys[:2]))
+            self.assertEqual(work["downloaded"][keys[2]],"IncompleteRevision")
+            self.assertNotIn("deferred",work)
+            resumed=json.loads(json.dumps(data))
+            self.assertTrue(worker.bound(self.job,resumed,resumed["key"]))
+            self.assertEqual(steps.advance(self.job,resumed,Mock()),("package",0))
+            final=resumed["local"]["package"]
+            self.assertNotIn("pausedReads",final)
+            self.assertNotIn("downloaded",final)
+            self.assertEqual(final["deferred"],{k:"IncompleteRevision" for k in keys[1:3]})
+            self.assertEqual(sorted(seen),sorted(keys+keys[:2]))
+            submit.assert_not_called()
+
     def test_soft_pause_resumes_remaining_members_without_reopening_known_read_failures(self):
         self.job.state["parallel"]="1"
         data=self.group()

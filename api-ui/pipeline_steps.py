@@ -8,6 +8,7 @@ from azure.core.exceptions import AzureError, ResourceNotFoundError
 from checkpoint import InventoryBlocks
 import buffered_content
 import download_check
+import transfer_pause
 from copy_timing import timed
 from graph_metadata import readers
 from library_package import CURRENT_ITEMS, Package, publish_ready
@@ -21,7 +22,11 @@ def download(package):
     work=package.progress["package"]
     pressure=getattr(source,"pressure",None)
     resumed=work.get("downloaded",{})
+    paused=work.get("pausedReads",{})
+    interrupted={}
     if (not set(resumed).issubset(work["ids"]) or
+            not isinstance(paused,dict) or set(paused)-set(work["ids"]) or set(resumed)&set(paused) or
+            (paused and (mode!="current" or package.state.get("trustImport") is not True)) or
             any(status not in ("staged",*MEMBER_ERRORS) for status in resumed.values())):
         raise TrialError("InvalidPackageStage")
     scanned = {}
@@ -54,6 +59,8 @@ def download(package):
         try:
             rows=child.saved("inventory.json")
         except ResourceNotFoundError:
+            if item in paused and (item not in scanned or item in buffered or item in block_items):
+                raise TrialError("InvalidPackageStage")
             if item in buffered:
                 if not hasattr(thread,"small"):
                     thread.small=bind(reader) if bind else reader
@@ -61,11 +68,23 @@ def download(package):
             blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
             if item in block_items:
                 return download_check.read(child,reader,scanned[item],blocks=blocks)
-            rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
-                           expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item),
-                           trust_import=state.get("trustImport") is True)
+            if item in paused:
+                transfer_pause.restore(child,scanned[item],blocks,paused[item])
+            try:
+                rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
+                               expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item),
+                               trust_import=state.get("trustImport") is True)
+            except RevisionSizeMismatch as error:
+                if blocks is not None and item not in paused and package.state.get("trustImport") is True:
+                    record=transfer_pause.pause(child,scanned.get(item),blocks,error)
+                    if record:
+                        interrupted[item]=record
+                        return "paused"
+                raise
             if blocks is not None and getattr(blocks,"source_responses",None):
                 package.progress["outcomes"][item]["sourceResponses"]=blocks.source_responses
+                if item in paused:
+                    package.progress["outcomes"][item]["resumedBytes"]=paused[item]["offset"]
                 if getattr(blocks,"direct_ranges",0):
                     package.progress["outcomes"][item]["directRanges"]=blocks.direct_ranges
                     package.progress["outcomes"][item]["reusedRanges"]=blocks.reused_ranges
@@ -140,10 +159,18 @@ def download(package):
             if listing:
                 listing.clear()
             download_check.finish(package,metadata,results,pool,projected)
-    if None in results:
-        work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v}
-        return max(1,pressure.advisory_until-time())
+    if None in results or interrupted:
+        work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v and v!="paused"}
+        pending={k:v for k,v in paused.items() if k not in work["downloaded"]}
+        pending.update(interrupted)
+        if pending:
+            work["pausedReads"]=pending
+        else:
+            work.pop("pausedReads",None)
+        return max(transfer_pause.DELAY_SECONDS if interrupted else 1,
+                   getattr(pressure,"advisory_until",0)-time())
     work.pop("downloaded",None)
+    work.pop("pausedReads",None)
     if "staged" not in results:
         raise ValueError("No readable members")
     if any(result!="staged" for result in results):

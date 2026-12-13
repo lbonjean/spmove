@@ -21,6 +21,30 @@ class InventoryBlocks:
         while len(self.pending)>=BLOCK:
             self._stage(BLOCK)
 
+    def pause(self,received):
+        """Only fully staged, uncommitted blocks may survive a lost connection."""
+        self._wait()
+        if self.offset!=received//BLOCK*BLOCK or self.offset+len(self.pending)!=received:
+            raise ValueError("Invalid source checkpoint")
+        return self.offset
+
+    def resume(self,offset,size):
+        if (type(offset) is not int or type(size) is not int or not 0<=offset<size
+                or offset%BLOCK or self.offset or self.pending or self.inflight is not None):
+            raise ValueError("Invalid source checkpoint")
+        if offset:
+            self.guard()
+            try:
+                _,pending=self.blob.get_block_list(block_list_type="uncommitted")
+            except ResourceNotFoundError:
+                return False
+            sizes={block.id:block.size for block in pending}
+            if len(sizes)!=len(pending) or any(sizes.get(f"{n:016x}")!=BLOCK for n in range(0,offset,BLOCK)):
+                return False
+        self.offset=offset
+        self.source_start=offset
+        return True
+
     def finish(self):
         if self.pending:
             self._stage(len(self.pending))

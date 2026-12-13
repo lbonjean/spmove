@@ -35,6 +35,7 @@ class DownloadRedirect(urllib.request.HTTPRedirectHandler):
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected:
             redirected.remove_header("Authorization")
+            req._followed_content_redirect=True
             if getattr(req, "_length_probe", False):
                 # Graph requires the range on the actual download request.
                 redirected.add_header("Range", "bytes=0-0")
@@ -106,6 +107,11 @@ class SourceGraph:
             pressure.check()
         try:
             response = self.http.open(request, timeout=90)
+        except ConnectionResetError:
+            if category!="source-content":
+                raise
+            hop="site" if getattr(request,"_followed_content_redirect",False) else "graph"
+            raise source_ranges.HeaderDisconnect(hop) from None
         except urllib.error.HTTPError as error:
             if pressure:
                 pressure.observe(error.code,error.headers,category)
@@ -404,6 +410,11 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
                 or type(scanned["versions"][0]["bytes"]) is not int or scanned["versions"][0]["bytes"]<0):
             raise ValueError("Invalid scanned file")
         before={"file":{}, "eTag":expected_etag, "size":scanned["versions"][0]["bytes"]}
+        if current_blocks is not None and "source_start" in vars(current_blocks):
+            fresh=graph.metadata(metadata)
+            if (not trust_import or fresh.get("id")!=item_id or fresh.get("eTag")!=expected_etag
+                    or not isinstance(fresh.get("file"),dict) or fresh.get("size")!=before["size"]):
+                raise ValueError("Source file changed during inventory")
     else:
         before = graph.metadata(metadata)
     if "file" not in before or not before.get("eTag"):

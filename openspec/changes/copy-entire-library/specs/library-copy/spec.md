@@ -250,6 +250,13 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** after an acknowledged conditional move, verify the expected parent path independently and check the file by ID, including name, drive, parent, GUID, size, ETag, content tag and version metadata
 - **AND** do not accept an altered timestamp, authorize replacement by name alone or reopen a prior failure
 
+#### Scenario: An in-flight current download loses its source connection again
+- **WHEN** a metadata-only current download larger than one staging block is interrupted before completion
+- **THEN** allow one delayed download delivery for that member before closing it, within the original continuation budget
+- **AND** release the worker while waiting, retain staged siblings and exclude any prior terminal failures from the new reads
+- **AND** bind the uncommitted block prefix to the same assignment, size, source identity and ETag, validating the source before and after the remaining read
+- **AND** require exact ranges and reject changed source, invalid block evidence, HTTP errors or invalid response framing as grounds for this continuation
+
 #### Scenario: A completed filtered package lacks a saved publication result
 - **WHEN** a current-only job stopped with an incomplete package and the submitting operator requests continuation
 - **THEN** require the original destination reservation, matching assignments and one completed, acknowledged, verified metadata import with deferred members
