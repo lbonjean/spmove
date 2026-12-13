@@ -4,8 +4,8 @@ from uuid import UUID
 
 from azure.core import MatchConditions
 from library_job import LibraryJob, claim_key
-from pipeline_buffer import digest, WAITING, MAX_PACKAGES
-from pipeline_store import read, record, STAGES
+from pipeline_buffer import digest, MAX_PACKAGES
+from pipeline_store import read, record
 from pipeline_worker import bound
 from trial_import import TrialError
 
@@ -27,7 +27,6 @@ def missing_results(job,data):
             or state.get("trustImport") is not True or state.get("partial") or not state.get("importid")
             or state.get("versionmode")!="current" or not bound(job,data,data["key"])):
         raise TrialError("IncompletePackage")
-    UUID(state["importid"])
     missing=[]
     for key in work["ids"]:
         result=local["outcomes"][key]
@@ -42,6 +41,34 @@ def missing_results(job,data):
         elif result["outcome"] not in ("failed","created","conflicted"):
             raise TrialError("IncompletePackage")
     return missing
+
+
+def check_dispatch(job,data,acknowledged):
+    """Keep accepted imports on the status or verification path across a restart."""
+    stage=data["step"]
+    service=data["local"]["package"].get("import",{})
+    if stage=="download" and not service and not data.get("submittedAt"):
+        return
+    phase=service.get("phase")
+    if (service.get("job")!=data["key"] or service.get("parent")!=job.job
+            or any(service.get(k)!=job.state[k] for k in ("site","sourcedrive","destdrive","versionmode"))):
+        raise TrialError("IncompletePackage")
+    if phase=="preparing" and stage in ("download","package","ready","prepared","import","fallback"):
+        if service.get("importid") or data.get("submittedAt"):
+            raise TrialError("IncompletePackage")
+        return
+    # A worker can persist the service response before changing its queue stage.
+    allowed={"import":("submitted",),"status":("submitted","imported","failed"),
+             "readback":("imported",),"verify":("imported","verified"),"done":("verified","failed")}
+    if phase not in allowed.get(stage,()):
+        raise TrialError("IncompletePackage")
+    try:
+        identity=UUID(str(service.get("importid")))
+    except ValueError:
+        raise TrialError("IncompletePackage") from None
+    if not identity.int or identity in acknowledged:
+        raise TrialError("IncompletePackage")
+    acknowledged.add(identity)
 
 
 def inspect(job):
@@ -59,18 +86,16 @@ def inspect(job):
     if len(rows)!=len(documents):
         raise TrialError("IncompletePackage")
     seen=set(progress["outcomes"])
+    acknowledged=set()
     seal=None
     for group in groups:
         data=read(record(job.blobs,job.job,group["child"]))
         local=data["local"]
         ids=group["ids"]
-        service=local["package"].get("import",{})
         if (not bound(job,data,group["child"]) or seen.intersection(ids) or "upgrades" in group
-                or service.get("phase") in ("dispatching","indeterminate")
-                or (service.get("phase")=="submitted" and not service.get("importid"))
-                or local["batch"]["documents"]!=[rows[key] for key in ids]
-                or data["step"] not in (*STAGES,*WAITING,"done","fallback")):
+                or local["batch"]["documents"]!=[rows[key] for key in ids]):
             raise TrialError("IncompletePackage")
+        check_dispatch(job,data,acknowledged)
         seen.update(ids)
         if data["step"]=="done" and any(not local["outcomes"][k].get("outcome") for k in local["package"]["ids"]):
             if seal:

@@ -56,6 +56,63 @@ class ContinuationTests(TestCase):
     def request(self,owner="test"):
         return continuation.continue_remaining(self.blobs,self.job.credential,dict(id=owner),dict(job=self.key))
 
+    def sibling(self,stage):
+        key=str(len(self.rows))
+        self.rows.append(dict(self.rows[0],id=key,path=key+".txt",workid="0/"+key))
+        self.assertTrue(parent.refill(self.job,self.progress))
+        data=parent.initial(self.job,self.progress,self.progress["pipeline"][-1])
+        data["step"]=stage
+        local=data["local"]
+        service=dict(local["outcomes"][key]["import"],job=data["key"])
+        if stage=="status":
+            service.update(phase="submitted",importid=str(uuid4()))
+        local["package"]["import"]=service
+        store.record(self.blobs,self.key,data["key"]).upload_blob(store.encoded(data))
+        return data
+
+    def test_swa_owner_resumes_timer_with_one_acknowledged_and_three_prepared_siblings(self):
+        import base64
+        import json
+        from contextlib import contextmanager
+        import operator_api
+        import job_worker
+        import transfer_limits
+        transfer_limits.save(self.blobs,self.key,self.job.transfer_limits)
+        submitted=self.sibling("status")
+        waiting=[self.sibling("prepared") for _ in range(3)]
+        original=self.record.data
+        origin="https://operator.test"
+        account=dict(tenant="b",id="test",upn="owner@example.test")
+        policy=dict(origin=origin,operators={"owner":account})
+        self.blobs.create_container("spmove-ui",dict(policy=json.dumps(policy)))
+        principal=dict(identityProvider="aad",userId="owner",userDetails=account["upn"],userRoles=["authenticated"])
+        request=Mock(method="POST",route_params={"action":"continue"},headers={
+            "Origin":"https://other.invalid","X-MS-CLIENT-PRINCIPAL":base64.b64encode(json.dumps(principal).encode()).decode()})
+        request.get_json.return_value=dict(job=self.key)
+        @contextmanager
+        def clients():
+            yield self.blobs,self.job.credential
+        with patch.dict("os.environ",AzureWebJobsStorage__accountName="test",DESTINATION_TENANT_ID="b"),patch(
+                "operator_api.clients",clients),patch("job_worker.clients",clients),patch.object(
+                store,"send") as send,patch.object(store,"download_depth",return_value=0),patch.object(
+                LibraryJob,"process_document") as publish,patch("revision_diagnostics.inspect_closed"):
+            self.assertEqual(operator_api.operator_route(request).status_code,403)
+            request.headers["Origin"]=origin
+            response=operator_api.operator_route(request)
+            self.assertEqual(response.status_code,202)
+            self.assertEqual(json.loads(response.get_body()),dict(job=self.key,unconfirmed=1))
+            self.assertEqual(operator_api.operator_route(request).status_code,409)
+            job_worker.run_job(self.key)
+            self.assertEqual(self.control.metadata["phase"],"preparing",self.control.metadata.get("error"))
+            self.assertEqual(self.control.metadata["failed"],"3")
+            self.assertEqual(self.control.metadata["importwaiting"],"3")
+            send.assert_called_once_with(self.job.credential,self.key,submitted["key"],"status")
+            publish.assert_not_called()
+        self.assertEqual(self.record.data,original)
+        for data in [submitted,*waiting]:
+            self.assertEqual(store.read(store.record(self.blobs,self.key,data["key"])),data)
+        self.assertEqual(self.job.progress()["outcomes"]["1"]["reason"],"UnconfirmedPublication")
+
     def test_owner_continues_once_without_touching_original_or_replaying_any_file(self):
         original=self.record.data
         with patch.object(self.control,"set_container_metadata",wraps=self.control.set_container_metadata) as save:
@@ -80,6 +137,31 @@ class ContinuationTests(TestCase):
         self.assertEqual(summary.call_args.kwargs["created"],"1")
         self.assertEqual(summary.call_args.kwargs["failed"],"3")
         self.assertEqual(summary.call_args.kwargs["writtenbytes"],"3")
+
+    def test_sibling_must_not_return_an_acknowledged_import_to_preparation(self):
+        data=self.sibling("status")
+        service=data["local"]["package"]["import"]
+        record=store.record(self.blobs,self.key,data["key"])
+        for stage,change in (("prepared",dict(phase="preparing")),("import",dict(phase="preparing")),
+                             ("status",dict(importid=self.work["import"]["importid"])),
+                             ("status",dict(importid="invalid")),("status",dict(parent=str(uuid4()))),
+                             ("status",dict(destdrive="other")),("verify",dict(phase="submitted")),
+                             ("import",dict(phase="dispatching",importid=None))):
+            with self.subTest(stage=stage,fields=list(change)),patch.dict(service,change):
+                data["step"]=stage
+                record.upload_blob(store.encoded(data),overwrite=True)
+                with self.assertRaises(TrialError):
+                    self.request()
+                self.assertEqual(self.control.metadata["phase"],"failed")
+        # A saved acknowledgement belongs on the polling path even if the
+        # original upload delivery ended before updating its queue stage.
+        data["step"]="import"
+        record.upload_blob(store.encoded(data),overwrite=True)
+        self.assertEqual(self.request()["unconfirmed"],1)
+        with patch("library_package.Package.submit") as submit:
+            from pipeline_steps import advance
+            self.assertEqual(advance(self.job,data,Mock()),("status",15))
+            submit.assert_not_called()
 
     def test_only_submitting_operator_with_current_reservation(self):
         with self.assertRaises(PermissionError):
