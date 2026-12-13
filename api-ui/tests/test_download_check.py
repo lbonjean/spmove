@@ -62,6 +62,97 @@ class DownloadCheckTests(TestCase):
         self.work = self.progress["package"]
         self.package = Package(dict(job.state,job=self.work["child"],phase="preparing"),job,self.progress)
 
+    def mail_package(self,trust=True):
+        for n in range(40,100):
+            self.rows.append(dict(self.rows[0],id=str(n),workid=f"0/{n}"))
+            self.source.items.append(dict(self.source.items[0],id=str(n)))
+        for index,(row,item) in enumerate(zip(self.rows,self.source.items)):
+            row.update(parentcount=100,path=f"dir/mail-{index}.EML")
+            item.update(name=row["path"].split("/")[-1],parentReference=dict(id="folder",driveId="src"),
+                        lastModifiedBy=dict(user=dict(id="author")),lastModifiedDateTime="2026-01-02T03:04:05Z",
+                        publication=dict(level="published",versionId="1.0"))
+        job=self.package.job_owner
+        job.transfer_limits=dict(trustImport=trust)
+        self.progress["outcomes"]={}
+        initialize(job,self.progress,self.rows)
+        self.work=self.progress["package"]
+        self.package=Package(dict(job.state,job=self.work["child"],phase="preparing",trustImport=trust),
+                             job,self.progress)
+        self.source.collection=Mock(wraps=self.source.collection)
+
+    def version_calls(self):
+        return [c.args[0] for c in self.source.collection.call_args_list if c.args[0].endswith("/versions")]
+
+    def test_mail_uses_two_exact_listings_and_three_independent_revisions_without_reordering(self):
+        self.mail_package()
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.source.after),2)
+        self.assertEqual(len(self.version_calls()),3)
+        self.assertEqual(len(set(self.source.opened)),100)
+        self.assertEqual(len(self.source.opened),100)
+        self.assertEqual(self.work["ids"],[str(i) for i in range(100)])
+        self.assertEqual(self.work["mailcheck"],dict(requests=1,eligible=100,matched=97))
+        self.assertEqual(self.work["revisioncheck"],{"match":3})
+        expected=self.package.members[0].saved("inventory.json")["revisions"]
+        for child in self.package.members:
+            self.assertEqual(child.saved("inventory.json")["revisions"],expected)
+
+    def test_wrong_pilot_author_forces_normal_version_reads_for_whole_mail_group(self):
+        self.mail_package()
+        self.source.items[50]["lastModifiedBy"]={"user":{"id":"other"}}
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.version_calls()),100)
+        self.assertEqual(len(self.source.opened),100)
+        self.assertEqual(self.work["revisioncheck"],{"match":99,"author":1})
+        self.assertNotIn("matched",self.work["mailcheck"])
+
+    def test_drafts_unsigned_or_changed_mail_never_rely_on_a_single_observation(self):
+        self.mail_package()
+        self.source.items[7]["publication"]["level"]="checkout"
+        self.source.items[8]["publication"]["versionId"]="2.0"
+        self.source.items[9]["parentReference"]["driveId"]="other"
+        lookup=self.source.metadata
+        def metadata(url):
+            if len(self.source.opened)==100:
+                self.source.items[14]["lastModifiedBy"]={"user":{"id":"other"}}
+                self.source.items[15]["eTag"]="changed"
+                self.source.listing=self.source.items[:16]+self.source.items[17:]
+            return lookup(url)
+        self.source.metadata=metadata
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(self.work["deferred"],{"15":"RevisionChanged"})
+        self.assertEqual(len(self.version_calls()),9)
+        self.assertEqual(self.work["mailcheck"]["matched"],91)
+        for i in (7,8,9,14,16):
+            self.assertTrue(any(f"/items/{i}/versions" in url for url in self.version_calls()))
+            self.assertEqual(self.package.members[i].saved("inventory.json")["revisions"][0]["authorId"],"author")
+        self.assertEqual(len(self.source.opened),100)
+
+    def test_staged_errors_and_earlier_successes_are_excluded_from_mail_group(self):
+        self.mail_package()
+        self.work["downloaded"]={"1":"staged","8":"IncompleteRevision"}
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.source.opened),98)
+        self.assertEqual(self.work["deferred"],{"8":"IncompleteRevision"})
+        self.assertEqual(self.work["mailcheck"]["matched"],95)
+        self.assertFalse(any(url.endswith(("/items/8/content","/items/1/content")) for url in self.source.opened))
+
+    def test_no_mail_shortcut_when_strict(self):
+        self.mail_package(trust=False)
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.version_calls()),100)
+        self.assertNotIn("mailcheck",self.work)
+        self.assertEqual(self.package.members[8].saved("inventory.json")["revisions"][0]["sha256"],hashlib.sha256(b"abc").hexdigest())
+
+    def test_mail_listing_rejection_does_not_start_individual_downloads(self):
+        self.mail_package()
+        self.source.metadata=Mock(side_effect=HTTPError("test",429,"",{},None))
+        with self.assertRaises(HTTPError):
+            pipeline_steps.download(self.package)
+        self.source.metadata.assert_called_once()
+        self.assertFalse(self.source.opened)
+        self.assertFalse(self.version_calls())
+
     def test_one_postcheck_after_all_reads_before_any_commit(self):
         lookup = self.source.metadata
         def verify(url):

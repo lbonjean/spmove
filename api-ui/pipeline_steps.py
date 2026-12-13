@@ -30,6 +30,7 @@ def download(package):
         scanned={row["id"]:row for row in package.progress["batch"]["documents"]
                  if not row.get("omission")}
     buffered=download_check.candidates(scanned,resumed)
+    projected={}
     if len(package.members)>1:
         validate_drive(source,package.state["sourcesite"],package.state["sourcedrive"])
     thread=local()
@@ -51,7 +52,7 @@ def download(package):
             rows=child.saved("inventory.json")
         except ResourceNotFoundError:
             if item in buffered:
-                return download_check.read(child,reader,scanned[item])
+                return download_check.read(child,reader,scanned[item],projected.get(item))
             blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
             rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
                            expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item),
@@ -90,8 +91,25 @@ def download(package):
             return code
     with readers(source) as metadata, ThreadPoolExecutor(max_workers=3) as uploads:
         with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
-            results=list(pool.map(isolated,package.members))
-            download_check.finish(package,metadata,results,pool)
+            hints=download_check.mail_versions(package,metadata,scanned,buffered)
+            pilots={}
+            if hints:
+                # Read three actual payloads with the ordinary versions API.
+                # Their results retain their original manifest positions.
+                keys=list(hints)
+                chosen={keys[0],keys[len(keys)//2],keys[-1]}
+                children=[m for m in package.members if m.state["sourceitem"] in chosen]
+                pilots={child.state["sourceitem"]:result for child,result in
+                        zip(children,pool.map(isolated,children),strict=True)}
+                if (set(pilots)==chosen and all(isinstance(value,dict)
+                        and download_check.compare_version(hints[key],value)=="match"
+                        for key,value in pilots.items())):
+                    projected={key:value for key,value in hints.items() if key not in pilots}
+            def remaining(child):
+                key=child.state["sourceitem"]
+                return pilots[key] if key in pilots else isolated(child)
+            results=list(pool.map(remaining,package.members))
+            download_check.finish(package,metadata,results,pool,projected)
     if None in results:
         work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v}
         return max(1,pressure.advisory_until-time())

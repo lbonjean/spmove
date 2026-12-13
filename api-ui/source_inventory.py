@@ -295,10 +295,16 @@ def validate_drive(graph,site_id,drive_id):
             graph._validated_drive = (site_id, drive_id)
 
 
-def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trust_import=False):
+def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trust_import=False,observed_current=None):
     """Read selected revisions. The caller validates the drive and brackets reads with ETags."""
-    stream = graph.collection(item + "/versions")
-    versions = list(islice(stream, 1)) if mode == "current" else list(stream)
+    if observed_current is not None:
+        if (mode!="current" or trust_import is not True or current_blocks is not None
+                or not buffer or observed_current.get("id")!="1.0"):
+            raise ValueError("Invalid scanned file")
+        versions=[observed_current]
+    else:
+        stream = graph.collection(item + "/versions")
+        versions = list(islice(stream, 1)) if mode == "current" else list(stream)
     if not versions or len({v["id"] for v in versions}) != len(versions):
         raise ValueError("Missing or duplicate source revisions")
     rows = []

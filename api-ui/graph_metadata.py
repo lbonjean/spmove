@@ -15,6 +15,10 @@ class Reader:
         self.thread = local()
         self.connections = []
 
+    def collection(self,url):
+        from source_inventory import version_pages
+        yield from version_pages(self,url)
+
     def metadata(self, url):
         if not url.startswith(GRAPH + "/"):
             raise ValueError("Unexpected Graph URL")

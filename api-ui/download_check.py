@@ -1,8 +1,8 @@
 """Hold small current payloads in memory until a fresh grouped source check."""
-from collections import Counter
+from collections import Counter, defaultdict
 from urllib.error import HTTPError
 
-from dispatch_check import grouped, MIN_PER_PAGE
+from dispatch_check import folder_items, grouped, MIN_PER_PAGE
 from source_inventory import GRAPH, read_revisions, revision_author, segment, utc_instant, validate_drive
 
 # Bounded independently of the Azure host and package byte target.
@@ -38,7 +38,7 @@ def candidates(scanned, resumed):
             and scanned[key]["parentcount"] <= 999 * (groups[parent] // MIN_PER_PAGE)}
 
 
-def read(child, reader, row):
+def read(child, reader, row, observed=None):
     state = child.state
     site, drive, key = (state[k] for k in ("sourcesite","sourcedrive","sourceitem"))
     if row["id"] != key or state["sourceetag"] != row["etag"]:
@@ -47,56 +47,110 @@ def read(child, reader, row):
     item = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(key)
     before = dict(size=row["versions"][0]["bytes"])
     revisions = read_revisions(reader,item,before,"current",buffer=child.buffer,
-                               trust_import=state.get("trustImport") is True)
+                               trust_import=state.get("trustImport") is True,observed_current=observed)
     payload = child.buffer["payloads"].get(item + "/content")
     if payload is None or len(payload) != before["size"]:
         raise ValueError("Buffered revision differs")
     return dict(siteId=site,driveId=drive,itemId=key,revisions=revisions)
 
 
-def compare_observation(item,row,inventory):
-    """Compare two live Graph views. Only the aggregate category is retained."""
+def projected_version(item,row,drive):
+    """Keep only version metadata for an exact, published, unchanged source file."""
     ref=item.get("parentReference")
     if (item.get("id")!=row["id"] or item.get("name")!=row["path"].rsplit("/",1)[-1]
             or item.get("eTag")!=row["etag"] or not isinstance(item.get("file"),dict)
             or type(item.get("size")) is not int or item["size"]!=row["versions"][0]["bytes"]
             or "remoteItem" in item or not isinstance(ref,dict)
-            or ref.get("driveId")!=inventory["driveId"] or ref.get("id")!=row["deltaparent"]):
-        return "identity"
+            or "folder" in item or "package" in item or "deleted" in item
+            or ref.get("driveId")!=drive or ref.get("id")!=row["deltaparent"]):
+        return "identity",None
     facet=item.get("publication")
     if not isinstance(facet,dict) or not facet.get("versionId"):
-        return "missing"
+        return "missing",None
     if facet.get("level")!="published" or facet.get("checkedOutBy"):
-        return "draft"
-    version=inventory["revisions"][0]
-    if facet["versionId"]!=version["label"]:
-        return "label"
+        return "draft",None
     try:
-        if utc_instant(item["lastModifiedDateTime"])!=version["utc"]:
-            return "time"
-        if revision_author(item)!=version["authorId"]:
-            return "author"
+        author=revision_author(item)
+        if not isinstance(author,str) or not author:
+            return "incomplete",None
+        stamp=utc_instant(item["lastModifiedDateTime"])
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
-        return "incomplete"
+        return "incomplete",None
+    return "available",dict(id=facet["versionId"],size=item["size"],lastModifiedBy=item["lastModifiedBy"],
+                            lastModifiedDateTime=stamp)
+
+
+def compare_version(projected,inventory):
+    version=inventory["revisions"][0]
+    if projected["id"]!=version["label"]:
+        return "label"
+    if projected["lastModifiedDateTime"]!=version["utc"]:
+        return "time"
+    if revision_author(projected)!=version["authorId"]:
+        return "author"
+    if projected["size"]!=version["bytes"]:
+        return "size"
     return "match"
 
 
-def finish(package, reader, results, pool):
+def mail_versions(package,reader,scanned,buffered):
+    """Bound the extra listing to one dense parent in a current metadata-only package."""
+    if (package.state.get("trustImport") is not True or len(buffered)<64
+            or package.job_owner.state.get("sync")!="current" or package.state.get("versionmode")!="current"
+            or any(member.state.get("trustImport") is not True for member in package.members)):
+        return {}
+    groups=defaultdict(dict)
+    for key,row in scanned.items():
+        if key in buffered and row["path"].casefold().endswith(".eml") and not row.get("omission"):
+            groups[row["deltaparent"]][key]=row
+    if not groups:
+        return {}
+    parent,rows=max(groups.items(),key=lambda entry:len(entry[1]))
+    count=max(row["parentcount"] for row in rows.values())
+    pages=min(8,len(rows)//24)
+    if len(rows)<64 or not len(rows)<=count<=999*pages:
+        return {}
+    drive=package.state["sourcedrive"]
+    stats=dict(requests=0)
+    items=folder_items(reader,drive,parent,rows,pages,stats,
+                       "id,eTag,file,folder,package,size,remoteItem,publication,lastModifiedBy,lastModifiedDateTime,name,parentReference")
+    present={}
+    for key,row in rows.items():
+        _,value=projected_version(items.get(key,{}),row,drive)
+        if value and value["id"]=="1.0":
+            present[key]=value
+    record=package.progress["package"].setdefault("mailcheck",{})
+    for label,value in (("requests",stats["requests"]),("eligible",len(present))):
+        record[label]=record.get(label,0)+value
+    return present if len(present)>=64 else {}
+
+
+def finish(package, reader, results, pool, projected=None):
     indices = [i for i,result in enumerate(results) if isinstance(result,dict)]
     if not indices:
         return
     members = [package.members[i] for i in indices]
-    sample={} if len(members)>=64 and package.state.get("trustImport") is True else None
+    sample={} if (projected or len(members)>=64) and package.state.get("trustImport") is True else None
     checked = grouped(reader,members,package.progress,after_download=True,observations=sample)
+    confirmed=set()
     if sample:
         totals=package.progress["package"].setdefault("revisioncheck",{})
         for i in indices:
             row=package.progress["batch"]["documents"][i]
             key=results[i]["itemId"]
             if key in sample and key==row["id"]:
-                field=compare_observation(sample[key],row,results[i])
+                field,observed=projected_version(sample[key],row,results[i]["driveId"])
+                if observed:
+                    field=compare_version(observed,results[i])
+                if projected and key in projected:
+                    if field=="match":
+                        confirmed.add(key)
+                    continue
                 totals[field]=totals.get(field,0)+1
         sample.clear()
+    if projected:
+        record=package.progress["package"]["mailcheck"]
+        record["matched"]=record.get("matched",0)+len(confirmed)
 
     def commit(position):
         index = indices[position]
@@ -104,7 +158,21 @@ def finish(package, reader, results, pool):
         key, drive = rows["itemId"], rows["driveId"]
         item = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(key)
         revision = rows["revisions"][0]
-        if position not in checked:
+        if projected and key in projected and key not in confirmed:
+            # A partial or changed observation cannot supply the version.
+            # Retrieve its metadata directly and require a subsequent item check.
+            try:
+                replacement=read_revisions(reader,item,{"size":revision["bytes"]},"current",trust_import=True)
+            except HTTPError as error:
+                return item_error(error)
+            except ValueError:
+                return "RevisionChanged"
+            rows["revisions"]=replacement
+            revision=replacement[0]
+            checked_position=False
+        else:
+            checked_position=position in checked
+        if not checked_position:
             try:
                 after = reader.metadata(item + "?$select=id,eTag,file,size,remoteItem")
             except HTTPError as error:

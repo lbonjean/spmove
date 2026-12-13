@@ -1441,6 +1441,41 @@ class PipelineTests(TestCase):
         self.assertEqual(buffer.capacity(self.job,cursor,states),2)
 
     @patch("pipeline_buffer.time",return_value=1000)
+    def test_verifier_growth_leaves_one_bounded_import_recovery_probe(self,clock):
+        import pipeline_buffer as buffer
+        cursor=dict(importwindow=dict(limit=1,success=0),verifywindow=dict(limit=1,success=0))
+        verified={"import":{"phase":"verified"},"outcome":"created","written":3}
+        active=dict(step="verify",verifyadmitted=1,admitted=1,submittedAt=900,terminalObservedAt=978,
+                    local=dict(package={"import":dict(phase="verified",importid=str(uuid4()))},
+                               outcomes={i:verified for i in range(24)}))
+        waiting=dict(step="readback")
+        self.assertEqual(buffer.capacity(self.job,cursor,[active,waiting]),1)
+        self.assertEqual(cursor["verifywindow"]["limit"],2)
+        def accepted():
+            return dict(step="status",local=dict(package={"import":dict(phase="submitted",importid=str(uuid4()))}))
+        pending=[active,accepted(),dict(step="prepared"),dict(step="prepared")]
+        clock.return_value=1029
+        self.assertEqual(buffer.capacity(self.job,cursor,pending),1)
+        clock.return_value=1030
+        self.assertEqual(buffer.capacity(self.job,cursor,pending[:-1]),1)
+        self.assertEqual(buffer.capacity(self.job,cursor,pending[1:]),1)
+        self.assertEqual(buffer.capacity(self.job,cursor,pending+[waiting,waiting]),1)
+        self.assertEqual(buffer.capacity(self.job,cursor,pending+[dict(step="uncertain")]),1)
+        for flag in ("destination_paused","download_paused"):
+            with patch.dict(vars(self.job),{flag:True}):
+                self.assertEqual(buffer.capacity(self.job,cursor,pending),1)
+        with patch.dict(vars(self.job),transfer_limits=dict(download=2,upload=1)):
+            self.assertEqual(buffer.capacity(self.job,cursor,pending),1)
+        self.assertEqual(buffer.capacity(self.job,cursor,pending),2)
+        clock.return_value=1095
+        self.assertEqual(buffer.capacity(self.job,cursor,pending+[accepted()]),2)
+        clock.return_value=1121
+        self.assertEqual(buffer.capacity(self.job,cursor,pending+[accepted()]),4)
+        self.assertEqual(buffer.capacity(self.job,cursor,pending+[dict(step="download",limited="HTTP429")]),1)
+        clock.return_value+=299
+        self.assertEqual(buffer.capacity(self.job,cursor,pending),1)
+
+    @patch("pipeline_buffer.time",return_value=1000)
     def test_recent_clean_import_can_overlap_upload_while_waiting_for_publication(self,clock):
         import pipeline_buffer as buffer
         cursor=dict(importwindow=dict(limit=1,success=0),probeafter=1000)

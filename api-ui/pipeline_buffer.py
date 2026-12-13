@@ -180,10 +180,17 @@ def capacity(job,cursor,states):
         for slot,key in ((window,"admitted"),(verify,"verifyadmitted")):
             if data.get(key)==slot["limit"]:
                 slot["success"]=min(3,slot["success"]+1)
-    if now<cursor.get("probeafter",0) or window["limit"]+verify["limit"]>=MAX_PACKAGES-2:
+    if (now<cursor.get("probeafter",0) or vars(job).get("destination_paused")
+            or window["limit"]+verify["limit"]>=MAX_PACKAGES-2):
+        return window["limit"]
+    # Growing publication capacity should not hold the only import slot for
+    # two more minutes when there is acknowledged and prepared work. Keep
+    # the full quiet window for all other probes, including a third import.
+    recovering=now<cursor.get("verifyprobeafter",0)
+    if recovering and (window["limit"]!=1 or sum(d["step"]=="prepared" for d in states)<2):
         return window["limit"]
     waiting=any(d["step"]=="readback" for d in states)
-    if (window["limit"]==1 and maximum>=2 and cursor.get("largesuccess",0)>0
+    if (not recovering and window["limit"]==1 and maximum>=2 and cursor.get("largesuccess",0)>0
             and not vars(job).get("download_paused") and large_in_service(states,now)):
         window.update(limit=2,success=0)
         cursor["probeafter"]=now+STEP_SECONDS
@@ -211,10 +218,13 @@ def capacity(job,cursor,states):
                           success=0)
             cursor["probeafter"]=now+60
             return window["limit"]
+    if recovering:
+        return window["limit"]
     if waiting and verify["limit"]<MAX_VERIFY and verified_backlog(states,verify["limit"]):
         verify["limit"]+=1
         window["success"]=verify["success"]=0
-        cursor["probeafter"]=now+STEP_SECONDS
+        cursor["verifyprobeafter"]=now+STEP_SECONDS
+        cursor["probeafter"]=now+(30 if window["limit"]==1 else STEP_SECONDS)
         return window["limit"]
     if not done:
         return window["limit"]
