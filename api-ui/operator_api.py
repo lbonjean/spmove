@@ -15,6 +15,7 @@ from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
 
 from job_worker import clients
 import inventory_cancel
+import package_continuation
 import failure_index
 import transfer_limits
 from source_inventory import GRAPH, SourceGraph, segment
@@ -226,7 +227,11 @@ def operator_route(req: func.HttpRequest):
                             item["awaitingverification"]=stages.count("readback")
                             if "verify" in stages:
                                 item["verification"]=verification_counts(m)
-                        if m.get("phase") in ("preparing","completed") and m.get("sync"):
+                        if package_continuation.eligible(m):
+                            item["continueRemaining"]=True
+                        if m.get("unconfirmed"):
+                            item["unconfirmed"]=m["unconfirmed"]
+                        if (m.get("phase") in ("preparing","completed") or item.get("continueRemaining")) and m.get("sync"):
                             now = datetime.fromisoformat(m["ended"]).timestamp() if m.get("ended") else time()
                             item.update(rates(m,int(now)))
                             if info:=public_hour(m):
@@ -236,9 +241,14 @@ def operator_route(req: func.HttpRequest):
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
-            if req.method != "POST" or action not in ("limits", "sync", "pilot-issue", "cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
+            if req.method != "POST" or action not in ("continue", "limits", "sync", "pilot-issue", "cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
+            if action == "continue":
+                try:
+                    return response(package_continuation.continue_remaining(blobs,credential,account,data),202)
+                except (TrialError,ResourceModifiedError,ResourceNotFoundError,ValueError,KeyError):
+                    return response({"message":"De pakketstatus kon niet veilig worden bevestigd. Vernieuw de opdracht."},409)
             if action == "limits":
                 try:
                     return response(transfer_limits.update(blobs,account,data))

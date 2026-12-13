@@ -424,7 +424,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             history_packages.merge(job,progress,data)
         elif data["step"]=="done":
             if any(not item.get("outcome") for item in local["outcomes"].values()):
-                raise TrialError("IncompletePackage")
+                from package_continuation import close_unconfirmed
+                close_unconfirmed(job,data)
             state=local["package"].get("import",{})
             if state.get("phase")=="failed" and state.get("operation")=="migration-service":
                 failure_index.package_issue(cursor,"service",state.get("error"),len(local["outcomes"]))

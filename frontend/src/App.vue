@@ -12,7 +12,7 @@ type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
 type Job=ProgressJob & {job:string,metadataonly?:string,sampled?:string,metadatabytes?:string,sampledstopped?:string,limits?:Limits,downloadactive?:number,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
  currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,fieldwarnings?:string,cleaned?:string,
- revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string}
+ revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string,continueRemaining?:boolean,unconfirmed?:string}
 const user=ref(''), ready=ref(false), busy=ref(false), error=ref(''), notice=ref('')
 const statusError=ref(''), checked=ref(0)
 let refreshId=0, lastShown=0
@@ -116,6 +116,12 @@ async function submit(){
  const r=await api('submit',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,file:file.value})
  notice.value='Opdracht '+r.job+' is ingediend.';file.value='';await refresh().catch(e=>{statusError.value=e.message})
 }
+async function continueRemaining(job:string){
+ if(!window.confirm('Alleen het resterende werk voortzetten? Bestanden zonder bevestigd eindresultaat tellen als mislukt. Afgesloten bestanden worden niet opnieuw aangeboden.'))return
+ await api('continue',{job})
+ notice.value='De Worker gaat verder vanaf de opgeslagen voortgang.'
+ await refresh()
+}
 async function cancelInventory(job:string){
  if(!window.confirm('Inventarisatie afbreken? Je moet daarna opnieuw inventariseren. Er worden geen documenten gekopieerd.'))return
  await api('cancel',{job})
@@ -186,6 +192,11 @@ onUnmounted(()=>clearInterval(timer))
   <p v-if="j.error==='FullSyncRequired'||j.error==='DeltaExpiredFullSyncRequired'">Start een volledige ronde voor een nieuw wijzigingspunt.</p>
   <p>{{j.versionmode==='current'?'Alleen de huidige versie':'Alle versies'}} · {{j.limit?'maximaal '+j.limit+' documenten':'alle documenten'}}</p>
   <LibraryProgress :job="displayProgress(j)" :checked="checked" />
+  <template v-if="j.continueRemaining">
+   <p role="alert">Een afgerond pakket mist bestandsresultaten. De Worker controleert eerst het pakket en de reservering van de doelbibliotheek.</p>
+   <Button type="button" label="Resterend werk voortzetten" :disabled="busy" @click="run(()=>continueRemaining(j.job))"/>
+  </template>
+  <p v-if="Number(j.unconfirmed)">Zonder bevestigd eindresultaat in het afgesloten pakket · {{j.unconfirmed}}. Deze bestanden worden niet opnieuw aangeboden.</p>
   <Button v-if="['inventory-requested','inventorying'].includes(j.phase)" type="button" severity="danger" outlined
     label="Inventarisatie afbreken" :disabled="busy" @click="run(()=>cancelInventory(j.job))"/>
   <p v-if="j.versioncount!=null && j.phase!=='preview'">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>

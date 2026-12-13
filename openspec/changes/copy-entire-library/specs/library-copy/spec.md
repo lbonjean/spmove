@@ -243,6 +243,12 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **THEN** preserve that outcome and the evidence, continue eligible siblings and diagnose the cause without reopening the file
 - **AND** allow in-flight transport retries and reconciliation of uncertain submissions without repeating an import
 
+#### Scenario: A completed filtered package lacks a saved publication result
+- **WHEN** a current-only job stopped with an incomplete package and the submitting operator requests continuation
+- **THEN** require the original destination reservation, matching assignments and one completed, acknowledged, verified metadata import with deferred members
+- **AND** bind the continuation to the exact private package record, retain its original evidence and count unconfirmed files as failures without replaying them
+- **AND** allow only the remaining work to continue, rejecting ambiguous submissions, changed records and competing requests
+
 #### Scenario: An already closed source identity reappears during the same direct pass
 - **WHEN** a later change page repeats an identity already reported as failed or conflicted on a closed result page
 - **THEN** retain the original result exactly once and do not read its versions or schedule another copy even after a rename
