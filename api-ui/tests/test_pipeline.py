@@ -1,5 +1,6 @@
 import json
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch, Mock
 from uuid import uuid4
@@ -110,6 +111,53 @@ class PipelineTests(TestCase):
         self.assertEqual(self.save.call_args.kwargs["created"],"60")
         self.assertEqual(len(self.job.progress()["outcomes"]),60)
         self.assertNotIn("pipeline",self.job.progress())
+
+    @patch.object(store,"send")
+    def test_leased_stage_does_not_need_another_notification_and_recovers_on_release(self,send):
+        data=self.group()
+        key=data["key"]
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        lease=SimpleNamespace(status="locked")
+        response=blob.download_blob()
+        response.properties.lease=lease
+        with patch.object(blob,"download_blob",return_value=response) as download:
+            self.assertTrue(parent.reconcile(self.job,self.progress,self.save))
+            self.assertEqual(download.call_count,1)
+            self.assertEqual(send.call_count,1)
+            self.assertNotIn(key,self.progress["notified"])
+            self.progress["notified"][key]=dict(stage="download",at=0)
+            parent.reconcile(self.job,self.progress,self.save)
+            self.assertEqual(send.call_count,1)
+            lease.status="unlocked"
+            parent.reconcile(self.job,self.progress,self.save)
+            self.assertEqual(send.call_count,2)
+            send.assert_called_with(self.job.credential,self.uid,key,"download")
+            self.assertEqual(download.call_count,3)
+        data["step"]="done"
+        for outcome in data["local"]["outcomes"].values():
+            outcome.update(outcome="created",written=3)
+        blob.upload_blob(store.encoded(data),overwrite=True)
+        parent.reconcile(self.job,self.progress,self.save)
+        self.assertNotIn(key,self.job.progress()["notified"])
+        self.assertEqual(set(self.progress["notified"]),{g["child"] for g in self.progress["pipeline"]})
+
+    @patch.object(store,"send")
+    def test_previous_lease_observation_cannot_hide_a_newly_admitted_stage(self,send):
+        data=self.group()
+        key=data["key"]
+        data.update(step="prepared")
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        response=blob.download_blob()
+        response.properties.lease=SimpleNamespace(status="locked")
+        @contextmanager
+        def lock(target):
+            yield (self.job.guard,lambda current:target.upload_blob(store.encoded(current),overwrite=True))
+        with patch.object(blob,"download_blob",return_value=response),patch.object(store,"locked",lock):
+            parent.reconcile(self.job,self.progress,self.save)
+        self.assertEqual(store.read(blob)["step"],"import")
+        send.assert_any_call(self.job.credential,self.uid,key,"import")
 
     def test_never_handoff_pending_or_existing_target(self):
         self.progress["package"]={}
@@ -485,10 +533,9 @@ class PipelineTests(TestCase):
         pressure=worker.SharedPressure(self.job)
         pressure.publishing=True
         with patch.object(worker,"time",return_value=1000),patch.object(steps,"time",return_value=1000):
-            for hard,until in ((702,702),(0,963)):
-                worker.set_parallel(self.job,data,pressure,hard,until)
-                self.assertEqual(self.job.state["parallel"],"1")
-                self.assertNotIn("resume_publication_at",vars(self.job))
+            worker.set_parallel(self.job,data,pressure,702,702)
+            self.assertEqual(self.job.state["parallel"],"1")
+            self.assertNotIn("resume_publication_at",vars(self.job))
             for hard,publish,change in ((750,0,{}),(0,1060,{}),(0,950,{}),(0,0,{"partial":True}),
                                         (0,0,{"trustImport":False}),(0,0,{"phase":"dispatching"})):
                 self.job.resume_publication_at=998
@@ -497,6 +544,38 @@ class PipelineTests(TestCase):
                 self.assertEqual(self.job.state["parallel"],"1")
                 self.assertNotIn("resume_publication_at",vars(self.job))
                 self.assertNotIn("resumedPublication",work)
+
+    def test_long_target_recovery_waits_for_full_quiet_minute_and_all_peers(self):
+        data=self.group()
+        data.update(step="verify",verifyadmitted=1)
+        local=data["local"]
+        work=local["package"]
+        work["import"]=dict(phase="verified",importid=str(uuid4()),trustImport=True)
+        pressure=worker.SharedPressure(self.job)
+        pressure.publishing=True
+        with patch.object(worker,"time",return_value=1000) as now,patch.object(steps,"time",side_effect=now),patch.object(
+                store,"time",side_effect=now):
+            worker.set_parallel(self.job,data,pressure,0,963)
+            self.assertEqual(self.job.state["parallel"],"1")
+            self.assertEqual(self.job.resume_publication_at,1023)
+            with patch.object(store,"deadline") as deadline:
+                steps.recover_publication(self.job,local,pressure)
+                deadline.assert_not_called()
+            pressure.publish_until=963  # An earlier deadline is retained in the lease.
+            store.throttle(self.job,35,"publication-pressure")
+            now.return_value=1023
+            steps.recover_publication(self.job,local,pressure)
+            self.assertEqual(self.job.resume_publication_at,1095)
+            now.return_value=1095
+            store.throttle(self.job,8,"download-pressure")
+            steps.recover_publication(self.job,local,pressure)
+            self.assertEqual(self.job.resume_publication_at,1103)
+            self.assertEqual(self.job.state["parallel"],"1")
+            now.return_value=1103
+            steps.recover_publication(self.job,local,pressure)
+            self.assertEqual(self.job.state["parallel"],"2")
+            self.assertTrue(work["resumedTarget"])
+            self.assertNotIn("resume_publication_at",vars(self.job))
 
     def test_clean_current_verification_reuses_private_records_only_within_one_delivery(self):
         self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
@@ -1017,6 +1096,40 @@ class PipelineTests(TestCase):
             self.assertEqual(work["batchedCleanup"],len(children))
             self.assertTrue(all(c["cleaned"]=="yes" for c in children))
             self.assertTrue(all(not v.get("outcome") for v in local["outcomes"].values()))
+
+    def test_current_cleanup_never_includes_an_omitted_revision(self):
+        self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
+        local=self.group()["local"]
+        rows=local["batch"]["documents"]
+        work=local["package"]
+        omitted=work["ids"].pop(1)
+        work.update(deferred={omitted:"IncompleteRevision"},singleRevisionBlobs=True,
+                    **{"import":dict(phase="verified",trustImport=True,importid=str(uuid4()),
+                                    parent=self.uid,job=work["child"])})
+        original=local["outcomes"][omitted]
+        original["import"]["phase"]="preparing"
+        selected=steps.selected(local)
+        expected=[]
+        for result in selected["outcomes"].values():
+            result["import"].update(phase="verified",assurance="metadata")
+            key=result["child"]
+            expected.append(key+"/"+key+"-revision-0.dat")
+        container=Mock()
+        container.delete_blobs.return_value=[Mock(status_code=202) for _ in expected]
+        with patch.object(self.blobs,"get_container_client",return_value=container) as get:
+            steps.cleanup_current(self.job,selected)
+            for record,change in ((original,dict(child=local["outcomes"][work["ids"][0]]["child"])),
+                                  (original["import"],dict(phase="submitted")),
+                                  (rows[1],dict(workid=rows[0]["workid"])),
+                                  (work,dict(deferred={omitted:"unknown"}))):
+                with patch.dict(record,change):
+                    steps.cleanup_current(self.job,selected,original=local)
+            get.assert_not_called()
+            steps.cleanup_current(self.job,selected,original=local)
+            container.delete_blobs.assert_called_once_with(*sorted(expected),delete_snapshots="include",
+                                                           raise_on_any_failure=False)
+        self.assertNotIn("cleaned",original["import"])
+        self.assertEqual(len(expected),work["batchedCleanup"])
 
     def test_queue_publication_waits_for_closed_package_and_preserves_last_cleanup(self):
         from threading import Barrier, get_ident
@@ -1677,6 +1790,36 @@ class PipelineTests(TestCase):
         buffer.seal_creations(self.job,self.progress)
         self.assertEqual(cursor["page"],0)
 
+    def test_full_window_can_seal_after_last_compaction_without_reading_another_page(self):
+        import pipeline_buffer as buffer
+        rows=[dict(id=str(n),etag="tag",path=str(n),workid=f"0/{n}") for n in range(8000)]
+        self.progress["batch"].update(documents=rows,next="pending",ahead=26,seals=7)
+        self.progress["pipeline"]=[dict(ids=["4000"])]
+        results=self.progress["outcomes"]
+        def closed():
+            return {"outcome":"created","written":10,"import":dict(cleaned="yes",phase="verified")}
+        for i in range(3811):
+            results[str(i)]=closed()
+        buffer.compact(self.job,self.progress)
+        for i in range(3811,4001):
+            results[str(i)]=closed()
+        results["4001"]=dict(outcome="failed")
+        for change in (dict(previous=dict(parked=True)),{"import":dict(phase="verified")},dict(outcome="failed")):
+            with patch.dict(results["3999"],change),patch.object(self.job,"report") as report:
+                buffer.seal_creations(self.job,self.progress)
+                report.assert_not_called()
+        self.job.checkpoint(self.progress)
+        with patch.object(self.job,"checkpoint",side_effect=TimeoutError),self.assertRaises(TimeoutError):
+            buffer.seal_creations(self.job,self.job.progress())
+        buffer.seal_creations(self.job,self.job.progress())
+        saved=self.job.progress()
+        self.assertEqual(saved["batch"]["seals"],8)
+        self.assertEqual(saved["batch"]["documents"],rows[4000:])
+        self.assertEqual(saved["outcomes"],{"4000":closed(),"4001":dict(outcome="failed")})
+        self.assertEqual(saved["sync"]["created"],4000)
+        self.assertEqual(saved["sync"]["writtenbytes"],40000)
+        self.assertEqual(self.job.saved("sync/results/0.json")["documents"],rows[:4000])
+
     def test_publication_concurrency_stays_below_observed_destination_pressure(self):
         import pipeline_buffer as buffer
         cursor=dict(verifywindow=dict(limit=5,success=3))
@@ -2118,6 +2261,10 @@ class SelectedThroughputTests(TestCase):
         local=dict(package=work,outcomes=results,sync=dict(mode="current"),
                    batch=dict(documents=[dict(id=i) for i in range(25)]))
         active=dict(step="verify",verifyadmitted=1,admitted=2,local=local)
+        active.update(submittedAt=910,terminalObservedAt=970)
+        self.assertFalse(buffer.clean_import(active,1000))
+        self.assertTrue(buffer.clean_import(active,1000,submitted_only=True))
+        self.assertEqual(buffer.completed_imports([active]),frozenset())
         self.assertTrue(buffer.verified_backlog([active],1))
         cursor=dict(verifywindow=dict(limit=1,success=0))
         self.assertEqual(buffer.capacity(job,cursor,[dict(active,step="done")]),2)
@@ -2128,6 +2275,7 @@ class SelectedThroughputTests(TestCase):
                            (work["import"],dict(partial=True))):
             with patch.dict(obj,change):
                 self.assertFalse(buffer.verified_backlog([active],1))
+                self.assertFalse(buffer.clean_import(active,1000,submitted_only=True))
                 self.assertEqual(buffer.capacity(job,{},[dict(active,step="done")]),1)
 
 
@@ -2252,6 +2400,44 @@ class AdmissionOrderTests(TestCase):
         self.assertEqual(next(d["admitted"] for d in pending if d["step"]=="import"),2)
         release(self.job,pending,4,3)
         self.assertEqual(sum(d["step"]=="prepared" for d in pending),1)
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_four_waiting_need_two_thirds_published_and_a_recent_service_observation(self,clock):
+        from pipeline_buffer import release
+        self.job.blobs=Blobs()
+        self.job.job=str(uuid4())
+        active=self.work("status",100)
+        active.update(polls=1,lastPollAt=980,serviceClock=dict(JobStart="start"))
+        active_state=active["local"]["package"]["import"]
+        active_state.update(phase="submitted",importid=str(uuid4()),lastevent="JobProgress")
+        checks=[self.work(stage,99) for stage in ["verify"]*3+["readback"]*4]
+        for data in checks:
+            data.update(submittedAt=800,terminalObservedAt=950)
+            data["local"]["package"]["import"].update(importid=str(uuid4()))
+            if data["step"]=="verify":
+                data["local"]["package"]["import"]["phase"]="verified"
+                for n,item in enumerate(data["local"]["outcomes"].values()):
+                    item["import"]=dict(phase="verified")
+                    if n<66:
+                        item.update(outcome="created",written=1024)
+        pending=[active,*checks,self.small,self.other]
+        for data in pending:
+            store.record(self.job.blobs,self.job.job,data["key"]).upload_blob(store.encoded(data))
+        first=checks[0]["local"]["outcomes"]["0"]
+        for record,change in ((active,dict(lastPollAt=910)),(active_state,dict(lastevent="JobQueued")),
+                              (active["serviceClock"],dict(ambiguous=True)),(active_state,dict(partial=True)),
+                              (active["serviceClock"],dict(JobEnd="end")),(first,dict(outcome=None))):
+            with patch.dict(record,change):
+                release(self.job,pending,4,3)
+                self.assertEqual(self.small["step"],"prepared")
+                self.assertEqual(self.other["step"],"prepared")
+        release(self.job,[*pending,self.work("readback",3)],4,3)
+        self.assertEqual(self.small["step"],"prepared")
+        self.assertEqual(self.other["step"],"prepared")
+        release(self.job,pending,4,3)
+        self.assertEqual(sum(d["step"]=="import" for d in pending),1)
+        self.assertEqual(next(d["admitted"] for d in pending if d["step"]=="import"),2)
 
     @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
     def test_one_submission_survives_backlog_but_respects_pressure_and_ceiling(self):

@@ -184,7 +184,7 @@ def prepare(package):
                 raise TrialError("SourceChangedSincePreview")
 
 
-def cleanup_current(job,progress):
+def cleanup_current(job,progress,*,original=None):
     """Only newly staged current packages have exactly one content blob per child.
 
     The manifest belongs to the package and is cleaned separately. Keep the
@@ -196,10 +196,25 @@ def cleanup_current(job,progress):
     rows=progress["batch"]["documents"]
     if (work.get("singleRevisionBlobs") is not True or job.state.get("sync")!="current"
             or state.get("phase")!="verified" or not state.get("importid") or state.get("partial")
-            or state.get("trustImport") is not True or work.get("deferred")
+            or state.get("trustImport") is not True
             or state.get("job")!=work["child"] or state.get("parent")!=job.job
             or not 2<=len(rows)<=CURRENT_ITEMS or [row["id"] for row in rows]!=work["ids"]):
         return
+    if work.get("deferred"):
+        # The full assignment retains the excluded children's private evidence.
+        # Batch only a proven disjoint subset, with no identity shared across it.
+        if not original or original["package"] is not work:
+            return
+        assigned=original["batch"]["documents"]
+        keys=[row["id"] for row in assigned]
+        if (len(set(keys))!=len(keys) or set(keys)!=original["outcomes"].keys()
+                or not selection_valid(original,keys) or set(work["ids"])!=progress["outcomes"].keys()
+                or len({row.get("workid") for row in assigned})!=len(keys)
+                or any(not row.get("workid") for row in assigned)
+                or any(original["outcomes"][k] is not progress["outcomes"][k] for k in work["ids"])
+                or any(original["outcomes"][r["id"]].get("child")!=str(uuid5(UUID(job.job),r["workid"]))
+                       for r in assigned)):
+            return
     children=[]
     names=set()
     for row in rows:
@@ -230,7 +245,7 @@ def cleanup_current(job,progress):
 
 
 def recover_publication(job,progress,pressure):
-    """Recheck a source-only restriction between completed publication groups."""
+    """Recheck elapsed advisories between durable publication groups."""
     import pipeline_store as store
     deadline=vars(job).get("resume_publication_at")
     if not deadline or time()<deadline:
@@ -239,7 +254,7 @@ def recover_publication(job,progress,pressure):
     if (job.state.get("sync")!="current" or job.state.get("parallel")!="1"
             or state.get("phase")!="verified" or not state.get("importid")
             or state.get("partial") or state.get("trustImport") is not True
-            or not pressure or pressure.status or pressure.publish_until):
+            or not pressure or pressure.status):
         vars(job).pop("resume_publication_at",None)
         return
     # A peer may have extended the original advisory or received a rejection.
@@ -248,9 +263,12 @@ def recover_publication(job,progress,pressure):
     if hard and now-hard<300:
         del job.resume_publication_at
         return
-    publication=store.deadline(job,"publication-pressure")
+    publication=max(store.deadline(job,"publication-pressure"),pressure.publish_until)
     if publication and now-publication<60:
-        del job.resume_publication_at
+        if vars(job).get("recovering_target"):
+            job.resume_publication_at=publication+60
+        else:
+            del job.resume_publication_at
         return
     source=max(store.download_pause(job),pressure.advisory_until)
     if source>now:
@@ -259,6 +277,8 @@ def recover_publication(job,progress,pressure):
     job.state["parallel"]="2"
     del job.resume_publication_at
     progress["package"]["resumedPublication"]=True
+    if vars(job).pop("recovering_target",False):
+        progress["package"]["resumedTarget"]=True
 
 
 def publish(job,progress):
@@ -376,7 +396,7 @@ def advance(job,data,save):
         job.guard()
         with timed(package.timing,"verifycleanup"):
             cleanup(job.blobs,state["job"])
-            cleanup_current(job,progress)
+            cleanup_current(job,progress,original=data["local"])
         update("verified",cleaned="yes")
     if work.get("historyStaging"):
         # Existing destination identities and conditional swaps stay with

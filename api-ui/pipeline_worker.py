@@ -158,8 +158,14 @@ def set_parallel(job,data,pressure,hard_until,until):
     """Keep hard and destination recovery separate from a short source pause."""
     stage=data["step"]
     now=time()
-    if ((hard_until and now-hard_until<300) or (pressure.publishing and until and now-until<60)):
+    if hard_until and now-hard_until<300:
         job.state["parallel"]="1"
+    elif pressure.publishing and until and now-until<60:
+        job.state["parallel"]="1"
+        # A large publication can outlast the target's full recovery minute.
+        # Only the existing verifier may reconsider its local width.
+        job.resume_publication_at=until+60
+        job.recovering_target=True
     elif stage=="download" and until and now-until<60:
         lanes=data.get("resumeReaders")
         if type(lanes) is int and lanes in (1,3) and job.state["sync"]=="current":

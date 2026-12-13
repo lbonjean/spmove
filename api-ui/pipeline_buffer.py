@@ -71,20 +71,27 @@ def verified_backlog(states,limit):
     return proven
 
 
-def clean_import(data,now):
+def clean_import(data,now,*,submitted_only=False):
     if data["step"] not in ("readback","verify") or data.get("error") or data.get("limited"):
         return False
     local=data.get("local",{})
     package=local.get("package",{})
     state=package.get("import",{})
-    return (bool(local.get("outcomes")) and bool(data.get("submittedAt"))
+    outcomes=local.get("outcomes")
+    if package.get("deferred"):
+        if not submitted_only or not outcomes:
+            return False
+        # A known source omission was never in this manifest. Validate the
+        # original assignment without freeing any of its look-ahead budget.
+        outcomes=import_outcomes(local)
+    return (bool(outcomes) and bool(data.get("submittedAt"))
             and 0<data["submittedAt"]<=data.get("terminalObservedAt",0)<=now
             and state.get("phase") in ("imported","verified") and bool(state.get("importid"))
             and not state.get("partial") and not state.get("error")
-            and not package.get("sampleFailure") and not package.get("deferred")
+            and not package.get("sampleFailure")
             and all(result.get("outcome") in (None,"created")
                     and result.get("import",{}).get("phase") not in ("failed","mismatch")
-                    for result in local["outcomes"].values()))
+                    for result in outcomes.values()))
 
 
 def recent_import(data,now):
@@ -246,14 +253,19 @@ def stub(value,fingerprint):
     return dict({k:value[k] for k in keys if k in value},evidence=fingerprint)
 
 
-def compact(job,progress):
-    """Keep row identity and counters live. Archive only verified, cleaned new files."""
+def cleaned_creations(progress):
     outcomes=progress["outcomes"]
     active={key for group in progress.get("pipeline",[]) for key in group["ids"]}
-    records={key:value for key,value in outcomes.items()
+    return {key:value for key,value in outcomes.items()
              if key not in active and value.get("outcome")=="created" and not value.get("previous")
              and value.get("import",{}).get("phase")=="verified"
              and value["import"].get("cleaned")=="yes" and "written" in value}
+
+
+def compact(job,progress):
+    """Keep row identity and counters live. Archive only verified, cleaned new files."""
+    outcomes=progress["outcomes"]
+    records=cleaned_creations(progress)
     if len(records)<500:
         return
     fingerprint=digest(records)
@@ -300,6 +312,11 @@ def seal_creations(job,progress):
         return
     outcomes=progress["outcomes"]
     archived={k:v for k,v in outcomes.items() if "evidence" in v}
+    if len(archived)<4000 and len(batch["documents"])>=8000:
+        # A full window cannot read another page to run compact(). Include
+        # newly closed records directly in the same immutable result page.
+        # If a stub-only report could already exist, leave its set unchanged.
+        archived.update(cleaned_creations(progress))
     if len(archived)<4000:
         return
     rows=[row for row in batch["documents"] if row["id"] in archived]
@@ -446,16 +463,26 @@ def can_overlap(job,pending):
     data=accepted[0]
     state=data["local"]["package"].get("import",{})
     if (state.get("phase")!="submitted" or not state.get("importid") or state.get("lastevent")=="JobError"
+            or state.get("partial") or state.get("error") or data.get("serviceClock",{}).get("ambiguous")
             or data.get("polls",0)>=4 or not any(d["step"]=="prepared" for d in pending)):
         return False
     checks=[d for d in pending if d["step"] in ("readback","verify")]
-    if (len(checks)!=2*MAX_VERIFY or any(not clean_import(d,now) for d in checks)
+    if (len(checks) not in (2*MAX_VERIFY,2*MAX_VERIFY+1)
+            or any(not clean_import(d,now,submitted_only=True) for d in checks)
             or any(d.get("due",0)>now or d["local"]["package"]["import"]["phase"]!="verified"
                    for d in checks if d["step"]=="verify")):
         return False
     checked,total,finished=verification_progress(checks)
     if checked!=total or total<96 or finished*2<total:
         return False
+    if len(checks)>2*MAX_VERIFY:
+        # Four waiting imports require more progress and a fresh service
+        # observation. Do not let a long wait build an unbounded backlog.
+        clock=data.get("serviceClock",{})
+        if (finished*3<total*2 or state.get("lastevent") not in ("JobStart","JobProgress")
+                or not clock.get("JobStart") or clock.get("JobEnd") or clock.get("issue")
+                or not now-90<data.get("lastPollAt",0)<=now):
+            return False
     try:
         return store.deadline(job,"publication-pressure")<=now
     except (AzureError,ValueError,TypeError,KeyError,OSError):
@@ -471,7 +498,7 @@ def release(job,pending,limit,verify_limit=2):
     # set, owner ceiling and shared cooldown remain hard limits.
     keep_flow=(job.state.get("sync")=="current" and not job.state.get("limited")
                and not any(d.get("limited") or d.get("error") for d in pending))
-    overlap=(keep_flow and used==1 and limit>=2 and waiting==verify_limit==MAX_VERIFY
+    overlap=(keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY and waiting in (MAX_VERIFY,MAX_VERIFY+1)
              and verifying==MAX_VERIFY and can_overlap(job,pending))
     for data in admission_order(job,pending):
         stage=data["step"]

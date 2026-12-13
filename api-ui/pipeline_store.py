@@ -37,8 +37,16 @@ def encoded(data):
     return gzip.compress(json.dumps(data,separators=(",",":")).encode(),compresslevel=1,mtime=0)
 
 
-def read(blob):
-    return json.loads(gzip.decompress(blob.download_blob().readall()))
+def read(blob,*,leased=None):
+    download=blob.download_blob()
+    data=json.loads(gzip.decompress(download.readall()))
+    if leased is not None:
+        # Advisory only, from this GET. Losing the lease or advancing the
+        # stage must never suppress recovery on the next coordinator pass.
+        lease=getattr(getattr(download,"properties",None),"lease",None)
+        if getattr(lease,"status",None)=="locked":
+            leased.add((data["key"],data["step"]))
+    return data
 
 
 @contextmanager

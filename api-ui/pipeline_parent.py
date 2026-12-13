@@ -362,12 +362,13 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     if first_pass:
         deadline=started+20
     states=[]
+    leased=set()
     visible=dict(progress,outcomes=dict(progress["outcomes"]))
     for group in progress["pipeline"]:
         key=group["child"]
         blob=store.record(job.blobs,job.job,key)
         try:
-            data=store.read(blob)
+            data=store.read(blob,leased=leased)
         except ResourceNotFoundError:
             adopted=progress.get("adopted")
             if adopted and adopted["key"]==key:
@@ -378,7 +379,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             try:
                 blob.upload_blob(store.encoded(data),overwrite=False)
             except ResourceExistsError:
-                data=store.read(blob)
+                data=store.read(blob,leased=leased)
         if (data["parent"]!=job.job or data["key"]!=key
                 or bool(data["local"]["package"].get("historyStaging"))!=("upgrades" in group)
                 or not selection_valid(data["local"],group["ids"])):
@@ -467,6 +468,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     if pending:
         remaining={d["key"] for d in states if d["step"] in (*store.STAGES,*buffer.WAITING,"uncertain")}
         progress["pipeline"]=[g for g in progress["pipeline"] if g["child"] in remaining]
+        if merged and "notified" in progress:
+            progress["notified"]={k:v for k,v in progress["notified"].items() if k in remaining}
         if merged or limit!=previous_limit or verify_limit!=previous_verify:
             job.checkpoint(progress)
         if not cooling and len(remaining)==len(pending):
@@ -475,7 +478,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         notified=progress.setdefault("notified",{})
         for data in pending:
             stage,key=data["step"],data["key"]
-            if stage in store.STAGES and data["due"]<=time():
+            if stage in store.STAGES and data["due"]<=time() and (key,stage) not in leased:
                 previous=notified.get(key,{})
                 if previous.get("stage")!=stage or time()-previous["at"]>=60:
                     store.send(job.credential,job.job,key,stage)
