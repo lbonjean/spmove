@@ -148,14 +148,25 @@ def inspect_metadata(job,progress):
     """Diagnose at most two past metadata failures. Never change their outcomes."""
     from import_metadata import matches
     inspected=0
+    identity_fields=("identity","path-missing","path-item","path-guid")
+    observations=None
     for result in progress["outcomes"].values():
         state=result.get("import",{})
+        identity=state.get("fields") in identity_fields
         if (result.get("outcome")!="failed" or result.get("reason")!="PublishedVerificationMismatch"
                 or not result.get("moveobserved") or result.get("previous") or result.get("metadataAudit") not in (None,"invalid-metadata")
-                or state.get("trustImport") is not True or not state.get("stagedid") or state.get("fields") not in (None,"invalid-metadata")
+                or state.get("trustImport") is not True or not state.get("stagedid")
+                or (state.get("fields") not in (None,"invalid-metadata") and not identity)
                 or state.get("phase")!="verified" or state.get("parent")!=job.job
                 or state.get("job")!=result.get("child") or state.get("destdrive")!=job.state.get("destdrive")):
             continue
+        if identity:
+            if observations is None:
+                observations=sum(1 for entry in progress["outcomes"].values()
+                                 if entry.get("import",{}).get("fields") in identity_fields and entry.get("metadataAudit"))
+            if observations>=2:
+                continue
+            observations+=1
         row=next((r for r in progress["batch"]["documents"] if r["id"]==state.get("sourceitem")),None)
         if not row or str(uuid5(UUID(job.job),row["workid"]))!=result["child"]:
             continue
@@ -164,9 +175,12 @@ def inspect_metadata(job,progress):
             child.guard=job.guard
             item=job.optional_item(row["path"])
             guid=child.saved("intent.json")["target"]["fileId"]
-            if (not item or item.get("id")!=state["stagedid"]
-                    or (item.get("sharepointIds") or {}).get("listItemUniqueId")!=guid):
-                detail="identity"
+            if not item:
+                detail="path-missing"
+            elif item.get("id")!=state["stagedid"]:
+                detail="path-item"
+            elif (item.get("sharepointIds") or {}).get("listItemUniqueId")!=guid:
+                detail="path-guid"
             elif matches(child,item,state["destdrive"]):
                 detail=vars(child).get("metadata_fallback","matches-later")
             else:

@@ -665,6 +665,16 @@ class LibraryJob(Trial):
                 after=compare_expansion(self,row["path"],child,existing,wanted,probe)
             else:
                 after = self.optional_item(row["path"])
+        if (verified and acknowledged and after is None and child.state.get("trustImport") is True
+                and not previous and not getattr(getattr(vars(self).get("guard"),"pressure",None),"low",False)):
+            # A staging move can be acknowledged before the path is visible.
+            # Repeat only the missing observation, never the move. A visible
+            # different identity is final and never triggers this branch.
+            fresh=self.optional_item(row["path"])
+            if (confirmed_move(fresh,staged,self.state["destdrive"],parent,row["path"].rsplit("/",1)[-1],wanted)
+                    and fresh.get("sharepointIds",{}).get("listItemUniqueId")==wanted):
+                after=fresh
+                outcome["pathVisibleOnSecondRead"]=True
         if verified and after and after["id"] == existing["id"] and after["eTag"] != existing["eTag"]:
             # A post-move metadata update can advance the ETag again. Repeat
             # the audit check only if content continuity has never been lost.
@@ -679,8 +689,15 @@ class LibraryJob(Trial):
                 or after.get("sharepointIds",{}).get("listItemUniqueId")!=wanted):
             if child.state.get("trustImport") is True:
                 fields=vars(child).get("metadata_fields") or "identity"
-                if verified and after and after.get("id")==existing["id"] and after.get("eTag")!=existing["eTag"]:
-                    fields="etag"
+                if verified:
+                    if not after:
+                        fields="path-missing"
+                    elif after.get("id")!=existing["id"]:
+                        fields="path-item"
+                    elif after.get("eTag")!=existing.get("eTag"):
+                        fields="etag"
+                    else:
+                        fields="path-guid"
                 child.state["fields"]=fields
                 outcome["import"]["fields"]=fields
             outcome.update(outcome="failed", reason="PublishedVerificationMismatch")

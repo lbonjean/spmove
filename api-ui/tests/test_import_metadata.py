@@ -244,6 +244,59 @@ class TrustTests(TestCase):
             self.assertFalse(job.revalidate(self.child,self.item))
             self.assertEqual(self.child.metadata_fields,reason)
 
+    def test_missing_path_gets_one_read_after_a_confirmed_move_without_another_write(self):
+        job=LibraryJob(dict(self.state,job=str(uuid4())),Mock(),Mock())
+        self.child.state.update(phase="verified",parent=job.job,package=str(uuid4()),
+                                lastInPackage=False,destinationetag="before")
+        self.child.request=Mock(return_value={"value":[self.version]})
+        row=dict(path="folder/doc",id="source",etag="original",versions=[dict(bytes=5)])
+        moved=dict(self.item,name="doc",parentReference=dict(id="p",driveId="dst"),cTag="new")
+        for replies,reason in (([None,moved],None),([None,None],"path-missing"),
+                ([None,dict(moved,parentReference=dict(id="wrong",driveId="dst"))],"path-missing"),
+                ([dict(moved,id="wrong")],"path-item"),([dict(moved,sharepointIds={})],"path-guid")):
+            with self.subTest(reason=reason):
+                job.request=Mock(side_effect=[dict(self.item,eTag="before"),moved])
+                job.optional_item=Mock(side_effect=replies)
+                job.baseline_blob=Mock()
+                outcome={"import":self.child.state}
+                progress=dict(inline=True,folders={"folder":{"id":"p"}},outcomes={"source":outcome})
+                job.publish(row,progress,self.child,None)
+                self.assertEqual(job.optional_item.call_count,len(replies))
+                self.assertEqual(sum(c.kwargs.get("method")=="PATCH" for c in job.request.call_args_list),1)
+                if reason:
+                    self.assertEqual(outcome["reason"],"PublishedVerificationMismatch")
+                    self.assertEqual(outcome["import"]["fields"],reason)
+                    job.baseline_blob.assert_not_called()
+                else:
+                    self.assertTrue(outcome["pathVisibleOnSecondRead"])
+                    self.assertEqual(outcome["outcome"],"created")
+                    job.baseline_blob.return_value.upload_blob.assert_called_once()
+
+    def test_identity_diagnosis_is_bounded_per_page_and_never_promotes_a_failure(self):
+        from publication_audit import inspect_metadata
+        from uuid import uuid5,UUID
+        job=LibraryJob(self.state,Mock(),Mock())
+        job.guard=Mock()
+        job.checkpoint=Mock()
+        job.optional_item=Mock(side_effect=[None,self.item])
+        rows=[dict(id=str(n),path="file"+str(n),workid=str(n)) for n in range(10)]
+        outcomes={}
+        for row in rows:
+            key=str(uuid5(UUID(job.job),row["workid"]))
+            state=dict(self.state,parent=job.job,job=key,stagedid="id",sourceitem=row["id"],
+                       phase="verified",fields="identity")
+            outcomes[row["id"]]=dict(outcome="failed",reason="PublishedVerificationMismatch",
+                                     moveobserved=True,child=key,**{"import":state})
+        progress=dict(batch=dict(documents=rows),outcomes=outcomes)
+        with patch("publication_audit.Trial",return_value=self.child):
+            self.child.request=Mock(return_value={"value":[self.version]})
+            inspect_metadata(job,progress)
+            inspect_metadata(job,progress)
+        self.assertEqual(job.optional_item.call_count,2)
+        self.assertEqual(outcomes["0"]["metadataAudit"],"path-missing")
+        self.assertEqual(outcomes["1"]["metadataAudit"],"matches-later")
+        self.assertTrue(all(o["outcome"]=="failed" and "written" not in o for o in outcomes.values()))
+
     def test_read_only_diagnosis_keeps_failed_outcome(self):
         from publication_audit import inspect_metadata
         from uuid import uuid5,UUID
