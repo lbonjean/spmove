@@ -73,3 +73,39 @@ def take_observation(child, intent):
     except (KeyError,ValueError,TypeError,AttributeError):
         return None
     return item
+
+
+def publication_index(package, progress):
+    """Refresh staging metadata once per publication delivery after verification."""
+    state = progress["package"]["import"]
+    if (state.get("sync") != "current" or state.get("versionmode") != "current"
+            or not state.get("importid") or state.get("partial") or state.get("phase") != "verified"
+            or sum(not o.get("outcome") and not o.get("publishing")
+                   for o in progress["outcomes"].values()) < 8):
+        return {}
+    try:
+        return listing(package)
+    except TrialError as error:
+        if error.code not in ("HTTP400","HTTP403","HTTP404","HTTP410"):
+            raise
+        return {}
+
+
+def publication_item(index, child, intent, row):
+    """A fresh hint can supply only the same item and ETag for a conditional PATCH."""
+    if not index or intent["name"] != row["path"].rsplit("/",1)[-1]:
+        return None
+    item = index.get(intent["name"])
+    if (not item or item.get("eTag") != child.state.get("destinationetag")
+            or item.get("size") != row["versions"][0]["bytes"]
+            or intent["driveId"] != child.state.get("destdrive")):
+        return None
+    proof = child.state.get("contentproof")
+    if proof:
+        if (proof.get("id") != item.get("id") or proof.get("ctag") != item.get("cTag")
+                or proof.get("etag") != item.get("eTag")):
+            return None
+    elif child.state.get("trustImport") is not True or child.state.get("stagedid") != item.get("id"):
+        return None
+    child.staged_observation = item
+    return take_observation(child, intent)

@@ -369,6 +369,7 @@ def publish_ready(job,progress,rows):
         worker = LibraryJob(job.state,job.blobs,job.credential)
         worker.guard = job.guard
         worker.publication_times = metrics[identity]
+        worker.publication_index = vars(job).get("publication_index")
         worker._source = source.independent_reader()
         # The owner already persisted all publication intents. This path can
         # only publish the verified child and never submit or park another file.

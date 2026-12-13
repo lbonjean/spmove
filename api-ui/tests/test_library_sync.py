@@ -518,6 +518,23 @@ class SyncTests(TestCase):
         self.assertEqual(child.verified_label,"1.0")
         self.assertEqual(progress["outcomes"]["doc"]["outcome"],"created")
 
+    def test_publication_listing_saves_one_get_but_never_skips_conditional_write(self):
+        progress,child,_=self.proof_setup()
+        child.state.update(destdrive="dst")
+        guid=str(uuid4())
+        child.saved.return_value.update(driveId="dst",target=dict(fileId=guid))
+        self.new.update(sharepointIds=dict(listItemUniqueId=guid))
+        item=dict(self.new,name="file.docx",file={},parentReference=dict(id="staging",driveId="dst"))
+        self.job.publication_index={"file.docx":item}
+        self.job.request.side_effect=TrialError("HTTP412")
+        self.job.publish(dict(self.row,versions=[dict(bytes=3)]),progress,child,None)
+        self.job.request.assert_called_once()
+        call=self.job.request.call_args
+        self.assertEqual(call.args[0],"publish-new-file")
+        self.assertEqual(call.kwargs["etag"],"new-tag")
+        self.assertIn("conflictBehavior=fail",call.args[1])
+        self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
+
     def test_move_response_never_replaces_final_path_read(self):
         for final_change in ({}, {"id":"foreign"}, {"sharepointIds":{"listItemUniqueId":"other"}}):
             progress,child,_=self.proof_setup()

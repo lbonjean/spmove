@@ -81,3 +81,37 @@ class StagingIndexTests(TestCase):
             self.assertEqual(result["destinationetag"],"fresh")
             self.assertNotIn("listed",result)
             child.request.assert_called_once()
+
+    def test_publication_refresh_requires_acknowledged_verified_package(self):
+        from staging_index import publication_index
+        self.package.state.update(sync="current")
+        progress=dict(package={"import":self.package.state},outcomes={i:{} for i in range(8)})
+        self.assertEqual(publication_index(self.package,progress),{})
+        self.package.state.update(phase="verified")
+        self.package.request.return_value={"value":self.items}
+        self.assertEqual(len(publication_index(self.package,progress)),249)
+        self.package.request.assert_called_once()
+        progress["outcomes"][1].update(publishing=True)
+        self.assertEqual(publication_index(self.package,progress),{})
+        progress["outcomes"][1].clear()
+        self.package.state.update(partial=True)
+        self.assertEqual(publication_index(self.package,progress),{})
+
+    def test_publication_hint_requires_matching_guid_parent_etag_size_and_content_proof(self):
+        from staging_index import publication_item
+        child=self.children[0]
+        child.state.update(destdrive="dst",destinationetag="v1",contentproof=dict(id="0",etag="v1",ctag="content"))
+        row=dict(path="sub/0.txt",versions=[dict(bytes=3)])
+        def lookup(**changes):
+            return publication_item({"0.txt":dict(self.items[0],**changes)},child,self.intent,row)
+        self.assertEqual(lookup(),self.items[0])
+        for change in (dict(id="other"),dict(eTag="v2"),dict(cTag="other"),dict(size=4),
+                       dict(sharepointIds=dict(listItemUniqueId=str(uuid4()))),
+                       dict(parentReference=dict(id="another",driveId="dst"))):
+            self.assertIsNone(lookup(**change))
+        del child.state["contentproof"]
+        self.assertIsNone(lookup())
+        child.state.update(trustImport=True,stagedid="0")
+        self.assertEqual(lookup(),self.items[0])
+        row["path"]="sub/other.txt"
+        self.assertIsNone(lookup())

@@ -575,8 +575,14 @@ class LibraryJob(Trial):
         staged = None
         acknowledged = False
         if not existing:
-            staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
-                                  "?$select=id,eTag,cTag,size,file,sharepointIds")
+            from staging_index import publication_item
+            if not previous and child.state.get("package"):
+                staged = publication_item(vars(self).get("publication_index"),child,intent,row)
+            if staged is None:
+                staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
+                                      "?$select=id,eTag,cTag,size,file,sharepointIds")
+            else:
+                outcome["publicationlisted"] = True
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
                 raise TrialError("StagedIdentityMismatch")
             if not child.state.get("destinationetag") or not staged.get("eTag"):

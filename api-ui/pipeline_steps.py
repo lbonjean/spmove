@@ -204,6 +204,8 @@ def advance(job,data,save):
             cleanup(job.blobs,state["job"])
         update("verified",cleaned="yes")
     with timed(package.timing,"verifypublish"):
+        from staging_index import publication_index
+        job.publication_index=publication_index(package,progress)
         publish(job,progress)
     return "done",0
 

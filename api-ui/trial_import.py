@@ -502,7 +502,7 @@ class Trial:
             if not item.get("eTag") or item.get("size")!=source["revisions"][0]["bytes"]:
                 save("mismatch",fields="bytes",differences="1")
                 return
-            save("verified",assurance="metadata",destinationetag=item["eTag"],differences="0")
+            save("verified",assurance="metadata",stagedid=item["id"],destinationetag=item["eTag"],differences="0")
             return
         resolved = self.saved("resolutions.json")
         if getattr(self,"metadata_only",False) is True and not recovering:
