@@ -132,6 +132,50 @@ class PreassignmentLengthTests(TestCase):
             refresh_candidates(self.job,self.progress,[dict(self.row)])
         self.reader.open.assert_called_once()
 
+    def test_confirmed_pilot_checks_one_byte_first_and_limits_new_requests(self):
+        counts=self.progress["sync"]["lengthChecks"]=dict(checked=32,refreshed=6,same=26)
+        def part(*args,**kwargs):
+            return self.body(206,{"Content-Range":"bytes 0-0/3"})
+        self.reader.open.side_effect=part
+        candidates=[dict(self.row,id=str(i),workid=f"2/{i}") for i in range(25)]
+        candidates[0].update(sizeChecked=True,sizeObservation="same")
+        candidates[1].update(sizeChecked=True,lengthObservation="unknown")
+        self.progress["outcomes"]["2"]=dict(outcome="failed")
+        self.progress["pipeline"]=[dict(ids=["3"])]
+        refresh_candidates(self.job,self.progress,candidates)
+        self.reader.metadata.assert_not_called()
+        self.assertEqual(self.reader.open.call_count,16)
+        self.assertEqual(counts,dict(checked=48,refreshed=6,same=42))
+        self.assertEqual(candidates[0]["lengthObservation"],"same")
+        self.assertEqual(candidates[1]["lengthObservation"],"unknown")
+        for i in (2,3,19,24):
+            self.assertNotIn("lengthObservation",candidates[i])
+
+    def test_after_pilot_a_changed_length_still_requires_exact_path_and_a_new_tag(self):
+        self.progress["sync"]["lengthChecks"]=dict(checked=32,refreshed=2)
+        for update,response in ((dict(eTag="fresh",size=5),"refreshed"),
+                                (dict(eTag="fresh",size=6),"unconfirmed"),
+                                (dict(eTag="fresh",size=5,id="wrong"),"unconfirmed"),
+                                (dict(eTag="original",size=5),"unconfirmed")):
+            row=dict(self.row)
+            self.reader.metadata.return_value=dict(self.item,**update)
+            self.body(206,{"Content-Range":"bytes 0-0/5"})
+            refresh_candidates(self.job,self.progress,[row])
+            self.assertEqual(row["lengthObservation"],response)
+            self.assertEqual(row["etag"],"fresh" if response=="refreshed" else "original")
+        self.assertEqual(self.reader.metadata.call_count,4)
+
+    def test_extended_checks_stop_on_low_yield_quota_or_elapsed_budget(self):
+        self.progress["sync"]["lengthChecks"]=dict(checked=64,refreshed=1)
+        refresh_candidates(self.job,self.progress,[dict(self.row)])
+        self.progress["sync"]["lengthChecks"]["refreshed"]=2
+        self.reader.pressure=Mock(low=True)
+        refresh_candidates(self.job,self.progress,[dict(self.row)])
+        self.reader.pressure=None
+        with patch("revision_diagnostics.monotonic",side_effect=[0,3.01]):
+            refresh_candidates(self.job,self.progress,[dict(self.row)])
+        self.reader.open.assert_not_called()
+
 
 class SizeChecks(TestCase):
     @patch("revision_diagnostics.validate_drive")

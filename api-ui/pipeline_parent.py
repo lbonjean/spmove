@@ -90,6 +90,31 @@ def select_package(planner,progress,scratch,rows,limit,skip_existing,*,prefer_ba
         return library_package.start(planner,scratch,rows,limit=limit,skip_existing=skip_existing)
 
 
+def check_selection(job,progress,scratch,rows):
+    """Check only the tentative group, before persisting any assignment."""
+    if job.state.get("sync")!="current" or not progress["sync"].get("sizechecks"):
+        return
+    by_id={row["id"]:row for row in rows}
+    keys=scratch["package"]["ids"]
+    chosen=[by_id[key] for key in keys]
+    refresh_candidates(job,progress,chosen)
+    # A size increase can put an otherwise full draft over the byte limit.
+    # Keep the lead that defines the package ID. Leave excess members
+    # unassigned for ordinary selection with their new, validated sizes.
+    kept=[]
+    size=0
+    for row in chosen:
+        key=row["id"]
+        amount=library_package.volume(row)
+        if kept and size+amount>library_package.CURRENT_BYTES:
+            del scratch["outcomes"][key]
+            continue
+        scratch["outcomes"][key]["import"]["sourceetag"]=row["etag"]
+        kept.append(key)
+        size+=amount
+    keys[:]=kept
+
+
 def plan(job,progress,rows):
     """Choose disjoint chunks before any worker can publish. Existing targets stay serial."""
     if (not getattr(job,"pipeline_enabled",False) or "package" in progress or "pipeline" in progress
@@ -113,8 +138,6 @@ def plan(job,progress,rows):
     used=set()
     current=job.state.get("sync")=="current"
     limit=library_package.CURRENT_ITEMS
-    if current:
-        refresh_candidates(job,progress,rows[:limit])
     if not current:
         limit=min(250,(len(rows)+1)//2) if len(rows)>=48 else min(len(rows),250)
     for _ in range(min(2,buffer.download_limit(job))):
@@ -135,6 +158,7 @@ def plan(job,progress,rows):
                 break
         if not select_package(planner,progress,scratch,available,limit,current,prefer_batch=prefer_batch):
             break
+        check_selection(job,progress,scratch,available)
         group=scratch.pop("package")
         selected.append(group)
         prefer_batch=(current and buffer.download_limit(job)==2 and group["ids"]==[available[0]["id"]]
@@ -275,8 +299,6 @@ def refill(job,progress,*,look_ahead=False,pending=()):
         for row in available:
             row["workid"]+="/split/1"
             row.pop("serial")
-    elif job.state.get("sync")=="current":
-        refresh_candidates(job,progress,available[:limit])
     started=select_package(planner,progress,scratch,available,limit,True,
                            prefer_batch=not splitting and reserve_batch(job,pending))
     if splitting:
@@ -286,6 +308,8 @@ def refill(job,progress,*,look_ahead=False,pending=()):
                 row["serial"]=True
     if not started:
         return False
+    if not splitting:
+        check_selection(job,progress,scratch,available)
     if can_extend:
         selected=set(scratch["package"]["ids"])
         chosen=[row for row in available if row["id"] in selected]

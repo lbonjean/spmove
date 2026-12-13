@@ -2,6 +2,7 @@
 from hashlib import sha256
 from http.client import HTTPException
 import re
+from time import monotonic
 from urllib.error import HTTPError, URLError
 
 from source_inventory import GRAPH, segment, validate_drive
@@ -169,6 +170,14 @@ def check_transfer(reader,drive,row,url):
     return "refreshed"
 
 
+def measure_candidate(reader,job,row,url,counts):
+    validate_drive(reader,job.state["sourcesite"],job.state["sourcedrive"])
+    result=check_transfer(reader,job.state["sourcedrive"],row,url)
+    counts["checked"]=counts.get("checked",0)+1
+    counts[result]=counts.get(result,0)+1
+    row.update(sizeChecked=True,lengthObservation=result)
+
+
 def refresh_candidates(job,progress,rows):
     """Recheck a bounded set of unassigned delta rows with observed size drift."""
     cursor=progress["sync"]
@@ -178,6 +187,11 @@ def refresh_candidates(job,progress,rows):
         return
     active={key for group in progress.get("pipeline",[]) for key in group["ids"]}
     drive=job.state["sourcedrive"]
+    prior=cursor.get("lengthChecks",{})
+    # Keep a bounded pilot. Continue only on demonstrated benefit for this
+    # pass, and stop spending extra reads when the observed yield falls.
+    proven=prior.get("refreshed",0)>0 and prior.get("checked",0)<64*prior["refreshed"]
+    deadline=monotonic()+3
     checked=0
     probes=0
     for row in rows:
@@ -185,17 +199,29 @@ def refresh_candidates(job,progress,rows):
         if (key in active or key in progress["outcomes"] or key in cursor.get("closedIds",{})
                 or not row.get("deltaparent")
                 or not row.get("etag") or row.get("serial") or row.get("omission")
-                or row.get("sizeChecked") or len(row["versions"])!=1
+                or row.get("lengthObservation") or len(row["versions"])!=1
                 or row.get("workid")!=str(cursor["page"])+"/"+key
                 or row["path"].casefold().rsplit(".",1)[-1] not in affected):
             continue
-        if checked>=8:
+        eligible=(0<row["versions"][0]["bytes"]<=4*1024*1024
+                  and row["path"].casefold().endswith((".xlsx",".docx",".xlsm",".msg"))
+                  and vars(job).get("transfer_limits",{}).get("trustImport") is True)
+        if row.get("sizeChecked") and not (proven and eligible and row.get("sizeObservation")=="same"):
+            continue
+        if checked>=(16 if proven else 8) or monotonic()>=deadline or vars(job).get("download_paused"):
             break
         checked+=1
         path="/".join(segment(part) for part in row["path"].split("/"))
         url=GRAPH+"/drives/"+segment(drive)+"/root:/"+path+"?$select=id,name,eTag,file,remoteItem,size,parentReference"
         try:
             reader=job.source()
+            if proven and eligible:
+                # The drive-bound delta already supplied the original identity.
+                # Only a different transferred length needs another path read.
+                if getattr(getattr(reader,"pressure",None),"low",False):
+                    break
+                measure_candidate(reader,job,row,url,cursor["lengthChecks"])
+                continue
             item=reader.metadata(url)
         except HTTPError as error:
             if error.code not in (400,403,404,409,414):
@@ -210,19 +236,13 @@ def refresh_candidates(job,progress,rows):
             row["sizeObservation"]="same" if item["size"]==row["versions"][0]["bytes"] else "inconsistent"
             # The observation reads one byte even when the file is larger
             # than the in-memory download buffer. Keep an independent ceiling.
-            if (row["sizeObservation"]=="same" and probes<4 and 0<item["size"]<=4*1024*1024
-                    and row["path"].casefold().endswith((".xlsx",".docx",".xlsm",".msg"))
-                    and vars(job).get("transfer_limits",{}).get("trustImport") is True
+            if (row["sizeObservation"]=="same" and probes<4 and eligible
                     and not vars(job).get("download_paused")
                     and not getattr(getattr(reader,"pressure",None),"low",False)):
                 counts=cursor.setdefault("lengthChecks",{})
                 if counts.get("checked",0)<32:
-                    validate_drive(reader,job.state["sourcesite"],drive)
                     probes+=1
-                    result=check_transfer(reader,drive,row,url)
-                    counts["checked"]=counts.get("checked",0)+1
-                    counts[result]=counts.get(result,0)+1
-                    row["lengthObservation"]=result
+                    measure_candidate(reader,job,row,url,counts)
             continue
         # No work identity has been dispatched. Plan with the current size,
         # keeping the usual post-download, dispatch and publication checks.

@@ -2449,6 +2449,35 @@ class PipelineTests(TestCase):
             self.assertEqual(steps.advance(self.job,peers[0],Mock()),("download",4))
         self.assertEqual(download.call_args.args[0].lanes,1)
 
+    def test_preflight_sees_the_actual_largest_fit_instead_of_the_first_page_prefix(self):
+        self.job.transfer_limits=dict(download=1,upload=4,trustImport=True)
+        self.progress["sync"]["sizechecks"]=dict(xlsx="changed")
+        self.rows[:]=[dict(id=str(n),path=f"file-{n}.xlsx",workid=f"0/{n}",etag="tag",
+                           versions=[dict(bytes=2000)]) for n in range(300)]
+        self.rows[-1]["versions"]=[dict(bytes=200000)]
+        with patch.object(parent,"refresh_candidates") as check:
+            data=self.group()
+        check.assert_called_once()
+        keys=[row["id"] for row in check.call_args.args[2]]
+        self.assertIn("299",keys)
+        self.assertEqual(keys,data["local"]["package"]["ids"])
+        self.assertEqual(len(keys),249)
+
+    def test_growth_during_preflight_keeps_the_lead_and_returns_overflow_to_unassigned_work(self):
+        self.job.transfer_limits=dict(download=1,upload=4,trustImport=True)
+        self.progress["sync"]["sizechecks"]=dict(xlsx="changed")
+        self.rows[:]=[dict(id=str(n),path=f"file-{n}.xlsx",workid=f"0/{n}",etag="tag",
+                           versions=[dict(bytes=size)]) for n,size in enumerate((1_000_000,248_999_999))]
+        def refresh(job,progress,chosen):
+            self.assertNotIn("pipeline",progress)
+            chosen[0].update(etag="fresh",versions=[dict(bytes=2_000_000)])
+        with patch.object(parent,"refresh_candidates",side_effect=refresh):
+            data=self.group()
+        self.assertEqual(data["local"]["package"]["ids"],["0"])
+        self.assertEqual(data["local"]["outcomes"]["0"]["import"]["sourceetag"],"fresh")
+        self.assertNotIn("1",self.progress["outcomes"])
+        self.assertEqual(len(self.progress["batch"]["documents"]),2)
+
     def test_mixed_and_legacy_downloads_do_not_receive_a_second_lead(self):
         self.job.transfer_limits=dict(download=3,upload=4,trustImport=True)
         self.rows[:]=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",
