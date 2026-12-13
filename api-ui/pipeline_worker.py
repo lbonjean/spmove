@@ -94,6 +94,12 @@ def retry(job,data,error,pressure):
     data["step"]="fallback" if phase=="preparing" and data["step"] in ("download","package","import") else "uncertain"
 
 
+def source_warning(stage, pressure):
+    """Only a successful source download may signal low headroom without rejection."""
+    return (stage=="download" and pressure.low and not pressure.status and bool(pressure.signals)
+            and set(pressure.signals)<={"source-info-low","source-content-low"})
+
+
 def consume(stage,body):
     from job_worker import clients,control_properties
     parent,key=(str(UUID(v)) for v in body.decode().split("/"))
@@ -124,6 +130,8 @@ def consume(stage,body):
             job.guard=guard
             job.checkpoint=lambda _: save(data)
             until=store.deadline(job)
+            if stage=="download" and until<=time():
+                until=max(until,store.download_pause(job))
             if until>time():
                 data["due"]=until
             else:
@@ -149,7 +157,11 @@ def consume(stage,body):
                         step,delay=pipeline_steps.advance(job,data,save)
                     data.update(step=step,due=time()+delay,attempts=0,error="")
                     data.pop("limited",None)
-                    if pressure.low or pressure.status:
+                    if source_warning(stage,pressure):
+                        # Stop new bulk reads. Allow a finished download to move
+                        # on and let already prepared packages use the target.
+                        store.throttle(job,60,"download-pressure")
+                    elif pressure.low or pressure.status:
                         data["limited"]="quota"
                         data["due"]=max(data["due"],store.throttle(job,max(60,pressure.delay)))
                 except ResourceModifiedError:

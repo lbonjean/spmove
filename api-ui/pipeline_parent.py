@@ -279,6 +279,9 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     signals=[d["limited"] for d in states if d.get("limited")]
     until=store.deadline(job)
     cooling=until>time()
+    if first_pass:
+        job.download_paused=store.download_pause(job)>time()
+    download_paused=vars(job).get("download_paused",False)
     if cooling:
         job.state.update(limited=next(iter(signals),"quota"),parallel="2")
     elif until and job.state.get("limited"):
@@ -366,7 +369,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 audit(job,progress)
             from revision_diagnostics import inspect_deferred
             inspect_deferred(job,progress)
-        if (len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
+        if (not download_paused and len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
                 and not buffer.reserve_source_capacity(pending,limit)
                 and not cooling and not job.state.get("limited") and len(remaining)==len(pending)):
@@ -388,7 +391,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         batch=progress["batch"]
         # The coordinator is the sole folder writer. Spend only a short slice
         # on attributes after notifying every eligible stage and refilling.
-        if (job.state.get("sync")=="current" and not cooling and not job.state.get("limited")
+        if (not download_paused and job.state.get("sync")=="current" and not cooling and not job.state.get("limited")
                 and len(remaining)==len(pending) and batch.get("processed",0)<len(batch["folders"])
                 and monotonic()+2<deadline and any(d["step"] in ("import","status","verify") for d in pending)):
             from library_sync import apply_folders

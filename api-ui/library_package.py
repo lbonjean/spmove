@@ -204,6 +204,11 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
     if len(rows) < minimum:
         return False
     current=job.state.get("sync") and job.state.get("versionmode")=="current"
+    probe=None
+    if limit and skip_existing and job.state.get("sync")=="current" and getattr(job,"pipeline_enabled",False) is True:
+        from planning_index import absence_probe
+        probe=absence_probe(job,rows,progress["folders"])
+
     def absent(row):
         if row["id"] in progress["outcomes"]:
             return False
@@ -211,7 +216,7 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
         if parent not in progress["folders"] or progress["folders"][parent].get("blocked"):
             return False
         try:
-            if not job.optional_item(row["path"]):
+            if (probe and probe(row["path"])) or not job.optional_item(row["path"]):
                 return True
         except TrialError as error:
             if error.code not in ("HTTP400","HTTP403","DestinationParentMismatch"):

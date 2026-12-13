@@ -26,6 +26,7 @@ class PipelineTests(TestCase):
         self.job.pipeline_enabled=True
         self.job.guard=Mock()
         self.job.optional_item=Mock(return_value=None)
+        self.job.request=Mock(return_value={})  # Exercise individual fallback on incomplete listings.
         self.rows=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",versions=[dict(bytes=8_300_000)])
                    for n in range(60)]
         self.progress=dict(sync=start(self.job),outcomes={},folders={"":{"id":"root"}},warnings={},
@@ -1011,6 +1012,25 @@ class PipelineTests(TestCase):
         self.assertEqual(work["ids"],ids)
         self.assertNotIn("deferred",work)
 
+    def test_low_source_quota_pauses_new_downloads_without_blocking_sharepoint(self):
+        pressure=Pressure()
+        headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18"}
+        pressure.observe(200,headers,"source-info")
+        self.assertTrue(worker.source_warning("download",pressure))
+        self.assertFalse(worker.source_warning("verify",pressure))
+        pressure.observe(200,headers,"destination-info")
+        self.assertFalse(worker.source_warning("download",pressure))
+        pressure=Pressure()
+        pressure.observe(200,headers,"source-content")
+        pressure.observe(429,{"Retry-After":"120"},"source-content")
+        self.assertFalse(worker.source_warning("download",pressure))
+        with patch.object(store,"time",return_value=100):
+            store.throttle(self.job,60,"download-pressure")
+            self.assertEqual(store.download_pause(self.job),160)
+            self.assertEqual(store.deadline(self.job),0)
+            store.throttle(self.job,240)
+            self.assertEqual(store.deadline(self.job),340)
+
     def test_expired_backoff_clears_on_progress_but_preserves_new_pressure(self):
         data=self.group()
         data.update(limited="HTTP429",error="HTTP429",attempts=1,due=150)
@@ -1030,7 +1050,7 @@ class PipelineTests(TestCase):
             self.assertEqual(store.read(blob)["attempts"],1)
             job.guard.pressure.observe(429,{"Retry-After":"240"},"source-content")
             raise TrialError("HTTP429")
-        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send"),patch.object(
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send"),patch.object(store,"download_pause",return_value=0),patch.object(
                 steps,"advance",side_effect=advance) as stage,patch("pipeline_worker.time",return_value=180),patch.object(
                 store,"deadline",side_effect=[200,200]),patch.object(store,"throttle",return_value=440) as throttle:
             worker.consume("download",(self.uid+"/"+key).encode())

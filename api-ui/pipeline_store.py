@@ -110,18 +110,22 @@ def reserve(job,minimum,count,folder_id=None):
     return change(shared(job,"numbers"),allocate)
 
 
-def throttle(job,seconds):
+def throttle(job,seconds,scope="pressure"):
     def extend(data):
         data["until"]=max(data.get("until",0),time()+seconds)
         return data["until"]
-    return change(shared(job,"pressure"),extend)
+    return change(shared(job,scope),extend)
 
 
-def deadline(job):
+def deadline(job,scope="pressure"):
     try:
-        return json.loads(shared(job,"pressure").download_blob().readall())["until"]
+        return json.loads(shared(job,scope).download_blob().readall())["until"]
     except ResourceNotFoundError:
         return 0
+
+
+def download_pause(job):
+    return deadline(job,"download-pressure")
 
 
 def download_depth(credential):
