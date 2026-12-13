@@ -8,6 +8,10 @@ from trial_import import TrialError
 def listing(package):
     drive = package.state["destdrive"]
     folder = package.saved("folder.json")["id"]
+    return folder_listing(package,drive,folder)
+
+
+def folder_listing(package,drive,folder):
     root = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(folder) + "/children"
     url = root + "?$select=id,name,parentReference,eTag,cTag,size,sharepointIds,file,remoteItem,folder&$top=249"
     index, seen, ids = {}, set(), set()
@@ -31,6 +35,21 @@ def listing(package):
             return index
         url = page["@odata.nextLink"]
     return {}
+
+
+def staged_by_name(child,intent):
+    """Keep the original leaf, even when Graph path addressing cannot resolve it."""
+    name=intent["name"]
+    if ("~" not in name or child.state.get("trustImport") is not True
+            or not child.state.get("sync") or not intent.get("folderId")
+            or child.state.get("destdrive")!=intent.get("driveId")):
+        return None
+    items=folder_listing(child,intent["driveId"],intent["folderId"])
+    child.staged_observation=items.get(name)
+    item=take_observation(child,intent)
+    if item and child.state.get("stagedid") and item["id"]!=child.state["stagedid"]:
+        raise TrialError("StagedIdentityMismatch")
+    return item
 
 
 def observe_numbers(package,pending,index):
@@ -62,9 +81,11 @@ def observe_numbers(package,pending,index):
 
 def attach(package, pending):
     """Use only the first observation. Never cache a digest, absence or publication decision."""
-    if (len(pending)<8 or not vars(package).get("prepared_package")
+    if (not vars(package).get("prepared_package")
             or package.state.get("versionmode")!="current" or package.state.get("phase")!="imported"
-            or package.state.get("partial") or not package.state.get("importid")):
+            or package.state.get("partial") or not package.state.get("importid")
+            or (len(pending)<8 and not any(child.state.get("trustImport") is True
+                                           and "~" in child.state.get("file","") for _,child in pending))):
         return
     try:
         index = listing(package)

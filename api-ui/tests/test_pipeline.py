@@ -859,11 +859,11 @@ class PipelineTests(TestCase):
             self.assertTrue(parent.refill(self.job,self.progress,pending=pending,look_ahead=False))
             self.assertEqual(self.progress["pipeline"][-1]["ids"],["1"])
 
-    def test_tilde_name_uses_a_stable_staging_leaf_without_changing_original_name(self):
-        from staging_names import assign,alias
+    def test_tilde_name_keeps_its_original_staging_leaf_to_preserve_time(self):
+        from staging_names import assign
         members=[Mock(job=str(uuid4()),state=dict(file=name))
                  for name in ("abc~1.cab","ordinary.cab","book~1.one","leaf~2")]
-        self.assertEqual(list(assign(members)),[alias(members[0].job,"abc~1.cab"),
+        self.assertEqual(list(assign(members)),["abc~1.cab",
                          "ordinary.cab","book~1.one","leaf~2"])
         self.assertEqual(members[0].state["file"],"abc~1.cab")
 

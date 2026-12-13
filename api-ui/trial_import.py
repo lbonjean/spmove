@@ -547,8 +547,10 @@ class Trial:
             save("dispatching", minor=str(bool(settings["EnableMinorVersions"])).lower(),
                  checkout=str(bool(settings["ForceCheckout"])).lower())
         source = self.saved("inventory.json")
-        from staging_index import take_observation
+        from staging_index import take_observation, staged_by_name
         item = None if recovering else take_observation(self,intent)
+        if item is None and not recovering:
+            item = staged_by_name(self,intent)
         self.used_listing = item is not None
         if item is None:
             item = self.request("destination-item", GRAPH + "/drives/" + segment(intent["driveId"]) +

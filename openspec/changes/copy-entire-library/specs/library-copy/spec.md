@@ -243,6 +243,13 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **THEN** preserve that outcome and the evidence, continue eligible siblings and diagnose the cause without reopening the file
 - **AND** allow in-flight transport retries and reconciliation of uncertain submissions without repeating an import
 
+#### Scenario: An internal tilde prevents a Graph path lookup
+- **WHEN** a direct copy stages a filename containing an internal tilde
+- **THEN** preserve its original leaf in the manifest and in the final folder, separating duplicate leaves across packages
+- **AND** allow a bounded listing of the staging folder only with its exact drive, parent, leaf, item identity and manifest GUID
+- **AND** after an acknowledged conditional move, verify the expected parent path independently and check the file by ID, including name, drive, parent, GUID, size, ETag, content tag and version metadata
+- **AND** do not accept an altered timestamp, authorize replacement by name alone or reopen a prior failure
+
 #### Scenario: A completed filtered package lacks a saved publication result
 - **WHEN** a current-only job stopped with an incomplete package and the submitting operator requests continuation
 - **THEN** require the original destination reservation, matching assignments and one completed, acknowledged, verified metadata import with deferred members

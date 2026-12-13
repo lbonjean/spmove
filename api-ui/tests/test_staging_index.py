@@ -24,6 +24,27 @@ class StagingIndexTests(TestCase):
         self.intent=dict(name="0.txt",driveId="dst",folderId="folder",siteId="site",
                          target=dict(fileId=self.items[0]["sharepointIds"]["listItemUniqueId"]))
 
+    def test_short_tilde_package_uses_its_bound_original_leaf_without_a_path_lookup(self):
+        from staging_index import staged_by_name
+        child=self.children[0]
+        child.state.update(file="file~1.cab",sync="current",trustImport=True,destdrive="dst")
+        intent=dict(self.intent,name=child.state["file"])
+        item=dict(self.items[0],name=intent["name"])
+        self.package.request.return_value={"value":[item]}
+        attach(self.package,self.pending[:1])
+        self.assertEqual(take_observation(child,intent),item)
+        child.request=Mock(return_value={"value":[item]})
+        self.assertEqual(staged_by_name(child,intent),item)
+        self.assertIn("/items/folder/children?",child.request.call_args.args[1])
+        self.assertNotIn("~",child.request.call_args.args[1])
+        child.state["stagedid"]="other"
+        with self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+            staged_by_name(child,intent)
+        for change in ({"parentReference":{"id":"else","driveId":"dst"}},{"sharepointIds":{}},
+                       {"name":"FILE~1.cab"},{"remoteItem":{"id":"other"}}):
+            child.request.return_value={"value":[dict(item,**change)]}
+            self.assertIsNone(staged_by_name(child,intent))
+
     def test_number_observation_requires_complete_guid_binding_and_original_order(self):
         from uuid import UUID,uuid5
         from staging_index import observe_numbers

@@ -285,12 +285,14 @@ class TrustTests(TestCase):
                        {"parentReference":dict(id="p",driveId="other")},{"parentReference":dict(id="x",driveId="dst")}):
             with self.subTest(change=change):
                 job.request=Mock(side_effect=[dict(self.item,eTag="before"),moved,dict(moved,**change)])
-                job.optional_item=Mock(side_effect=[None,parent])
+                job.optional_item=Mock(side_effect=[parent])
+                job.guard=Mock()
+                job.guard.pressure.low=True
                 job.baseline_blob=Mock()
                 outcome={"import":self.child.state}
                 progress=dict(inline=True,folders={"folder":{"id":"p"}},outcomes={"source":outcome})
                 job.publish(row,progress,self.child,None)
-                self.assertEqual([c.args[0] for c in job.optional_item.call_args_list],[row["path"],"folder"])
+                self.assertEqual([c.args[0] for c in job.optional_item.call_args_list],["folder"])
                 self.assertEqual(sum(c.kwargs.get("method")=="PATCH" for c in job.request.call_args_list),1)
                 self.assertIn("/drives/dst/items/id?",job.request.call_args.args[1])
                 self.assertNotIn("~",job.request.call_args.args[1])

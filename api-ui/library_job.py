@@ -580,9 +580,11 @@ class LibraryJob(Trial):
         staged = None
         acknowledged = False
         if not existing:
-            from staging_index import publication_item
+            from staging_index import publication_item,staged_by_name
             if not previous and child.state.get("package"):
                 staged = publication_item(vars(self).get("publication_index"),child,intent,row)
+            if staged is None:
+                staged=staged_by_name(child,intent)
             if staged is None:
                 staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
                                       "?$select=id,eTag,cTag,size,file,sharepointIds")
@@ -652,7 +654,8 @@ class LibraryJob(Trial):
             else:
                 outcome["fullcheck"]="audit"
         probe=vars(self).get("version_probe")
-        candidate=probe and acknowledged and not previous and child.state.get("trustImport") is True
+        by_id=acknowledged and not previous and child.state.get("trustImport") is True and "~" in row["path"].rsplit("/",1)[-1]
+        candidate=probe and acknowledged and not previous and child.state.get("trustImport") is True and not by_id
         combined=None
         if candidate:
             from import_metadata import combined_check, compare_expansion
@@ -661,30 +664,29 @@ class LibraryJob(Trial):
             verified,after=combined
         else:
             verified = reused or self.revalidate(child, existing, publication=not previous and staged is not None)
-            if candidate and verified and vars(child).get("verified_metadata"):
+            if by_id and verified:
+                # This is the mandatory final observation. A soft advisory
+                # on the source must not turn it into a missing destination.
+                from path_identity import anchored_item
+                after,detail=anchored_item(self,row["path"],staged["id"],parent,wanted)
+                if after and (after["eTag"]!=existing["eTag"] or after["cTag"]!=existing["cTag"]
+                              or after["size"]!=existing["size"]):
+                    after,detail=None,"changed"
+                outcome["pathIdentity"]=detail
+            elif candidate and verified and vars(child).get("verified_metadata"):
                 after=compare_expansion(self,row["path"],child,existing,wanted,probe)
             else:
                 after = self.optional_item(row["path"])
-        if (verified and acknowledged and after is None and child.state.get("trustImport") is True
+        if (verified and acknowledged and not by_id and after is None and child.state.get("trustImport") is True
                 and not previous and not getattr(getattr(vars(self).get("guard"),"pressure",None),"low",False)):
             # A staging move can be acknowledged before the path is visible.
             # Repeat only the missing observation, never the move. A visible
             # different identity is final and never triggers this branch.
-            by_id="~" in row["path"].rsplit("/",1)[-1]
-            if by_id:
-                from path_identity import anchored_item
-                fresh,detail=anchored_item(self,row["path"],staged["id"],parent,wanted)
-                if fresh and (fresh["eTag"]!=existing["eTag"] or fresh["cTag"]!=existing["cTag"]
-                              or fresh["size"]!=existing["size"]):
-                    fresh,detail=None,"changed"
-                outcome["pathIdentity"]=detail
-            else:
-                fresh=self.optional_item(row["path"])
+            fresh=self.optional_item(row["path"])
             if (confirmed_move(fresh,staged,self.state["destdrive"],parent,row["path"].rsplit("/",1)[-1],wanted)
                     and fresh.get("sharepointIds",{}).get("listItemUniqueId")==wanted):
                 after=fresh
-                if not by_id:
-                    outcome["pathVisibleOnSecondRead"]=True
+                outcome["pathVisibleOnSecondRead"]=True
         if verified and after and after["id"] == existing["id"] and after["eTag"] != existing["eTag"]:
             # A post-move metadata update can advance the ETag again. Repeat
             # the audit check only if content continuity has never been lost.

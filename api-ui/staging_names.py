@@ -24,9 +24,7 @@ def assign(members):
     seen=set()
     for child in members:
         name=child.state["file"]
-        # Some short-style names with a tilde return 404 via Graph paths.
-        # Keep the original name and GUID at publication, use a safe staging leaf.
-        if name.casefold() in seen or ("~" in name and eligible(name)):
+        if name.casefold() in seen:
             leaf=alias(child.job,name)
             if leaf.casefold() in occupied:
                 raise ValueError("Duplicate package identity")
