@@ -136,10 +136,20 @@ def prepare(package):
     settings=package.job_owner.settings()
     submitters={}
     saved_maps={}
+    history=package.progress["package"].get("historyStaging")
+    if history:
+        planned={r["id"]:r["versions"] for r in package.progress["batch"]["documents"]}
     for child in package.members:
         child.guard()
         child.submitters=submitters
-        child.prepare_source(None,child.site+"/_api",settings,lambda *_a,**_k:None,saved_maps=saved_maps)
+        evidence=child.prepare_source(None,child.site+"/_api",settings,lambda *_a,**_k:None,saved_maps=saved_maps)
+        if history:
+            versions=evidence[0]["revisions"]
+            fields=("label","bytes","utc","authorId")
+            expected=planned[child.state["sourceitem"]]
+            if len(versions)!=len(expected) or any(row[k]!=actual[k]
+                    for row,actual in zip(expected,versions) for k in fields):
+                raise TrialError("SourceChangedSincePreview")
 
 
 def publish(job,progress):
@@ -252,6 +262,13 @@ def advance(job,data,save):
         with timed(package.timing,"verifycleanup"):
             cleanup(job.blobs,state["job"])
         update("verified",cleaned="yes")
+    if work.get("historyStaging"):
+        # Existing destination identities and conditional swaps stay with
+        # the parent. Queue verification never publishes an upgrade.
+        if (job.state.get("sync")!="history" or state.get("versionmode")!="history"
+                or not state.get("importid") or state.get("partial")):
+            raise TrialError("InvalidPackageStage")
+        return "staged",0
     with timed(package.timing,"verifypublish"):
         from staging_index import publication_index
         job.publication_index=publication_index(package,progress)

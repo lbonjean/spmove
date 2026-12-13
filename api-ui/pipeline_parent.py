@@ -6,6 +6,7 @@ from uuid import UUID
 from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
 
 import library_package
+import history_packages
 import pipeline_buffer as buffer
 import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
@@ -144,6 +145,8 @@ def adopt(job,progress):
 def refill(job,progress,*,look_ahead=False):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
     from library_sync import ensure_folder
+    if any("upgrades" in group for group in progress["pipeline"]):
+        return False
     prepared=duplicates=unprepared=oversize=0
     active={key for group in progress["pipeline"] for key in group["ids"]}
     rows=progress["batch"]["documents"]
@@ -242,11 +245,13 @@ def initial(job,progress,group):
     local=dict(inline=True,folders={p:progress["folders"][p] for p in parents},
                batch=dict(documents=rows),outcomes={},warnings={},
                sync=dict(mode=progress["sync"]["mode"],timing={}))
-    library_package.initialize(job,local,rows)
+    library_package.initialize(history_packages.planner(job,group),local,rows)
     if len(rows)==1 and rows[0].get("omission"):
         local["outcomes"][rows[0]["id"]]["retrying"]="failed"
     if local["package"] != dict(ids=group["ids"],child=group["child"]):
         raise TrialError("PackageIdentityMismatch")
+    if "upgrades" in group:
+        local["package"]["historyStaging"]=True
     return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
 
 
@@ -275,6 +280,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             except ResourceExistsError:
                 data=store.read(blob)
         if (data["parent"]!=job.job or data["key"]!=key
+                or bool(data["local"]["package"].get("historyStaging"))!=("upgrades" in group)
                 or not selection_valid(data["local"],group["ids"])):
             raise TrialError("PackageIdentityMismatch")
         states.append(data)
@@ -334,6 +340,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 retain(job,result)
                 progress["outcomes"][key]=dict(result,outcome="failed",reason=data.get("error") or "PreparationFailed")
                 visible["outcomes"][key]=progress["outcomes"][key]
+        elif data["step"]=="staged":
+            history_packages.merge(job,progress,data)
         elif data["step"]=="done":
             if any(not item.get("outcome") for item in local["outcomes"].values()):
                 raise TrialError("IncompletePackage")

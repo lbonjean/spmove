@@ -14,6 +14,7 @@ from copy_pressure import width
 import folder_metadata
 import failure_index
 import history_exclusions
+import history_packages
 import graph_metadata
 import library_document
 import library_package
@@ -420,7 +421,7 @@ def run(job, save):
             elif identity not in outcomes:
                 with copy_timing.timed(stats,"targetlookup"):
                     remaining = batch["documents"][position:]
-                    if pipeline_parent.plan(job,progress,remaining):
+                    if history_packages.plan(job,progress,remaining,settings) or pipeline_parent.plan(job,progress,remaining):
                         pipeline_parent.reconcile(job,progress,save)
                         return
                     started = library_package.start(job,progress,remaining)
