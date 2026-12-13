@@ -54,11 +54,12 @@ class PressureTests(TestCase):
                 if extra:
                     job.guard.pressure.observe(extra[0],low,extra[1])
                 self.assertTrue(job.download_paused)
+                job.continue_ready=job.pipeline_continue=job.prepared_notice=True
                 save("preparing",importlimit="4")
             with patch.dict("os.environ",AzureWebJobsStorage__accountName="test"),patch(
                     "pipeline_store.throttle",return_value=10**11) as throttle,patch(
                     "job_worker.clients",clients),patch.object(LibraryJob,"step",autospec=True,side_effect=attempt):
-                run_job(state["job"])
+                self.assertEqual(bool(run_job(state["job"])),not extra)
             throttle.assert_called_once()
             self.assertEqual(throttle.call_args.args[1:],(28,"download-pressure"))
             self.assertEqual(throttle.call_args.args[0].job,state["job"])

@@ -279,13 +279,34 @@ def initial(job,progress,group):
     return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
 
 
+def check_preparation(job,pending,limit,started):
+    """A ready notification can arrive while a long coordinator still owns the lease."""
+    if (job.state.get("sync")!="current" or job.state.get("limited")
+            or vars(job).get("pipeline_continue") or monotonic()-started<4
+            or buffer.occupied(pending)>=limit):
+        return
+    for data in pending:
+        if data["step"]!="package":
+            continue
+        fresh=store.read(store.record(job.blobs,job.job,data["key"]))
+        if (fresh["step"]=="prepared" and fresh["parent"]==job.job and fresh["key"]==data["key"]
+                and not fresh.get("limited") and not fresh.get("error")):
+            # Re-enter through the normal owner and admission checks after
+            # release. Never send an import from this stale view of capacity.
+            job.pipeline_continue=True
+            job.continue_ready=True
+            job.prepared_notice=True
+            return
+
+
 def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
     from library_document import retain
+    started=monotonic()
     first_pass=deadline is None
     if first_pass:
-        deadline=monotonic()+20
+        deadline=started+20
     states=[]
     visible=dict(progress,outcomes=dict(progress["outcomes"]))
     for group in progress["pipeline"]:
@@ -447,6 +468,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                        aheadreason=batch.get("aheadreason","end" if "end" in batch else ""),
                        aheadpages=str(batch.get("ahead",0)))
         details.update(buffer.sample(job,pending))
+        if not cooling:
+            check_preparation(job,pending,limit,started)
         report(save,visible,pipelinestages=",".join(d["step"] for d in pending),**details)
         return True
     progress.pop("notified",None)

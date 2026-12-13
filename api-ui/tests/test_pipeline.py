@@ -228,6 +228,7 @@ class PipelineTests(TestCase):
                 self.assertEqual(steps.advance(self.job,data,Mock()),("status",15))
             self.assertEqual(steps.advance(self.job,data,Mock()),("status",15))
             self.assertEqual(data["submittedAt"],125)
+            self.assertEqual(data["uploadStartedAt"],125)
             self.assertEqual(data["local"]["package"]["import"]["importid"],uid)
             post.assert_called_once()
             sleep.assert_not_called()
@@ -549,7 +550,35 @@ class PipelineTests(TestCase):
             self.assertEqual(steps.advance(self.job,data,Mock()),("package",0))
             data["step"]="package"
             self.assertEqual(steps.advance(self.job,data,Mock()),("prepared",0))
+            self.assertGreater(data["preparedAt"],0)
             submit.assert_not_called()
+
+    @patch.object(store,"send")
+    @patch("pipeline_parent.monotonic",return_value=10)
+    def test_long_coordinator_recovers_ready_notification_only_after_release(self,clock,send):
+        data=self.group()
+        data["step"]="package"
+        blob=store.record(self.blobs,self.uid,data["key"])
+        def recheck(start=0,peers=()):
+            parent.check_preparation(self.job,[data,*peers],1,start)
+        with patch.object(store,"read") as read:
+            recheck(start=9)
+            recheck(peers=[dict(step="status")])
+            with patch.dict(self.job.state,limited="quota"):
+                recheck()
+            read.assert_not_called()
+        for change in (dict(step="package"),dict(limited="HTTP429"),dict(error="StageError"),dict(key="other")):
+            blob.upload_blob(store.encoded(dict(dict(data,step="prepared"),**change)),overwrite=True)
+            recheck()
+            self.assertNotIn("pipeline_continue",vars(self.job))
+        blob.upload_blob(store.encoded(dict(data,step="prepared",preparedAt=10)),overwrite=True)
+        recheck()
+        self.assertTrue(self.job.pipeline_continue and self.job.continue_ready)
+        send.assert_not_called()
+        self.assertEqual(store.read(blob)["step"],"prepared")
+        with patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock()),patch("pipeline_buffer.time",return_value=15):
+            parent.buffer.release(self.job,[store.read(blob)],1)
+        self.assertEqual(store.read(blob)["admittedAt"],15)
 
     def test_read_ahead_ignores_only_unchanged_repeated_rows(self):
         import pipeline_buffer as buffer

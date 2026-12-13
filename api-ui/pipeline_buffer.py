@@ -377,7 +377,7 @@ def release(job,pending,limit,verify_limit=2):
                 current.update(step="package",held=False)
             else:
                 used+=1
-                current.update(step="import",admitted=used)
+                current.update(step="import",admitted=used,admittedAt=time())
             save(current)
             data.update(current)
 

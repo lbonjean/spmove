@@ -204,9 +204,11 @@ def advance(job,data,save):
     if step=="package":
         with timed(package.timing,"prepare"):
             prepare(package)
+        data.setdefault("preparedAt",time())
         return "prepared",0
     if step=="import":
         if state["phase"]=="preparing":
+            data.setdefault("uploadStartedAt",time())
             package.submit(update)
         if state["phase"]=="dispatching":
             # Never repeat a POST with an unknown acknowledgement.

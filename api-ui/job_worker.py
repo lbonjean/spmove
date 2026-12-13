@@ -133,8 +133,7 @@ def run_job(job_id):
                     values["ended"] = datetime.now(timezone.utc).isoformat()
                 if isinstance(pressure,CoordinatorPressure) and pressure.signals:
                     values["parentpressure"]=dict(pressure.signals)
-                scoped=(isinstance(pressure,CoordinatorPressure) and pressure.source_only
-                        and pressure.advisory_until and not pressure.status)
+                scoped=isinstance(pressure,CoordinatorPressure) and pressure.download_only
                 if pressure.low and not scoped and not state.get("limited") and not values.get("limited"):
                     values.update(limited="quota",parallel=str(max(1,width(state)//2)))
                 if delivery is not None:
@@ -258,10 +257,12 @@ def run_job(job_id):
                         trial.step(save)
                     # The output binding sends one UUID only after the finally block
                     # releases the lease. The timer still recovers lost deliveries.
+                    ready_notice=(vars(trial).get("prepared_notice") is True
+                                  and isinstance(pressure,CoordinatorPressure) and pressure.download_only)
                     if (delivery and getattr(trial,"continue_ready",False)
                             and state["phase"] == "preparing" and not state.get("packagephase")
                             and not state.get("retryafter") and not state.get("limited")
-                            and not pressure.status and not pressure.low and not lost.is_set()
+                            and not pressure.status and (not pressure.low or ready_notice) and not lost.is_set()
                             and (int(state.get("created") or 0) > initial_count
                                  or getattr(trial,"pipeline_continue",False) is True)):
                         return True

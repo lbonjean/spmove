@@ -596,3 +596,9 @@ Unlike package workers, the parent set global limited status even on successful 
 One isolated 18,693-byte XLSX recorded matching path metadata and matching first version size followed by a content length discrepancy. The service did not receive that file. Keep its failure closed. The cause of the change inside SharePoint is unknown.
 
 Deployment completed at 09:15:34 UTC. At 09:15:46 the control record showed a low source metadata advisory with no global limitation and four occupied reservations. Playwright reported three submissions and one upload. The isolated XLSX later had a different source ETag and size at the same path.
+
+## 13 December 2026 — Readiness during a busy coordinator
+
+SharePoint reported a 55.4-second gap between 09:20:27 and 09:21:22. Application Insights showed a 19.86-second owner invocation at 09:19:45 and an 8.13-second package invocation at 09:19:56. A 70 ms coordinator invocation near 09:20:05 is consistent with contention, but the timestamps do not prove which package held a reservation. The next imports began their upload functions at 09:21:05 and 09:21:06. In the 30-minute Application Insights view the parent p95 was 11.4 seconds. No failed Function invocation or query-bearing request URL appeared in that sample.
+
+A leased owner can miss a notification for work that was still preparing in its first observation. Recheck that narrow state after a longer iteration, schedule the parent once after release, and retain every ordinary admission check. Test that a stale owner cannot submit an import, that a source-only advisory cannot discard the notification, and that actual rejections and mixed warnings still take precedence. Record three timestamps in the existing package writes to separate the next delay into preparation, admission and upload. No extra SharePoint call is involved. All 386 Python tests passed.

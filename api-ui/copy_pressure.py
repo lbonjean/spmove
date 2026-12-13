@@ -74,6 +74,10 @@ class CoordinatorPressure(Pressure):
         self.advisory_until=0
         self.source_only=True
 
+    @property
+    def download_only(self):
+        return bool(self.source_only and self.advisory_until and not self.status)
+
     def observe(self,status,headers,category="other"):
         signal=super().observe(status,headers,category)
         if not signal:
