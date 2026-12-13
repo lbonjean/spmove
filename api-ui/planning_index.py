@@ -1,7 +1,7 @@
 """Ephemeral absence hints for package planning. Never use them to publish."""
 from collections import Counter
 
-from source_inventory import GRAPH, segment
+from source_inventory import GRAPH, children_page, segment
 from trial_import import TrialError
 
 
@@ -11,7 +11,7 @@ def folder_names(job, folder):
     url = root + "?$select=id,name,parentReference&$top=999"
     visited, names, ids = set(), set(), set()
     for _ in range(2):
-        if not isinstance(url,str) or not url.startswith(root+"?") or "#" in url or url in visited:
+        if not children_page(root,url) or url in visited:
             return None
         visited.add(url)
         try:

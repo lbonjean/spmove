@@ -27,6 +27,28 @@ class Source:
 
 
 class InventoryTests(unittest.TestCase):
+    def test_transfer_readers_share_only_verified_tls_configuration(self):
+        import ssl
+        from urllib.request import HTTPSHandler,Request
+        from source_inventory import DownloadRedirect,transfer_opener
+        first,second=transfer_opener(),transfer_opener()
+        def handler(opener,cls):
+            found=[h for h in opener.handlers if isinstance(h,cls)]
+            self.assertEqual(len(found),1)
+            return found[0]
+        a,b=handler(first,HTTPSHandler),handler(second,HTTPSHandler)
+        self.assertIsNot(a,b)
+        self.assertIs(a._context,b._context)
+        self.assertTrue(a._context.check_hostname)
+        self.assertEqual(a._context.verify_mode,ssl.CERT_REQUIRED)
+        redirect=handler(first,DownloadRedirect)
+        self.assertIsNot(redirect,handler(second,DownloadRedirect))
+        req=Request("https://graph.microsoft.com/file",headers={"Authorization":"fixture"})
+        forwarded=redirect.redirect_request(req,None,302,"",{},"https://other.invalid/file")
+        self.assertFalse(forwarded.has_header("Authorization"))
+        with self.assertRaises(ValueError):
+            redirect.redirect_request(req,None,302,"",{},"http://other.invalid/file")
+
     def test_known_size_mismatch_never_requests_content(self):
         from unittest.mock import Mock
         graph=Source()

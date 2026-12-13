@@ -19,6 +19,28 @@ class DispatchCheckTests(TestCase):
         self.next=self.base+"/children?$skiptoken=next"
         self.folder=dict(id="folder",folder=dict(childCount=5900))
 
+    def test_graph_literal_drive_punctuation_keeps_the_exact_folder_and_query(self):
+        for member in self.members:
+            member.state["sourcedrive"]="b!library"
+        link=self.next.replace("/drive/","/b!library/")+"%21%2F"
+        self.source.metadata.side_effect=[{"value":self.items[:101],"@odata.nextLink":link},
+                                          {"value":self.items[101:]}]
+        verify_before_dispatch(self.source,self.members,self.progress)
+        self.assertIn("/b%21library/",self.source.metadata.call_args_list[0].args[0])
+        self.source.metadata.assert_called_with(link)
+        self.assertEqual(self.work["sourcecheck"],dict(requests=2,matched=199))
+
+    def test_punctuation_never_permits_a_different_origin_drive_or_folder(self):
+        from source_inventory import children_page
+        root=self.base.replace("/drive/","/b%21library/")+"/children"
+        literal=root.replace("%21","!")
+        for path in (literal.replace("graph.microsoft.com","other.invalid"),
+                     literal.replace("library","foreign"),literal.replace("folder","other"),
+                     literal+"/../children",literal.replace("!","%2521"),literal+"#"):
+            self.assertFalse(children_page(root,path+"?token=next"))
+        for suffix in ("","?","?token=next#","?token=next\r\n"):
+            self.assertFalse(children_page(root,literal+suffix))
+
     def test_exact_etag_observations_and_unlisted_or_changed_direct_checks(self):
         first=self.items[:100]
         second=self.items[101:]+[dict(self.items[100],eTag="different")]

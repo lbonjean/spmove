@@ -11,7 +11,8 @@ from transfer_limits import DEFAULT, MAXIMUM
 MAX_PACKAGES=16
 # Keep space for downloads and prepared work inside the existing working set.
 MAX_IMPORTS=MAXIMUM["upload"]
-MAX_VERIFY=6
+# Five simultaneous publishers exhausted both tenants' quota in the rehearsal.
+MAX_VERIFY=3
 STEP_SECONDS=120
 WAITING=("ready","prepared","readback")
 IN_FLIGHT=("import","status")
@@ -93,7 +94,11 @@ def capacity(job,cursor,states):
     now=int(time())
     maximum=vars(job).get("transfer_limits",DEFAULT)["upload"]
     window["limit"]=min(maximum,window["limit"])
-    verify["limit"]=min(MAX_VERIFY,verify["limit"])
+    if verify["limit"]>MAX_VERIFY:
+        # Older leases may still occupy the previous slots. Let them drain
+        # before probing for more capacity in either stage.
+        verify.update(limit=MAX_VERIFY,success=0)
+        cursor["probeafter"]=max(now+STEP_SECONDS,cursor.get("probeafter",0))
     if job.state.get("limited") or any(d.get("limited") for d in states):
         for slot in (window,verify):
             slot.update(limit=1,success=0)
@@ -200,6 +205,56 @@ def complete_results(job,outcomes):
     if any("evidence" in r for r in result.values()):
         raise TrialError("JobEvidenceChanged")
     return result
+
+
+def seal_creations(job,progress):
+    """Run on a freshly loaded coordinator checkpoint, before merging any peers.
+
+    A crash after writing the immutable report replays exactly the same rows.
+    Only the conditional parent checkpoint commits the counters and page number.
+    """
+    batch=progress.get("batch",{})
+    cursor=progress["sync"]
+    if (job.state.get("sync")!="current" or cursor["mode"]!="current"
+            or not progress.get("pipeline") or "package" in progress
+            or "next" not in batch or batch.get("aheadreason") or "end" in batch
+            or len(batch["documents"])<6500 or batch.get("seals",0)>=3):
+        return
+    outcomes=progress["outcomes"]
+    archived={k:v for k,v in outcomes.items() if "evidence" in v}
+    if len(archived)<4000:
+        return
+    rows=[row for row in batch["documents"] if row["id"] in archived]
+    if (len(rows)!=len(archived) or len({row["id"] for row in rows})!=len(rows)
+            or any(key in archived for group in progress["pipeline"] for key in group["ids"])
+            or any("priorpage" in row for row in rows)):
+        return
+    records=complete_results(job,archived)
+    if any(v.get("outcome")!="created" or v.get("previous") or v.get("import",{}).get("phase")!="verified"
+           or v["import"].get("cleaned")!="yes" or type(v.get("written")) is not int or v["written"]<0
+           for v in records.values()):
+        raise TrialError("JobEvidenceChanged")
+    page=cursor["page"]
+    job.guard()
+    job.report(f"sync/results/{page}.json",dict(outcomes=records,documents=rows,folders=[],removed=[],warnings={}))
+    review=cursor.get("review",{})
+    if not review.get("incomplete") and review.get("next")==page:
+        review["next"]+=1  # Only new successful creations, no prior failures.
+    cursor["page"]+=1
+    cursor["created"]+=len(records)
+    cursor["writtenbytes"]+=sum(v["written"] for v in records.values())
+    metadata=[v for v in records.values() if v.get("contentverified")=="metadata"]
+    cursor["metadataonly"]=cursor.get("metadataonly",0)+len(metadata)
+    cursor["metadatabytes"]=cursor.get("metadatabytes",0)+sum(v["written"] for v in metadata)
+    cursor["sampled"]=cursor.get("sampled",0)+sum(bool(v.get("sampled")) for v in records.values())
+    batch["documents"]=[row for row in batch["documents"] if row["id"] not in archived]
+    for key in archived:
+        del outcomes[key]
+    # Keep both delta links, all active work IDs and every folder, warning and
+    # failure in place. Only the ordinary drained boundary can advance delta.
+    batch.update(ahead=0,seals=batch.get("seals",0)+1)
+    progress.pop("refillblocked",None)
+    job.checkpoint(progress)
 
 
 def extend(job,progress):

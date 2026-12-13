@@ -22,7 +22,7 @@ from copy_pressure import LocalBackoff
 from copy_pressure import width
 from author_resolution import DirectoryUnavailable, resolve_revisions
 from migration_manifest import package_manifests
-from source_inventory import DownloadRedirect, GRAPH, SourceGraph, find_acceptance_fixture, find_document, inventory, segment
+from source_inventory import GRAPH, SourceGraph, find_acceptance_fixture, find_document, inventory, segment, transfer_opener
 from version_comparison import compare_selected
 
 
@@ -49,7 +49,7 @@ class Trial:
         self.origin = "https://" + parsed.hostname
         self.web_path = parsed.path
         self.operation = "preflight"
-        self.http = urllib.request.build_opener(DownloadRedirect())
+        self.http = transfer_opener()
 
     def request(self, operation, url, body=None, *, method=None, etag=None):
         self.operation = operation

@@ -332,6 +332,7 @@ def run(job, save):
             cursor["importwindow"]=dict(limit=1,success=0)
             job.state.update(limited="",parallel="2")
             save("preparing",limited="",parallel="2")
+    pipeline_buffer.seal_creations(job,progress)
     pipeline_parent.adopt(job,progress)
     if "pipeline" in progress and pipeline_parent.reconcile(job,progress,save):
         return

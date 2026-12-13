@@ -1,10 +1,12 @@
 """Read one trial file using app-only Graph access. Output only version metadata."""
 import argparse
 import hashlib
+from functools import cache
 from itertools import islice
 import json
 import os
 import re
+import ssl
 import sys
 import urllib.error
 import urllib.parse
@@ -25,10 +27,24 @@ class DownloadRedirect(urllib.request.HTTPRedirectHandler):
         return redirected
 
 
+@cache
+def _client_context():
+    # Load trusted CAs once per process. Never mutate the context after use.
+    context = ssl.create_default_context()
+    context.set_alpn_protocols(["http/1.1"])
+    return context
+
+
+def transfer_opener():
+    # Handlers, redirects, request headers and credentials stay per reader.
+    https = urllib.request.HTTPSHandler(context=_client_context())
+    return urllib.request.build_opener(DownloadRedirect(), https)
+
+
 class SourceGraph:
     def __init__(self, tenant_id, client_id, secret):
         self.side = 'source'
-        self.http = urllib.request.build_opener(DownloadRedirect())
+        self.http = transfer_opener()
         form = urllib.parse.urlencode(dict(client_id=str(UUID(client_id)),
             client_secret=secret, grant_type="client_credentials",
             scope="https://graph.microsoft.com/.default")).encode()
@@ -38,7 +54,7 @@ class SourceGraph:
 
     def independent_reader(self):
         reader = SourceGraph.__new__(SourceGraph)
-        reader.http = urllib.request.build_opener(DownloadRedirect())
+        reader.http = transfer_opener()
         reader.side = getattr(self,'side','source')
         reader.token = self.token
         reader._validated_drive = getattr(self,"_validated_drive",None)
@@ -104,6 +120,15 @@ def version_pages(graph, root):
 
 def segment(value):
     return urllib.parse.quote(value, safe="")
+
+
+def children_page(root, url):
+    """Graph may spell a drive ID's escaped exclamation mark literally."""
+    if not isinstance(url, str) or "#" in url or any(ord(c) < 33 or ord(c) == 127 for c in url):
+        return False
+    path, _, query = url.partition("?")
+    drive, _, rest = root.partition("/items/")
+    return bool(query) and path in (root, drive.replace("%21", "!") + "/items/" + rest)
 
 
 def utc_instant(value):

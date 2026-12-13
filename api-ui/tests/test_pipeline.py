@@ -1004,6 +1004,58 @@ class PipelineTests(TestCase):
         with self.assertRaises(TrialError):
             buffer.complete_results(self.job,outcomes)
 
+    def test_seal_clean_evidence_survives_interrupted_checkpoint_and_preserves_every_total(self):
+        import pipeline_buffer as buffer
+        from library_sync import report
+        rows=[dict(id=str(n),etag="tag",path=str(n),workid=f"0/{n}") for n in range(6500)]
+        batch=self.progress["batch"]
+        batch.update(documents=rows,next="pending",ahead=41,removed=["deleted"])
+        self.progress.update(pipeline=[dict(ids=["6499"])],refillblocked=True)
+        cursor=self.progress["sync"]
+        cursor["review"]=dict(next=0,pages=[],notes=0)
+        results=self.progress["outcomes"]
+        for row in rows[:4100]:
+            results[row["id"]]={"outcome":"created","written":10,"import":dict(cleaned="yes",phase="verified")}
+        results["1"]["sampled"]=True
+        results["2"]["contentverified"]="metadata"
+        results["4100"]=dict(outcome="failed")
+        self.progress["warnings"]["issue"]="preserve"
+        report(self.save,self.progress)
+        before=self.save.call_args.kwargs
+        buffer.compact(self.job,self.progress)
+        self.job.checkpoint(self.progress)
+        with patch.object(self.job,"checkpoint",side_effect=TimeoutError),self.assertRaises(TimeoutError):
+            buffer.seal_creations(self.job,self.job.progress())
+        self.assertEqual(len(self.job.saved("sync/results/0.json")["documents"]),4100)
+        buffer.seal_creations(self.job,self.job.progress())
+        saved=self.job.progress()
+        buffer.seal_creations(self.job,saved)
+        self.assertEqual(saved["sync"]["page"],1)
+        self.assertEqual(saved["sync"]["review"]["next"],1)
+        self.assertEqual(saved["sync"]["link"],cursor["link"])
+        self.assertEqual(saved["batch"]["next"],"pending")
+        self.assertEqual(saved["batch"]["removed"],["deleted"])
+        self.assertEqual(saved["batch"]["documents"],rows[4100:])
+        self.assertEqual(saved["pipeline"],self.progress["pipeline"])
+        self.assertNotIn("refillblocked",saved)
+        report(self.save,saved)
+        for key in ("created","failed","warnings","scanned","writtenbytes","sampled","metadataonly","metadatabytes"):
+            self.assertEqual(before[key],self.save.call_args.kwargs[key])
+        for key,value in (("seals",3),("aheadreason","overlap")):
+            batch[key]=value
+            buffer.seal_creations(self.job,self.progress)
+            self.assertEqual(cursor["page"],0)
+            del batch[key]
+        self.progress["pipeline"][0]["ids"].append("5")
+        buffer.seal_creations(self.job,self.progress)
+        self.assertEqual(cursor["page"],0)
+
+    def test_publication_concurrency_stays_below_observed_destination_pressure(self):
+        import pipeline_buffer as buffer
+        cursor=dict(verifywindow=dict(limit=5,success=3))
+        buffer.capacity(self.job,cursor,[dict(step="readback")])
+        self.assertEqual(cursor["verifywindow"]["limit"],3)
+
     def test_drained_tail_never_races_prior_submission(self):
         self.progress["batch"].update(documents=self.rows*34,next="next")
         self.progress["outcomes"]["0"]={"import":dict(phase="submitted")}

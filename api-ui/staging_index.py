@@ -1,7 +1,7 @@
 """One delivery's initial observations of an acknowledged import folder."""
 from uuid import UUID
 
-from source_inventory import GRAPH, segment
+from source_inventory import GRAPH, children_page, segment
 from trial_import import TrialError
 
 
@@ -12,7 +12,7 @@ def listing(package):
     url = root + "?$select=id,name,parentReference,eTag,cTag,size,sharepointIds,file,remoteItem,folder&$top=249"
     index, seen, ids = {}, set(), set()
     for _ in range(3):
-        if not isinstance(url,str) or not url.startswith(root+"?") or "#" in url or url in seen:
+        if not children_page(root,url) or url in seen:
             return {}
         seen.add(url)
         page = package.request("staging-members",url)

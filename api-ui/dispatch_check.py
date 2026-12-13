@@ -2,7 +2,7 @@
 from collections import defaultdict
 from urllib.error import HTTPError
 
-from source_inventory import GRAPH, segment
+from source_inventory import GRAPH, children_page, segment
 
 
 def grouped(reader,members,progress):
@@ -42,7 +42,7 @@ def matches(reader,drive,parent,expected,limit,stats):
     found={}
     try:
         for _ in range(limit):
-            if not isinstance(url,str) or not url.startswith(root+"?") or "#" in url or url in seen:
+            if not children_page(root,url) or url in seen:
                 return set()
             seen.add(url)
             stats["requests"]+=1

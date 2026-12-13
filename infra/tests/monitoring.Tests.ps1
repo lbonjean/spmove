@@ -1,3 +1,12 @@
+Describe 'Worker queue scheduling' {
+    It 'processes one message per queue per instance while packages use internal parallelism' {
+        $queues = (Get-Content -Raw "$PSScriptRoot/../../api-ui/host.json" | ConvertFrom-Json).extensions.queues
+        $queues.batchSize | Should -Be 1
+        $queues.newBatchThreshold | Should -Be 0
+        $queues.maxPollingInterval | Should -Be '00:00:02'
+    }
+}
+
 Describe 'Worker telemetry' {
     It 'links the Function to its local workspace without exporting connection details' {
         $main = Get-Content -Raw "$PSScriptRoot/../main.bicep"
