@@ -3,6 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from azure.core.exceptions import ResourceNotFoundError
 
 from checkpoint import InventoryBlocks
+from copy_timing import timed
 from library_package import Package, publish_ready
 from source_inventory import GRAPH,inventory,segment,validate_drive
 from trial_import import TrialError
@@ -187,7 +188,8 @@ def advance(job,data,save):
         for member in package.members:
             member.partial_import=True
     if state["phase"] in ("imported","dispatching"):
-        package.read_back(update,recovering=state["phase"]=="dispatching")
+        with timed(package.timing,"verifyread"):
+            package.read_back(update,recovering=state["phase"]=="dispatching")
     if state["phase"]!="verified":
         raise TrialError("IncompletePackageReadback")
     for pos,key in enumerate(work["ids"]):
@@ -197,9 +199,11 @@ def advance(job,data,save):
         child["lastInPackage"]=pos==len(work["ids"])-1
     if not state.get("cleaned") and not state.get("partial"):
         job.guard()
-        cleanup(job.blobs,state["job"])
+        with timed(package.timing,"verifycleanup"):
+            cleanup(job.blobs,state["job"])
         update("verified",cleaned="yes")
-    publish(job,progress)
+    with timed(package.timing,"verifypublish"):
+        publish(job,progress)
     return "done",0
 
 

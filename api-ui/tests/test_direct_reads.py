@@ -83,6 +83,43 @@ class DirectReadTests(TestCase):
         self.assertEqual(check(job,dict(documents=rows,outcomes={k:dict(outcome="failed") for k in ("a","b")})),
                          "candidate=1,tagged=1")
 
+    def test_readback_refills_a_free_slot_before_the_slow_peer_finishes(self):
+        from library_package import Package
+        from threading import Event
+        third = Event()
+        ids = list("abc")
+        states = {key:{"import":{"phase":"preparing"}} for key in ids}
+        progress = dict(package={"ids":ids},outcomes=states)
+        package = Mock(progress=progress,lanes=2,members=[Mock() for _ in ids])
+        def read(key,record,recovering):
+            if key=="a":
+                self.assertTrue(third.wait(3))
+            if key=="c":
+                third.set()
+            record("verified",destinationetag=key)
+        for key,child in zip(ids,package.members):
+            child.read_back.side_effect=lambda *a,key=key,**kw:read(key,*a,**kw)
+        save=Mock()
+        Package.read_back(package,save)
+        save.assert_called_once_with("verified")
+        self.assertEqual(package.job_owner.checkpoint.call_count,2)
+        self.assertEqual([states[k]["import"]["destinationetag"] for k in ids],ids)
+
+    def test_readback_stops_admission_on_error_and_preserves_successful_peers(self):
+        from library_package import Package
+        from trial_import import TrialError
+        ids=list("abc")
+        progress=dict(package={"ids":ids},outcomes={k:{"import":{"phase":"preparing"}} for k in ids})
+        package=Mock(progress=progress,lanes=1,members=[Mock() for _ in ids])
+        package.members[0].read_back.side_effect=lambda record,recovering:record("verified")
+        package.members[1].read_back.side_effect=TrialError("HTTP429","120")
+        save=Mock()
+        with self.assertRaisesRegex(TrialError,"HTTP429"):
+            Package.read_back(package,save)
+        package.members[2].read_back.assert_not_called()
+        self.assertEqual(progress["outcomes"]["a"]["import"]["phase"],"verified")
+        save.assert_not_called()
+
     def test_completed_import_reads_four_at_once_and_resumes_only_incomplete_members(self):
         from library_package import Package
         from trial_import import TrialError

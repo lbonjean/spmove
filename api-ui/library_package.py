@@ -1,5 +1,5 @@
 """Combine small, absent documents in a single isolated Migration API submission."""
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from urllib.error import HTTPError
 from urllib.parse import quote
 from uuid import UUID, uuid5
@@ -129,11 +129,24 @@ class Package(Trial):
             # prefix. The lease owner alone updates the durable checkpoint.
             lanes = vars(self).get("lanes",4)
             with ThreadPoolExecutor(max_workers=lanes) as pool:
-                for index in range(0,len(pending),lanes):
-                    group = pending[index:index+lanes]
-                    futures = [(state,pool.submit(verify_member,child)) for state,child in group]
-                    errors = []
-                    for state,future in futures:
+                queue = iter(pending)
+                active = {}
+                errors = []
+                completed = 0
+                while True:
+                    # Refill only free slots. On error drain the peers already
+                    # reading, persist their results and leave the rest for retry.
+                    while not errors and len(active) < lanes:
+                        member = next(queue, None)
+                        if member is None:
+                            break
+                        state,child = member
+                        active[pool.submit(verify_member,child)] = state
+                    if not active:
+                        break
+                    done,_ = wait(active,return_when=FIRST_COMPLETED)
+                    for future in done:
+                        state = active.pop(future)
                         error = future.exception()
                         if error is not None:
                             errors.append(error)
@@ -143,9 +156,14 @@ class Package(Trial):
                                 work=self.progress["package"]
                                 work["listed"]=work.get("listed",0)+1
                             state.update(values)
+                        completed += 1
+                        if completed == lanes:
+                            self.job_owner.checkpoint(self.progress)
+                            completed = 0
+                if completed:
                     self.job_owner.checkpoint(self.progress)
-                    if errors:
-                        raise errors[0]
+                if errors:
+                    raise errors[0]
         save("verified")
 
 
