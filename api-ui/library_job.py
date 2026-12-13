@@ -15,6 +15,7 @@ from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
 
 from library_inventory import start_scan, scan_group, select_tree, revisions, compatible
 from copy_timing import add, timed
+from copy_pressure import LocalBackoff
 from source_inventory import GRAPH, SourceGraph, inventory, read_revisions, validate_drive, segment, revision_author, utc_instant
 from trial_import import Trial, TrialError
 from version_comparison import compare_selected
@@ -32,6 +33,19 @@ def matches_delta_file(row, item, drive):
             and parent.get("driveId")==drive and parent.get("id")==row["deltaparent"]
             and isinstance(item.get("file"),dict) and not item.get("remoteItem")
             and item.get("size")==row["versions"][0]["bytes"])
+
+
+def confirmed_move(item, staged, drive, parent, name, wanted):
+    """Use a complete move response only as the first observation before final path verification."""
+    if not isinstance(item,dict):
+        return False
+    location=item.get("parentReference") or {}
+    return (item.get("id")==staged["id"] and item.get("name")==name
+            and location.get("id")==parent and location.get("driveId")==drive
+            and ("sharepointIds" not in item or (item.get("sharepointIds") or {}).get("listItemUniqueId")==wanted)
+            and isinstance(item.get("file"),dict) and not item.get("remoteItem") and "folder" not in item
+            and bool(item.get("eTag")) and bool(item.get("cTag"))
+            and type(item.get("size")) is int and item["size"]==staged.get("size"))
 
 
 def quick_xor(item):
@@ -366,6 +380,8 @@ class LibraryJob(Trial):
                                               "Source file changed during inventory")):
                     raise
                 result.update(outcome="failed",reason="UnstableRevisionRead")
+            except LocalBackoff:
+                raise
             except urllib.error.HTTPError as error:
                 code = "HTTP" + str(error.code)
                 delay = (error.headers or {}).get("Retry-After", "")
@@ -532,6 +548,7 @@ class LibraryJob(Trial):
             return
         base = GRAPH + "/drives/" + segment(self.state["destdrive"])
         staged = None
+        acknowledged = False
         if not existing:
             staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
                                   "?$select=id,eTag,cTag,size,file,sharepointIds")
@@ -558,7 +575,7 @@ class LibraryJob(Trial):
             # Move only the verified new file; conflict=fail protects an external creation.
             parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
             try:
-                self.request("publish-new-file", base + "/items/" + segment(staged["id"]) +
+                moved = self.request("publish-new-file", base + "/items/" + segment(staged["id"]) +
                     "?@microsoft.graph.conflictBehavior=fail", {"parentReference":{"id":parent},
                     "name":row["path"].rsplit("/", 1)[-1]}, method="PATCH", etag=staged["eTag"])
             except TrialError as error:
@@ -568,8 +585,17 @@ class LibraryJob(Trial):
                     outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish")
                     return
                 raise
-            existing = self.optional_item(row["path"])
-        if not existing or existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
+            if (not previous and self.state.get("sync")=="current" and child.state.get("package")
+                    and confirmed_move(moved,staged,self.state["destdrive"],parent,row["path"].rsplit("/",1)[-1],wanted)):
+                # Graph can omit sharepointIds on PATCH. The exact staged Graph
+                # ID was bound to this GUID before the conditional move. Require
+                # the GUID independently on the final path read below.
+                existing = moved
+                acknowledged = True
+                outcome["moveobserved"] = True
+            else:
+                existing = self.optional_item(row["path"])
+        if not acknowledged and (not existing or existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted):
             raise TrialError("PublishedIdentityMismatch")
         reused = not previous and self.unchanged_content(child,staged,existing)
         if not reused and child.state.get("contentproof"):

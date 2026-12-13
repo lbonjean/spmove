@@ -3,6 +3,10 @@ from threading import Lock
 from urllib.error import HTTPError
 
 
+class LocalBackoff(HTTPError):
+    """Local admission check. No remote request was sent."""
+
+
 def width(state):
     if state.get("sync") != "current":
         return 4
@@ -49,5 +53,5 @@ class Pressure:
 
     def check(self):
         if self.status:
-            raise HTTPError("https://graph.microsoft.com",self.status,"Backoff",
+            raise LocalBackoff("https://graph.microsoft.com",self.status,"Backoff",
                             {"Retry-After":str(self.delay)},None)

@@ -518,6 +518,38 @@ class SyncTests(TestCase):
         self.assertEqual(child.verified_label,"1.0")
         self.assertEqual(progress["outcomes"]["doc"]["outcome"],"created")
 
+    def test_move_response_never_replaces_final_path_read(self):
+        for final_change in ({}, {"id":"foreign"}, {"sharepointIds":{"listItemUniqueId":"other"}}):
+            progress,child,_=self.proof_setup()
+            moved=dict(self.new,name="file.docx",parentReference=dict(id="root",driveId="dst"),file={})
+            response=moved.copy()
+            del response["sharepointIds"]
+            request=self.job.request.side_effect
+            self.job.request.side_effect=lambda op,*args,**kw: (response if op=="publish-new-file"
+                                                                else request(op,*args,**kw))
+            self.job.optional_item.return_value=dict(moved,**final_change)
+            self.job.publish(self.row,progress,child,None)
+            self.job.optional_item.assert_called_once_with("file.docx")
+            result=progress["outcomes"]["doc"]
+            self.assertTrue(result["moveobserved"])
+            self.assertEqual(result["outcome"],"failed" if final_change else "created")
+
+    def test_move_response_requires_complete_verified_identity(self):
+        from library_job import confirmed_move
+        staged=dict(self.new,cTag="content",size=3)
+        moved=dict(staged,name="file.docx",parentReference=dict(id="root",driveId="dst"),file={})
+        args=(staged,"dst","root","file.docx","new-guid")
+        self.assertTrue(confirmed_move(moved,*args))
+        for field in moved.keys()-{"sharepointIds"}:
+            incomplete=moved.copy()
+            del incomplete[field]
+            self.assertFalse(confirmed_move(incomplete,*args))
+        for change in (dict(id="other"),dict(name="changed"),dict(size=4),dict(remoteItem={"id":"x"}),
+                       dict(parentReference=dict(id="other",driveId="dst")),
+                       dict(parentReference=dict(id="root",driveId="other")),
+                       dict(sharepointIds=dict(listItemUniqueId="other"))):
+            self.assertFalse(confirmed_move(dict(moved,**change),*args))
+
     def test_only_unsampled_metadata_can_use_a_stable_graph_hash_across_a_move(self):
         progress,child,_=self.proof_setup()
         staged=dict(self.new,file={"hashes":{"quickXorHash":"A"*27+"="}})

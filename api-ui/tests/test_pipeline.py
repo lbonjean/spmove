@@ -400,6 +400,28 @@ class PipelineTests(TestCase):
         self.assertEqual(data["pressurestage"],"verify")
         self.assertEqual(data["limited"],"HTTP429")
 
+    def test_sibling_pause_during_publication_survives_error_translation(self):
+        from urllib.error import HTTPError
+        data=self.group()
+        data["step"]="verify"
+        pressure=worker.SharedPressure(self.job)
+        self.job.guard.pressure=pressure
+        pressure.refresh=0
+        self.job.document=Mock(side_effect=lambda *_: pressure.check())
+        with patch.object(store,"deadline",return_value=220),patch("pipeline_worker.time",return_value=105):
+            with self.assertRaises((HTTPError,TrialError)) as raised:
+                self.job.process_document(self.rows[0],self.progress)
+        with patch.object(store,"throttle") as throttle:
+            worker.retry(self.job,data,raised.exception,pressure)
+            throttle.assert_not_called()
+        self.assertEqual((data["error"],data["due"]),("SharedBackoff",220))
+        self.assertNotIn("attempts",data)
+        # A concurrent real throttle still takes precedence.
+        pressure.observe(429,{"Retry-After":"300"},"destination-write")
+        with patch.object(store,"throttle",return_value=405) as throttle:
+            worker.retry(self.job,data,raised.exception,pressure)
+            throttle.assert_called_once_with(self.job,300)
+
     @patch.object(store,"send")
     def test_recover_from_old_pressure_and_refill_without_overwriting_existing(self,send):
         self.group()

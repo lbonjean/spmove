@@ -18,6 +18,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from checkpoint import stage_revision
 from copy_timing import timed, add
+from copy_pressure import LocalBackoff
 from copy_pressure import width
 from author_resolution import DirectoryUnavailable, resolve_revisions
 from migration_manifest import package_manifests
@@ -88,6 +89,8 @@ class Trial:
                 if pressure:
                     pressure.observe(response.status,response.headers,category)
                 return {} if response.status == 204 else json.load(response)
+        except LocalBackoff:
+            raise
         except urllib.error.HTTPError as error:
             if pressure:
                 pressure.observe(error.code,error.headers,category)

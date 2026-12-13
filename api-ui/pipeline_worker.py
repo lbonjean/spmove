@@ -6,7 +6,7 @@ from uuid import UUID,uuid5
 
 from azure.core.exceptions import ResourceModifiedError
 
-from copy_pressure import Pressure
+from copy_pressure import LocalBackoff, Pressure
 from library_job import LibraryJob,claim_key
 import pipeline_store as store
 import pipeline_steps
@@ -66,7 +66,8 @@ def retry(job,data,error,pressure):
         code="HTTP"+str(error.code)
         delay=(error.headers or {}).get("Retry-After","")
         error.close()
-    if getattr(pressure,"shared_until",0) and code=="HTTP429" and isinstance(error,HTTPError) and error.reason=="Backoff":
+    if (getattr(pressure,"shared_until",0) and isinstance(error,LocalBackoff)
+            and not any(k.endswith(("-429","-503")) for k in pressure.signals)):
         data.update(due=pressure.shared_until,error="SharedBackoff")
         return
     if pressure.status:
