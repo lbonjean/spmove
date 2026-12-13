@@ -13,6 +13,7 @@ import copy_timing
 from copy_pressure import width
 import folder_metadata
 import failure_index
+import history_exclusions
 import graph_metadata
 import library_document
 import library_package
@@ -130,6 +131,7 @@ def resolve_page(job, cursor, progress):
     source, drive = job.source(), job.state["sourcedrive"]
     files = {} if cursor["mode"]=="current" and job.state.get("sync")=="current" else None
     events, key, link = read_delta(source, drive, cursor, files=files)
+    closed=history_exclusions.exclude(cursor,events,progress)
     base = GRAPH + "/drives/" + segment(drive) + "/items/"
     parents = {}
     child_counts = {}
@@ -185,7 +187,7 @@ def resolve_page(job, cursor, progress):
                 histories = pool.map(lambda row: revisions(reader,drive,row,"history"),group)
                 for row,history in zip(group,histories):
                     row["versions"] = history
-    progress["batch"] = {"documents":documents,"folders":folders,"removed":[i for i in events if events[i]],key:link}
+    progress["batch"] = {"documents":documents+closed,"folders":folders,"removed":[i for i in events if events[i]],key:link}
     job.checkpoint(progress)
 
 
@@ -260,6 +262,8 @@ def field_warnings(warnings):
 def report(save, progress, phase="preparing", **extra):
     cursor = progress["sync"]
     results = list(progress["outcomes"].values())
+    if "exclusions" in cursor:
+        extra["previouslyclosed"]=str(len(cursor["exclusions"].get("seen",{})))
     totals = {k:cursor[k]+sum(o.get("outcome")==k for o in results) for k in COUNTS}
     # A queued retry still represents an unresolved failure until its outcome is durable.
     for o in results:
@@ -308,9 +312,16 @@ def run(job, save):
         if not root or "folder" not in root:
             raise TrialError("DestinationRootUnavailable")
         progress.update(sync=start(job), inline=True, outcomes={}, folders={"":{"id":root["id"],"created":False}})
+        if job.state["sync"]=="history":
+            index=history_exclusions.latest(job)
+            if index:
+                progress["sync"]["exclusions"]=index
         job.checkpoint(progress)
     cursor = progress["sync"]
     job.state["versionmode"] = cursor["mode"]
+    if not history_exclusions.load(job,progress):
+        report(save,progress)
+        return
     if (getattr(job,"pipeline_enabled",False) is True and "pipeline" not in progress
             and job.state.get("limited") and not job.state.get("retryafter")):
         from pipeline_store import deadline as shared_deadline

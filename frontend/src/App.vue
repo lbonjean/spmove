@@ -168,7 +168,7 @@ onUnmounted(()=>clearInterval(timer))
  <div v-else-if="syncLabels[copyType]">
   <p v-if="copyType==='current'">Kopieer per groep de huidige bestanden, zonder voorafgaande volledige inventarisatie.</p>
   <p v-else-if="copyType==='changes'">Gebruik het laatste geslaagde wijzigingspunt van dit bibliotheekpaar. Verwijderde bronbestanden blijven op het doel staan.</p>
-  <p v-else>Lees de volledige bron opnieuw en vervang waar nodig eerder geverifieerde kopieën door alle actuele bronversies in dezelfde doelbibliotheek.</p>
+  <p v-else>Lees de volledige bron opnieuw en vervang waar nodig eerder geverifieerde kopieën door alle actuele bronversies in dezelfde doelbibliotheek. Fouten en conflicten uit je laatste afgeronde volledige kopie van dit bibliotheekpaar blijven uitgesloten.</p>
   <TransferLimits :allowSampling="copyType==='current'" :value="initialLimits"  @change="initialLimits=$event"/>
   <p>Onafhankelijk gewijzigde en onbekende doelbestanden blijven behouden. Vervanging kan deellinks wijzigen.</p>
  </div>
@@ -202,6 +202,7 @@ onUnmounted(()=>clearInterval(timer))
   <p v-if="j.limits?.trustImport">Nieuwe pakketten vertrouwen op de import en metadata.</p>
   <p v-if="j.limits?.trustImport || j.limits?.sampling || Number(j.metadataonly) || Number(j.sampled)">Gekopieerd · SHA-256 gecontroleerd {{Number(j.created||0)+Number(j.updated||0)-Number(j.metadataonly||0)}} (waarvan {{j.sampled||0}} steekproeven) · alleen metadata gecontroleerd {{j.metadataonly||0}} ({{volume(j.metadatabytes)}})</p>
   <p v-if="failureDetail(j)">{{failureDetail(j)}}</p>
+  <p v-if="Number(j.previouslyclosed)">Van de fouten en conflicten zijn er {{j.previouslyclosed}} overgenomen uit de vorige kopie. Deze bestanden zijn niet opnieuw aangeboden.</p>
   <details v-if="Number(j.warnings)">
    <summary>{{j.warnings}} waarschuwingen<span v-if="Number(j.fieldwarnings)"> · {{j.fieldwarnings}} over mapvelden</span></summary>
    <p>Een map kan meerdere waarschuwingen geven. Mislukte documenten worden apart geteld. Details staan in het private opdrachtlog.</p>

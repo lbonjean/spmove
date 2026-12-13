@@ -195,7 +195,7 @@ def operator_route(req: func.HttpRequest):
                             "currentbytes","currentcompatible","selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
                             "skipped","conflicted","failed","notebookfailed","warnings","fieldwarnings","cleaned","revisions","differences","mapped","fallback","operation","error",
                             "metadataonly","metadatabytes","sampledstopped","sampled","importactive","importlimit","importwaiting","downloaddepth","downloadfiles","downloadready","downloadempty","downloadsample",
-                            "scannedfolders","stage","retryafter","itemhint","sourcedrive")}
+                            "scannedfolders","stage","retryafter","itemhint","sourcedrive","previouslyclosed")}
                         if (m.get("kind") == "library" and m.get("phase") in (*inventory_cancel.INVENTORY, "preview")
                                 and inventory_cancel.requested(blobs, m["job"])):
                             item["phase"] = "cancelled" if m["phase"] == "preview" else "cancelling"

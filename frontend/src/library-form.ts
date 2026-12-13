@@ -25,6 +25,7 @@ export type ProgressJob = {
   writtenbytes?: string
   skipped?: string
   conflicted?: string
+  previouslyclosed?: string
   failed?: string
   verification?: {checked:number,total:number,finished:number} | null
   uploading?: number

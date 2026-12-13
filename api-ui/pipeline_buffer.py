@@ -247,7 +247,7 @@ def extend(job,progress):
 
 
 def admission_order(job,pending):
-    """Overlap one large import with a busy verifier. Preserve the readback queue."""
+    """Overlap one large import with a busy verifier. Check finished imports in arrival order."""
     from library_package import CURRENT_BYTES, volume
     preferred=None
     busy=False
@@ -270,9 +270,14 @@ def admission_order(job,pending):
             if (preferred is None and data["step"]=="prepared" and rows[0]["id"]==ids[0]
                     and not work.get("deferred") and work.get("import",{}).get("phase")=="preparing"):
                 preferred=data
-    # Stable sorting preserves all other package order. Once a singleton is
-    # admitted it blocks another priority turn until its verification finishes.
-    return sorted(pending,key=lambda d:(d["step"]!="readback",not (busy and d is preferred)))
+    # Planning order is not completion order. A quick singleton can otherwise
+    # sit behind later JobEnd events for several entire publication cycles.
+    # Older records and uncertain dispatches retain first place.
+    def priority(data):
+        if data["step"]=="readback":
+            return (0,data.get("terminalObservedAt",0))
+        return (1,not (busy and data is preferred))
+    return sorted(pending,key=priority)
 
 
 def release(job,pending,limit,verify_limit=2):

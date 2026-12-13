@@ -1354,6 +1354,20 @@ class AdmissionOrderTests(TestCase):
             result["outcome"]="created"
         self.assertEqual(admission_order(self.job,pending),pending)
 
+    def test_waiting_imports_use_terminal_observation_order_across_different_package_sizes(self):
+        from pipeline_buffer import admission_order
+        last=self.work("readback",249)
+        first=self.work("readback",1,253_403_254)
+        middle=self.work("readback",118)
+        legacy=self.work("readback",2)
+        first["terminalObservedAt"]=110
+        middle["terminalObservedAt"]=400
+        last["terminalObservedAt"]=650
+        pending=[last,self.small,middle,first,legacy]
+        self.assertEqual(admission_order(self.job,pending),[legacy,first,middle,last,self.small])
+        first["terminalObservedAt"]=750
+        self.assertEqual(admission_order(self.job,pending),[legacy,middle,last,first,self.small])
+
     @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
     def test_one_submission_survives_backlog_but_respects_pressure_and_ceiling(self):
         from pipeline_buffer import release
