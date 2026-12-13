@@ -8,6 +8,7 @@ from uuid import UUID,uuid5
 from azure.core.exceptions import ResourceModifiedError
 
 from copy_pressure import LocalBackoff, Pressure, advisory_delay, remember_minimum
+from copy_timing import timed
 from library_job import LibraryJob,claim_key
 import pipeline_store as store
 import pipeline_steps
@@ -249,7 +250,9 @@ def set_parallel(job,data,pressure,hard_until,until):
                 # can take several minutes while the pause has seconds left.
                 job.resume_publication_at=source_until
         else:
-            job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"
+            extra=(pressure.publishing and data.get("thirdLane") is True
+                   and data.get("verifyadmitted")==3)
+            job.state["parallel"]="3" if data.get("verifyadmitted")==1 or extra else "2"
 
 
 def record_resume(data,now):
@@ -310,7 +313,15 @@ def consume(stage,body):
             if stage=="verify":
                 guard.verify_credential=credential
             job.guard=guard
-            job.checkpoint=lambda _: save(data)
+            def checkpoint(_):
+                if not pressure.publishing:
+                    return save(data)
+                # Count existing publication writes only. The next normal
+                # stage save persists the last elapsed duration.
+                with timed(data["local"]["sync"].setdefault("timing",{}),"verifycheckpoint"):
+                    save(data)
+                data["publicationSaves"]=data.get("publicationSaves",0)+1
+            job.checkpoint=checkpoint
             hard_until=until=store.deadline(job)
             if stage=="download" and until<=time():
                 until=max(until,store.download_pause(job))

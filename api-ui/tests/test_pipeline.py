@@ -599,6 +599,9 @@ class PipelineTests(TestCase):
             yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
         def advance(job,current,save):
             self.assertEqual(job.state["parallel"],"1")
+            with patch("copy_timing.perf_counter_ns",side_effect=[1000,1300,1450,1660]):
+                job.checkpoint(current["local"])
+                job.checkpoint(current["local"])
             job.guard.pressure.observe(200,{"RateLimit-Limit":"10","RateLimit-Remaining":"1"},"destination-info")
             return "verify",60
         with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send"),patch.object(
@@ -611,6 +614,8 @@ class PipelineTests(TestCase):
             now.return_value=122
             worker.consume("verify",(self.uid+"/"+key).encode())
             self.assertEqual(store.read(blob)["publicationPauses"],1)
+            self.assertEqual(store.read(blob)["publicationSaves"],2)
+            self.assertEqual(store.read(blob)["local"]["sync"]["timing"]["verifycheckpoint"],510)
             self.assertNotIn("limited",store.read(blob))
             self.assertEqual(store.deadline(self.job),0)
             self.assertEqual(store.deadline(self.job,"publication-pressure"),182)
@@ -1393,6 +1398,63 @@ class PipelineTests(TestCase):
         buffer.release(self.job,pending,1)
         self.assertEqual([d["step"] for d in pending],["verify","import","verify","readback"])
         self.assertTrue(all(store.read(store.record(self.blobs,self.uid,d["key"]))==d for d in pending))
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_saturated_verifiers_can_reuse_a_single_vacant_third_lane(self,clock):
+        import pipeline_buffer as buffer
+        self.job.transfer_limits=dict(upload=6,download=4,trustImport=True)
+        def add(stage,order):
+            ids=list(map(str,range(64)))
+            state=dict(phase="verified" if stage=="verify" else "imported",
+                       importid=str(uuid4()),trustImport=True,versionmode="current")
+            work=dict(ids=ids,**{"import":state})
+            local=dict(package=work,outcomes={k:{} for k in ids})
+            data=dict(step=stage,key=str(uuid4()),local=local,submittedAt=900,terminalObservedAt=950+order,
+                      serviceClock=dict(JobEnd=940,issue=True,notices={"warning+none":1}),due=0)
+            if stage=="verify":
+                data["verifyadmitted"]=3
+            store.record(self.blobs,self.uid,data["key"]).upload_blob(store.encoded(data))
+            return data
+        a,b=add("verify",0),add("verify",1)
+        c,d,e=add("readback",2),add("readback",3),add("readback",4)
+        pending=[a,b,e,d,c]
+        a["verifyadmitted"]=1
+        self.assertFalse(buffer.spare_publication_lane(self.job,pending,c,1000))
+        a["verifyadmitted"]=3
+        b["pressurecounts"]={"verify-destination-info-low":1}
+        self.assertFalse(buffer.spare_publication_lane(self.job,pending,c,1000))
+        del b["pressurecounts"]
+        c["serviceClock"]["ambiguous"]=True
+        self.assertFalse(buffer.spare_publication_lane(self.job,pending,c,1000))
+        del c["serviceClock"]["ambiguous"]
+        c["local"]["package"]["import"]["partial"]=True
+        self.assertFalse(buffer.spare_publication_lane(self.job,pending,c,1000))
+        del c["local"]["package"]["import"]["partial"]
+        self.job.download_paused=True
+        self.assertFalse(buffer.spare_publication_lane(self.job,pending,c,1000))
+        self.job.download_paused=False
+        buffer.release(self.job,pending,5,3)
+        self.assertEqual((c["step"],c["verifyadmitted"],c["thirdLane"]),("verify",3,True))
+        self.assertTrue(store.read(store.record(self.blobs,self.uid,c["key"]))["thirdLane"])
+        pending.remove(a)
+        buffer.release(self.job,pending,5,3)
+        self.assertEqual(d["step"],"verify")
+        self.assertNotIn("thirdLane",d)
+        self.assertEqual(e["step"],"readback")
+        pressure=worker.SharedPressure(self.job)
+        pressure.publishing=True
+        with patch.object(worker,"time",return_value=1000),patch.object(store,"download_pause",return_value=0):
+            for package,expected in [(b,"2"),(c,"3"),(d,"2")]:
+                worker.set_parallel(self.job,package,pressure,0,0)
+                self.assertEqual(self.job.state["parallel"],expected)
+            worker.set_parallel(self.job,c,pressure,0,980)
+            self.assertEqual(self.job.state["parallel"],"1")
+            worker.set_parallel(self.job,c,pressure,990,990)
+            self.assertEqual(self.job.state["parallel"],"1")
+            with patch.object(store,"download_pause",return_value=1005):
+                worker.set_parallel(self.job,c,pressure,0,0)
+                self.assertEqual(self.job.state["parallel"],"1")
 
     @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
     def test_unacknowledged_readback_retains_import_slot_and_original_delay(self):

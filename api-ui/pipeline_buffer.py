@@ -550,6 +550,34 @@ def can_overlap(job,pending):
         return False
 
 
+def spare_publication_lane(job,pending,current,now):
+    """Keep a single three-wide publisher as the original first verifier drains."""
+    if (vars(job).get("download_paused") or vars(job).get("destination_paused")
+            or vars(job).get("transfer_limits",{}).get("trustImport") is not True
+            or not clean_import(current,now) or current.get("due",0)>now):
+        return False
+    work=current["local"]["package"]
+    state=work["import"]
+    clock=current.get("serviceClock",{})
+    if (state["phase"]!="imported" or state.get("trustImport") is not True
+            or state.get("versionmode")!="current" or work.get("historyStaging")
+            or len(work.get("ids",[]))<64 or not clock.get("JobEnd") or clock.get("ambiguous")
+            or (clock.get("issue") and clock.get("notices")!={"warning+none":1})
+            or any(o.get("previous") or o.get("publishing") or o.get("outcome")
+                   for o in current["local"]["outcomes"].values())):
+        return False
+    for data in pending:
+        if data["step"] not in ("verify","readback"):
+            continue
+        if (not clean_import(data,now) or data.get("due",0)>now
+                or any("destination" in k or k.endswith(("-429","-503"))
+                       for k in data.get("pressurecounts",{}))):
+            return False
+        if data["step"]=="verify" and (data.get("verifyadmitted")==1 or data.get("thirdLane")):
+            return False
+    return True
+
+
 def release(job,pending,limit,verify_limit=2):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     used=occupied(pending)
@@ -580,6 +608,10 @@ def release(job,pending,limit,verify_limit=2):
             if current["step"]!=stage:
                 continue
             if stage=="readback":
+                current.pop("thirdLane",None)
+                if (keep_flow and limit>=2 and verify_limit==MAX_VERIFY and verifying==MAX_VERIFY-1
+                        and waiting>=2 and spare_publication_lane(job,pending,current,now)):
+                    current["thirdLane"]=True
                 current.update(step="verify",verifyadmitted=verifying+1)
                 verifying+=1
                 waiting-=1
