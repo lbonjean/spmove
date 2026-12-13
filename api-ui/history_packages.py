@@ -8,7 +8,7 @@ from uuid import UUID, uuid5
 from library_inventory import compatible
 from library_package import volume
 from pipeline_buffer import download_limit
-from source_inventory import GRAPH,segment
+from history_checks import skip_prefix, source_matches
 from staging_names import notebook
 import replacement
 from trial_import import TrialError
@@ -30,7 +30,7 @@ def plan(job,progress,rows,settings):
     total=count=0
     deadline=min(monotonic()+20,vars(job).get("read_deadline",float("inf")))
     trust=vars(job).get("transfer_limits",{}).get("trustImport") is True
-    for row in rows[:64]:
+    for position,row in enumerate(rows[:64]):
         key=row["id"]
         path=row["path"]
         leaf=path.rsplit("/",1)[-1].casefold()
@@ -60,14 +60,13 @@ def plan(job,progress,rows,settings):
             if outcome.get("outcome")=="skipped" and not row.get("deltaparent"):
                 # The source snapshot may have aged during earlier imports.
                 # Only a fresh check and the ordinary destination proof permit a skip.
-                url=GRAPH+"/drives/"+segment(job.state["sourcedrive"])+"/items/"+segment(key)
                 source=job.source()
-                pressure=getattr(source,"pressure",None)
-                reads=vars(pressure).get("source_reads") if pressure else None
-                url+="?$select=id,eTag"
-                item=reads.metadata(source,url) if reads else source.metadata(url)
-                if item.get("id")==key and row.get("etag") and item.get("eTag")==row["etag"]:
+                if source_matches(job,source,row):
                     progress["outcomes"][key]=outcome
+                    if not groups and trust and skip_prefix(job,progress,rows[position+1:64],settings,source,deadline):
+                        # The normal owner checkpoint saves these skips. Leave
+                        # all further decisions to a fresh serial classification.
+                        return False
                     continue
                 break
         except HTTPError as error:
