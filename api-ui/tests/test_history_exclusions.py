@@ -62,6 +62,49 @@ class HistoryExclusionTests(TestCase):
         with self.assertRaisesRegex(TrialError,"InvalidPriorCopy"):
             exclusions.load(self.job,progress)
 
+    def test_only_a_restored_dedicated_current_pass_supplies_parser_scope(self):
+        self.job.state["destname"]="dedicated"
+        self.old.update(destname="dedicated",sealedpackage="sealed",parserretry="done",
+                        parserrestore="done",parsercontinuation="active")
+        self.assertEqual(exclusions.latest(self.job)["parserOrigin"],self.old["job"])
+        for change in (dict(destname="different"),dict(sealedpackage=""),dict(parserretry=""),
+                       dict(parserrestore="pending"),dict(parsercontinuation="external")):
+            with patch.dict(self.old,change):
+                self.assertNotIn("parserOrigin",exclusions.latest(self.job))
+
+    def test_closed_only_successor_does_not_change_the_destination_parser(self):
+        self.job.state["destname"]="dedicated"
+        self.old.update(destname="dedicated",sealedpackage="sealed",parserretry="done",
+                        parserrestore="done",parsercontinuation="active")
+        root="https://graph.microsoft.com/v1.0/drives/src/root/delta"
+        self.job.source.return_value.metadata.return_value={"value":[dict(id="a"),dict(id="b")],
+                                                          "@odata.deltaLink":root+"?done"}
+        with patch("parser_trial.parser") as parser:
+            self.job.step(Mock())
+            parser.assert_not_called()
+        self.job.process_document.assert_not_called()
+
+    def test_parser_state_is_durable_before_the_first_history_queue_notification(self):
+        self.job.state["destname"]="dedicated"
+        self.old.update(destname="dedicated",sealedpackage="sealed",parserretry="done",
+                        parserrestore="done",parsercontinuation="active")
+        timeline=[]
+        def page(owner,cursor,progress):
+            row=dict(id="new",path="new.docx",etag="tag",versions=[dict(label="1.0",bytes=1)])
+            progress["batch"]=dict(documents=[row],folders=[],removed=[],end="end")
+        def save(phase,**fields):
+            if fields.get("parsercontinuation"):
+                timeline.append(fields["parsercontinuation"])
+        def setting(owner,desired=None):
+            timeline.append("change" if desired else "observe")
+            return bool(desired)
+        with (patch.object(sync,"resolve_page",side_effect=page),
+              patch.object(sync.history_packages,"plan",return_value=True),
+              patch("parser_trial.parser",side_effect=setting),
+              patch.object(sync.pipeline_parent,"reconcile",side_effect=lambda *_: timeline.append("queue"))):
+            self.job.step(save)
+        self.assertEqual(timeline,["observe","starting","change","active","queue"])
+
     def test_full_history_does_not_fetch_revisions_or_repair_even_when_renamed(self):
         source=self.job.source.return_value
         root="https://graph.microsoft.com/v1.0/drives/src/root/delta"

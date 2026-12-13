@@ -12,10 +12,29 @@ def continue_parser(job,save):
     if (state.get("sync")!="current" or state.get("phase")!="preparing" or not state.get("sealedpackage")
             or state.get("parserretry")!="done" or state.get("parsercontinuation") in ("active","external")):
         return
-    if state.get("parserrestore")=="done":
+    _activate(job,save,"done")
+
+
+def prepare_history(job,save,progress):
+    """A verified successor can reuse the dedicated setting when it needs an import."""
+    state=job.state
+    cursor=progress.get("sync",{})
+    index=cursor.get("exclusions",{})
+    if (state.get("sync")!="history" or state.get("phase") not in ("requested","preparing")
+            or cursor.get("mode")!="history" or index.get("ready") is not True
+            or not index.get("job") or index.get("parserOrigin")!=index["job"]
+            or index["job"]==state.get("job") or state.get("parsercontinuation") in ("active","external")):
+        return
+    _activate(job,save,None)
+
+
+def _activate(job,save,initial):
+    state=job.state
+    if state.get("parserrestore")==initial:
         if parser(job):
             # Another owner already disabled parsing. Never take ownership of that setting.
             save("preparing",parsercontinuation="external")
+            state["parsercontinuation"]="external"
             return
         save("preparing",parserrestore="pending",parsercontinuation="starting")
         state.update(parserrestore="pending",parsercontinuation="starting")

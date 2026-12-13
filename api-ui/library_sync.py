@@ -16,6 +16,7 @@ import failure_index
 import history_exclusions
 import history_packages
 import history_snapshot
+from parser_trial import prepare_history
 import import_clock
 import graph_metadata
 import library_document
@@ -377,6 +378,9 @@ def run(job, save):
     if not history_exclusions.load(job,progress):
         report(save,progress)
         return
+    if job.state.get("sync")=="history" and ("pipeline" in progress or "package" in progress
+            or job.state.get("parsercontinuation")=="starting"):
+        prepare_history(job,save,progress)
     if not failure_index.restore_closed(job,progress):
         return
     if (getattr(job,"pipeline_enabled",False) is True and "pipeline" not in progress
@@ -404,7 +408,7 @@ def run(job, save):
         if cursor["page"] == 1 and cursor["warnings"]:
             cursor["fieldwarnings"] = field_warnings(job.saved("sync/results/0.json")["warnings"])
         job.checkpoint(progress)
-    if job.state.get("parserrestore") == "pending":
+    if job.state.get("parserrestore") == "pending" and job.state.get("sync")!="history":
         from parser_trial import parser
         parser(job, True)
     if (not vars(job).get("transfer_limits",{}).get("trustImport") and not job.state.get("notebookroots") and "onetoc2=" in job.state.get("difffields","")
@@ -482,6 +486,7 @@ def run(job, save):
                 with copy_timing.timed(stats,"targetlookup"):
                     remaining = batch["documents"][position:]
                     if history_packages.plan(job,progress,remaining,settings):
+                        prepare_history(job,save,progress)
                         pipeline_parent.reconcile(job,progress,save)
                         return
                     if outcomes.get(identity,{}).get("outcome")=="skipped":
@@ -490,6 +495,8 @@ def run(job, save):
                             report(save,progress)
                             last_report=time.monotonic()
                         continue
+                    if job.state.get("sync")=="history":
+                        prepare_history(job,save,progress)
                     if pipeline_parent.plan(job,progress,remaining):
                         pipeline_parent.reconcile(job,progress,save)
                         return

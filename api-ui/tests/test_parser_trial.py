@@ -44,6 +44,49 @@ class ParserTests(TestCase):
             parser.assert_called_once_with(job)
             save.assert_called_once_with("preparing",parsercontinuation="external")
 
+    def test_history_waits_for_verified_exclusions_and_records_restoration_before_write(self):
+        previous=str(uuid4())
+        job=Mock(state=dict(job=str(uuid4()),sync="history",phase="requested"))
+        index=dict(job=previous,parserOrigin=previous,ready=True)
+        progress=dict(sync=dict(mode="history",exclusions=index))
+        saves=[]
+        def save(phase,**values):
+            self.assertEqual(phase,"preparing")
+            saves.append(values)
+        def change(owner,desired=None):
+            if desired:
+                self.assertEqual(saves[-1],dict(parserrestore="pending",parsercontinuation="starting"))
+                self.assertEqual(owner.state["parserrestore"],"pending")
+                raise TimeoutError
+            return False
+        with patch.object(parser_trial,"parser",side_effect=change) as parser:
+            for fields in (dict(ready=False),dict(parserOrigin="other"),dict(job=job.state["job"])):
+                with patch.dict(index,fields):
+                    parser_trial.prepare_history(job,save,progress)
+            for fields in (dict(phase="completed"),dict(sync="changes"),dict(sync="current")):
+                with patch.dict(job.state,fields):
+                    parser_trial.prepare_history(job,save,progress)
+            parser.assert_not_called()
+            with self.assertRaises(TimeoutError):
+                parser_trial.prepare_history(job,save,progress)
+        with patch.object(parser_trial,"parser",return_value=True) as parser:
+            job.state["phase"]="preparing"
+            parser_trial.prepare_history(job,save,progress)
+            parser_trial.prepare_history(job,save,progress)
+            parser.assert_called_once_with(job,True)
+            self.assertEqual(saves[-1],dict(parsercontinuation="active"))
+
+    def test_history_leaves_an_existing_external_parser_setting_alone(self):
+        job=Mock(state=dict(job="next",sync="history",phase="preparing"))
+        progress=dict(sync=dict(mode="history",exclusions=dict(job="old",parserOrigin="old",ready=True)))
+        save=Mock()
+        with patch.object(parser_trial,"parser",return_value=True) as parser:
+            parser_trial.prepare_history(job,save,progress)
+            parser_trial.prepare_history(job,save,progress)
+            parser.assert_called_once_with(job)
+        save.assert_called_once_with("preparing",parsercontinuation="external")
+        self.assertNotIn("parserrestore",job.state)
+
     def test_only_one_list_property_is_changed_and_read_back(self):
         job=Mock(site="https://target.sharepoint.com/sites/test")
         job.state={"destdrive":"drive","destname":"test"}
