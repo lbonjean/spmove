@@ -1,5 +1,5 @@
 from io import BytesIO
-from http.client import IncompleteRead
+from http.client import IncompleteRead,RemoteDisconnected
 from unittest import TestCase
 from unittest.mock import Mock,patch
 from urllib.error import HTTPError
@@ -204,6 +204,66 @@ class RangeTests(TestCase):
         self.graph.pressure.observe.assert_called_with(429,{"Retry-After":"42"},"source-content")
         self.assertEqual(self.graph.http.open.call_count,2)
         self.blocks.finish.assert_not_called()
+
+    def test_disconnect_before_headers_reopens_only_the_missing_interval(self):
+        parts=self.parts()
+        self.graph.http.open.side_effect=[parts[0],RemoteDisconnected(),*parts[1:]]
+        self.read()
+        self.assertEqual(self.payload,self.content)
+        self.assertEqual(self.blocks.source_responses,4)
+        self.assertTrue(self.blocks.source_resumed)
+        self.assertEqual([c.args[0]._content_interval[1:] for c in self.graph.http.open.call_args_list],
+                         [(0,7),(8,15),(8,15),(16,18)])
+
+    def test_second_header_disconnect_is_a_single_member_failure_with_safe_evidence(self):
+        self.graph.http.open.side_effect=[self.parts()[0],RemoteDisconnected("private"),RemoteDisconnected("private")]
+        with self.assertRaises(RevisionSizeMismatch) as caught:
+            self.read()
+        self.assertEqual(caught.exception.transfer,dict(reason="disconnected",received=8,expected=19,complete=1))
+        self.assertEqual(self.graph.http.open.call_count,3)
+        self.blocks.finish.assert_not_called()
+
+    def test_header_and_body_interruption_share_the_same_budget(self):
+        self.graph.http.open.side_effect=[self.parts()[0],self.short(),RemoteDisconnected()]
+        with self.assertRaises(RevisionSizeMismatch) as caught:
+            self.read()
+        self.assertEqual(caught.exception.transfer["received"],10)
+        self.assertEqual(self.graph.http.open.call_count,3)
+        self.blocks.finish.assert_not_called()
+
+    def test_medium_size_starts_with_ordinary_get_and_requests_only_a_missing_tail(self):
+        with patch.object(ranges,"MIN_SIZE",30):
+            self.graph.http.open.side_effect=[reply(self.payload[:6],200,**{"Content-Length":"19"}),
+                reply(self.payload[6:],**{"Content-Range":"bytes 6-18/19"})]
+            self.read()
+        self.assertEqual(self.payload,self.content)
+        self.assertFalse(hasattr(self.graph.http.open.call_args_list[0].args[0],"_content_interval"))
+        self.assertEqual(self.graph.http.open.call_args_list[1].args[0]._content_interval[1:],(6,18))
+        self.assertEqual(self.blocks.source_responses,2)
+        self.blocks.finish.assert_called_once()
+
+    def test_small_content_replaces_one_header_disconnect_and_isolates_a_repeated_loss(self):
+        opened=reply(b"abc",200)
+        self.graph.http.open.side_effect=[RemoteDisconnected(),opened,RemoteDisconnected(),RemoteDisconnected()]
+        with ranges.open_small(self.graph,self.url,3) as body:
+            self.assertEqual(body.read(),b"abc")
+        with self.assertRaises(RevisionSizeMismatch) as caught:
+            ranges.open_small(self.graph,self.url,3)
+        self.assertEqual(caught.exception.transfer["reason"],"disconnected")
+        self.assertEqual(self.graph.http.open.call_count,4)
+        self.graph.http.open.side_effect=[HTTPError("",403,"",{},None)]
+        with self.assertRaises(HTTPError):
+            ranges.open_small(self.graph,self.url,3)
+        self.assertEqual(self.graph.http.open.call_count,5)
+
+    def test_medium_size_opens_no_extra_response_on_a_clean_stream(self):
+        with patch.object(ranges,"MIN_SIZE",30):
+            self.graph.http.open.return_value=reply(self.payload,200)
+            self.read()
+        self.assertEqual(self.payload,self.content)
+        self.graph.http.open.assert_called_once()
+        self.assertFalse(hasattr(self.graph.http.open.call_args.args[0],"_content_interval"))
+        self.assertFalse(self.blocks.source_resumed)
 
     def test_unsatisfied_range_is_a_member_mismatch_and_never_resubmitted(self):
         error=HTTPError("",416,"",{},BytesIO())

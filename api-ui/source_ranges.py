@@ -18,6 +18,17 @@ class RevisionSizeMismatch(ValueError):
         self.transfer = observation
 
 
+def open_small(graph,url,size):
+    """Replace one connection lost before a small source body has started."""
+    for attempt in range(2):
+        try:
+            return graph.open(url)
+        except ConnectionResetError:
+            if attempt or getattr(getattr(graph,"pressure",None),"low",False):
+                raise RevisionSizeMismatch(before_content=False,observation=dict(
+                    reason="disconnected",received=0,expected=size,complete=0)) from None
+
+
 def stream(graph,url,size,blocks):
     """Use bounded parts and at most one continuation per file before commit."""
     unit=4*MIB
@@ -26,6 +37,7 @@ def stream(graph,url,size,blocks):
     parts=0
     last=-1
     resumed=False
+    ranged=size>=MIN_SIZE
     def mismatch(reason):
         return RevisionSizeMismatch(before_content=False,observation=dict(
             reason=reason,received=offset,expected=size,complete=parts))
@@ -33,11 +45,21 @@ def stream(graph,url,size,blocks):
     while offset<size:
         blocks.guard()
         if offset>last:
-            last=min(offset+span,size)-1
+            last=min(offset+span,size)-1 if ranged else size-1
         # Ask Graph for a fresh redirect. Only the redirected request carries
         # Range. No signed address survives in the inventory or checkpoint.
         try:
-            response=graph.open(url,interval=(offset,last))
+            if ranged or offset:
+                response=graph.open(url,interval=(offset,last))
+            else:
+                response=graph.open(url)
+        except ConnectionResetError:
+            # RemoteDisconnected before the response headers used to
+            # restart the entire package, including every completed part.
+            if resumed or getattr(getattr(graph,"pressure",None),"low",False):
+                raise mismatch("disconnected") from None
+            resumed=True
+            continue
         except HTTPError as error:
             if error.code!=416:
                 raise
@@ -50,7 +72,7 @@ def stream(graph,url,size,blocks):
             if response.status==206:
                 if headers.get("Content-Range")!=f"bytes {offset}-{last}/{size}":
                     raise mismatch("range")
-            elif response.status==200 and offset==0 and not resumed and "Content-Range" not in headers:
+            elif response.status==200 and offset==0 and (not ranged or not resumed) and "Content-Range" not in headers:
                 # The provider may ignore the initial range and send the
                 # entire file. Accept that response only at its full length.
                 last=size-1

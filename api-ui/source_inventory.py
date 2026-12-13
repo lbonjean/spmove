@@ -338,17 +338,20 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
         if trust_import and current_blocks is None and (buffer is None or version["size"] > min(buffer["remaining"],4*1024*1024)):
             rows.append(dict(label=label,utc=instant,bytes=version["size"],trustImport=True,**author))
             continue  # stage_revision streams these directly from the source.
-        if (trust_import and mode=="current" and current_blocks is not None
-                and version["size"]>=source_ranges.MIN_SIZE and isinstance(graph,SourceGraph)
+        trusted_source=(trust_import and mode=="current" and isinstance(graph,SourceGraph)
                 and graph.side=="source" and getattr(graph,"_validated_drive",None)
-                and re.fullmatch(r"[a-z0-9-]+\.sharepoint\.com",graph._validated_drive[0].partition(",")[0].lower())):
-            current_blocks.source_responses=source_ranges.stream(graph,url,version["size"],current_blocks)
+                and re.fullmatch(r"[a-z0-9-]+\.sharepoint\.com",graph._validated_drive[0].partition(",")[0].lower()))
+        if trusted_source and current_blocks is not None and version["size"]>4*source_ranges.MIB:
+            responses=source_ranges.stream(graph,url,version["size"],current_blocks)
+            if version["size"]>=source_ranges.MIN_SIZE or current_blocks.source_resumed:
+                current_blocks.source_responses=responses
             rows.append(dict(label=label,utc=instant,bytes=version["size"],trustImport=True,**author))
             continue
         digest = None if trust_import else hashlib.sha256()
         size = 0
         cached = bytearray() if buffer is not None and version["size"] <= min(buffer["remaining"], 4*1024*1024) else None
-        with graph.open(url) as content:
+        small=trusted_source and version["size"]<=4*source_ranges.MIB
+        with (source_ranges.open_small(graph,url,version["size"]) if small else graph.open(url)) as content:
             while chunk := content.read(1024 * 1024):
                 if digest is not None:
                     digest.update(chunk)
