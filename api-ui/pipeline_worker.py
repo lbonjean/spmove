@@ -23,6 +23,7 @@ class SharedPressure(Pressure):
         self.refresh=time()+2
         self.advisory_lock=Lock()
         self.advisory_until=0
+        self.downloading=False
 
     def observe(self,status,headers,category="other"):
         signal=super().observe(status,headers,category)
@@ -33,7 +34,9 @@ class SharedPressure(Pressure):
         with self.advisory_lock:
             if self.advisory_until>time():
                 return
-            self.advisory_until=store.throttle(self.job,60,"download-pressure")
+            reset=str((headers or {}).get("RateLimit-Reset",""))
+            delay=int(reset)+1 if reset.isdecimal() and len(reset)<=3 and int(reset)<=300 else 60
+            self.advisory_until=store.throttle(self.job,max(5,delay),"download-pressure")
 
     def check(self):
         super().check()
@@ -47,6 +50,9 @@ class SharedPressure(Pressure):
                         self.shared_until=until
                         self.status=429
                         self.delay=int(until-now)+1
+                    elif self.downloading and self.advisory_until<=now:
+                        with self.advisory_lock:
+                            self.advisory_until=max(self.advisory_until,store.download_pause(self.job))
             super().check()
 
 
@@ -138,23 +144,28 @@ def consume(stage,body):
             if owner.get("job")!=parent:
                 return
             pressure=SharedPressure(job)
+            pressure.downloading=stage=="download"
             guard.pressure=pressure
             if stage=="verify":
                 guard.verify_credential=credential
             job.guard=guard
             job.checkpoint=lambda _: save(data)
-            until=store.deadline(job)
+            hard_until=until=store.deadline(job)
             if stage=="download" and until<=time():
                 until=max(until,store.download_pause(job))
             if until>time():
                 data["due"]=until
             else:
-                # This attempt has waited out the shared deadline. The first
-                # successful checkpoint must not restart cooldown on each poll.
-                if until and data.pop("limited",None):
+                # Publish expiry before a long download or verification starts.
+                # Otherwise the coordinator keeps seeing the old rejection
+                # until the very last member finishes. Keep the retry count.
+                if hard_until and (data.pop("limited",None) or data.get("error")=="SharedBackoff"):
                     data["error"]=""
-                if (until and time()-until<300) or (stage=="verify" and store.download_pause(job)>time()):
+                    save(data)
+                if (hard_until and time()-hard_until<300) or (stage=="verify" and store.download_pause(job)>time()):
                     job.state["parallel"]="1"
+                elif stage=="download" and until and time()-until<60:
+                    job.state["parallel"]="2"
                 elif stage=="verify":
                     job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"
                 try:
@@ -170,6 +181,8 @@ def consume(stage,body):
                     else:
                         step,delay=pipeline_steps.advance(job,data,save)
                     data.update(step=step,due=time()+delay,attempts=0,error="")
+                    if stage==step=="download":
+                        data["downloadPauses"]=data.get("downloadPauses",0)+1
                     data.pop("limited",None)
                     if source_warning(stage,pressure):
                         # Stop new bulk reads. Allow a finished download to move

@@ -15,6 +15,12 @@ from trial_import import TrialError
 def download(package):
     source=package.job_owner.source()
     mode=package.state["versionmode"]
+    work=package.progress["package"]
+    pressure=getattr(source,"pressure",None)
+    resumed=work.get("downloaded",{})
+    if (not set(resumed).issubset(work["ids"]) or
+            any(status not in ("staged",*READ_ERRORS.values()) for status in resumed.values())):
+        raise TrialError("InvalidPackageStage")
     scanned = {}
     if mode=="current" and package.job_owner.state.get("sync")=="current":
         scanned={row["id"]:row for row in package.progress["batch"]["documents"]
@@ -55,8 +61,16 @@ def download(package):
             child.stage_private(blob,reader,url,row,site,drive,item,state["destdrive"],package.job)
         child.buffer.clear()
     def isolated(child):
+        key=child.state["sourceitem"]
+        if key in resumed:
+            return resumed[key]
+        # Drain the small number of in-flight reads. A soft quota warning is
+        # never a failed member, nor permission to submit a partial package.
+        if pressure is not None and vars(pressure).get("advisory_until",0)>time():
+            return None
         try:
             fetch(child)
+            return "staged"
         except ValueError as exc:
             code=READ_ERRORS.get(str(exc))
             if not code or mode!="current" or package.job_owner.state.get("sync")!="current":
@@ -64,15 +78,19 @@ def download(package):
             return code
     with readers(source) as metadata, ThreadPoolExecutor(max_workers=3) as uploads:
         with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
-            errors=list(pool.map(isolated,package.members))
-    if any(errors):
-        if all(errors):
-            raise ValueError("No readable members")
-        work=package.progress["package"]
-        work["deferred"]={k:e for k,e in zip(work["ids"],errors,strict=True) if e}
+            results=list(pool.map(isolated,package.members))
+    if None in results:
+        work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v}
+        return max(1,pressure.advisory_until-time())
+    work.pop("downloaded",None)
+    if "staged" not in results:
+        raise ValueError("No readable members")
+    if any(result!="staged" for result in results):
+        work["deferred"]={k:e for k,e in zip(work["ids"],results,strict=True) if e!="staged"}
         work["ids"]=[k for k in work["ids"] if k not in work["deferred"]]
         initial=package.progress["outcomes"][work["ids"][0]]["import"]
         work["import"]=dict(initial,job=work["child"],phase="preparing")
+    return 0
 
 
 READ_ERRORS={
@@ -156,7 +174,9 @@ def advance(job,data,save):
         if state["phase"]!="preparing" or work.get("deferred") or state.get("importid"):
             raise TrialError("InvalidPackageStage")
         with timed(package.timing,"download"):
-            download(package)
+            delay=download(package)
+        if delay:
+            return "download",delay
         return "package",0
     if step=="package":
         with timed(package.timing,"prepare"):

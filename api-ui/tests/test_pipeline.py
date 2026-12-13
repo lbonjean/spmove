@@ -1,3 +1,4 @@
+import json
 from contextlib import contextmanager
 from unittest import TestCase
 from unittest.mock import patch, Mock
@@ -432,7 +433,7 @@ class PipelineTests(TestCase):
 
     def test_preparation_does_not_dispatch_without_admission(self):
         data=self.group()
-        with patch.object(steps,"download"),patch.object(steps,"prepare"),patch.object(Package,"submit") as submit:
+        with patch.object(steps,"download",return_value=0),patch.object(steps,"prepare"),patch.object(Package,"submit") as submit:
             self.assertEqual(steps.advance(self.job,data,Mock()),("package",0))
             data["step"]="package"
             self.assertEqual(steps.advance(self.job,data,Mock()),("prepared",0))
@@ -1104,6 +1105,55 @@ class PipelineTests(TestCase):
         self.assertEqual(work["ids"],ids)
         self.assertNotIn("deferred",work)
 
+    def test_soft_pause_resumes_remaining_members_without_reopening_known_read_failures(self):
+        self.job.state["parallel"]="1"
+        data=self.group()
+        work=data["local"]["package"]
+        keys=list(work["ids"])
+        pressure=worker.SharedPressure(self.job)
+        pressure.downloading=True
+        self.job.source=Mock()
+        self.job.source.return_value.pressure=pressure
+        self.job.source.return_value.collection.return_value=[{"id":"src"}]
+        seen=[]
+        def read(reader,site,drive,item,**kwargs):
+            seen.append(item)
+            if item==keys[0]:
+                raise ValueError("Revision size changed or transfer was incomplete")
+            if item==keys[1]:
+                pressure.observe(200,{"RateLimit-Limit":"100","RateLimit-Remaining":"18",
+                                      "RateLimit-Reset":"13"},"source-info")
+            return dict(siteId=site,driveId=drive,itemId=item,revisions=[dict(label="1.0",bytes=3)])
+        with patch.object(store,"time",return_value=100),patch.object(steps,"time",return_value=100) as now,patch.object(
+                steps,"inventory",side_effect=read),patch.object(Trial,"stage_private"),patch.object(Package,"submit") as submit:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("download",14))
+            self.assertEqual(seen,keys[:2])
+            self.assertEqual(work["ids"],keys)
+            self.assertEqual(work["downloaded"],{keys[0]:"IncompleteRevision",keys[1]:"staged"})
+            self.assertEqual(store.deadline(self.job),0)
+            resumed=json.loads(json.dumps(data))
+            self.assertTrue(worker.bound(self.job,resumed,resumed["key"]))
+            now.return_value=115
+            self.assertEqual(steps.advance(self.job,resumed,Mock()),("package",0))
+            self.assertEqual(seen,keys)
+            self.assertEqual(resumed["local"]["package"]["deferred"],{keys[0]:"IncompleteRevision"})
+            self.assertNotIn("downloaded",resumed["local"]["package"])
+            submit.assert_not_called()
+
+    def test_sibling_advisory_only_pauses_download_starts(self):
+        with patch.object(worker,"time",return_value=100) as now:
+            downloading=worker.SharedPressure(self.job)
+            downloading.downloading=True
+            uploading=worker.SharedPressure(self.job)
+            with patch.object(store,"time",return_value=100):
+                store.throttle(self.job,12,"download-pressure")
+            now.return_value=103
+            downloading.check()
+            uploading.check()
+            self.assertEqual(downloading.advisory_until,112)
+            self.assertEqual(uploading.advisory_until,0)
+            self.assertFalse(downloading.status)
+
     def test_low_source_quota_pauses_new_downloads_without_blocking_sharepoint(self):
         pressure=Pressure()
         headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18"}
@@ -1139,8 +1189,8 @@ class PipelineTests(TestCase):
             yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
         def advance(job,current,save):
             self.assertEqual(job.state["parallel"],"1")
-            save(current)
             self.assertNotIn("limited",store.read(blob))
+            self.assertEqual(store.read(blob)["error"],"")
             self.assertEqual(store.read(blob)["attempts"],1)
             job.guard.pressure.observe(429,{"Retry-After":"240"},"source-content")
             raise TrialError("HTTP429")
@@ -1154,6 +1204,12 @@ class PipelineTests(TestCase):
                 worker.consume("download",(self.uid+"/"+key).encode())
             self.assertEqual(throttle.call_args.args[1],240)
             self.assertEqual(store.read(blob)["pressurecounts"],{"download-source-content-429":1})
+            self.assertEqual(store.read(blob)["limited"],"HTTP429")
+            data.update(error="SharedBackoff")
+            del data["limited"]
+            blob.upload_blob(store.encoded(data),overwrite=True)
+            with patch("pipeline_worker.time",return_value=201),patch.object(store,"deadline",return_value=200):
+                worker.consume("download",(self.uid+"/"+key).encode())
             self.assertEqual(store.read(blob)["limited"],"HTTP429")
 
     def test_only_pressured_source_with_sufficient_prepared_work_defers_new_downloads(self):
