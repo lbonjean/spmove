@@ -1,9 +1,12 @@
 <script setup lang="ts">
-import {computed} from 'vue'
+import {computed,ref,watch} from 'vue'
 import ProgressBar from 'primevue/progressbar'
-import {libraryProgress, type ProgressJob} from './library-form'
+import {libraryProgress, publicationMeter, type ProgressJob} from './library-form'
 
 const props = defineProps<{job:ProgressJob, checked:number}>()
+const measure=publicationMeter()
+const rate=ref('')
+watch(()=>props.checked, at=>{rate.value=measure(props.job,at)}, {immediate:true})
 const progress = computed(() => libraryProgress(props.job))
 const retry = computed(() => Date.parse(props.job.retryafter || '') > props.checked)
 const formatted = (timestamp:string) => new Date(timestamp).toLocaleString('nl-BE',
@@ -22,6 +25,7 @@ const formatted = (timestamp:string) => new Date(timestamp).toLocaleString('nl-B
       <span>{{progress.detail}}</span>
       <small v-if="job.lastchange">Laatste wijziging {{formatted(job.lastchange)}}</small>
     </div>
+    <small v-if="rate">{{rate}}</small>
     <p v-if="progress.active && retry && job.retryafter">SharePoint vraagt om te wachten. Automatische hervatting vanaf {{formatted(job.retryafter)}}.</p>
     <small v-else-if="job.phase==='inventorying' && progress.percent===null">Het totaal is bekend zodra alle mappen zijn doorzocht.</small>
   </div>

@@ -22,6 +22,7 @@ export type ProgressJob = {
   selected?: string
   created?: string
   updated?: string
+  writtenbytes?: string
   skipped?: string
   conflicted?: string
   failed?: string
@@ -40,6 +41,30 @@ export type ProgressJob = {
 }
 
 const number = new Intl.NumberFormat('nl-BE')
+const speed = new Intl.NumberFormat('nl-BE', {maximumFractionDigits: 2})
+
+export function publicationMeter() {
+  const samples: {at:number, docs:number, bytes:number}[] = []
+  return (job:ProgressJob, at:number) => {
+    const values=[job.created,job.updated,job.writtenbytes]
+    if (job.phase!=='preparing' || !at || values.some(v=>v==null || !/^\d+$/.test(v) || !Number.isSafeInteger(Number(v)))) {
+      samples.length=0
+      return ''
+    }
+    const docs=Number(job.created)+Number(job.updated), bytes=Number(job.writtenbytes)
+    const last=samples[samples.length-1]
+    if (last && (at<last.at || at-last.at>90000 || docs<last.docs || bytes<last.bytes)) samples.length=0
+    while (samples.length && at-samples[0].at>300000) samples.shift()
+    samples.push({at,docs,bytes})
+    const first=samples[0], seconds=(at-first.at)/1000
+    if (seconds<60) return 'Kopieersnelheid beschikbaar na één minuut meten.'
+    const perMinute=(docs-first.docs)*60/seconds
+    const perHour=(bytes-first.bytes)*3600/seconds/1e9
+    const volume=perHour>0 && perHour<0.01 ? '< 0,01' : speed.format(perHour)
+    return speed.format(perMinute)+' documenten/min · '+volume+' GB/u · gemiddelde over '+Math.round(seconds)+' s'
+  }
+}
+
 const count = (value?: string) => number.format(Number(value || 0))
 export function libraryProgress(job: ProgressJob) {
   const {phase} = job
