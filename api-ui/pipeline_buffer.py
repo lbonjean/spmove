@@ -70,21 +70,45 @@ def verified_backlog(states,limit):
     return proven
 
 
-def recent_import(data,now):
-    """A clean JobEnd can justify overlap while publication is still pending."""
-    if data["step"] not in ("readback","verify") or data.get("admitted")!=1:
+def clean_import(data,now):
+    if data["step"] not in ("readback","verify") or data.get("error") or data.get("limited"):
         return False
     local=data.get("local",{})
     package=local.get("package",{})
     state=package.get("import",{})
     return (bool(local.get("outcomes")) and bool(data.get("submittedAt"))
-            and now-300<data["submittedAt"]<=data.get("terminalObservedAt",0)<=now
+            and 0<data["submittedAt"]<=data.get("terminalObservedAt",0)<=now
             and state.get("phase") in ("imported","verified") and bool(state.get("importid"))
             and not state.get("partial") and not state.get("error")
             and not package.get("sampleFailure") and not package.get("deferred")
             and all(result.get("outcome") in (None,"created")
                     and result.get("import",{}).get("phase") not in ("failed","mismatch")
                     for result in local["outcomes"].values()))
+
+
+def recent_import(data,now):
+    """A clean JobEnd can justify overlap while publication is still pending."""
+    return data.get("admitted")==1 and clean_import(data,now) and now-300<data["submittedAt"]
+
+
+def completed_imports(pending):
+    """Free look-ahead space only. The parent still owns every pending member."""
+    from library_package import CURRENT_ITEMS
+    now=time()
+    members=set()
+    count=0
+    for data in pending:
+        if not clean_import(data,now):
+            continue
+        local=data["local"]
+        ids=local["package"].get("ids",[])
+        if not 0<len(ids)<=CURRENT_ITEMS or len(ids)!=len(local["outcomes"]) or set(ids)!=local["outcomes"].keys():
+            continue
+        members.update(ids)
+        count+=1
+        if count==MAX_VERIFY:
+            break
+    return frozenset(members)
 
 
 def capacity(job,cursor,states):
@@ -257,14 +281,15 @@ def seal_creations(job,progress):
     job.checkpoint(progress)
 
 
-def extend(job,progress):
+def extend(job,progress,pending=()):
     from library_sync import resolve_page
     batch=progress["batch"]
     if (job.state.get("sync")!="current" or "next" not in batch or batch.get("aheadreason")
             or batch.get("ahead",0)>=48 or len(batch["documents"])>=8000):
         return False
     if len(batch["documents"])>=2000:
-        outstanding=sum(progress["outcomes"].get(r["id"],{}).get("outcome")!="created"
+        imported=completed_imports(pending)
+        outstanding=sum(r["id"] not in imported and progress["outcomes"].get(r["id"],{}).get("outcome")!="created"
                         for r in batch["documents"])
         if outstanding>=2000:
             return False

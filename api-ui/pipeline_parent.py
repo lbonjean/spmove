@@ -153,7 +153,7 @@ def adopt(job,progress):
     job.checkpoint(progress)
 
 
-def refill(job,progress,*,look_ahead=False):
+def refill(job,progress,*,look_ahead=False,pending=()):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
     from library_sync import ensure_folder
     if any("upgrades" in group for group in progress["pipeline"]):
@@ -214,7 +214,7 @@ def refill(job,progress,*,look_ahead=False):
             and sum(map(library_package.volume,available))<library_package.FILL_TARGET):
         # Even if every path is absent, this page cannot fill the package.
         # Do not spend destination quota probing a plan we will discard.
-        if buffer.extend(job,progress):
+        if buffer.extend(job,progress,pending):
             return True
         can_extend=False
     if splitting:
@@ -237,7 +237,7 @@ def refill(job,progress,*,look_ahead=False):
     if can_extend:
         selected=set(scratch["package"]["ids"])
         used=sum(library_package.volume(row) for row in available if row["id"] in selected)
-        if len(selected)<limit and used<library_package.FILL_TARGET and buffer.extend(job,progress):
+        if len(selected)<limit and used<library_package.FILL_TARGET and buffer.extend(job,progress,pending):
             # The scratch plan has no durable ID or notification yet. Replan
             # against the enlarged batch and recheck all destination paths.
             return True
@@ -443,10 +443,10 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 job.continue_ready=True
             # One page can supply an empty backlog, a second can fill the gap
             # between the Graph page size and the package limit.
-            elif (not progress.get("refillblocked") or merged) and refill(job,progress,look_ahead=pages_read<2):
+            elif (not progress.get("refillblocked") or merged) and refill(job,progress,look_ahead=pages_read<2,pending=pending):
                 grew=len(progress["pipeline"])==len(remaining)
                 return reconcile(job,progress,save,pages_read=pages_read+int(grew),deadline=deadline)
-            elif pages_read==0 and buffer.extend(job,progress):
+            elif pages_read==0 and buffer.extend(job,progress,pending):
                 return reconcile(job,progress,save,pages_read=1,deadline=deadline)
             elif not progress.get("refillblocked"):
                 progress["refillblocked"]=True

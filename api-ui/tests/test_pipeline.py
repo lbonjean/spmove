@@ -1112,6 +1112,39 @@ class PipelineTests(TestCase):
         self.assertEqual(self.rows[0]["workid"],"0/0/serial")
         self.assertEqual(self.progress["outcomes"]["0"]["import"]["phase"],"submitted")
 
+    def test_job_end_frees_lookahead_only_for_clean_bound_packages(self):
+        import pipeline_buffer as buffer
+        from copy import deepcopy
+        rows=[dict(id=str(n),etag="tag",path=str(n)) for n in range(2100)]
+        self.progress["batch"].update(documents=rows,next="next")
+        def group(start,count):
+            ids=[str(n) for n in range(start,start+count)]
+            package={"ids":ids,"import":dict(phase="imported",importid=str(uuid4()))}
+            return dict(step="readback",submittedAt=865,terminalObservedAt=991,
+                        local=dict(package=package,outcomes={k:{} for k in ids}))
+        pending=[group(0,100),group(100,1)]
+        pending[1]["step"]="verify"
+        self.progress["pipeline"]=[dict(ids=d["local"]["package"]["ids"]) for d in pending]
+        before=deepcopy(pending)
+        package=pending[1]["local"]["package"]
+        def resolve(job,cursor,progress):
+            progress["batch"]=dict(documents=[],folders=[],removed=[],next="more")
+        with patch("library_sync.resolve_page",side_effect=resolve) as read:
+            self.assertFalse(buffer.extend(self.job,self.progress,pending[:1]))
+            for record,change in ((package["import"],dict(phase="dispatching")),(package["import"],dict(partial=True)),
+                                  (package,dict(deferred={"100":"failed"})),(package,dict(ids=["other"])),
+                                  (pending[1],dict(terminalObservedAt=864)),(pending[1],dict(limited="quota")),
+                                  (pending[1]["local"]["outcomes"]["100"],dict(outcome="failed"))):
+                with patch.dict(record,change):
+                    self.assertFalse(buffer.extend(self.job,self.progress,pending))
+            read.assert_not_called()
+            self.assertTrue(buffer.extend(self.job,self.progress,pending))
+            read.assert_called_once()
+        self.assertEqual(self.progress["outcomes"],{})
+        self.assertEqual(pending,before)
+        self.assertEqual(len(buffer.completed_imports([group(i*249,249) for i in range(4)])),747)
+        self.assertFalse(buffer.completed_imports([group(0,250)]))
+
     def test_completed_work_frees_capacity_without_losing_evidence_or_advancing_delta(self):
         import pipeline_buffer as buffer
         from copy import deepcopy
