@@ -181,6 +181,19 @@ def adopt(job,progress):
     job.checkpoint(progress)
 
 
+def reserve_ordinary(pending):
+    """Keep regular work available alongside isolated notebook components."""
+    isolated=False
+    ready=0
+    for data in pending:
+        rows=data["local"]["batch"]["documents"]
+        if len(rows)==1 and notebook(rows[0]["path"]):
+            isolated=True
+        elif data["step"] in ("download","package","prepared"):
+            ready+=1
+    return isolated and ready<2
+
+
 def refill(job,progress,*,look_ahead=False,pending=()):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
     from library_sync import ensure_folder
@@ -231,6 +244,13 @@ def refill(job,progress,*,look_ahead=False,pending=()):
                                         unprepared=unprepared,oversize=oversize)
     if not available:
         return False
+    if (not splitting and job.state.get("sync")=="current" and notebook(available[0]["path"])
+            and reserve_ordinary(pending)):
+        ordinary=[row for row in available if not notebook(row["path"])]
+        if ordinary:
+            available=ordinary
+        elif look_ahead and buffer.extend(job,progress,pending):
+            return True
     planner=copy(job)
     planner.checkpoint=lambda data: None
     scratch=dict(outcomes={},folders=progress["folders"])

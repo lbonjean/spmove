@@ -615,6 +615,36 @@ class PipelineTests(TestCase):
             self.assertTrue(worker.bound(self.job,data,data["key"]))
             self.assertTrue(all(o["import"]["trustImport"] for o in data["local"]["outcomes"].values()))
 
+    def test_refill_balances_isolated_notebooks_with_regular_work(self):
+        for row in self.rows[:3]:
+            row["path"]+=".one"
+        self.progress["pipeline"]=[]
+        pending=[]
+        for _ in range(4):
+            self.assertTrue(parent.refill(self.job,self.progress,pending=pending))
+            pending.append(parent.initial(self.job,self.progress,self.progress["pipeline"][-1]))
+        groups=self.progress["pipeline"]
+        self.assertEqual([len(g["ids"]) for g in groups],[1,30,27,1])
+        self.assertEqual(groups[0]["ids"],["0"])
+        self.assertEqual(groups[-1]["ids"],["1"])
+        self.assertEqual({k for g in groups[1:3] for k in g["ids"]},{str(i) for i in range(3,60)})
+        self.assertTrue(parent.refill(self.job,self.progress,pending=pending))
+        self.assertEqual(self.progress["pipeline"][-1]["ids"],["2"])
+
+    def test_refill_uses_normal_lookahead_budget_between_notebook_components(self):
+        self.rows[2:]=[]
+        for row in self.rows:
+            row["path"]+=".onetoc2"
+        self.progress["pipeline"]=[]
+        self.assertTrue(parent.refill(self.job,self.progress))
+        pending=[parent.initial(self.job,self.progress,self.progress["pipeline"][0])]
+        with patch.object(parent.buffer,"extend",return_value=True) as extend:
+            self.assertTrue(parent.refill(self.job,self.progress,pending=pending,look_ahead=True))
+            extend.assert_called_once_with(self.job,self.progress,pending)
+            self.assertEqual(len(self.progress["pipeline"]),1)
+            self.assertTrue(parent.refill(self.job,self.progress,pending=pending,look_ahead=False))
+            self.assertEqual(self.progress["pipeline"][-1]["ids"],["1"])
+
     def test_refill_never_aliases_notebooks_or_identical_paths(self):
         from library_package import current_candidates
         from staging_names import assign,alias
@@ -1399,6 +1429,44 @@ class PipelineTests(TestCase):
         self.assertEqual(pending,before)
         self.assertEqual(len(buffer.completed_imports([group(i*249,249) for i in range(4)])),747)
         self.assertFalse(buffer.completed_imports([group(0,250)]))
+
+    def test_closed_failures_free_lookahead_but_keep_their_evidence_and_overlap_guards(self):
+        import pipeline_buffer as buffer
+        from copy import deepcopy
+        rows=[dict(id=str(n),etag="tag",path=str(n)) for n in range(2100)]
+        self.progress["batch"].update(documents=rows,next="next")
+        self.progress["pipeline"]=[dict(ids=["2099"])]
+        outcomes=self.progress["outcomes"]
+        for n in range(100):
+            outcomes[str(n)]=dict(outcome="failed",reason="ImportErrors",**{"import":dict(phase="failed")})
+        for key in ("2099","2098","2097","2096","2095","2094"):
+            outcomes[key]=dict(outcome="failed")
+        outcomes["2098"]["previous"]={"id":"original"}
+        outcomes["2097"]["outcome"]="indeterminate"
+        outcomes["2096"]["import"]=dict(phase="dispatching")
+        outcomes["2095"]["import"]=dict(phase="submitted")
+        outcomes["2094"]["retrying"]="failed"
+        with patch("library_sync.resolve_page") as resolve:
+            self.assertFalse(buffer.extend(self.job,self.progress))
+            resolve.assert_not_called()
+        outcomes["100"]=dict(outcome="conflicted")
+        outcomes["101"]=dict(outcome="skipped")
+        self.assertEqual(buffer.outstanding(self.progress,set()),1998)
+        before=deepcopy(self.progress)
+        def resolve(job,cursor,progress):
+            progress["batch"]=dict(documents=[],folders=[],removed=["0"],end="end")
+        with patch("library_sync.resolve_page",resolve):
+            self.assertFalse(buffer.extend(self.job,self.progress))
+        self.assertEqual(self.progress["batch"].pop("aheadreason"),"overlap")
+        self.assertEqual(self.progress,before)
+        def fresh(job,cursor,progress):
+            progress["batch"]=dict(documents=[],folders=[],removed=[],next="more")
+        with patch("library_sync.resolve_page",fresh):
+            self.assertTrue(buffer.extend(self.job,self.progress))
+        self.assertEqual(self.progress["sync"],before["sync"])
+        self.assertEqual(self.progress["outcomes"],before["outcomes"])
+        self.assertEqual(self.progress["pipeline"],before["pipeline"])
+        self.assertEqual(self.progress["batch"]["documents"],rows)
 
     def test_completed_work_frees_capacity_without_losing_evidence_or_advancing_delta(self):
         import pipeline_buffer as buffer

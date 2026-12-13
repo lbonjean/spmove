@@ -325,18 +325,32 @@ def seal_creations(job,progress):
     job.checkpoint(progress)
 
 
+def outstanding(progress,imported):
+    """Measure pending work without discarding closed rows or their paths."""
+    assigned={key for group in progress.get("pipeline",[]) for key in group["ids"]}
+    total=0
+    for row in progress["batch"]["documents"]:
+        key=row["id"]
+        if key in imported:
+            continue
+        result=progress["outcomes"].get(key,{})
+        if key not in assigned and (result.get("outcome")=="created" or (
+                result.get("outcome") in ("failed","conflicted","skipped")
+                and not result.get("previous") and not result.get("retrying")
+                and result.get("import",{}).get("phase") not in ("dispatching","submitted"))):
+            continue
+        total+=1
+    return total
+
+
 def extend(job,progress,pending=()):
     from library_sync import resolve_page
     batch=progress["batch"]
     if (job.state.get("sync")!="current" or "next" not in batch or batch.get("aheadreason")
             or batch.get("ahead",0)>=48 or len(batch["documents"])>=8000):
         return False
-    if len(batch["documents"])>=2000:
-        imported=completed_imports(pending)
-        outstanding=sum(r["id"] not in imported and progress["outcomes"].get(r["id"],{}).get("outcome")!="created"
-                        for r in batch["documents"])
-        if outstanding>=2000:
-            return False
+    if len(batch["documents"])>=2000 and outstanding(progress,completed_imports(pending))>=2000:
+        return False
     reader=copy(job)
     reader.checkpoint=lambda _: None
     shadow={}
