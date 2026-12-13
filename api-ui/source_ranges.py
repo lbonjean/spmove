@@ -1,5 +1,6 @@
 """Bound long current-file reads. The caller still checks the final source ETag."""
 from http.client import IncompleteRead
+from time import sleep
 from urllib.error import HTTPError
 
 
@@ -7,6 +8,7 @@ MIB=1024*1024
 MIN_SIZE=96*MIB
 SPAN=64*MIB
 MAX_REQUESTS=16
+MAX_CONTINUATIONS=6
 
 
 class RevisionSizeMismatch(ValueError):
@@ -30,17 +32,33 @@ def open_small(graph,url,size):
 
 
 def stream(graph,url,size,blocks):
-    """Use bounded parts and at most one continuation per file before commit."""
+    """Keep contiguous bytes through isolated transport losses before commit."""
     unit=4*MIB
     span=max(SPAN,((size+MAX_REQUESTS*unit-1)//(MAX_REQUESTS*unit))*unit)
     offset=0
     parts=0
     last=-1
-    resumed=False
+    resumes=0
+    last_resume=None
     ranged=size>=MIN_SIZE
     def mismatch(reason):
         return RevisionSizeMismatch(before_content=False,observation=dict(
             reason=reason,received=offset,expected=size,complete=parts))
+
+    def reconnect(reason):
+        nonlocal resumes,last_resume
+        # A long video may make substantial progress between network losses.
+        # Never try a failing offset twice, spin or restart from zero.
+        pressure=getattr(graph,"pressure",None)
+        if (resumes>=MAX_CONTINUATIONS
+                or (last_resume is not None and offset-last_resume<8*MIB)
+                or getattr(pressure,"low",False) or getattr(pressure,"status",0)):
+            raise mismatch(reason) from None
+        resumes+=1
+        last_resume=offset
+        # Give the connection a brief recovery window on this reader only.
+        # The next iteration rechecks the lease and shared backoff.
+        sleep(min(2,0.75*resumes))
 
     while offset<size:
         blocks.guard()
@@ -56,9 +74,7 @@ def stream(graph,url,size,blocks):
         except ConnectionResetError:
             # RemoteDisconnected before the response headers used to
             # restart the entire package, including every completed part.
-            if resumed or getattr(getattr(graph,"pressure",None),"low",False):
-                raise mismatch("disconnected") from None
-            resumed=True
+            reconnect("disconnected")
             continue
         except HTTPError as error:
             if error.code!=416:
@@ -72,7 +88,7 @@ def stream(graph,url,size,blocks):
             if response.status==206:
                 if headers.get("Content-Range")!=f"bytes {offset}-{last}/{size}":
                     raise mismatch("range")
-            elif response.status==200 and offset==0 and (not ranged or not resumed) and "Content-Range" not in headers:
+            elif response.status==200 and offset==0 and (not ranged or not resumes) and "Content-Range" not in headers:
                 # The provider may ignore the initial range and send the
                 # entire file. Accept that response only at its full length.
                 last=size-1
@@ -101,10 +117,9 @@ def stream(graph,url,size,blocks):
         if offset<=last:
             # Keep the original end and all uncommitted blocks. A fresh
             # redirect must yield exactly the missing suffix as a 206.
-            if resumed or getattr(getattr(graph,"pressure",None),"low",False):
-                raise mismatch("short")
-            resumed=True
+            reconnect("short")
             continue
         parts+=1
-    blocks.source_resumed=resumed
-    return parts+int(resumed)
+    blocks.source_resumed=bool(resumes)
+    blocks.source_continuations=resumes
+    return parts+resumes

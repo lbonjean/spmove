@@ -17,6 +17,9 @@ def reply(data,status=206,**headers):
 
 class RangeTests(TestCase):
     def setUp(self):
+        backoff=patch.object(ranges,"sleep")
+        self.backoff=backoff.start()
+        self.addCleanup(backoff.stop)
         scale=patch.multiple(ranges,MIB=1,MIN_SIZE=12,SPAN=8)
         scale.start()
         self.addCleanup(scale.stop)
@@ -171,15 +174,30 @@ class RangeTests(TestCase):
                 self.assertEqual(self.graph.http.open.call_count,3)
                 self.blocks.finish.assert_not_called()
 
-    def test_connection_reset_uses_one_continuation_across_all_parts(self):
+    def test_another_disconnect_after_real_progress_preserves_every_previous_byte(self):
         first=self.parts()[0]
         first.read=Mock(side_effect=ConnectionResetError())
-        self.graph.http.open.side_effect=[first,self.parts()[0],self.short()]
+        suffix=reply(self.payload[10:16],**{"Content-Range":"bytes 10-15/19"})
+        self.graph.http.open.side_effect=[first,self.parts()[0],self.short(),suffix,self.parts()[2]]
+        self.read()
+        self.assertEqual(self.graph.http.open.call_count,5)
+        self.assertEqual(self.content,self.payload)
+        self.assertEqual(self.blocks.source_continuations,2)
+        self.assertEqual(self.blocks.source_responses,5)
+        self.assertEqual([c.args[0] for c in self.backoff.call_args_list],[0.75,1.5])
+        self.blocks.finish.assert_called_once()
+
+    def test_large_transfer_keeps_a_total_continuation_ceiling(self):
+        def part(n):
+            return reply(b"x"*8,**{"Content-Range":f"bytes {n}-{n+7}/64"})
+        self.graph.http.open.side_effect=[response for n in range(0,64,8)
+                                          for response in (RemoteDisconnected(),part(n))]
         with self.assertRaises(RevisionSizeMismatch):
-            self.read()
-        self.assertEqual(self.graph.http.open.call_count,3)
-        self.assertEqual(self.content,self.payload[:10])
-        self.blocks.finish.assert_not_called()
+            ranges.stream(self.graph,self.url,64,self.blocks)
+        self.assertEqual(self.graph.http.open.call_count,13)
+        self.assertEqual(len(self.content),48)
+        self.assertEqual(self.backoff.call_count,6)
+        self.assertLessEqual(max(c.args[0] for c in self.backoff.call_args_list),2)
 
     def test_no_extra_source_request_on_storage_failure_or_quota_notice(self):
         self.graph.pressure=Mock(low=True)

@@ -68,6 +68,7 @@ def download(package):
                 package.progress["outcomes"][item]["sourceResponses"]=blocks.source_responses
                 if getattr(blocks,"source_resumed",False) is True:
                     package.progress["outcomes"][item]["sourceResumed"]=True
+                    package.progress["outcomes"][item]["sourceContinuations"]=blocks.source_continuations
             child.guard()
             child.report("inventory.json",rows)
         if (rows["siteId"],rows["driveId"],rows["itemId"])!=(site,drive,item):

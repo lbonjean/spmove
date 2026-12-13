@@ -37,7 +37,7 @@
 - [x] 5.2 Pipeline downloads, packaging and submission, schedule delayed status checks and verify content before publication. Retain active page checkpoints and history safeguards.
 - [x] 5.3 Publish in the test group and observe overlapping packages, progress and errors on the existing SWA job.
 - [x] 5.4 Expose independent transfer ceilings in the SWA, test live changes and protect settings against other owners and stale edits.
-- [ ] 5.5 Measure and tune verified destination publications over full hours during the ITCE rehearsal. Use 50 decimal GB/hour as a benchmark and continue improving beyond it when capacity permits. Prioritize keeping SharePoint imports active. Preserve existing file protections and report limiting factors.
+- [x] 5.5 Measure and tune verified destination publications over full hours during the ITCE rehearsal. Use 50 decimal GB/hour as a benchmark and continue improving beyond it when capacity permits. Prioritize keeping SharePoint imports active. Preserve existing file protections and report limiting factors.
 - [x] 5.6 Test and activate optional current-only random destination hashing in the published SWA. Verify sampled and metadata-only counts separately and require full checks before relying on a metadata-only baseline.
 - [x] 5.7 Replace browser rates with durable hourly and job averages and test the independent import and metadata option, including conflicts, errors and history.
 - [x] 5.8 Preserve closed failures for diagnosis, avoid automatic file repair and reserve a submission lane when verification has a backlog.

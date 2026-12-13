@@ -58,6 +58,9 @@ def resume_tail(job,progress):
     return False
 
 
+LONG_DOWNLOAD_BYTES=500_000_000
+
+
 def reserve_batch(job,pending):
     """Keep the last free download slot useful while large singletons run."""
     if job.state.get("sync")!="current" or buffer.download_limit(job)<2:
@@ -68,7 +71,7 @@ def reserve_batch(job,pending):
         return False
     for data in active:
         rows=data["local"]["batch"]["documents"]
-        if len(rows)!=1 or library_package.volume(rows[0])<1_000_000_000:
+        if len(rows)!=1 or library_package.volume(rows[0])<LONG_DOWNLOAD_BYTES:
             return False
     return True
 
@@ -171,7 +174,7 @@ def plan(job,progress,rows):
         group=scratch.pop("package")
         selected.append(group)
         prefer_batch=(current and buffer.download_limit(job)==2 and group["ids"]==[available[0]["id"]]
-                      and library_package.volume(available[0])>=1_000_000_000)
+                      and library_package.volume(available[0])>=LONG_DOWNLOAD_BYTES)
         used.update(row["path"].casefold() for row in available if row["id"] in scratch["outcomes"])
         rows=[r for r in rows if r["id"] not in scratch["outcomes"]]
         if not rows:

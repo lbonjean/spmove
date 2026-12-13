@@ -1387,7 +1387,7 @@ class PipelineTests(TestCase):
         self.job.transfer_limits=dict(download=3,upload=4,trustImport=True)
         self.progress["sync"].update(importwindow=dict(limit=4,success=0),largesuccess=6)
         for row in self.rows[:3]:
-            row["versions"]=[dict(bytes=2_000_000_000)]
+            row["versions"]=[dict(bytes=650_000_000)]
         self.group()
         groups=self.progress["pipeline"]
         self.assertEqual([g["ids"] for g in groups],[["0"],["1"]])
