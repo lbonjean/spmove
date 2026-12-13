@@ -274,6 +274,27 @@ class PipelineTests(TestCase):
         self.assertTrue(active["serviceClock"]["issue"])
         self.assertEqual(capacity(),1)
 
+    def test_status_records_only_bounded_issue_categories_without_relaxing_admission(self):
+        data=self.group()
+        data.update(step="status")
+        key=str(uuid4())
+        state=dict(data["local"]["outcomes"]["0"]["import"],phase="submitted",importid=key)
+        data["local"]["package"]["import"]=state
+        issue=dict(JobId=key,Event="JobWarning",WarningCode=-12345,
+                   Message="Unknown user private@example.com https://example.com/hidden?token=private")
+        with patch.object(Package,"request",return_value=dict(Logs=[issue,issue],NextToken=7)) as poll:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            poll.assert_called_once()
+        self.assertEqual(data["serviceClock"],dict(issue=True,earlyIssue=True,notices={"warning+-12345+user":2}))
+        self.assertNotIn("detail",state)
+        from import_diagnostics import notice
+        clock={}
+        notice(clock,key,[dict(issue,WarningCode=i) for i in range(50)],True)
+        self.assertNotIn("earlyIssue",clock)
+        self.assertEqual(len(clock["notices"]),5)
+        self.assertEqual(clock["notices"]["other"],46)
+        self.assertNotIn("private",json.dumps(clock))
+
     def test_service_clock_tracks_only_this_import_across_status_deliveries(self):
         data=self.group()
         data.update(step="status")
@@ -2018,6 +2039,17 @@ class PipelineTests(TestCase):
             self.assertEqual(uploading.advisory_until,0)
             self.assertFalse(downloading.status)
 
+    def test_low_download_redirect_headroom_obeys_only_the_source_deadline(self):
+        pressure=worker.SharedPressure(self.job)
+        pressure.downloading=True
+        with patch.object(store,"time",return_value=100),patch.object(worker,"time",return_value=100):
+            pressure.observe(302,{"RateLimit-Limit":"1250","RateLimit-Remaining":"245",
+                                  "RateLimit-Reset":"21","Location":"private"},"source-content")
+            self.assertEqual(store.download_pause(self.job),122)
+            self.assertEqual(store.deadline(self.job),0)
+            self.assertTrue(worker.source_warning("download",pressure))
+            self.assertEqual(pressure.minimum,{"source-content":[245,1250,21]})
+
     def test_low_source_quota_pauses_new_downloads_without_blocking_sharepoint(self):
         pressure=Pressure()
         headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18"}
@@ -2253,6 +2285,45 @@ class PipelineTests(TestCase):
             self.job.transfer_limits={"download":limit}
             parent.reserve_readers(self.job,fresh,[])
             self.assertNotIn("resumeReaders",fresh)
+
+    def test_bound_reader_widths_for_dense_pooled_transfers(self):
+        for limit,expected in ((1,[5]),(2,[3,2]),(3,[2,2,1]),(4,[1,1,1,1])):
+            self.job.transfer_limits={"download":limit}
+            peers=[]
+            for _ in range(limit):
+                current=dict(step="download",local=dict(package=dict(ids=list(range(249)))))
+                parent.reserve_readers(self.job,current,peers)
+                peers.append(current)
+            self.assertEqual([x["bufferLanes"] for x in peers],expected)
+            replacement=dict(step="download",local=peers[0]["local"])
+            parent.reserve_readers(self.job,replacement,peers[1:])
+            self.assertEqual(replacement["bufferLanes"],expected[0])
+        small=dict(local=dict(package=dict(ids=["one"])))
+        parent.reserve_readers(self.job,small,[])
+        self.assertNotIn("bufferLanes",small)
+
+    def test_active_publication_yields_at_ten_percent_and_rechecks_after_reset(self):
+        data=self.group()
+        local=data["local"]
+        work=local["package"]
+        work["import"]=dict(phase="verified",importid=str(uuid4()),trustImport=True)
+        self.job.state["parallel"]="3"
+        pressure=worker.SharedPressure(self.job)
+        pressure.publishing=True
+        with patch.object(steps,"time",return_value=100) as now,patch.object(worker,"time",return_value=100),patch.object(
+                store,"time",return_value=100):
+            low={"RateLimit-Limit":"1250","RateLimit-Reset":"14"}
+            pressure.observe(200,dict(low,**{"RateLimit-Remaining":"180"}),"source-info")
+            steps.recover_publication(self.job,local,pressure)
+            self.assertEqual(self.job.state["parallel"],"3")
+            pressure.observe(200,dict(low,**{"RateLimit-Remaining":"124"}),"source-info")
+            steps.recover_publication(self.job,local,pressure)
+            self.assertEqual(self.job.state["parallel"],"1")
+            self.assertTrue(work["sourceYielded"])
+            self.assertEqual(self.job.resume_publication_at,115)
+            now.return_value=116
+            steps.recover_publication(self.job,local,pressure)
+            self.assertEqual(self.job.state["parallel"],"2")
 
     def test_only_a_recent_expired_source_advisory_uses_paired_readers(self):
         data=self.group()

@@ -6,6 +6,7 @@ from urllib.error import HTTPError
 from azure.core.exceptions import AzureError, ResourceNotFoundError
 
 from checkpoint import InventoryBlocks
+import buffered_content
 import download_check
 from copy_timing import timed
 from graph_metadata import readers
@@ -41,8 +42,6 @@ def download(package):
         if not hasattr(thread,"reader"):
             thread.reader=source.independent_reader()
             if metadata is not source:
-                # Only Graph JSON reads reuse the pinned connection. Content
-                # continues to use the reader's credential-stripping redirects.
                 thread.reader.metadata=metadata.metadata
         reader=thread.reader
         child.buffer={"remaining":3*1024*1024,"payloads":{}}
@@ -52,7 +51,9 @@ def download(package):
             rows=child.saved("inventory.json")
         except ResourceNotFoundError:
             if item in buffered:
-                return download_check.read(child,reader,scanned[item],projected.get(item))
+                if not hasattr(thread,"small"):
+                    thread.small=bind(reader) if bind else reader
+                return download_check.read(child,thread.small,scanned[item],projected.get(item))
             blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
             rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
                            expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item),
@@ -89,8 +90,13 @@ def download(package):
             if isinstance(exc,RevisionSizeMismatch):
                 package.progress["outcomes"][key]["sizeMismatchAt"]=exc.observation
             return code
-    with readers(source) as metadata, ThreadPoolExecutor(max_workers=3) as uploads:
-        with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
+    with (readers(source) as metadata, buffered_content.readers(package,source,buffered,scanned) as bind,
+            ThreadPoolExecutor(max_workers=3) as uploads):
+        lanes=min(5,package.lanes)
+        if bind:
+            lanes=min(lanes,getattr(package,"buffer_lanes",1))
+            work["bufferWidth"]=lanes
+        with ThreadPoolExecutor(max_workers=lanes) as pool:
             hints=download_check.mail_versions(package,metadata,scanned,buffered)
             pilots={}
             if hints:
@@ -131,6 +137,7 @@ READ_ERRORS={
     "IncompleteEnumeration":"IncompleteVersionPage",
     "RevisionIdentityMismatch":"RevisionIdentityMismatch",
     "Invalid source revision timestamp":"InvalidRevisionTimestamp",
+    "Invalid content redirect":"InvalidContentRedirect",
 }
 MEMBER_ERRORS=frozenset(READ_ERRORS.values()) | frozenset(download_check.ITEM_ERRORS.values())
 
@@ -247,10 +254,22 @@ def cleanup_current(job,progress,*,original=None):
 def recover_publication(job,progress,pressure):
     """Recheck elapsed advisories between durable publication groups."""
     import pipeline_store as store
+    # An active verifier can reach the last tenth of source quota partway
+    # through publishing. Reduce only future groups during this advisory.
+    state=progress.get("package",{}).get("import",{})
+    if (pressure and not pressure.status and job.state.get("sync")=="current"
+            and job.state.get("parallel") in ("2","3")
+            and state.get("phase")=="verified" and state.get("trustImport") is True
+            and state.get("importid") and not state.get("partial")
+            and vars(pressure).get("advisory_until",0)>time()):
+        floor=vars(pressure).get("minimum",{}).get("source-info")
+        if floor and floor[0]*10<=floor[1]:
+            job.state["parallel"]="1"
+            job.resume_publication_at=pressure.advisory_until
+            progress["package"]["sourceYielded"]=True
     deadline=vars(job).get("resume_publication_at")
     if not deadline or time()<deadline:
         return
-    state=progress.get("package",{}).get("import",{})
     if (job.state.get("sync")!="current" or job.state.get("parallel")!="1"
             or state.get("phase")!="verified" or not state.get("importid")
             or state.get("partial") or state.get("trustImport") is not True
@@ -324,6 +343,9 @@ def advance(job,data,save):
     if step=="download":
         if state["phase"]!="preparing" or work.get("deferred") or state.get("importid"):
             raise TrialError("InvalidPackageStage")
+        # A previous coordinator may have assigned this download without a
+        # pooled reader budget. Keep it bounded during a rolling deployment.
+        package.buffer_lanes=data.get("bufferLanes",2)
         with timed(package.timing,"download"):
             delay=download(package)
         if delay:

@@ -7,7 +7,7 @@ from uuid import UUID,uuid5
 
 from azure.core.exceptions import ResourceModifiedError
 
-from copy_pressure import LocalBackoff, Pressure, advisory_delay
+from copy_pressure import LocalBackoff, Pressure, advisory_delay, remember_minimum
 from library_job import LibraryJob,claim_key
 import pipeline_store as store
 import pipeline_steps
@@ -46,7 +46,8 @@ class SharedPressure(Pressure):
                 self.service_until=max(self.service_until,time()+advisory_delay(headers))
             elif status!=200 or signal not in ("source-info-low","source-content-low"):
                 self.unscoped_service=True
-        if not publish and (status!=200 or signal not in ("source-info-low","source-content-low")):
+        redirect=self.downloading and status==302 and signal=="source-content-low"
+        if not publish and not redirect and (status!=200 or signal not in ("source-info-low","source-content-low")):
             return
         # A long package can outlast the quota window. Notify the coordinator
         # on the first warning instead of admitting more downloads until it ends.
@@ -317,6 +318,8 @@ def consume(stage,body):
                 for key_name,count in pressure.signals.items():
                     label=stage+"-"+key_name
                     counts[label]=counts.get(label,0)+count
+                for category,sample in pressure.minimum.items():
+                    remember_minimum(data.setdefault("quotaMinimum",{}),stage+"-"+category,sample)
             save(data)
         if data["step"] in store.STAGES:
             store.send(credential,parent,key,data["step"],data["due"]-time())

@@ -71,7 +71,7 @@ def compare_observed(child,source,observed):
     return result["verified"]
 
 
-def expanded_revision(item):
+def expanded_revision(item,independent=None):
     """Only one unpaged, initial published revision can qualify."""
     if not isinstance(item,dict) or any("nextlink" in k.lower() for k in item):
         return "incomplete",None
@@ -85,13 +85,24 @@ def expanded_revision(item):
             or type(version.get("size")) is not int or version["size"]!=item.get("size")):
         return "label-or-size",None
     try:
-        return "complete",dict(label=version["id"],bytes=version["size"],authorId=revision_author(version),
-                               utc=utc_instant(version["lastModifiedDateTime"]))
-    except (ValueError,TypeError,KeyError,AttributeError):
+        instant=utc_instant(version["lastModifiedDateTime"])
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
         return "metadata",None
+    try:
+        author=revision_author(version)
+    except ValueError:
+        # A missing projected author may still have been verified through
+        # the list version. It supplies no positive evidence for another file.
+        if (independent and independent.get("label")==version["id"]
+                and independent.get("bytes")==version["size"] and independent.get("utc")==instant):
+            return "missingAuthor",None
+        return "metadata",None
+    except (TypeError,KeyError,AttributeError):
+        return "metadata",None
+    return "complete",dict(label=version["id"],bytes=version["size"],authorId=author,utc=instant)
 
 
-def read_expansion(job,path,existing,wanted):
+def read_expansion(job,path,existing,wanted,independent=None):
     from trial_import import TrialError
     try:
         after=job.optional_item(path,expand_versions=True)
@@ -102,7 +113,7 @@ def read_expansion(job,path,existing,wanted):
     if (not isinstance(after,dict) or after.get("id")!=existing.get("id") or after.get("eTag")!=existing.get("eTag")
             or not isinstance(after.get("sharepointIds"),dict) or after["sharepointIds"].get("listItemUniqueId")!=wanted):
         return "identity",None,None
-    status,revision=expanded_revision(after)
+    status,revision=expanded_revision(after,independent)
     # Never carry expanded records or download URLs into a publication record.
     safe={k:after[k] for k in ("id","name","eTag","cTag","size","file","folder","sharepointIds","parentReference",
                                "remoteItem","package") if k in after}
@@ -114,14 +125,17 @@ def compare_expansion(job,path,child,existing,wanted,stats):
     # Called only by the leased verifier. The lock protects counts, never I/O.
     lock,counts=stats
     with lock:
-        probe=counts.get("requests",0)<3 and not any(k.startswith("HTTP") for k in counts)
+        limit=3+min(2,counts.get("missingAuthor",0))
+        probe=(counts.get("requests",0)<limit
+               and all(k in ("requests","match","missingAuthor") for k in counts))
         if probe:
             counts["requests"]=counts.get("requests",0)+1
     if not probe:
         return job.optional_item(path)
-    status,revision,after=read_expansion(job,path,existing,wanted)
+    independent=vars(child).get("verified_metadata")
+    status,revision,after=read_expansion(job,path,existing,wanted,independent)
     if revision:
-        status="match" if revision==vars(child).get("verified_metadata") else "different"
+        status="match" if revision==independent else "different"
     with lock:
         counts[status]=counts.get(status,0)+1
     return after or job.optional_item(path)
@@ -137,7 +151,9 @@ def combined_check(job,path,child,existing,wanted,stats):
         return None
     lock,counts=stats
     with lock:
-        if counts.get("requests")!=3 or counts.get("match")!=3 or counts.get("disagreed") or counts.get("fallback"):
+        missing=counts.get("missingAuthor",0)
+        if (missing>2 or counts.get("requests")!=3+missing or counts.get("match")!=3
+                or not all(k in ("requests","match","missingAuthor","combined") for k in counts)):
             return None
     _,revision,after=read_expansion(job,path,existing,wanted)
     parent=after.get("parentReference") if after else None

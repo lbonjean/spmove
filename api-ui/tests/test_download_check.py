@@ -83,6 +83,53 @@ class DownloadCheckTests(TestCase):
     def version_calls(self):
         return [c.args[0] for c in self.source.collection.call_args_list if c.args[0].endswith("/versions")]
 
+    def test_pooled_mail_keeps_postcheck_and_isolates_a_missing_member(self):
+        from contextlib import nullcontext
+        from source_inventory import SourceGraph
+        from test_buffered_content import Response,HOST,LINK,SITE
+        self.package.job_owner.state["sourcesite"]=SITE
+        self.mail_package()
+        graph=SourceGraph.__new__(SourceGraph)
+        graph.side="source"
+        graph.token="fixture-token"
+        graph._validated_drive=(SITE,"src")
+        self.package.job_owner._source=graph
+        self.package.buffer_lanes=2
+        sockets=[]
+        def connect(origin,**kwargs):
+            sock=Mock()
+            sockets.append(sock)
+            def receive():
+                path=sock.request.call_args.args[1]
+                if origin==HOST:
+                    self.assertFalse(sock.request.call_args.kwargs["headers"])
+                    return Response(200,b"abc")
+                self.assertEqual(origin,"graph.microsoft.com")
+                if path.endswith("/9/content"):
+                    return Response(404,b"private")
+                return Response(302,location=LINK)
+            sock.getresponse.side_effect=receive
+            return sock
+        metadata=Mock()
+        def read(url):
+            if url.endswith("/versions"):
+                return dict(value=self.source.collection(url))
+            return self.source.metadata(url)
+        metadata.metadata.side_effect=read
+        with patch.object(pipeline_steps,"readers",return_value=nullcontext(metadata)),patch(
+                "buffered_content.HTTPSConnection",side_effect=connect):
+            self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(self.work["bufferWidth"],2)
+        self.assertEqual(self.work["transfers"]["redirected"],99)
+        self.assertEqual(self.work["deferred"],{"9":"SourceItemNotFound"})
+        self.assertEqual(self.work["downloadcheck"],dict(requests=1,matched=99))
+        self.assertEqual(self.work["mailcheck"]["matched"],96)
+        self.assertTrue(all(s.close.call_count==1 for s in sockets))
+        self.assertLessEqual(len(sockets),5)
+        for secret in ("ticket=temporary","fixture-token"):
+            self.assertNotIn(secret,str(self.progress))
+            self.assertNotIn(secret,str([b.data for b in self.blobs.blobs.values()]))
+
     def test_mail_uses_two_exact_listings_and_three_independent_revisions_without_reordering(self):
         self.mail_package()
         self.assertEqual(pipeline_steps.download(self.package),0)

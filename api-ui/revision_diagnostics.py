@@ -1,5 +1,7 @@
 """Bounded read-only source diagnostics. Closed failures use metadata only."""
 from hashlib import sha256
+from http.client import HTTPException
+import re
 from urllib.error import HTTPError, URLError
 
 from source_inventory import GRAPH, segment, validate_drive
@@ -116,6 +118,57 @@ def inspect_version_link(job,progress):
         return
 
 
+def matches_path(item,row,drive):
+    parent=item.get("parentReference") or {}
+    return (item.get("id")==row["id"] and item.get("name")==row["path"].rsplit("/",1)[-1]
+            and parent.get("driveId")==drive and parent.get("id")==row["deltaparent"]
+            and isinstance(item.get("file"),dict)
+            and not any(field in item for field in ("remoteItem","folder","package","deleted"))
+            and type(item.get("size")) is int and item["size"]>=0 and bool(item.get("eTag")))
+
+
+def transfer_length(reader,drive,key):
+    """Read at most the first byte. A range response must identify the complete length."""
+    url=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(key)+"/content"
+    with reader.open(url,length_probe=True) as response:
+        if response.headers.get("Content-Encoding","identity").lower()!="identity":
+            return
+        if response.status==206:
+            match=re.fullmatch(r"bytes 0-0/([1-9][0-9]{0,14})",response.headers.get("Content-Range",""))
+            if match and len(response.read(1))==1:
+                return int(match.group(1))
+        elif response.status==200 and "Content-Range" not in response.headers:
+            length=response.headers.get("Content-Length","")
+            if re.fullmatch(r"[1-9][0-9]{0,14}",length) and len(response.read(1))==1:
+                return int(length)
+
+
+def check_transfer(reader,drive,row,url):
+    """A size discrepancy before assignment needs an independent path observation."""
+    try:
+        size=transfer_length(reader,drive,row["id"])
+        if not size:
+            return "unknown"
+        if size==row["versions"][0]["bytes"]:
+            return "same"
+        if getattr(getattr(reader,"pressure",None),"low",False):
+            return "deferred"
+        current=reader.metadata(url)
+    except HTTPError as error:
+        if error.code in (429,503):
+            raise
+        error.close()
+        return "unavailable"
+    except (HTTPException,ValueError,TypeError,KeyError,AttributeError,OSError):
+        return "unavailable"
+    if (not matches_path(current,row,drive) or current["eTag"]==row["etag"]
+            or current["size"]!=size):
+        return "unconfirmed"
+    row.update(sizeObservation="refreshed",priorETag=row["etag"],etag=current["eTag"],
+               versions=[{"bytes":size}])
+    return "refreshed"
+
+
 def refresh_candidates(job,progress,rows):
     """Recheck a bounded set of unassigned delta rows with observed size drift."""
     cursor=progress["sync"]
@@ -126,9 +179,11 @@ def refresh_candidates(job,progress,rows):
     active={key for group in progress.get("pipeline",[]) for key in group["ids"]}
     drive=job.state["sourcedrive"]
     checked=0
+    probes=0
     for row in rows:
         key=row["id"]
-        if (key in active or key in progress["outcomes"] or not row.get("deltaparent")
+        if (key in active or key in progress["outcomes"] or key in cursor.get("closedIds",{})
+                or not row.get("deltaparent")
                 or not row.get("etag") or row.get("serial") or row.get("omission")
                 or row.get("sizeChecked") or len(row["versions"])!=1
                 or row.get("workid")!=str(cursor["page"])+"/"+key
@@ -140,23 +195,32 @@ def refresh_candidates(job,progress,rows):
         path="/".join(segment(part) for part in row["path"].split("/"))
         url=GRAPH+"/drives/"+segment(drive)+"/root:/"+path+"?$select=id,name,eTag,file,remoteItem,size,parentReference"
         try:
-            item=job.source().metadata(url)
+            reader=job.source()
+            item=reader.metadata(url)
         except HTTPError as error:
             if error.code not in (400,403,404,409,414):
                 raise
             error.close()
             continue
         row["sizeChecked"]=True
-        parent=item.get("parentReference") or {}
-        if (item.get("id")!=key or item.get("name")!=row["path"].rsplit("/",1)[-1]
-                or parent.get("driveId")!=drive or parent.get("id")!=row["deltaparent"]
-                or not isinstance(item.get("file"),dict) or "remoteItem" in item
-                or type(item.get("size")) is not int or item["size"]<0
-                or not item.get("eTag")):
+        if not matches_path(item,row,drive):
             row["sizeObservation"]="unconfirmed"
             continue
         if item["eTag"]==row["etag"]:
             row["sizeObservation"]="same" if item["size"]==row["versions"][0]["bytes"] else "inconsistent"
+            if (row["sizeObservation"]=="same" and probes<4 and 0<item["size"]<=128*1024
+                    and row["path"].casefold().endswith((".xlsx",".docx"))
+                    and vars(job).get("transfer_limits",{}).get("trustImport") is True
+                    and not vars(job).get("download_paused")
+                    and not getattr(getattr(reader,"pressure",None),"low",False)):
+                counts=cursor.setdefault("lengthChecks",{})
+                if counts.get("checked",0)<32:
+                    validate_drive(reader,job.state["sourcesite"],drive)
+                    probes+=1
+                    result=check_transfer(reader,drive,row,url)
+                    counts["checked"]=counts.get("checked",0)+1
+                    counts[result]=counts.get(result,0)+1
+                    row["lengthObservation"]=result
             continue
         # No work identity has been dispatched. Plan with the current size,
         # keeping the usual post-download, dispatch and publication checks.

@@ -13,6 +13,17 @@ from trial_import import TrialError
 
 
 class PressureTests(TestCase):
+    def test_only_the_lowest_numeric_quota_fraction_is_retained(self):
+        pressure=Pressure()
+        for remaining,limit,reset in (("100","1250","20"),("50","2500;w=60","2"),
+                                      ("4","100","bad"),("3","5000","bad")):
+            pressure.observe(200,{"RateLimit-Remaining":remaining,"RateLimit-Limit":limit,
+                                  "RateLimit-Reset":reset,"Location":"private"},"source-info")
+        pressure.observe(200,{"RateLimit-Limit":"200","RateLimit-Remaining":"100"},"source-content")
+        pressure.observe(302,{"RateLimit-Limit":"100","RateLimit-Remaining":"12",
+                              "RateLimit-Reset":"21"},"source-content")
+        self.assertEqual(pressure.minimum,{"source-info":[3,5000,None],"source-content":[12,100,21]})
+
     def test_only_raise_after_a_complete_sample_and_never_raise_after_backoff(self):
         state=dict(sync="current",created="500")
         state.update(choose(state))

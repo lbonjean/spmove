@@ -36,6 +36,9 @@ class DownloadRedirect(urllib.request.HTTPRedirectHandler):
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected:
             redirected.remove_header("Authorization")
+            if getattr(req, "_length_probe", False):
+                # Graph requires the range on the actual download request.
+                redirected.add_header("Range", "bytes=0-0")
         return redirected
 
 
@@ -73,10 +76,14 @@ class SourceGraph:
         reader.pressure = getattr(self,"pressure",None)
         return reader
 
-    def open(self, url, offset=0):
+    def open(self, url, offset=0, *, length_probe=False):
         if not url.startswith(GRAPH + "/"):
             raise ValueError("Unexpected Graph URL")
         request = urllib.request.Request(url)
+        if length_probe:
+            if offset or self.side != "source" or not url.endswith("/content"):
+                raise ValueError("Invalid length probe")
+            request._length_probe = True
         if offset:
             request.add_header("Range", f"bytes={offset}-")
         request.add_unredirected_header("Authorization", "Bearer " + self.token)

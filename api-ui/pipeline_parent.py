@@ -305,9 +305,19 @@ def refill(job,progress,*,look_ahead=False,pending=()):
 
 def reserve_readers(job,data,states):
     """Stagger two dense downloads after a shared source advisory."""
-    if job.state.get("sync")!="current" or buffer.download_limit(job)!=2:
+    if job.state.get("sync")!="current":
         return
+    limit=buffer.download_limit(job)
     active=[peer for peer in states if peer["step"]=="download"]
+    # Reusing sockets makes a burst of tiny files much cheaper locally.
+    # Share the previous single-package width across dense transfers. Each
+    # admitted package retains at least one lane. Sparse groups stay unchanged.
+    if len(data["local"]["package"]["ids"])>=64:
+        width={1:5,2:3,3:2}.get(limit,1)
+        used=sum(d.get("bufferLanes",2) for d in active)
+        data["bufferLanes"]=max(1,min(width,5-used))
+    if limit!=2:
+        return
     if not active:
         if len(data["local"]["package"]["ids"])>=100:
             data["resumeReaders"]=3
@@ -528,6 +538,9 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 inspect_closed(job,progress)
                 if not vars(job).get("transfer_limits",{}).get("trustImport"):
                     inspect_deferred(job,progress)
+                elif not vars(job).get("download_paused"):
+                    from source_window import probe
+                    probe(job,progress,pending)
         if (not download_paused and not vars(job).get("destination_paused")
                 and len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3

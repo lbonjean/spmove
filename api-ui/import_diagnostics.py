@@ -17,6 +17,32 @@ TERMS = ("throttl", "timeout", "timed out", "duplicate", "already exists", "conf
          "blob", "storage", "internal", "unexpected", "retry", "temporary", "unavailable", "failed to download")
 
 
+def notice(clock,job_id,issues,ended):
+    """Keep only bounded categories from the already fetched service events."""
+    clock["issue"]=True
+    counts=clock.setdefault("notices",{})
+    if not ended:
+        clock["earlyIssue"]=True
+    for event in issues:
+        if str(event.get("JobId","")).lower()!=job_id:
+            label="unbound"
+        elif event.get("Event")!="JobWarning":
+            label="error"
+        else:
+            code=str(event.get("ErrorCode",event.get("WarningCode","")))
+            code=code if re.fullmatch(r"-?[0-9]{1,10}",code) else "none"
+            message=str(event.get("Message") or event.get("ErrorMessage") or "")[:1024].lower()
+            message=re.sub(r"https?://\S+|\S+@\S+"," ",message)
+            flags=[term.replace(" ","-") for term in TERMS+("schema","event receiver",
+                   "content type","listitem","principal","lookup","destination","file","folder","parser",
+                   "custom","ignored","default","not supported","skipped","manifest","timezone")
+                   if term in message][:5]
+            label="+".join(["warning",code,*flags])
+        if label not in counts and len(counts)>=4:
+            label="other"
+        counts[label]=min(9999,counts.get(label,0)+1)
+
+
 def events(job, state):
     job_id = str(UUID(state["importid"]))
     cursor = 0

@@ -6,6 +6,99 @@ from urllib.error import HTTPError
 from revision_diagnostics import observe,inspect_deferred,inspect_closed,refresh_candidates
 
 
+class PreassignmentLengthTests(TestCase):
+    def setUp(self):
+        self.job=Mock(state=dict(sync="current",sourcesite="site",sourcedrive="drive"))
+        self.job.transfer_limits=dict(trustImport=True)
+        self.reader=self.job.source.return_value
+        self.reader._validated_drive=("site","drive")
+        self.reader.pressure=None
+        self.row=dict(id="file",path="folder/a.xlsx",etag="original",versions=[dict(bytes=3)],
+                      workid="2/file",deltaparent="dir")
+        self.item=dict(id="file",name="a.xlsx",eTag="original",size=3,file={},
+                       parentReference=dict(id="dir",driveId="drive"))
+        self.progress=dict(sync=dict(mode="current",page=2,sizechecks={"xlsx":"changed"}),outcomes={})
+        self.reader.metadata.return_value=self.item
+
+    def body(self,status,headers,payload=b"a"):
+        response=BytesIO(payload)
+        response.status=status
+        response.headers=headers
+        self.reader.open.return_value=response
+        return response
+
+    def test_probe_redirect_only_adds_range_to_unsigned_request_headers(self):
+        from source_inventory import DownloadRedirect, GRAPH, SourceGraph
+        client=SourceGraph.__new__(SourceGraph)
+        client.token="fixture"
+        client.side="source"
+        client.http=Mock()
+        client.open(GRAPH+"/drives/drive/items/file/content",length_probe=True)
+        request=client.http.open.call_args.args[0]
+        self.assertFalse(request.has_header("Range"))
+        self.assertTrue(request.has_header("Authorization"))
+        redirected=DownloadRedirect().redirect_request(request,None,302,"",{},"https://tenant.sharepoint.com/x")
+        self.assertEqual(redirected.get_header("Range"),"bytes=0-0")
+        self.assertFalse(redirected.has_header("Authorization"))
+        client.side="destination"
+        with self.assertRaises(ValueError):
+            client.open(GRAPH+"/drives/drive/items/file/content",length_probe=True)
+        client.http.open.assert_called_once()
+
+    def test_consistent_new_path_metadata_required_before_replanning(self):
+        response=self.body(206,{"Content-Range":"bytes 0-0/5","Content-Length":"1"})
+        self.reader.metadata.side_effect=[self.item,dict(self.item,eTag="new",size=5)]
+        refresh_candidates(self.job,self.progress,[self.row])
+        self.reader.open.assert_called_once_with("https://graph.microsoft.com/v1.0/drives/drive/items/file/content",
+                                                length_probe=True)
+        self.assertTrue(response.closed)
+        self.assertEqual(self.progress["sync"]["lengthChecks"],dict(checked=1,refreshed=1))
+        self.assertEqual((self.row["etag"],self.row["priorETag"],self.row["versions"]),
+                         ("new","original",[dict(bytes=5)]))
+        self.assertEqual(self.progress["outcomes"],{})
+
+    def test_no_changed_source_snapshot_on_missing_or_inconsistent_evidence(self):
+        for change in (dict(id="other"),dict(name="wrong"),dict(eTag="original"),dict(size=6),
+                       dict(parentReference=dict(id="other",driveId="drive")),dict(file=None),dict(remoteItem={})):
+            self.body(200,{"Content-Length":"5"},b"12345")
+            self.reader.metadata.side_effect=[self.item,dict(dict(self.item,eTag="new",size=5),**change)]
+            row=dict(self.row)
+            refresh_candidates(self.job,self.progress,[row])
+            self.assertEqual(row["lengthObservation"],"unconfirmed")
+            self.assertEqual((row["etag"],row["versions"]),("original",[dict(bytes=3)]))
+
+    def test_unreliable_headers_never_establish_length(self):
+        for status,headers in ((206,{"Content-Range":"bytes 2-2/5"}),(206,{"Content-Length":"1"}),
+                               (200,{"Content-Encoding":"gzip","Content-Length":"5"}),
+                               (200,{"Content-Length":"abc"}),(206,{"Content-Range":"bytes 0-0/*"})):
+            self.body(status,headers)
+            row=dict(self.row)
+            refresh_candidates(self.job,self.progress,[row])
+            self.assertEqual(row["lengthObservation"],"unknown")
+        self.assertEqual(self.reader.metadata.call_count,5)
+
+    def test_probes_exclude_assigned_closed_or_unrelated_rows_and_obey_limits(self):
+        for change in (dict(outcomes={"file":{"outcome":"failed"}}),
+                       dict(sync=dict(self.progress["sync"],closedIds={"file":True})),
+                       dict(pipeline=[dict(ids=["file"])])):
+            refresh_candidates(self.job,dict(self.progress,**change),[dict(self.row)])
+        self.reader.metadata.assert_not_called()
+        self.reader.pressure=Mock(low=True)
+        refresh_candidates(self.job,self.progress,[dict(self.row)])
+        self.reader.pressure=None
+        self.job.transfer_limits["trustImport"]=False
+        refresh_candidates(self.job,self.progress,[dict(self.row)])
+        self.job.transfer_limits["trustImport"]=True
+        self.progress["sync"]["lengthChecks"]={"checked":32}
+        refresh_candidates(self.job,self.progress,[dict(self.row)])
+        self.reader.open.assert_not_called()
+        self.progress["sync"]["lengthChecks"]={}
+        self.reader.open.side_effect=HTTPError("url",429,"wait",{},None)
+        with self.assertRaises(HTTPError):
+            refresh_candidates(self.job,self.progress,[dict(self.row)])
+        self.reader.open.assert_called_once()
+
+
 class SizeChecks(TestCase):
     @patch("revision_diagnostics.validate_drive")
     def test_closed_download_link_check_is_bound_and_reads_only_one_metadata_page(self,validate):

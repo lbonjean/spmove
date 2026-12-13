@@ -37,6 +37,7 @@ class Pressure:
         self.delay = 0
         self.low = False
         self.signals = {}
+        self.minimum = {}
 
     def observe(self, status, headers, category="other"):
         headers = headers or {}
@@ -57,12 +58,24 @@ class Pressure:
             code=str(status) if status in (429,503) else "low"
             key=category+"-"+code
             self.signals[key]=self.signals.get(key,0)+1
+            if code=="low" and len(limit)<=10 and len(remaining)<=10:
+                # Only the lowest reported fraction per category. Never keep
+                # request headers, cookies, redirect locations or identities.
+                reset = str(headers.get("RateLimit-Reset",""))
+                sample = [int(remaining),int(limit),int(reset) if len(reset)<=5 and reset.isdecimal() else None]
+                remember_minimum(self.minimum,category,sample)
             return key
 
     def check(self):
         if self.status:
             raise LocalBackoff("https://graph.microsoft.com",self.status,"Backoff",
                             {"Retry-After":str(self.delay)},None)
+
+
+def remember_minimum(samples,category,value):
+    prior = samples.get(category)
+    if not prior or value[0]*prior[1] < prior[0]*value[1]:
+        samples[category]=value
 
 
 class CoordinatorPressure(Pressure):
@@ -91,7 +104,8 @@ class CoordinatorPressure(Pressure):
         from time import time
         from pipeline_store import throttle
         with self.notice_lock:
-            if status==200 and signal in ("source-info-low","source-content-low"):
+            if ((status==200 and signal in ("source-info-low","source-content-low"))
+                    or (status==206 and signal=="source-content-low")):
                 self.target_only=False
                 if self.advisory_until<=time():
                     self.advisory_until=throttle(self.job,advisory_delay(headers),"download-pressure")

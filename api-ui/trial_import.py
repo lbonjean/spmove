@@ -490,15 +490,18 @@ class Trial:
             from import_clock import observe
             observe(self.service_clock,job_id,events)
         issues = [e for e in events if e.get("Event") in ("JobFatalError", "JobError", "JobWarning")]
+        end = next((e for e in events if e.get("Event") == "JobEnd"), None)
         if issues and "service_clock" in vars(self):
-            self.service_clock["issue"]=True
+            from import_diagnostics import notice
+            notice(self.service_clock,job_id,issues,end is not None)
         def summary(event):
             text = str(event.get("Message") or event.get("ErrorMessage") or event.get("ErrorCode") or "unspecified")
             text = re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+|[A-Za-z0-9+/=_-]{24,}", "[redacted]", text)
             return re.sub(r"[^a-zA-Z0-9 ,.:_()/'-]", " ", text)[:350]
-        issues.sort(key=lambda e: e.get("Event") == "JobWarning")
-        notes = " | ".join(dict.fromkeys(summary(e) for e in issues))[:2300] or self.state.get("detail", "")
-        end = next((e for e in events if e.get("Event") == "JobEnd"), None)
+        notes = ""
+        if not getattr(self,"status_only",False):
+            issues.sort(key=lambda e: e.get("Event") == "JobWarning")
+            notes = " | ".join(dict.fromkeys(summary(e) for e in issues))[:2300] or self.state.get("detail", "")
         if not end:
             if any(e.get("Event") == "JobFatalError" for e in issues):
                 save("failed", operation="migration-service", error="FatalError", detail=notes)

@@ -110,6 +110,35 @@ class TrustTests(TestCase):
         self.assertIsNone(combined_check(job,"doc.one",self.child,moved,wanted,stats))
         self.assertEqual(job.optional_item.call_count,249)
 
+    def test_missing_projected_author_never_counts_as_a_match_or_loosens_another_field(self):
+        from threading import Lock
+        from import_metadata import combined_check, compare_expansion
+        job=LibraryJob(dict(self.state,job=str(uuid4())),Mock(),Mock())
+        self.child.state.update(phase="verified",parent=job.job,package=str(uuid4()))
+        moved=dict(self.item,name="doc",parentReference=dict(id="p",driveId="dst"),cTag="new")
+        wanted=self.item["sharepointIds"]["listItemUniqueId"]
+        missing=dict(self.version,lastModifiedBy={})
+        self.child.request=Mock(return_value={"value":[self.version]})
+        for absent,expected in (([missing],True),([missing]*2,True),([missing]*3,False),
+                                ([dict(missing,lastModifiedDateTime="2025-01-01T00:00:00Z")],False),
+                                ([dict(missing,id="2.0")],False),([dict(missing,size=6)],False),
+                                ([dict(self.version,lastModifiedBy={"user":{"id":"foreign"}})],False)):
+            stats=(Lock(),{})
+            versions=iter(absent+[self.version]*7)
+            job.optional_item=Mock(side_effect=lambda path,expand_versions=False:
+                                    dict(moved,versions=[next(versions)]) if expand_versions else moved)
+            for _ in range(6):
+                result=combined_check(job,"folder/doc",self.child,moved,wanted,stats)
+                if result is not None:
+                    self.assertEqual(result,(True,moved))
+                    break
+                self.assertTrue(job.revalidate(self.child,moved))
+                self.assertEqual(compare_expansion(job,"folder/doc",self.child,moved,wanted,stats),moved)
+            self.assertEqual(result is not None,expected,stats)
+            self.assertLessEqual(stats[1]["requests"],5)
+            if expected:
+                self.assertEqual(stats[1],dict(match=3,requests=3+len(absent),missingAuthor=len(absent),combined=1))
+
     def test_combined_read_demands_one_complete_bound_version_and_rejects_bad_metadata(self):
         from threading import Lock
         from import_metadata import combined_check
