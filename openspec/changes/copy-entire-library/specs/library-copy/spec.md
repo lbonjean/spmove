@@ -231,7 +231,7 @@ The job owner MAY opt into random SHA-256 spot checks for new current-only files
 
 ### Requirement: Keep imports moving and diagnose closed failures
 
-The worker SHALL prioritize continuous SharePoint imports within the owner ceilings, provider backoff and bounded working set. The rehearsal target is 50 decimal GB per hour. The system SHALL retain failed outcomes for cause analysis and SHALL NOT schedule repair imports for closed failures.
+The worker SHALL prioritize continuous SharePoint imports within the owner ceilings, provider backoff and bounded working set. The rehearsal uses 50 decimal GB per hour as a benchmark. The worker SHALL allow higher sustained throughput when capacity permits. The system SHALL retain failed outcomes for cause analysis and SHALL NOT schedule repair imports for closed failures.
 
 #### Scenario: Ready packages with a verification backlog
 - **WHEN** a current-copy job has a prepared package, no active import, spare working capacity and no quota pause

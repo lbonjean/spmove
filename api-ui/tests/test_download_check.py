@@ -1,10 +1,13 @@
 import hashlib
 import io
 import os
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from uuid import uuid4
+
+from azure.core.exceptions import ResourceNotFoundError
 
 import download_check
 import pipeline_steps
@@ -485,6 +488,107 @@ class DownloadCheckTests(TestCase):
         self.assertEqual(len(self.work["ids"]),39)
         self.assertEqual(len(self.source.opened),39)
         self.assertNotIn("9",self.work["ids"])
+
+    def single_block_group(self,count):
+        size=3653632
+        data=b"x"*size
+        self.source.items=[dict(id=str(n),eTag="tag",size=size,file={}) for n in range(count)]
+        self.rows[:]=[dict(id=str(n),path=f"dir/{n}.bin",etag="tag",workid=f"0/{n}",
+                            versions=[dict(bytes=size)],deltaparent="folder",parentcount=1200)
+                      for n in range(count)]
+        job=self.package.job_owner
+        self.progress["outcomes"]={}
+        initialize(job,self.progress,self.rows)
+        self.work=self.progress["package"]
+        self.package=Package(dict(job.state,job=self.work["child"],phase="preparing",trustImport=True),
+                             job,self.progress)
+        self.source.open=Mock(side_effect=lambda url:io.BytesIO(data))
+        original=self.source.collection
+        self.source.collection=Mock(side_effect=lambda url:[dict(original(url)[0],size=size)]
+                                    if url.endswith("/versions") else original(url))
+        staged,committed={},set()
+        def part(blob,key):
+            def put(block_id,data):
+                self.assertEqual(len(data),size)
+                staged[key]=SimpleNamespace(id=block_id,size=len(data))
+            def commit(blocks,**options):
+                self.assertEqual(options["if_none_match"],"*")
+                self.assertEqual(options["metadata"]["verification"],"metadata")
+                self.assertEqual([b.id for b in blocks],[staged[key].id])
+                self.assertGreaterEqual(len(self.source.after),2)
+                committed.add(key)
+            blob.stage_block=put
+            blob.get_blob_properties=Mock(side_effect=ResourceNotFoundError())
+            blob.get_block_list=lambda **kw:([],[staged[key]])
+            blob.commit_block_list=commit
+        for child in self.package.members:
+            part(self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat"),
+                 child.state["sourceitem"])
+        lookup=self.source.metadata
+        def pages(url):
+            if "/children?" not in url:
+                return lookup(url)
+            self.assertEqual(len(staged),count)
+            self.assertFalse(committed)
+            self.assertTrue(all(b.data is None for b in self.blobs.blobs.values()))
+            self.source.after.append(url)
+            if url.endswith("?page=2"):
+                return dict(value=self.source.items[1::2])
+            return {"value":self.source.items[::2],"@odata.nextLink":url.split("?")[0]+"?page=2"}
+        self.source.metadata=pages
+        return staged,committed
+
+    def test_68_streamed_revisions_need_only_two_postchecks_and_no_payload_cache(self):
+        staged,committed=self.single_block_group(68)
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(self.work["downloadcheck"],dict(requests=2,matched=68))
+        self.assertEqual(len(self.source.after),2)
+        self.assertEqual(self.source.open.call_count,68)
+        self.assertEqual(len(self.version_calls()),68)
+        self.assertEqual(len(committed),68)
+        self.assertEqual(set(staged),committed)
+        self.assertTrue(all(not child.buffer for child in self.package.members))
+
+    def test_changed_streamed_item_never_commits_or_creates_an_inventory(self):
+        staged,committed=self.single_block_group(16)
+        self.source.items[1]["eTag"]="changed"
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(self.work["deferred"],{"1":"RevisionChanged"})
+        self.assertEqual(len(self.source.after),3)
+        self.assertEqual(set(staged)-committed,{"1"})
+        child=self.package.members[1]
+        self.assertIsNone(self.blobs.get_blob_client("jobs",child.job+"/inventory.json").data)
+
+    def test_throttled_postcheck_leaves_blocks_uncommitted(self):
+        staged,committed=self.single_block_group(16)
+        self.source.metadata=Mock(side_effect=HTTPError("test",429,"",{},None))
+        with self.assertRaises(HTTPError),patch.object(Trial,"report") as report:
+            pipeline_steps.download(self.package)
+        self.assertEqual(len(staged),16)
+        report.assert_not_called()
+        self.assertFalse(committed)
+        self.source.metadata.assert_called_once()
+
+    def test_lost_uncommitted_block_never_reopens_a_checked_source(self):
+        self.single_block_group(16)
+        child=self.package.members[1]
+        blob=self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat")
+        blob.get_block_list=lambda **kw:([],[])
+        with self.assertRaisesRegex(ValueError,"Missing checked revision blocks"):
+            pipeline_steps.download(self.package)
+        self.assertEqual(self.source.open.call_count,16)
+        self.assertIsNone(self.blobs.get_blob_client("jobs",child.job+"/inventory.json").data)
+
+    def test_block_candidates_leave_small_sparse_ranged_and_resumed_items_untouched(self):
+        self.single_block_group(20)
+        rows={r["id"]:r for r in self.rows}
+        rows["1"]["versions"][0]["bytes"]=download_check.ITEM_BUFFER
+        rows["2"]["versions"][0]["bytes"]=4194305
+        rows["3"]["versions"][0]["bytes"]=4194304
+        rows["4"]["parentcount"]=7993
+        self.assertEqual(download_check.candidates(rows,{"5":"staged"},blocks=True),
+                         set(rows)-{"1","2","4","5"})
+        self.assertFalse(download_check.candidates(rows,{"5":"staged","6":"staged"},blocks=True))
 
     def test_hash_mode_and_existing_download_checkpoint(self):
         for child in self.package.members:

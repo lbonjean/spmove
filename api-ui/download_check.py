@@ -1,13 +1,15 @@
-"""Hold small current payloads in memory until a fresh grouped source check."""
+"""Confirm groups of current files before committing any private revisions."""
 from collections import Counter, defaultdict
 from urllib.error import HTTPError
 
+from checkpoint import BLOCK
 from dispatch_check import folder_items, grouped, MIN_PER_PAGE
 from source_inventory import GRAPH, read_revisions, revision_author, segment, utc_instant, validate_drive
 
 # Bounded independently of the Azure host and package byte target.
 MAX_FILE = 128 * 1024
 MAX_BUFFER = 32 * 1024 * 1024
+ITEM_BUFFER = 3 * 1024 * 1024
 ITEM_ERRORS = {403:"SourceItemForbidden", 404:"SourceItemNotFound", 410:"SourceItemGone"}
 
 
@@ -19,7 +21,7 @@ def item_error(error):
     return ITEM_ERRORS[error.code]
 
 
-def candidates(scanned, resumed):
+def candidates(scanned, resumed, *, blocks=False):
     groups = Counter()
     selected = {}
     remaining = MAX_BUFFER
@@ -30,15 +32,24 @@ def candidates(scanned, resumed):
                 or type(count) is not int or not MIN_PER_PAGE <= count <= 8 * 999 or len(row["versions"]) != 1):
             continue
         size = row["versions"][0]["bytes"]
-        if type(size) is int and 0 <= size <= min(MAX_FILE, remaining):
+        if type(size) is not int:
+            continue
+        if blocks:
+            # Only use a single block that the regular reader also stages.
+            # Keep ranged transfers, including their recovery, on the ordinary path.
+            if not ITEM_BUFFER < size <= BLOCK:
+                continue
+        elif 0 <= size <= min(MAX_FILE, remaining):
             remaining -= size
-            selected[key] = parent
-            groups[parent] += 1
+        else:
+            continue
+        selected[key] = parent
+        groups[parent] += 1
     return {key for key,parent in selected.items() if groups[parent] >= MIN_PER_PAGE
             and scanned[key]["parentcount"] <= 999 * (groups[parent] // MIN_PER_PAGE)}
 
 
-def read(child, reader, row, observed=None):
+def read(child, reader, row, observed=None, *, blocks=None):
     state = child.state
     site, drive, key = (state[k] for k in ("sourcesite","sourcedrive","sourceitem"))
     if row["id"] != key or state["sourceetag"] != row["etag"]:
@@ -46,11 +57,19 @@ def read(child, reader, row, observed=None):
     validate_drive(reader,site,drive)
     item = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(key)
     before = dict(size=row["versions"][0]["bytes"])
-    revisions = read_revisions(reader,item,before,"current",buffer=child.buffer,
+    if blocks is not None and (observed is not None or state.get("trustImport") is not True
+                               or not ITEM_BUFFER < before["size"] <= BLOCK):
+        raise ValueError("Invalid staged file")
+    revisions = read_revisions(reader,item,before,"current",buffer=child.buffer,current_blocks=blocks,
                                trust_import=state.get("trustImport") is True,observed_current=observed)
-    payload = child.buffer["payloads"].get(item + "/content")
-    if payload is None or len(payload) != before["size"]:
-        raise ValueError("Buffered revision differs")
+    if blocks is not None:
+        blocks.finish()
+        if blocks.offset != before["size"]:
+            raise ValueError("Staged revision differs")
+    else:
+        payload = child.buffer["payloads"].get(item + "/content")
+        if payload is None or len(payload) != before["size"]:
+            raise ValueError("Buffered revision differs")
     return dict(siteId=site,driveId=drive,itemId=key,revisions=revisions)
 
 
@@ -195,12 +214,14 @@ def finish(package, reader, results, pool, projected=None):
                     or not isinstance(after.get("file"),dict) or after.get("remoteItem") is not None
                     or type(after.get("size")) is not int or after["size"] != revision["bytes"]):
                 return "RevisionChanged"
-        child.guard()
-        child.report("inventory.json",rows)
         blob = child.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat")
         child.guard()
-        child.stage_private(blob,reader,item+"/content",revision,rows["siteId"],drive,key,
+        # A missing block cannot trigger another read after the check or
+        # leave an inventory that would bypass a fresh check on redelivery.
+        child.stage_private(blob,None,item+"/content",revision,rows["siteId"],drive,key,
                             child.state["destdrive"],package.job)
+        child.guard()
+        child.report("inventory.json",rows)
         return "staged"
 
     for index,status in zip(indices,pool.map(commit,range(len(indices))),strict=True):

@@ -78,6 +78,8 @@ def stage_revision(blob, source, url, row, metadata, payload=None):
         blocks.append(BlobBlock(block_id=block))
         offset += length
     if offset < size:
+        if source is None:
+            raise ValueError("Missing checked revision blocks")
         with source.open(url, offset=offset) as stream:
             if offset and (stream.status != 206 or not stream.headers.get("Content-Range","").startswith(f"bytes {offset}-")):
                 raise ValueError("Source did not honor checkpoint range")

@@ -31,6 +31,10 @@ def download(package):
         scanned={row["id"]:row for row in package.progress["batch"]["documents"]
                  if not row.get("omission")}
     buffered=download_check.candidates(scanned,resumed)
+    block_items=set()
+    if (package.state.get("trustImport") is True
+            and all(child.state.get("trustImport") is True for child in package.members)):
+        block_items=download_check.candidates(scanned,resumed,blocks=True)
     projected={}
     if len(package.members)>1:
         validate_drive(source,package.state["sourcesite"],package.state["sourcedrive"])
@@ -44,7 +48,7 @@ def download(package):
             if metadata is not source:
                 thread.reader.metadata=metadata.metadata
         reader=thread.reader
-        child.buffer={"remaining":3*1024*1024,"payloads":{}}
+        child.buffer={"remaining":download_check.ITEM_BUFFER,"payloads":{}}
         def revision_blob(index):
             return child.blobs.get_blob_client("content",child.job+"/"+child.job+f"-revision-{index}.dat")
         try:
@@ -55,6 +59,8 @@ def download(package):
                     thread.small=bind(reader) if bind else reader
                 return download_check.read(child,thread.small,scanned[item],projected.get(item))
             blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
+            if item in block_items:
+                return download_check.read(child,reader,scanned[item],blocks=blocks)
             rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
                            expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item),
                            trust_import=state.get("trustImport") is True)
