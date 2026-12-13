@@ -242,18 +242,19 @@ def capacity(job,cursor,states):
             return window["limit"]
     if recovering:
         return window["limit"]
-    if waiting and verify["limit"]<MAX_VERIFY and verified_backlog(states,verify["limit"]):
+    # A fully closed third success is at least as strong as a live verifier
+    # with 24 durable publications. Give both the same recovery schedule.
+    if (waiting and verify["limit"]<MAX_VERIFY
+            and ((done and verify["success"]>=3) or verified_backlog(states,verify["limit"]))):
         verify["limit"]+=1
         window["success"]=verify["success"]=0
         cursor["verifyprobeafter"]=now+STEP_SECONDS
         cursor["probeafter"]=now+(30 if window["limit"]==1 else STEP_SECONDS)
         return window["limit"]
-    if not done:
+    if waiting or not done:
         return window["limit"]
-    slot=verify if waiting else window
-    ceiling=MAX_VERIFY if waiting else maximum
-    if slot["success"]>=3 and slot["limit"]<ceiling:
-        slot["limit"]+=1
+    if window["success"]>=3 and window["limit"]<maximum:
+        window["limit"]+=1
         window["success"]=verify["success"]=0
         cursor["probeafter"]=now+STEP_SECONDS
     return window["limit"]

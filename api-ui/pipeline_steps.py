@@ -97,7 +97,8 @@ def download(package):
             lanes=min(lanes,getattr(package,"buffer_lanes",1))
             work["bufferWidth"]=lanes
         with ThreadPoolExecutor(max_workers=lanes) as pool:
-            hints=download_check.mail_versions(package,metadata,scanned,buffered)
+            with timed(package.timing,"mailprojection"):
+                hints=download_check.mail_versions(package,metadata,scanned,buffered)
             pilots={}
             if hints:
                 # Read three actual payloads with the ordinary versions API.

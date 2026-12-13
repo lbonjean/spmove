@@ -107,7 +107,10 @@ def mail_versions(package,reader,scanned,buffered):
         return {}
     parent,rows=max(groups.items(),key=lambda entry:len(entry[1]))
     count=max(row["parentcount"] for row in rows.values())
-    pages=min(8,len(rows)//24)
+    # A quota pause may leave 64–191 files in a previously dense folder.
+    # Use the same minimum density as the bounded buffer selection. The
+    # eight-page maximum and three independent version reads still apply.
+    pages=min(8,len(rows)//MIN_PER_PAGE)
     if len(rows)<64 or not len(rows)<=count<=999*pages:
         return {}
     drive=package.state["sourcedrive"]

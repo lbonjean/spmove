@@ -144,6 +144,52 @@ class DownloadCheckTests(TestCase):
         for child in self.package.members:
             self.assertEqual(child.saved("inventory.json")["revisions"],expected)
 
+    def test_84_remaining_mail_files_still_fit_two_complete_eight_page_checks(self):
+        self.mail_package()
+        for row in self.rows:
+            row["parentcount"]=7975
+        self.work["downloaded"]={str(i):"staged" for i in range(16)}
+        calls=[]
+        def page(url):
+            root,query=url.split("?")
+            self.assertTrue(root.endswith("/items/folder/children"))
+            n=int(query.split("=")[-1]) if query.startswith("page=") else 0
+            calls.append(n)
+            data=dict(value=self.source.items[n::8])
+            if n<7:
+                data["@odata.nextLink"]=root+"?page="+str(n+1)
+            return data
+        self.source.metadata=page
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(calls,list(range(8))*2)
+        self.assertEqual(self.work["mailcheck"],dict(requests=8,eligible=84,matched=81))
+        self.assertEqual(self.work["downloadcheck"],dict(requests=8,matched=84))
+        self.assertEqual(len(self.version_calls()),3)
+        self.assertEqual(len(set(self.source.opened)),84)
+        self.assertEqual(self.work["revisioncheck"],{"match":3})
+        self.assertFalse(any("/items/"+str(i)+"/content" in url for i in range(16) for url in self.source.opened))
+
+    def test_ninth_page_never_authorizes_a_shortcut_for_a_remaining_group(self):
+        self.mail_package()
+        for row in self.rows:
+            row["parentcount"]=7975
+        self.work["downloaded"]={str(i):"staged" for i in range(16)}
+        lookup=self.source.metadata
+        calls=[]
+        def too_many(url):
+            if "/children?" not in url:
+                return lookup(url)
+            root,query=url.split("?")
+            n=int(query.split("=")[-1]) if query.startswith("page=") else 0
+            calls.append(n)
+            return {"value":self.source.items[n::8],"@odata.nextLink":root+"?page="+str(n+1)}
+        self.source.metadata=too_many
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(calls,list(range(8))*2)
+        self.assertEqual(self.work["mailcheck"],dict(requests=8,eligible=0))
+        self.assertEqual(self.work["downloadcheck"],dict(requests=8,matched=0))
+        self.assertEqual(len(self.version_calls()),84)
+
     def test_wrong_pilot_author_forces_normal_version_reads_for_whole_mail_group(self):
         self.mail_package()
         self.source.items[50]["lastModifiedBy"]={"user":{"id":"other"}}

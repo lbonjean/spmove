@@ -1575,6 +1575,30 @@ class PipelineTests(TestCase):
         self.assertEqual(buffer.capacity(self.job,cursor,states),2)
 
     @patch("pipeline_buffer.time",return_value=1000)
+    def test_closed_verifier_grows_with_the_same_single_import_probe(self,clock):
+        import pipeline_buffer as buffer
+        cursor=dict(importwindow=dict(limit=1,success=1),verifywindow=dict(limit=1,success=2))
+        done=dict(step="done",admitted=1,verifyadmitted=1,local=dict(outcomes={"a":dict(outcome="created")}))
+        waiting=dict(step="readback")
+        self.assertEqual(buffer.capacity(self.job,cursor,[done,waiting]),1)
+        self.assertEqual(cursor["verifywindow"],dict(limit=2,success=0))
+        self.assertEqual(cursor["probeafter"],1030)
+        self.assertEqual(cursor["verifyprobeafter"],1120)
+        finished=dict(step="verify",admitted=1,submittedAt=900,terminalObservedAt=999,verifyadmitted=1,
+                      local=dict(package={"import":dict(phase="verified",importid=str(uuid4()))},
+                                 outcomes={"k":{"import":{"phase":"verified"}}}))
+        active=dict(step="status",local=dict(package={"import":dict(phase="submitted",importid=str(uuid4()))}))
+        pending=[finished,active,dict(step="prepared"),dict(step="prepared")]
+        clock.return_value=1029
+        self.assertEqual(buffer.capacity(self.job,cursor,pending),1)
+        clock.return_value=1030
+        self.assertEqual(buffer.capacity(self.job,cursor,pending[:-1]),1)
+        self.assertEqual(buffer.capacity(self.job,cursor,pending+[waiting,waiting]),1)
+        self.assertEqual(buffer.capacity(self.job,cursor,pending),2)
+        self.assertEqual(buffer.capacity(self.job,cursor,pending+[dict(step="download",limited="HTTP429")]),1)
+        self.assertEqual(cursor["probeafter"],1330)
+
+    @patch("pipeline_buffer.time",return_value=1000)
     def test_verifier_growth_leaves_one_bounded_import_recovery_probe(self,clock):
         import pipeline_buffer as buffer
         cursor=dict(importwindow=dict(limit=1,success=0),verifywindow=dict(limit=1,success=0))
