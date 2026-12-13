@@ -303,12 +303,35 @@ def refill(job,progress,*,look_ahead=False,pending=()):
     return True
 
 
+def stagger_small(data,active):
+    """Keep one small-file package ahead of two peers through shared resets."""
+    from download_check import candidates
+    local=data["local"]
+    keys=local["package"]["ids"]
+    rows=local.get("batch",{}).get("documents",[])
+    if (len(keys)<180 or len(rows)!=len(keys) or len(active)>=3
+            or any(peer.get("bufferLanes") not in (1,2,3) for peer in active)
+            or any(local["outcomes"][k]["import"].get("trustImport") is not True for k in keys)
+            or any(r.get("omission") or library_package.volume(r)>4*1024*1024 for r in rows)):
+        return False
+    small=candidates({r["id"]:r for r in rows},{})
+    if len(small)*2<len(keys):
+        return False
+    # Never promote a peer in flight. A live two-reader assignment from
+    # the previous layout also occupies the lead until it finishes.
+    lanes=1 if any(peer["bufferLanes"]>1 for peer in active) else 3
+    data.update(bufferLanes=lanes,resumeReaders=lanes,staggerSmall=True)
+    return True
+
+
 def reserve_readers(job,data,states):
-    """Stagger two dense downloads after a shared source advisory."""
+    """Choose reader budgets once for each immutable download assignment."""
     if job.state.get("sync")!="current":
         return
     limit=buffer.download_limit(job)
     active=[peer for peer in states if peer["step"]=="download"]
+    if limit==3 and stagger_small(data,active):
+        return
     # Reusing sockets makes a burst of tiny files much cheaper locally.
     # Share the previous single-package width across dense transfers. Each
     # admitted package retains at least one lane. Sparse groups stay unchanged.

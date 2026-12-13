@@ -236,6 +236,18 @@ def set_parallel(job,data,pressure,hard_until,until):
             job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"
 
 
+def record_resume(data,now):
+    """Separate enforced pauses from additional time until the next admission."""
+    paused=data.pop("downloadPausedAt",None)
+    if paused is None or not 0<paused<=now:
+        return
+    due=max(paused,min(data["due"],now))
+    timing=data.setdefault("resumeSeconds",dict(count=0,held=0,late=0))
+    timing["count"]+=1
+    timing["held"]+=due-paused
+    timing["late"]+=now-due
+
+
 def overlap_notice(data):
     """Only the first healthy status event of a flagged sole import."""
     if (not data.get("overlapProbe") or data.get("admitted")!=1 or data.get("polls")!=1
@@ -300,6 +312,8 @@ def consume(stage,body):
                     data["error"]=""
                     save(data)
                 set_parallel(job,data,pressure,hard_until,until)
+                if stage=="download" and "downloadPausedAt" in data:
+                    record_resume(data,time())
                 try:
                     if stage=="verify" and state.get("sync")=="current":
                         from graph_metadata import DestinationReads, SourceReads
@@ -320,6 +334,7 @@ def consume(stage,body):
                     data.update(step=step,due=time()+delay,attempts=0,error="")
                     if stage==step=="download":
                         data["downloadPauses"]=data.get("downloadPauses",0)+1
+                        data["downloadPausedAt"]=time()
                     if stage==step=="verify" and pressure.publish_until:
                         data["publicationPauses"]=data.get("publicationPauses",0)+1
                     data.pop("limited",None)

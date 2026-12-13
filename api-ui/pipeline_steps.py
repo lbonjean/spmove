@@ -351,6 +351,10 @@ def advance(job,data,save):
         # A previous coordinator may have assigned this download without a
         # pooled reader budget. Keep it bounded during a rolling deployment.
         package.buffer_lanes=data.get("bufferLanes",2)
+        if data.get("staggerSmall") is True:
+            # The last few files can fall below the pooled reader threshold.
+            # Keep their original cap even when using ordinary connections.
+            package.lanes=min(package.lanes,package.buffer_lanes)
         with timed(package.timing,"download"):
             delay=download(package)
         if delay:

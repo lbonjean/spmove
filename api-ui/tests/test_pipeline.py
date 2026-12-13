@@ -2421,6 +2421,65 @@ class PipelineTests(TestCase):
         parent.reserve_readers(self.job,small,[])
         self.assertNotIn("bufferLanes",small)
 
+    def test_one_of_three_dense_downloads_leads_through_resets_and_short_tails(self):
+        self.job.transfer_limits=dict(download=3,upload=4,trustImport=True)
+        self.rows[:]=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",
+                           versions=[dict(bytes=2000)],deltaparent="p",parentcount=747)
+                      for n in range(747)]
+        self.group()
+        with patch.object(store,"send"):
+            parent.reconcile(self.job,self.progress,self.save)
+        peers=[store.read(store.record(self.blobs,self.uid,g["child"])) for g in self.progress["pipeline"]]
+        self.assertEqual([len(d["local"]["package"]["ids"]) for d in peers],[249]*3)
+        self.assertEqual([d["bufferLanes"] for d in peers],[3,1,1])
+        self.assertEqual([d["resumeReaders"] for d in peers],[3,1,1])
+        for done,expected in [(0,3),(1,1),(2,1)]:
+            data=dict(local=peers[done]["local"])
+            active=peers[:done]+peers[done+1:]
+            parent.reserve_readers(self.job,data,active)
+            self.assertEqual(data["resumeReaders"],expected)
+            self.assertEqual(sum(r["bufferLanes"] for r in active)+data["bufferLanes"],5)
+        protected=peers[1]
+        self.job.state["parallel"]="6"
+        with patch.object(steps,"download",return_value=0) as download:
+            self.assertEqual(steps.advance(self.job,protected,Mock()),("package",0))
+        self.assertEqual(download.call_args.args[0].lanes,1)
+        self.job.state["parallel"]="1"
+        with patch.object(steps,"download",return_value=4) as download:
+            self.assertEqual(steps.advance(self.job,peers[0],Mock()),("download",4))
+        self.assertEqual(download.call_args.args[0].lanes,1)
+
+    def test_mixed_and_legacy_downloads_do_not_receive_a_second_lead(self):
+        self.job.transfer_limits=dict(download=3,upload=4,trustImport=True)
+        self.rows[:]=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",
+                           versions=[dict(bytes=2000)],deltaparent="p",parentcount=249)
+                      for n in range(249)]
+        data=self.group()
+        first=data["local"]["batch"]["documents"][0]
+        initial=data["local"]["outcomes"][first["id"]]["import"]
+        for field,values in ((initial,dict(trustImport=False)),(first,dict(omission=True)),
+                             (first,dict(versions=[dict(bytes=5*1024*1024)]))):
+            with patch.dict(field,values):
+                current=dict(local=data["local"])
+                parent.reserve_readers(self.job,current,[])
+                self.assertNotIn("staggerSmall",current)
+                self.assertEqual(current["bufferLanes"],2)
+        parent.reserve_readers(self.job,data,[dict(step="download",bufferLanes=2)])
+        self.assertEqual(data["bufferLanes"],1)
+        for row in data["local"]["batch"]["documents"]:
+            row.pop("parentcount")
+        self.assertFalse(parent.stagger_small(data,[]))
+
+    def test_download_pause_and_admission_lag_use_existing_package_state_only(self):
+        data=dict(due=114,downloadPausedAt=100)
+        worker.record_resume(data,122)
+        self.assertEqual(data["resumeSeconds"],dict(count=1,held=14,late=8))
+        worker.record_resume(data,150)
+        self.assertNotIn("downloadPausedAt",data)
+        data.update(due=141,downloadPausedAt=140)
+        worker.record_resume(data,146)
+        self.assertEqual(data["resumeSeconds"],dict(count=2,held=15,late=13))
+
     def test_active_publication_yields_at_ten_percent_and_rechecks_after_reset(self):
         data=self.group()
         local=data["local"]
