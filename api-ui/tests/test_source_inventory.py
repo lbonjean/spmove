@@ -53,10 +53,20 @@ class InventoryTests(unittest.TestCase):
         from unittest.mock import Mock
         graph=Source()
         graph.open=Mock()
-        with self.assertRaisesRegex(ValueError,"Revision size changed"):
+        with self.assertRaisesRegex(ValueError,"Revision size changed") as mismatch:
             inventory(graph,"site","library","item",mode="current",expected_etag="same",
                       scanned=dict(id="item",etag="same",versions=[dict(bytes=3)]))
+        self.assertEqual(mismatch.exception.observation,"version-list")
         graph.open.assert_not_called()
+
+    def test_distinguish_content_length_from_version_metadata_before_staging(self):
+        from source_inventory import RevisionSizeMismatch
+        for data in (b"short",b"much longer"):
+            graph=Source()
+            graph.payloads["/content"]=data
+            with self.assertRaises(RevisionSizeMismatch) as mismatch:
+                inventory(graph,"site","library","item",mode="current")
+            self.assertEqual(mismatch.exception.observation,"content")
 
     def test_staged_path_lookup_preserves_full_history_hashing_and_live_postcheck(self):
         from unittest.mock import Mock

@@ -82,7 +82,7 @@ class Trial:
             reads = vars(pressure).get("destination_reads") if pressure else None
             if (reads is not None and category == "destination-info" and not etag
                     and url.startswith(GRAPH + "/drives/") and operation in (
-                        "destination-item", "sample-versions", "destination-path",
+                        "destination-item", "sample-versions", "destination-path", "plan-folder",
                         "read-staged-file", "published-revisions")):
                 return reads.get(url, token, pressure)
             with self.http.open(request, timeout=60) as response:
@@ -469,6 +469,9 @@ class Trial:
         if isinstance(logs, dict):
             logs = logs["results"]
         events = [json.loads(e) if isinstance(e, str) else e for e in logs]
+        if "service_clock" in vars(self):
+            from import_clock import observe
+            observe(self.service_clock,job_id,events)
         issues = [e for e in events if e.get("Event") in ("JobFatalError", "JobError", "JobWarning")]
         def summary(event):
             text = str(event.get("Message") or event.get("ErrorMessage") or event.get("ErrorCode") or "unspecified")

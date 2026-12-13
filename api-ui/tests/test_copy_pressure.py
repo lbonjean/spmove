@@ -48,15 +48,19 @@ class PressureTests(TestCase):
                 def clients():
                     yield blobs,Mock()
                 def attempt(job,save):
+                    self.assertIs(job.guard.pressure.destination_reads,reads.return_value)
                     job.guard.pressure.observe(code,{"Retry-After":"225"})
                     job.guard.pressure.check()
                 before=datetime.now(timezone.utc)
                 with patch.dict("os.environ",AzureWebJobsStorage__accountName="test"),patch(
-                        "pipeline_store.throttle") as throttle,patch("job_worker.clients",clients),patch.object(
+                        "pipeline_store.throttle") as throttle,patch("job_worker.clients",clients),patch(
+                        "graph_metadata.DestinationReads") as reads,patch.object(
                         LibraryJob,"step",autospec=True,side_effect=attempt) as step:
                     run_job(state["job"])
                     run_job(state["job"])
                     step.assert_called_once()
+                    reads.return_value.close.assert_called_once()
+                    self.assertFalse(hasattr(step.call_args.args[0].guard.pressure,"destination_reads"))
                     throttle.assert_called_once_with(step.call_args.args[0],225)
                 saved=blobs.get_container_client("spmove-job-"+state["job"]).metadata
                 self.assertEqual(saved["parallel"],"4")

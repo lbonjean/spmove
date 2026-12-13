@@ -568,3 +568,13 @@ At 08:38:09 UTC four packages were ready. Two contained 249 documents each with 
 The baseline showed five gaps of 30 to 109 seconds from observed completion to the next acknowledgement between 08:25 and 08:39, including Worker deployments. Acknowledgements overlapped from 08:39:13 through 08:44. The polling interval can conceal real idle time. Three new DOCX failures all showed a different source ETag and size on read-only inspection. The coordinator enabled its existing bounded preflight on unassigned DOCX files. No closed failures were replayed. All 377 Python tests and strict change validation passed.
 
 Worker publication succeeded at 08:45:11 UTC with the five stage triggers and the parent coordinator registered.
+
+## 13 December 2026 — Distinguishing service activity from polling
+
+Over 30 minutes at 08:45 UTC the coordinator had a p95 execution time of 32.931 seconds. Application Insights reported zero failed executions and zero request URLs with query strings in the inspected categories. Five of six closed size discrepancies (three DOCX, one XLSX, one XLSM) already had a path check before dispatch. The checks did not record why the original observations were retained. All six subsequently showed changed source size and ETag. Track the first divergence from the original version list or the actual payload and retain only a bounded preflight category. No extra reads for these measurements.
+
+The [SharePoint Migration Job Progress API](https://learn.microsoft.com/en-us/sharepoint/dev/apis/migration-job-progress-api-reference) returns job events with service times. Capture only the three boundaries, with the matching job ID. Report durations within this clock. Ignore missing, duplicate conflicting or retried intervals for occupancy. The previous apparent overlap since 08:39:13 included both service queue time and delayed status checks.
+
+In a simulated history pass over 34 identical single-version copies, 34 destination lookups produced 34 skips without starting an import. In a separate fixture 32 matched, one needed an additional revision and one needed a different native label. Only these two entered staging. A changed or missing source identity prevents the early skip. The active current job remains separate. All 382 Python tests passed.
+
+The Worker deployed successfully at 08:52:51 UTC. The published SWA showed 40,375 creations, 120 failures, four skips and zero conflicts. The hourly rate was 142.1 documents per minute and 2.00 GB per hour, with 2.77 GB per hour overall.

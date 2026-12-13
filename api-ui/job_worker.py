@@ -241,7 +241,16 @@ def run_job(job_id):
                             save(phase,**changes)
                             trial.state.update(changes)
                     trial.pipeline_enabled = bool(state.get("sync") and os.environ.get("AzureWebJobsStorage__accountName"))
-                    trial.step(save)
+                    if delivery is not None and trial.pipeline_enabled:
+                        from graph_metadata import DestinationReads
+                        pressure.destination_reads = DestinationReads()
+                        try:
+                            trial.step(save)
+                        finally:
+                            pressure.destination_reads.close()
+                            del pressure.destination_reads
+                    else:
+                        trial.step(save)
                     # The output binding sends one UUID only after the finally block
                     # releases the lease. The timer still recovers lost deliveries.
                     if (delivery and getattr(trial,"continue_ready",False)

@@ -124,6 +124,7 @@ class DestinationTests(unittest.TestCase):
         self.assertEqual(err.exception.code,"HTTP404")
         response.status=200
         self.assertEqual(worker.request("destination-item",url),{"id":"a"})
+        self.assertEqual(worker.request("plan-folder",url),{"id":"a"})
         from unittest.mock import MagicMock
         worker.http=MagicMock()
         worker.http.open.return_value.__enter__.return_value.status=204
@@ -137,7 +138,7 @@ class DestinationTests(unittest.TestCase):
         reads.close()
         conn.close.assert_called_once()
         connect.assert_called_once()
-        self.assertEqual(conn.request.call_count,3)
+        self.assertEqual(conn.request.call_count,4)
         self.assertTrue(all(c.args==("GET","/v1.0/drives/b/items/a") for c in conn.request.call_args_list))
 
     @patch("graph_metadata.HTTPSConnection")

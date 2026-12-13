@@ -6,6 +6,7 @@ from uuid import UUID
 from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
 
 import library_package
+from copy_timing import timed
 import history_packages
 import pipeline_buffer as buffer
 import pipeline_store as store
@@ -54,6 +55,16 @@ def resume_tail(job,progress):
     return False
 
 
+def select_package(planner,progress,scratch,rows,limit,skip_existing):
+    """Measure coordinator selection only, without emitting per-file request logs."""
+    stats=None
+    if planner.state.get("sync")=="current":
+        stats=progress["sync"].setdefault("planning",{})
+        stats["attempts"]=stats.get("attempts",0)+1
+    with timed(stats,"elapsed"):
+        return library_package.start(planner,scratch,rows,limit=limit,skip_existing=skip_existing)
+
+
 def plan(job,progress,rows):
     """Choose disjoint chunks before any worker can publish. Existing targets stay serial."""
     if (not getattr(job,"pipeline_enabled",False) or "package" in progress or "pipeline" in progress
@@ -96,7 +107,7 @@ def plan(job,progress,rows):
             available.append(row)
             if not current and len(available)>=limit:
                 break
-        if not library_package.start(planner,scratch,available,limit=limit,skip_existing=current):
+        if not select_package(planner,progress,scratch,available,limit,current):
             break
         group=scratch.pop("package")
         selected.append(group)
@@ -215,7 +226,7 @@ def refill(job,progress,*,look_ahead=False):
             row.pop("serial")
     elif job.state.get("sync")=="current":
         refresh_candidates(job,progress,available[:limit])
-    started=library_package.start(planner,scratch,available,limit=limit,skip_existing=True)
+    started=select_package(planner,progress,scratch,available,limit,True)
     if splitting:
         for row in available:
             if row["id"] not in scratch["outcomes"] and not row.get("serial"):

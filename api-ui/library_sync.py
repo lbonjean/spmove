@@ -421,7 +421,16 @@ def run(job, save):
             elif identity not in outcomes:
                 with copy_timing.timed(stats,"targetlookup"):
                     remaining = batch["documents"][position:]
-                    if history_packages.plan(job,progress,remaining,settings) or pipeline_parent.plan(job,progress,remaining):
+                    if history_packages.plan(job,progress,remaining,settings):
+                        pipeline_parent.reconcile(job,progress,save)
+                        return
+                    if outcomes.get(identity,{}).get("outcome")=="skipped":
+                        job.checkpoint(progress)
+                        if time.monotonic()-last_report >= 20:
+                            report(save,progress)
+                            last_report=time.monotonic()
+                        continue
+                    if pipeline_parent.plan(job,progress,remaining):
                         pipeline_parent.reconcile(job,progress,save)
                         return
                     started = library_package.start(job,progress,remaining)

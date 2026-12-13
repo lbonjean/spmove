@@ -91,11 +91,15 @@ def refresh_candidates(job,progress,rows):
                 or parent.get("driveId")!=drive or parent.get("id")!=row["deltaparent"]
                 or not isinstance(item.get("file"),dict) or "remoteItem" in item
                 or type(item.get("size")) is not int or item["size"]<0
-                or not item.get("eTag") or item["eTag"]==row["etag"]):
+                or not item.get("eTag")):
+            row["sizeObservation"]="unconfirmed"
+            continue
+        if item["eTag"]==row["etag"]:
+            row["sizeObservation"]="same" if item["size"]==row["versions"][0]["bytes"] else "inconsistent"
             continue
         # No work identity has been dispatched. Plan with the current size,
         # keeping the usual post-download, dispatch and publication checks.
-        row.update(priorETag=row["etag"],etag=item["eTag"],versions=[{"bytes":item["size"]}])
+        row.update(sizeObservation="refreshed",priorETag=row["etag"],etag=item["eTag"],versions=[{"bytes":item["size"]}])
 
 
 def observe(reader,drive,row):

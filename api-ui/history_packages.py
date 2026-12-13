@@ -1,12 +1,14 @@
 """Stage history upgrades together. Only the leased parent may swap an old copy."""
 from copy import copy
 from time import monotonic
+from urllib.error import HTTPError
 from urllib.parse import unquote
 from uuid import UUID, uuid5
 
 from library_inventory import compatible
 from library_package import volume
 from pipeline_buffer import download_limit
+from source_inventory import GRAPH,segment
 import replacement
 from trial_import import TrialError
 
@@ -16,7 +18,7 @@ def plan(job,progress,rows,settings):
     if (job.state.get("sync")!="history" or job.state.get("versionmode")!="history"
             or not getattr(job,"pipeline_enabled",False) or job.state.get("limited")
             or "pipeline" in progress or "package" in progress or not rows
-            or len(rows[0]["versions"])<2 or not progress.get("inline")
+            or not progress.get("inline")
             or any(r.get("previous") and not r.get("outcome") for r in progress["outcomes"].values())):
         return False
     from library_sync import ensure_folder
@@ -26,7 +28,7 @@ def plan(job,progress,rows,settings):
     total=count=0
     deadline=min(monotonic()+20,vars(job).get("read_deadline",float("inf")))
     trust=vars(job).get("transfer_limits",{}).get("trustImport") is True
-    for row in rows:
+    for row in rows[:64]:
         key=row["id"]
         path=row["path"]
         leaf=path.rsplit("/",1)[-1].casefold()
@@ -34,7 +36,7 @@ def plan(job,progress,rows,settings):
         revisions=len(row["versions"])
         if monotonic()>=deadline:
             break
-        if (key in progress["outcomes"] or row.get("serial") or revisions<2 or revisions>100
+        if (key in progress["outcomes"] or row.get("serial") or not revisions or revisions>100
                 or size>100_000_000 or path.casefold() in used or not compatible([row],settings,"history")):
             if not groups:
                 return False
@@ -48,12 +50,31 @@ def plan(job,progress,rows,settings):
         folder=progress["folders"][parent]
         if not folder.get("id") or folder.get("blocked"):
             break
-        existing=job.optional_item(path)
         outcome={}
-        if existing:
-            replacement.classify(job,row,existing,outcome)
+        try:
+            existing=job.optional_item(path)
+            if existing:
+                replacement.classify(job,row,existing,outcome)
+            if outcome.get("outcome")=="skipped" and not row.get("deltaparent"):
+                # The source snapshot may have aged during earlier imports.
+                # Only a fresh check and the ordinary destination proof permit a skip.
+                url=GRAPH+"/drives/"+segment(job.state["sourcedrive"])+"/items/"+segment(key)
+                item=job.source().metadata(url+"?$select=id,eTag")
+                if item.get("id")==key and row.get("etag") and item.get("eTag")==row["etag"]:
+                    progress["outcomes"][key]=outcome
+                    continue
+                break
+        except HTTPError as error:
+            if error.code not in (400,403,404):
+                raise
+            error.close()
+            break
+        except TrialError as error:
+            if error.code not in ("HTTP400","HTTP403","HTTP404","DestinationParentMismatch"):
+                raise
+            break
         if not outcome.get("previous"):
-            # Ordinary processing will recheck any skip, edit or missing item.
+            # Ordinary processing rechecks edits and missing items.
             if not groups:
                 return False
             continue

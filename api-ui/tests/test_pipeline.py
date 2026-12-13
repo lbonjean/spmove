@@ -44,6 +44,10 @@ class PipelineTests(TestCase):
         self.group()
         plans=self.progress["pipeline"]
         self.assertEqual(len(plans),2)
+        stats=self.job.progress()["sync"]["planning"]
+        self.assertEqual(set(stats),{"attempts","elapsed"})
+        self.assertEqual(stats["attempts"],2)
+        self.assertGreater(stats["elapsed"],0)
         self.assertTrue(set(plans[0]["ids"]).isdisjoint(plans[1]["ids"]))
         self.assertIn("pipeline",self.job.progress())
         with patch.object(store,"send") as send:
@@ -130,6 +134,32 @@ class PipelineTests(TestCase):
             store.send(self.job.credential,self.uid,data["key"],"status",15.2)
             queue.return_value.__enter__.return_value.send_message.assert_called_once_with(
                 self.uid+"/"+data["key"],visibility_timeout=16)
+
+    def test_service_clock_tracks_only_this_import_across_status_deliveries(self):
+        data=self.group()
+        data.update(step="status")
+        uid=str(uuid4())
+        state=dict(data["local"]["outcomes"]["0"]["import"],phase="submitted",importid=uid)
+        data["local"]["package"]["import"]=state
+        def event(name,stamp):
+            return dict(JobId=uid,Time="12/13/2026 10:"+stamp,Event=name,Message="private")
+        queued=event("JobQueued","10:50.123")
+        start=event("JobStart","11:30.123")
+        end=event("JobEnd","11:38.100")
+        with patch.object(Package,"request",side_effect=[
+                dict(Logs=[queued,dict(start,JobId=str(uuid4())),dict(start,Time="invalid")],NextToken=7),
+                dict(Logs=[queued,json.dumps(start),end])]) as poll:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            self.assertEqual(data["serviceClock"],{"JobQueued":"2026-12-13T10:10:50.123"})
+            self.assertEqual(steps.advance(self.job,data,Mock()),("readback",0))
+            self.assertEqual(poll.call_count,2)
+        self.assertEqual(data["serviceClock"],dict(JobQueued="2026-12-13T10:10:50.123",
+            JobStart="2026-12-13T10:11:30.123",JobEnd="2026-12-13T10:11:38.100"))
+        from import_clock import observe
+        for extra in (dict(start,TotalRetryCount="1"),event("JobStart","11:31.123"),event("JobEnd","11:00.123")):
+            clock={}
+            observe(clock,uid,[start,extra])
+            self.assertTrue(clock["ambiguous"])
 
     def test_nonoverlapping_allocation_and_shared_backoff(self):
         self.assertEqual(store.reserve(self.job,45,20),45)
@@ -1200,7 +1230,7 @@ class PipelineTests(TestCase):
         self.job.guard=Mock()
         def read(reader,site,drive,item,**kwargs):
             if item==first:
-                raise ValueError("Revision size changed or transfer was incomplete")
+                raise steps.RevisionSizeMismatch(before_content=True)
             return dict(siteId=site,driveId=drive,itemId=item,revisions=[dict(label="1.0",bytes=3)])
         with patch.object(steps,"inventory",side_effect=read),patch.object(Trial,"stage_private"),patch.object(Trial,"submit") as submit:
             self.assertEqual(steps.advance(self.job,data,Mock()),("package",0))
@@ -1224,6 +1254,7 @@ class PipelineTests(TestCase):
         self.assertFalse(parent.reconcile(self.job,self.progress,self.save))
         self.assertEqual(self.progress["outcomes"][first]["outcome"],"failed")
         self.assertEqual(self.progress["outcomes"][first]["reason"],"IncompleteRevision")
+        self.assertEqual(self.progress["outcomes"][first]["sizeMismatchAt"],"version-list")
         self.assertFalse(self.rows[0]["workid"].endswith("/individual"))
         self.assertEqual(sum(r.get("outcome")=="created" for r in self.progress["outcomes"].values()),len(assigned)-1)
 

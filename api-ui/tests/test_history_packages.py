@@ -90,6 +90,56 @@ class HistoryPackagesTests(TestCase):
         self.assertFalse(self.plan())
         self.assertNotIn("pipeline",self.progress)
 
+    def singles(self):
+        for row in self.rows:
+            row["versions"]=row["versions"][:1]
+            blob=self.job.baseline_blob(row,"current")
+            proof=json.loads(blob.download_blob().readall())
+            proof["destinationlabel"]="3.0"
+            blob.upload_blob(json.dumps(proof).encode(),overwrite=True)
+        self.job.source.return_value.metadata.side_effect=lambda url: dict(
+            id=url.split("/items/")[1].split("?")[0],eTag="src-tag")
+
+    def test_skip_matching_singletons_and_queue_only_required_history(self):
+        self.singles()
+        self.rows[5]["versions"].append(dict(label="2.0",bytes=3,authorId="author",utc="time"))
+        self.rows[9]["versions"][0]["label"]="4.0"
+        self.assertTrue(self.plan())
+        progress=self.job.progress()
+        self.assertEqual(progress["pipeline"][0]["ids"],["5","9"])
+        self.assertEqual(len(progress["outcomes"]),32)
+        self.assertTrue(all(o["outcome"]=="skipped" for o in progress["outcomes"].values()))
+        self.assertEqual(self.job.optional_item.call_count,34)
+        self.assertEqual(self.job.source.return_value.metadata.call_count,32)
+        self.job.request.assert_not_called()
+
+    def test_matching_history_run_checks_each_path_once_and_never_opens_import(self):
+        self.singles()
+        self.progress["batch"]["end"]="end"
+        self.job.checkpoint(self.progress)
+        with patch.object(sync,"claim_destination"),patch.object(sync,"promote"),patch.object(
+                sync,"apply_folders",return_value=True),patch.object(parent,"plan") as new,patch.object(
+                sync.library_package,"start") as start,patch.object(Trial,"submit") as submit:
+            sync.run(self.job,Mock())
+            new.assert_not_called()
+            start.assert_not_called()
+            submit.assert_not_called()
+        self.assertEqual(self.job.optional_item.call_count,34)
+        self.assertEqual(self.job.progress()["sync"]["skipped"],34)
+
+    def test_source_change_after_snapshot_prevents_history_skip(self):
+        self.singles()
+        self.job.source.return_value.metadata.side_effect=None
+        for result in (dict(id="0",eTag="changed"),dict(id="other",eTag="src-tag"),{}):
+            self.job.source.return_value.metadata.return_value=result
+            self.assertFalse(self.plan())
+            self.assertFalse(self.progress["outcomes"])
+        from urllib.error import HTTPError
+        self.job.source.return_value.metadata.side_effect=HTTPError("url",429,"wait",{},None)
+        with self.assertRaises(HTTPError):
+            self.plan()
+        self.assertFalse(self.progress["outcomes"])
+
     def test_identity_change_and_missing_staging_evidence_block_handoff(self):
         data=self.stage()
         for change in ("changed-path","unconfirmed","missing-proof","partial","wrong-child","changed-mode"):

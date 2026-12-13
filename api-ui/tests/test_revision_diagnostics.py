@@ -51,6 +51,11 @@ class SizeChecks(TestCase):
             candidate=dict(row)
             refresh_candidates(job,p,[candidate])
             self.assertEqual(candidate["etag"],"original")
+            self.assertEqual(candidate["sizeObservation"],"inconsistent" if "eTag" in change else "unconfirmed")
+        read.return_value=dict(item,eTag="original",size=3)
+        candidate=dict(row)
+        refresh_candidates(job,p,[candidate])
+        self.assertEqual(candidate["sizeObservation"],"same")
         read.reset_mock()
         read.return_value=item
         refresh_candidates(job,p,[row])
@@ -58,6 +63,7 @@ class SizeChecks(TestCase):
         read.assert_called_once()
         self.assertIn("/drives/drive/root:/folder/a.xlsx?",read.call_args.args[0])
         self.assertEqual((row["etag"],row["priorETag"],row["versions"]),("fresh","original",[{"bytes":5}]))
+        self.assertEqual(row["sizeObservation"],"refreshed")
         self.assertEqual(p["outcomes"],{})
 
     def setUp(self):

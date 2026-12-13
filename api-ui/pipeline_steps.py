@@ -9,7 +9,7 @@ import download_check
 from copy_timing import timed
 from graph_metadata import readers
 from library_package import Package, publish_ready
-from source_inventory import GRAPH,inventory,segment,validate_drive
+from source_inventory import GRAPH,RevisionSizeMismatch,inventory,segment,validate_drive
 from trial_import import TrialError
 
 
@@ -78,6 +78,8 @@ def download(package):
             code=READ_ERRORS.get(str(exc))
             if not code or mode!="current" or package.job_owner.state.get("sync")!="current":
                 raise
+            if isinstance(exc,RevisionSizeMismatch):
+                package.progress["outcomes"][key]["sizeMismatchAt"]=exc.observation
             return code
     with readers(source) as metadata, ThreadPoolExecutor(max_workers=3) as uploads:
         with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
@@ -215,6 +217,7 @@ def advance(job,data,save):
     if step=="status":
         if state["phase"]=="submitted":
             package.status_only=True
+            package.service_clock=data.setdefault("serviceClock",{})
             data["polls"]=data.get("polls",0)+1
             package.verify(update)
         if state["phase"]=="submitted":

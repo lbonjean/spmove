@@ -17,6 +17,14 @@ from uuid import UUID
 GRAPH = "https://graph.microsoft.com/v1.0"
 
 
+class RevisionSizeMismatch(ValueError):
+    """Keep the original classification while identifying the first divergent read."""
+
+    def __init__(self, *, before_content):
+        super().__init__("Revision size changed or transfer was incomplete")
+        self.observation = "version-list" if before_content else "content"
+
+
 class DownloadRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         if urllib.parse.urlsplit(newurl).scheme != "https":
@@ -292,7 +300,7 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
     for index, version in enumerate(versions):
         label = version["id"]
         if index == 0 and version["size"] != before["size"]:
-            raise ValueError("Revision size changed or transfer was incomplete")
+            raise RevisionSizeMismatch(before_content=True)
         author = revision_identity(graph, item, version)
         instant = utc_instant(version["lastModifiedDateTime"])
         url = item + ("/content" if index == 0 else f"/versions/{segment(label)}/content")
@@ -309,7 +317,7 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
                 size += len(chunk)
                 if current_blocks is not None and mode=="current" and cached is None:
                     if size>version["size"]:
-                        raise ValueError("Revision size changed or transfer was incomplete")
+                        raise RevisionSizeMismatch(before_content=False)
                     current_blocks.write(chunk)
                 if cached is not None and size <= version["size"]:
                     cached.extend(chunk)
@@ -317,7 +325,7 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
             buffer["payloads"][url] = bytes(cached)
             buffer["remaining"] -= size
         if size != version["size"]:
-            raise ValueError("Revision size changed or transfer was incomplete")
+            raise RevisionSizeMismatch(before_content=False)
         rows.append(dict(label=label, utc=instant,
                          bytes=size, **(dict(trustImport=True) if trust_import else dict(sha256=digest.hexdigest())), **author))
     return rows
