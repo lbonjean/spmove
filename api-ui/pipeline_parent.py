@@ -14,6 +14,7 @@ import pipeline_buffer as buffer
 import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
 from revision_diagnostics import refresh_candidates
+from staging_names import notebook
 from trial_import import TrialError
 
 
@@ -236,7 +237,8 @@ def refill(job,progress,*,look_ahead=False,pending=()):
     # Keep protected paths with the serial owner without cutting a package
     # short or probing the same existing file on every refill.
     limit=library_package.CURRENT_ITEMS if job.state.get("sync")=="current" else 100
-    can_extend=look_ahead and not splitting and job.state.get("sync")=="current"
+    can_extend=(look_ahead and not splitting and job.state.get("sync")=="current"
+                and not notebook(available[0]["path"]))
     if (can_extend and len(available)<limit
             and sum(map(library_package.volume,available))<library_package.FILL_TARGET):
         # Even if every path is absent, this page cannot fill the package.
@@ -264,8 +266,10 @@ def refill(job,progress,*,look_ahead=False,pending=()):
         return False
     if can_extend:
         selected=set(scratch["package"]["ids"])
-        used=sum(library_package.volume(row) for row in available if row["id"] in selected)
-        if len(selected)<limit and used<library_package.FILL_TARGET and buffer.extend(job,progress,pending):
+        chosen=[row for row in available if row["id"] in selected]
+        if (len(selected)<limit and not notebook(chosen[0]["path"])
+                and sum(map(library_package.volume,chosen))<library_package.FILL_TARGET
+                and buffer.extend(job,progress,pending)):
             # The scratch plan has no durable ID or notification yet. Replan
             # against the enlarged batch and recheck all destination paths.
             return True

@@ -3,8 +3,12 @@ import re
 from uuid import UUID, uuid5
 
 
+def notebook(name):
+    return name.casefold().endswith((".one",".onetoc2",".onetemp"))
+
+
 def eligible(name):
-    return (not name.casefold().endswith((".one",".onetoc2",".onetemp"))
+    return (not notebook(name)
             and re.search(r"\.[a-zA-Z0-9]{1,16}\Z",name) is not None)
 
 

@@ -9,6 +9,7 @@ from trial_import import Trial, TrialError
 import library_document
 from copy_timing import timed
 from copy_pressure import width
+from staging_names import notebook
 
 
 # Stay strictly below both Migration API package recommendations.
@@ -30,6 +31,8 @@ def candidates(rows, limit=16):
         size += volume(row)
         if name in names or count > max(100,limit) or size > 100_000_000 or len(chosen) == limit:
             break
+        if notebook(name):
+            return chosen or [row]
         chosen.append(row)
         names.add(name)
     return chosen
@@ -49,7 +52,11 @@ def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS):
     if lead is None:
         return []
     rows=rows[lead:]
-    ordered=sorted(rows[1:],key=volume,reverse=True)
+    # Bound the impact of a rejected notebook component to that one file.
+    # Other components stay available for subsequent selections.
+    if notebook(rows[0]["path"]):
+        return [rows[0]] if limit else []
+    ordered=sorted((r for r in rows[1:] if not notebook(r["path"])),key=volume,reverse=True)
     room=CURRENT_BYTES-volume(rows[0])
     # Look for a pair that uses more space than the largest single fit.
     left,right=0,len(ordered)-1

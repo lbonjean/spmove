@@ -82,6 +82,22 @@ class HistoryPackagesTests(TestCase):
         self.job.request.assert_not_called()
         self.assertFalse(parent.refill(self.job,self.progress))
 
+    def test_history_keeps_notebook_proof_and_revisions_in_an_independent_package(self):
+        row=self.rows[0]
+        old=row["path"]
+        row["path"]="first.ONE"
+        self.targets[row["path"]]=self.targets.pop(old)
+        proof=dict(sourceetag="src-tag",destinationid="old-0",destinationetag="original")
+        self.job.baseline_blob(row,"current").upload_blob(json.dumps(proof).encode(),overwrite=True)
+        self.assertTrue(self.plan())
+        first,second=self.progress["pipeline"]
+        self.assertEqual(first["ids"],["0"])
+        self.assertEqual(first["upgrades"],{"0":dict(id="old-0",etag="original")})
+        self.assertEqual(second["ids"],[str(i) for i in range(1,17)])
+        data=parent.initial(self.job,self.progress,first)
+        self.assertEqual(data["local"]["batch"]["documents"],[row])
+        self.assertTrue(data["local"]["package"]["historyStaging"])
+
     def test_no_upgrade_without_unchanged_proof_or_outside_full_history(self):
         for state in (dict(sync="changes"),dict(sync="current"),dict(versionmode="current"),dict(limited="quota")):
             with patch.dict(self.job.state,state):

@@ -593,6 +593,28 @@ class PipelineTests(TestCase):
             self.assertEqual(child.state["file"],leaf)
             self.assertEqual(names[i],leaf if i<2 else "spmove-"+str(uuid5(UUID(child.job),leaf))+"."+leaf.split(".")[-1])
 
+    def test_isolate_each_notebook_component_and_keep_the_ordinary_batch_full(self):
+        from library_package import candidates
+        self.rows[7:]=[]
+        for row,suffix in zip(self.rows[1:5],(".ONE",".onetoc2",".OneTemp",".onepkg")):
+            row["path"]+=suffix
+        self.assertEqual(candidates(self.rows),self.rows[:1])
+        self.assertEqual(candidates(self.rows[1:]),self.rows[1:2])
+        self.job.transfer_limits=dict(download=3,upload=4,trustImport=True)
+        first=self.group()
+        with patch.object(parent.buffer,"extend") as extend:
+            for _ in range(2):
+                self.assertTrue(parent.refill(self.job,self.progress,look_ahead=True))
+            self.assertFalse(parent.refill(self.job,self.progress,look_ahead=True))
+            extend.assert_not_called()
+        groups=self.progress["pipeline"]
+        self.assertEqual([g["ids"] for g in groups],[["0","4","5","6"],["1"],["2"],["3"]])
+        self.assertEqual(first["key"],groups[0]["child"])
+        for group in groups:
+            data=parent.initial(self.job,self.progress,group)
+            self.assertTrue(worker.bound(self.job,data,data["key"]))
+            self.assertTrue(all(o["import"]["trustImport"] for o in data["local"]["outcomes"].values()))
+
     def test_refill_never_aliases_notebooks_or_identical_paths(self):
         from library_package import current_candidates
         from staging_names import assign,alias

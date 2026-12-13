@@ -3,6 +3,7 @@ from collections import Counter
 import json
 from time import monotonic
 from azure.core.exceptions import ResourceNotFoundError
+from staging_names import notebook
 
 
 STAGES = ("download","package","import","preparing","service")
@@ -46,7 +47,7 @@ def public_issue(metadata):
 def notebook_delta(documents,outcomes):
     count = 0
     for row in documents:
-        if not row.get("path","").casefold().endswith((".one",".onetoc2",".onetemp")):
+        if not notebook(row.get("path","")):
             continue
         result = outcomes.get(row["id"],{})
         # Only failed notebook rows can be carried from a sealed page. An

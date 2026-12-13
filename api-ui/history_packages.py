@@ -9,6 +9,7 @@ from library_inventory import compatible
 from library_package import volume
 from pipeline_buffer import download_limit
 from source_inventory import GRAPH,segment
+from staging_names import notebook
 import replacement
 from trial_import import TrialError
 
@@ -23,6 +24,7 @@ def plan(job,progress,rows,settings):
         return False
     from library_sync import ensure_folder
     groups=[]
+    isolated=False
     names=set()
     used=set()
     total=count=0
@@ -41,7 +43,7 @@ def plan(job,progress,rows,settings):
             if not groups:
                 return False
             continue
-        new_group=(not groups or leaf in names or count+revisions>100
+        new_group=(not groups or isolated or notebook(leaf) or leaf in names or count+revisions>100
                    or total+size>100_000_000 or len(groups[-1]["ids"])>=16)
         if new_group and len(groups)>=min(2,download_limit(job)):
             break
@@ -85,6 +87,7 @@ def plan(job,progress,rows,settings):
         if new_group:
             child=str(uuid5(UUID(job.job),"package/"+row["workid"]))
             groups.append(dict(child=child,ids=[],upgrades={},trustImport=trust))
+            isolated=notebook(leaf)
             names.clear()
             total=count=0
         groups[-1]["ids"].append(key)
