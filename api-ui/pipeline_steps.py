@@ -82,6 +82,9 @@ def download(package):
                         interrupted[item]=record
                         return "paused"
                 raise
+            finally:
+                if blocks is not None and "first_interruption" in vars(blocks):
+                    package.progress["outcomes"][item].setdefault("firstInterruption",blocks.first_interruption)
             if blocks is not None and getattr(blocks,"source_responses",None):
                 package.progress["outcomes"][item]["sourceResponses"]=blocks.source_responses
                 if item in paused:
@@ -183,6 +186,8 @@ def download(package):
 
 
 READ_ERRORS={
+    "Source file flagged by provider":"SourceMalwareFlag",
+    "Source operation pending":"SourcePendingOperations",
     "Revision size changed or transfer was incomplete":"IncompleteRevision",
     "Source file changed during inventory":"RevisionChanged",
     "Missing or duplicate source revisions":"InvalidRevisionList",
@@ -356,6 +361,9 @@ def publish(job,progress):
     rows=progress["batch"]["documents"]
     outcomes=progress["outcomes"]
     pressure=getattr(getattr(job,"guard",None),"pressure",None)
+    # Read a short run of siblings together while respecting the two or
+    # three target lanes and each group's own durable intent checkpoint.
+    source_window={}
     for i,row in enumerate(rows):
         if outcomes[row["id"]].get("outcome"):
             continue
@@ -365,7 +373,7 @@ def publish(job,progress):
         if until>time():
             return max(1,until-time())
         recover_publication(job,progress,pressure)
-        if not publish_ready(job,progress,rows[i:i+3]):
+        if not publish_ready(job,progress,rows[i:i+10],source_window=source_window):
             job.process_document(row,progress)
         job.checkpoint(progress)
     return 0

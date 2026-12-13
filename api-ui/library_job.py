@@ -428,12 +428,19 @@ class LibraryJob(Trial):
         if row.get("deltaparent"):
             fields += ",id,name,parentReference,file,remoteItem,size"
         url = GRAPH + "/drives/" + segment(self.state["sourcedrive"]) + "/items/" + segment(row["id"]) + "?$select=" + fields
-        with timed(vars(self).get("publication_times"),"pubsource"):
-            source = self.source()
-            pressure = getattr(source,"pressure",None)
-            pool = vars(pressure).get("source_reads") if pressure else None
-            current = pool.metadata(source,url) if pool is not None else source.metadata(url)
-        if current["eTag"] != row["etag"] or not matches_delta_file(row,current,self.state["sourcedrive"]):
+        from dispatch_check import fresh_publication
+        fresh=(already_verified and outcome.get("publishing") and not outcome.get("previous")
+               and outcome["import"].get("trustImport") is True and fresh_publication(self,row))
+        if fresh:
+            self.used_publication_source=True
+        else:
+            with timed(vars(self).get("publication_times"),"pubsource"):
+                source = self.source()
+                pressure = getattr(source,"pressure",None)
+                pool = vars(pressure).get("source_reads") if pressure else None
+                current = pool.metadata(source,url) if pool is not None else source.metadata(url)
+            fresh=current["eTag"]==row["etag"] and matches_delta_file(row,current,self.state["sourcedrive"])
+        if not fresh:
             if outcome.get("previous", {}).get("parked"):
                 replacement.restore(self, progress, row)
             if outcome.get("child"):

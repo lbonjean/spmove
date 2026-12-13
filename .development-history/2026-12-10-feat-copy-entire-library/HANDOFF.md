@@ -1,6 +1,19 @@
-# Session handoff — 2026-12-12
+# Session handoff — SPMove
 
-## Resume here
+## Resume the ITCE rehearsal
+
+Check the published SWA and the current conversation before taking any action. Work in `/spmove` on `feat/copy-entire-library` with the active OpenSpec change `copy-entire-library`. Consult [the latest measurements](research/library-copy.md) and [the acceptance checklist](../../openspec/changes/copy-entire-library/tasks.md). The earlier setup record below predates the queue implementation and the live run.
+
+- Use the persistent Belgian Playwright profile with the published SWA. Select the matching existing account if available. The user completes authentication and MFA. Do not copy tokens, cookies, callback URLs, credentials or sensitive file data into output or version control.
+- The source site is `https://itcebvba.sharepoint.com/sites/ITCE`. Match the library by the exact URL segment `Gedeelde%20%20documenten` with **two spaces**. The destination site is `https://lubon2.sharepoint.com/sites/testmove`.
+- As of 2026-12-13 at 21:47 UTC, current-only rehearsal `42c37022-dac2-40ff-b427-4b0463d6fa31` was running to **ITCE - Gedeelde documenten**. The SWA accepted four simultaneous downloads and six imports. Use the live status to decide whether any action is appropriate.
+- The UI returned five libraries on each side and passed both access checks. **ITCE - Gedeeld - Eindtest** is a distinct, existing library. It was selected without submission. The operator permits switching only once reliability has been demonstrated. Source interruptions and live history validation remain open. Do not assume the target is empty. Do not run competing copies.
+- The approved plan starts with the current versions and follows with complete applicable histories in the same library. Only an unchanged, verified SPMove baseline may qualify for conditional replacement. Preserve external changes and prior failures. Investigate aggregate failure patterns and prevent recurrence on new work. Never relaunch failed documents. Do not infer completion of a history pass from a current-only run.
+- Use the published controls to adjust rates. Keep the operator's metadata assurance choice. No independent content downloads on the target. Track the full trailing hour and whole job, plus confirmed SharePoint service time. Keep imports supplied within both quotas. One withheld status fault still consumes an admission slot. Four temporary always-ready reservations were removed at 21:37 UTC. Azure reported an empty always-ready list and a running host.
+
+## Earlier setup record from 2026-12-12
+
+### Original checkpoint
 
 The user is upgrading their environment and requested this document for another session. Work in `/spmove`, branch `feat/copy-entire-library`. The original library implementation commit was **`f6213ce` — Add whole-library previews and safe new-file execution**. The working tree was clean before this documentation change. Do not restart implementation or tenant setup from scratch.
 
@@ -10,8 +23,8 @@ The active OpenSpec change is `copy-entire-library`: **4/13 tasks checked** (1.1
 
 ## Working agreement and instructions
 
-- Communicate in Dutch. Be concise and give the user copyable command lines, one execution step at a time; review their returned output before the next dependent step.
-- The user runs tenant setup and publication. Do not autonomously publish, deploy, rotate credentials, grant consent, elevate roles, switch accounts or push Git commits. Continue authorized local work without unnecessary permission questions.
+- Communicate in Dutch. The operator handles authentication and tenant setup. The current task allows the assistant to publish tested changes within `2026-12-testspmove-rg` and operate the rehearsal through the published SWA. Confirm the scope in the current conversation.
+- Never modify the source, grant permissions, activate PIM, rotate secrets, repeat tenant setup or push commits. Do not assume any previously approved site grant may be repeated.
 - Read the current `~/.agents/AGENTS.md` and applicable instruction sources after the upgrade. Previously this resolved to `/home/vscode/dotfiles/instructions/AGENTS.md`, loading `my-agent-instructions/AGENTS.md`. There was no project `PROJECT_STANDARDS.md` snapshot.
 - Use `openspec-apply-change` for continued implementation. Read the current CLI apply context and project artifacts. Commit authorized repository changes locally; never push or merge without instruction. Preserve unrelated work. Do not spawn agents unless explicitly requested or required by applicable instructions.
 - Keep tokens, authorization codes, cookies, client secrets, SAS URLs and hashes out of chat, logs, screenshots and repository files. A prior user message contained a temporary authorization code; do not copy, open or replay it. Ask only for sanitized errors or metadata.
@@ -77,7 +90,7 @@ The earlier direct callback returned platform HTML 401; its precise platform rej
 - The operator ran deployment `spmove-20261211-071432` with DeploySecrets. It completed but both exact input-to-store hash readbacks were **unverified**, not mismatched. Subsequent metadata reads confirmed both secrets enabled, and both Function reference statuses were **Resolved**. This proves retrieval, not literal hash equality or all current OAuth operations.
 - Public vault access is disabled. Do not change networking/RBAC or activate PIM to verify secret values. Never dump environment values or hashes. The latest library change needs **no new Entra phase, credential or Bicep deployment**.
 
-## Latest implementation and accepted limitation
+## Historical implementation and original limitation
 
 The user requested whole-library controls after seeing the old filename field. They explicitly approved: **new-file copying first, skip existing files only on verified equality, preserve other existing files as conflicts**. See [the recorded request/approval](prompts/conversations/2026-12-11-library-ui.md).
 
@@ -95,7 +108,7 @@ Implemented in `f6213ce`:
 
 Important code: `api-ui/library_inventory.py`, `library_job.py`, `folder_metadata.py`, `operator_api.py`, `job_worker.py`, `trial_import.py`, `migration_manifest.py`, `version_comparison.py`; `frontend/src/App.vue` and `library-form.ts`. The publisher copies all `api-ui/*.py`, so the new modules are included automatically.
 
-## Validation and remaining acceptance
+## Historical validation before the live rehearsal
 
 Latest local result: **80 Python tests, 8 Node tests, TypeScript/Vite production build, OpenSpec validation and whitespace checks passed**. Tenant responses were synthetic. No live library import, move/collision/history-fidelity, folder-color or cleanup acceptance was performed by the agent. New execution code must be piloted before claiming completion. The earlier single-document PoC's successful six-version/audit/restart trial is not proof of the new library move path.
 

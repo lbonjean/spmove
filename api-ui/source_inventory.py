@@ -414,10 +414,14 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
             raise ValueError("Invalid scanned file")
         before={"file":{}, "eTag":expected_etag, "size":scanned["versions"][0]["bytes"]}
         if current_blocks is not None and "source_start" in vars(current_blocks):
-            fresh=graph.metadata(metadata)
+            fresh=graph.metadata(metadata+",malware,pendingOperations")
             if (not trust_import or fresh.get("id")!=item_id or fresh.get("eTag")!=expected_etag
                     or not isinstance(fresh.get("file"),dict) or fresh.get("size")!=before["size"]):
                 raise ValueError("Source file changed during inventory")
+            if fresh.get("malware") is not None:
+                raise ValueError("Source file flagged by provider")
+            if fresh.get("pendingOperations") is not None:
+                raise ValueError("Source operation pending")
     else:
         before = graph.metadata(metadata)
     if "file" not in before or not before.get("eTag"):

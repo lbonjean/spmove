@@ -347,7 +347,7 @@ def advance(job, progress):
     return phase != "indeterminate"
 
 
-def publish_ready(job,progress,rows):
+def publish_ready(job,progress,rows,*,source_window=None):
     """Publish distinct, already verified new files. Keep replacements and cleanup serial."""
     if not progress.get("inline") or progress["sync"]["mode"] != "current":
         return False
@@ -360,13 +360,20 @@ def publish_ready(job,progress,rows):
             return False
     from library_job import LibraryJob
     outcomes = progress["outcomes"]
-    chosen = []
+    candidates = []
     paths = set()
-    for row in rows[:width(job.state)]:
+    lanes=width(job.state)
+    if source_window is not None:
+        lanes=min(3,lanes)
+    if lanes<2:
+        return False
+    for row in rows[:10 if source_window is not None else lanes]:
         result = outcomes.get(row["id"],{})
         state = result.get("import",{})
         parent = progress["folders"].get(row["path"].rpartition("/")[0],{})
         if package is not None and (state.get("package")!=package["child"] or row["id"] not in package["ids"]):
+            if len(candidates)>=lanes:
+                break
             return False
         if (state.get("phase") != "verified" or not state.get("package") or state.get("lastInPackage",True)
                 or state.get("sourceitem") != row["id"] or state.get("sourceetag") != row["etag"]
@@ -376,8 +383,9 @@ def publish_ready(job,progress,rows):
                 or result.get("previous") or result.get("publishing") or result.get("outcome")
                 or not parent.get("id") or row["path"].casefold() in paths):
             break
-        chosen.append(row)
+        candidates.append(row)
         paths.add(row["path"].casefold())
+    chosen=candidates[:lanes]
     if len(chosen)<2:
         return False
 
@@ -387,6 +395,11 @@ def publish_ready(job,progress,rows):
     job.checkpoint(progress)
 
     metrics = {row["id"]:{} for row in chosen}
+    from dispatch_check import publication_window
+    with timed(progress["sync"].get("timing"),"pubsourcegroup"):
+        observations=publication_window(source,job.state["sourcedrive"],progress,candidates,chosen,
+                                        source_window if source_window is not None else {})
+    used={}
 
     def publish(row):
         from job_worker import cleanup
@@ -399,6 +412,7 @@ def publish_ready(job,progress,rows):
         worker.publication_index = vars(job).get("publication_index")
         worker.version_probe = vars(job).get("version_probe")
         worker._source = source.independent_reader()
+        worker.source_publication=observations.get(identity)
         # The owner already persisted all publication intents. This path can
         # only publish the verified child and never submit or park another file.
         if not state.get("cleaned"):
@@ -406,12 +420,16 @@ def publish_ready(job,progress,rows):
             cleanup(job.blobs,state["job"])
             state["cleaned"] = "yes"
         worker.process_document(row,progress)
+        if vars(worker).get("used_publication_source"):
+            used[identity]=True
         # A fresh group member can only report this reason before its first move.
         if result.get("reason") == "SourceChangedSincePreview":
             result.pop("publishing",None)
 
     with ThreadPoolExecutor(max_workers=width(job.state)) as pool:
         futures = [pool.submit(publish,row) for row in chosen]
+    if used:
+        progress["package"]["publicationSource"]["used"]+=len(used)
     # Merge thread-local durations only after joining. These are aggregate
     # request times and overlap across concurrent publication lanes.
     stats = progress["sync"].get("timing")

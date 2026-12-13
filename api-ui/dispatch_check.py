@@ -1,10 +1,73 @@
 """Bound fresh pre-dispatch ETag checks to a dense source folder."""
 from collections import defaultdict
+from time import monotonic
 from urllib.error import HTTPError
 
 from source_inventory import GRAPH, children_page, segment
 
 MIN_PER_PAGE = 8
+PUBLICATION_AGE = 1
+
+
+def publication_group(source,drive,progress,chosen):
+    """Share one fresh source read across adjacent first publications only."""
+    from library_job import matches_delta_file
+    work=progress.get("package",{})
+    state=work.get("import",{})
+    if (len(chosen)<3 or state.get("trustImport") is not True or state.get("sync")!="current"
+            or state.get("phase")!="verified" or state.get("partial") or not state.get("importid")
+            or state.get("sourcedrive")!=drive):
+        return {}
+    parent=chosen[0].get("deltaparent")
+    expected={}
+    for row in chosen:
+        child=progress["outcomes"][row["id"]]["import"]
+        count=row.get("parentcount")
+        if (parent and row.get("deltaparent")==parent and row.get("etag") and child.get("trustImport") is True
+                and not row.get("omission") and not row.get("serial") and type(count) is int
+                and 3<=count<=500 and len(row["versions"])==1):
+            expected[row["id"]]=row
+        else:
+            break
+    # A children query costs two resource units. For short runs keep the
+    # response small and require at least three eligible individual reads.
+    ceiling=500 if len(expected)>=MIN_PER_PAGE else 100
+    if len(expected)<3 or any(not len(expected)<=r["parentcount"]<=ceiling for r in expected.values()):
+        return {}
+    stats=work.setdefault("publicationSource",dict(requests=0,used=0))
+    start=monotonic()
+    fields="id,name,eTag,file,folder,remoteItem,package,size,parentReference"
+    found=folder_items(source,drive,parent,expected,1,stats,fields)
+    verified={}
+    for key,item in found.items():
+        row=expected[key]
+        if (item.get("eTag")==row["etag"] and "folder" not in item and "package" not in item
+                and type(item.get("size")) is int and matches_delta_file(row,item,drive)):
+            # Never keep a Graph response, content location or user data in the checkpoint.
+            verified[key]=(start,drive,key,row["deltaparent"],row["path"],row["etag"],item["size"])
+    return verified
+
+
+def publication_window(source,drive,progress,candidates,chosen,observations):
+    """Keep only one ephemeral read within this invocation of pipeline_steps.publish."""
+    now=monotonic()
+    if not any(row["id"] in observations and 0<=now-observations[row["id"]][0]<=PUBLICATION_AGE
+               for row in chosen):
+        observations.clear()
+        observations.update(publication_group(source,drive,progress,candidates))
+    return {row["id"]:observations.pop(row["id"],None) for row in chosen}
+
+
+def fresh_publication(job,row):
+    proof=vars(job).pop("source_publication",None)
+    if not proof:
+        return False
+    pressure=getattr(getattr(job,"guard",None),"pressure",None)
+    if pressure:
+        pressure.check()
+    return (0<=monotonic()-proof[0]<=PUBLICATION_AGE and job.state.get("sync")=="current"
+            and proof[1:]==(job.state["sourcedrive"],row["id"],row.get("deltaparent"),row["path"],row["etag"],
+                            row["versions"][0]["bytes"]))
 
 
 def grouped(reader,members,progress,*,after_download=False,observations=None):

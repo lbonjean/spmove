@@ -359,6 +359,20 @@ class RangeTests(TestCase):
         self.assertTrue(self.blocks.source_resumed)
         self.blocks.finish.assert_called_once()
 
+    def test_flagged_or_pending_file_cannot_resume_a_download(self):
+        self.blocks.source_start=8
+        for field,message in (("malware","flagged by provider"),("pendingOperations","operation pending")):
+            record=dict(file={},eTag="same",size=19,id="file")
+            record[field]={}
+            self.graph.metadata.return_value=record
+            with self.assertRaisesRegex(ValueError,message):
+                inventory(self.graph,self.site,"d!","file",mode="current",trust_import=True,
+                          expected_etag="same",current_blocks=self.blocks,
+                          scanned=dict(id="file",etag="same",versions=[dict(bytes=19)]))
+            self.assertIn("malware,pendingOperations",self.graph.metadata.call_args.args[0])
+        self.graph.http.open.assert_not_called()
+        self.blocks.finish.assert_not_called()
+
     def test_queued_resume_does_not_read_changed_content_or_accept_a_full_response(self):
         self.blocks.source_start=8
         cohort=dict(id="file",etag="same",versions=[dict(bytes=19)])
@@ -381,6 +395,10 @@ class RangeTests(TestCase):
         with self.assertRaises(RevisionSizeMismatch) as caught:
             self.read()
         self.assertEqual(caught.exception.transfer["received"],10)
+        first=self.blocks.first_interruption
+        self.assertEqual(first,dict(hop="body",start=8,end=15,received=10,complete=1,
+                                    elapsedMs=first["elapsedMs"],requestMs=first["requestMs"]))
+        self.assertGreaterEqual(first["elapsedMs"],first["requestMs"])
         self.assertEqual(self.graph.http.open.call_count,3)
         self.blocks.finish.assert_not_called()
 

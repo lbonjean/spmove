@@ -1,6 +1,6 @@
 """Bound long current-file reads. The caller still checks the final source ETag."""
 from http.client import IncompleteRead
-from time import sleep
+from time import monotonic, sleep
 from urllib.error import HTTPError
 
 
@@ -54,6 +54,7 @@ def stream(graph,url,size,blocks):
     first_loss=None
     hop=None
     ranged=size>=MIN_SIZE
+    started=monotonic()
     def mismatch(reason):
         proof=dict(reason=reason,received=offset,expected=size,complete=parts)
         if first_loss:
@@ -64,6 +65,13 @@ def stream(graph,url,size,blocks):
 
     def reconnect(reason):
         nonlocal resumes,last_resume,first_loss
+        if first_loss is None:
+            # A later continuation can fail before the headers and mask a
+            # completely different initial loss. Record no URL or response.
+            now=monotonic()
+            blocks.first_interruption=dict(hop=hop,received=offset,complete=parts,
+                start=request_start,end=last,elapsedMs=round((now-started)*1000),
+                requestMs=round((now-requested)*1000))
         first_loss=first_loss or hop
         # A long video may make substantial progress between network losses.
         # Never try a failing offset twice, spin or restart from zero.
@@ -87,6 +95,8 @@ def stream(graph,url,size,blocks):
             last=min(offset+span,size)-1 if ranged else size-1
         # Only the redirected host receives the range. The first request
         # and a continuation after transport loss get fresh redirects.
+        request_start=offset
+        requested=monotonic()
         try:
             if ranged or offset:
                 response=graph.open(url,interval=(offset,last))
