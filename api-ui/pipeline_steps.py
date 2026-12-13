@@ -339,6 +339,10 @@ def advance(job,data,save):
         delay=publish(job,progress)
         if delay:
             return "verify",delay
+    # Inspect the actual record sent to storage, including filtered packages.
+    # Never replay a move or announce completion without all terminal results.
+    if any(not data["local"]["outcomes"][key].get("outcome") for key in work["ids"]):
+        return "uncertain",0
     return "done",0
 
 

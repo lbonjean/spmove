@@ -372,19 +372,20 @@ class LibraryJob(Trial):
         return True
 
     def process_document(self, row, progress):
-        outcomes = progress["outcomes"]
+        # A filtered package shares each result with the durable checkpoint,
+        # but has its own mapping. Preserve that shared result on errors too.
+        result = progress["outcomes"].setdefault(row["id"], {})
         parent = row["path"].rpartition("/")[0]
         if progress["folders"][parent].get("blocked"):
-            outcomes[row["id"]] = {"outcome":"conflicted", "reason":"DestinationFolderConflict"}
+            result.update(outcome="conflicted", reason="DestinationFolderConflict")
         else:
             try:
                 self.document(row, progress)
             except TrialError as error:
                 if error.code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
                     raise
-                outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=error.code)
+                result.update(outcome="failed", reason=error.code)
             except ValueError as error:
-                result = outcomes.get(row["id"],{})
                 if (not row.get("workid","").endswith("/individual")
                         or result.get("import",{}).get("phase") != "preparing"
                         or str(error) not in ("Revision size changed or transfer was incomplete",
@@ -399,7 +400,7 @@ class LibraryJob(Trial):
                 error.close()
                 if code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
                     raise TrialError(code, delay) from None
-                outcomes[row["id"]] = dict(outcomes.get(row["id"], {}), outcome="failed", reason=code)
+                result.update(outcome="failed", reason=code)
 
     def baseline_blob(self, row, mode=None):
         key = ":".join((self.state["sourcetenant"], self.state["sourcedrive"], row["id"],

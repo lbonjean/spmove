@@ -902,7 +902,8 @@ class PipelineTests(TestCase):
                 self.assertFalse(any(c.get("cleaned") for c in children))
             data.update(step="verify")
             with patch("job_worker.cleanup") as cleanup,patch.object(steps,"publish",return_value=0),patch("staging_index.publication_index"):
-                self.assertEqual(steps.advance(self.job,data,Mock()),("done",0))
+                # The stub simulates a publication that saved no outcomes.
+                self.assertEqual(steps.advance(self.job,data,Mock()),("uncertain",0))
                 cleanup.assert_called_once_with(self.job.blobs,work["child"])
             get.assert_called_with("content")
             container.delete_blobs.assert_called_with(*expected,delete_snapshots="include",raise_on_any_failure=False)
@@ -1573,6 +1574,47 @@ class PipelineTests(TestCase):
         self.assertEqual(self.progress["outcomes"][first]["sizeMismatchAt"],"version-list")
         self.assertFalse(self.rows[0]["workid"].endswith("/individual"))
         self.assertEqual(sum(r.get("outcome")=="created" for r in self.progress["outcomes"].values()),len(assigned)-1)
+
+    def test_deferred_member_and_publication_errors_survive_final_package_save(self):
+        from urllib.error import HTTPError
+        self.rows[6:]=[]
+        self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
+        data=self.group()
+        data["step"]="verify"
+        local=data["local"]
+        work=local["package"]
+        work["ids"]=work["ids"][1:]
+        work["deferred"]={"0":"IncompleteRevision"}
+        work["import"]=dict(local["outcomes"]["1"]["import"],phase="verified",
+                            job=data["key"],importid=str(uuid4()),cleaned="yes")
+        for key in work["ids"]:
+            local["outcomes"][key]["import"].update(phase="verified",cleaned="yes")
+        self.assertTrue(worker.bound(self.job,data,data["key"]))
+        self.job.source=Mock()
+        blob=store.record(self.blobs,self.uid,data["key"])
+        self.job.checkpoint=lambda _:blob.upload_blob(store.encoded(data),overwrite=True)
+        def document(job,row,progress):
+            key=row["id"]
+            if key=="1":
+                raise TrialError("HTTP403")
+            if key in ("2","5"):
+                raise HTTPError("https://example.invalid",404,"missing",{},None)
+            progress["outcomes"][key].update(outcome="created",written=3)
+        with patch.object(LibraryJob,"document",autospec=True,side_effect=document) as publish,patch.object(
+                Package,"submit") as submit:
+            data["step"],_=steps.advance(self.job,data,Mock())
+            self.assertEqual(data["step"],"done")
+            submit.assert_not_called()
+            self.assertCountEqual([c.args[1]["id"] for c in publish.call_args_list],work["ids"])
+        self.assertEqual(store.read(blob)["local"]["outcomes"],local["outcomes"])
+        blob.upload_blob(store.encoded(data),overwrite=True)
+        del self.job.checkpoint
+        self.assertFalse(parent.reconcile(self.job,self.progress,self.save))
+        results=self.job.progress()["outcomes"]
+        self.assertEqual({k:v.get("reason") for k,v in results.items() if v["outcome"]=="failed"},
+                         {"0":"IncompleteRevision","1":"HTTP403","2":"HTTP404","5":"HTTP404"})
+        self.assertEqual(self.save.call_args.kwargs["created"],"2")
+        self.assertEqual(self.save.call_args.kwargs["failed"],"4")
 
     def test_download_errors_outside_known_read_failures_never_shrink_a_package(self):
         data=self.group()
