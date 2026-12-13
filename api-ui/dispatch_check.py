@@ -42,37 +42,43 @@ def grouped(reader,members,progress,*,after_download=False):
 
 
 def matches(reader,drive,parent,expected,limit,stats,sizes=None):
+    fields="id,eTag,file,size,remoteItem" if sizes is not None else "id,eTag"
+    found=folder_items(reader,drive,parent,expected,limit,stats,fields)
+    return {index for key,(index,tag) in expected.items() if key in found and found[key].get("eTag")==tag
+            and (sizes is None or (isinstance(found[key].get("file"),dict)
+                                   and type(found[key].get("size")) is int and found[key]["size"]==sizes[key]))}
+
+
+def folder_items(reader,drive,parent,expected,limit,stats,fields):
+    """Only return requested identities from a complete, unambiguous listing."""
     base=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(parent)
     root=base+"/children"
-    fields="id,eTag,file,size,remoteItem" if sizes is not None else "id,eTag"
     url=root+"?$select="+fields+"&$top=999"
     seen=set()
     found={}
     try:
         for _ in range(limit):
             if not children_page(root,url) or url in seen:
-                return set()
+                return {}
             seen.add(url)
             stats["requests"]+=1
             page=reader.metadata(url)
-            if not isinstance(page.get("value"),list):
-                return set()
+            if not isinstance(page,dict) or not isinstance(page.get("value"),list):
+                return {}
             for item in page["value"]:
+                if not isinstance(item,dict) or not isinstance(item.get("id"),str):
+                    return {}
                 key=item.get("id")
                 if key not in expected:
                     continue
                 if key in found or item.get("remoteItem") is not None or "deleted" in item:
-                    return set()
-                if sizes is not None and (not isinstance(item.get("file"),dict)
-                        or type(item.get("size")) is not int or item["size"]!=sizes[key]):
-                    found[key]=None
-                else:
-                    found[key]=item.get("eTag")
+                    return {}
+                found[key]=item
             if "@odata.nextLink" not in page:
-                return {index for key,(index,tag) in expected.items() if found.get(key)==tag}
+                return found
             url=page["@odata.nextLink"]
     except HTTPError as error:
         if error.code not in (400,403,404,410,414):
             raise
         error.close()
-    return set()
+    return {}

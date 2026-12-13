@@ -15,6 +15,7 @@ import folder_metadata
 import failure_index
 import history_exclusions
 import history_packages
+import history_snapshot
 import import_clock
 import graph_metadata
 import library_document
@@ -22,7 +23,7 @@ import library_package
 import sync_recovery
 import pipeline_parent
 import pipeline_buffer
-from library_inventory import component, compatible, revisions
+from library_inventory import component, compatible, revision_metadata, revisions
 from library_job import DestinationReader, claim_destination
 from source_inventory import GRAPH, segment
 from trial_import import TrialError
@@ -131,7 +132,8 @@ def read_delta(source, drive, cursor, *, files=None):
 
 def resolve_page(job, cursor, progress):
     source, drive = job.source(), job.state["sourcedrive"]
-    files = {} if cursor["mode"]=="current" and job.state.get("sync")=="current" else None
+    history = cursor["mode"]=="history" and job.state.get("sync")=="history"
+    files = {} if history or (cursor["mode"]=="current" and job.state.get("sync")=="current") else None
     events, key, link = read_delta(source, drive, cursor, files=files)
     closed=history_exclusions.exclude(cursor,events,progress)
     base = GRAPH + "/drives/" + segment(drive) + "/items/"
@@ -164,6 +166,8 @@ def resolve_page(job, cursor, progress):
     items = [i for i,deleted in events.items() if not deleted]
     documents, folders = [], []
     with graph_metadata.readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
+        if history:
+            files = history_snapshot.observe(reader,drive,files,events)
         for index in range(0,len(items),4):
             for item in pool.map(lambda identity: fetch(reader,identity),items[index:index+4]):
                 if "root" in item:
@@ -174,7 +178,7 @@ def resolve_page(job, cursor, progress):
                     folders.append(row)
                 elif "file" in item and row["etag"] and type(item.get("size")) is int and item["size"] >= 0:
                     row["versions"] = [{"bytes":item["size"]}]
-                    if files and item["id"] in files:
+                    if not history and files and item["id"] in files:
                         row["deltaparent"]=item["parentReference"]["id"]
                         if row["deltaparent"] in child_counts:
                             row["parentcount"]=child_counts[row["deltaparent"]]
@@ -184,11 +188,18 @@ def resolve_page(job, cursor, progress):
         if cursor["mode"] == "history":
             # Use the same bounded readers and retain delta order. No partial
             # page can be checkpointed if a version list or final ETag fails.
+            def read_history(row):
+                if files and row["id"] in files:
+                    return revision_metadata(reader,drive,row,"history")
+                return revisions(reader,drive,row,"history")
+
             for index in range(0,len(documents),4):
                 group = documents[index:index+4]
-                histories = pool.map(lambda row: revisions(reader,drive,row,"history"),group)
-                for row,history in zip(group,histories):
-                    row["versions"] = history
+                histories = pool.map(read_history,group)
+                for row,versions in zip(group,histories):
+                    row["versions"] = versions
+            if history and files:
+                history_snapshot.validate(reader,pool,drive,files,events)
     progress["batch"] = {"documents":documents+closed,"folders":folders,"removed":[i for i in events if events[i]],key:link}
     job.checkpoint(progress)
 

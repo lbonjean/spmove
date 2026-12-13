@@ -769,6 +769,75 @@ class DirectDeltaTests(TestCase):
         self.assertEqual(row["path"],"new.docx")
         self.assertNotIn("deltaparent",row)
 
+    def history_folder(self,count,listing,changed=None):
+        self.job.state["sync"]="history"
+        self.cursor["mode"]="history"
+        files=[dict(self.item,id=str(i),name=f"{i}.docx") for i in range(count)]
+        observed=[]
+        versions=[]
+        def metadata(url):
+            if url==self.link:
+                return self.page(files)
+            if "/items/dir/children?" in url:
+                observed.append(len(versions))
+                return listing(files,len(observed))
+            if "/items/dir?" in url:
+                return dict(id="dir",folder={},root={})
+            key=url.split("/items/")[1].split("?")[0].split("/")[0]
+            if url.endswith("/versions"):
+                versions.append(key)
+                return dict(value=[dict(id=f"{i}.0",size=3,lastModifiedBy={"user":{"id":key}},
+                                        lastModifiedDateTime="2026-01-01T12:00:00Z") for i in (2,1)])
+            if url.endswith("?$select=eTag"):
+                return dict(eTag="changed" if changed==key else "tag")
+            return files[int(key)]
+        self.source.metadata.side_effect=metadata
+        return observed
+
+    def test_dense_history_brackets_every_version_list_with_two_complete_folder_reads(self):
+        observed=self.history_folder(200,lambda files,n:dict(value=list(reversed(files))))
+        progress={}
+        sync.resolve_page(self.job,self.cursor,progress)
+        self.assertEqual(observed,[0,200])
+        self.assertEqual(self.source.metadata.call_count,204)
+        rows=progress["batch"]["documents"]
+        self.assertEqual([r["id"] for r in rows],[str(i) for i in range(200)])
+        self.assertTrue(all([v["label"] for v in r["versions"]]==["2.0","1.0"] for r in rows))
+        self.assertNotIn("private-fixture",json.dumps(progress))
+        self.assertTrue(all("deltaparent" not in row for row in rows))
+        self.job.checkpoint.assert_called_once()
+
+    def test_incomplete_or_foreign_history_observations_require_individual_reads(self):
+        def listing(files,n):
+            if n==1:
+                return dict(value=[dict(files[0],parentReference={"id":"dir","driveId":"other"}),*files[1:]])
+            return dict(value=files[:-1])
+        observed=self.history_folder(20,listing)
+        progress={}
+        sync.resolve_page(self.job,self.cursor,progress)
+        self.assertEqual(observed,[0,20])
+        self.assertEqual(self.source.metadata.call_count,27)
+        self.assertEqual(len(progress["batch"]["documents"]),20)
+        self.job.checkpoint.assert_called_once()
+
+    def test_ambiguous_second_listing_never_hides_a_source_change_or_throttle(self):
+        def listing(files,n):
+            if n==1:
+                return dict(value=files)
+            return {"value":files,"@odata.nextLink":"https://other.invalid/private"}
+        self.history_folder(18,listing,changed="3")
+        with self.assertRaisesRegex(ValueError,"SourceChanged"):
+            sync.resolve_page(self.job,self.cursor,{})
+        self.assertTrue(all("other.invalid" not in c.args[0] for c in self.source.metadata.call_args_list))
+        def limited(files,n):
+            raise HTTPError(self.link,429,"wait",{},None)
+        self.source.metadata.reset_mock()
+        self.history_folder(20,limited)
+        with self.assertRaises(HTTPError):
+            sync.resolve_page(self.job,self.cursor,{})
+        self.assertEqual(self.source.metadata.call_count,2)
+        self.job.checkpoint.assert_not_called()
+
     def test_history_parallel_reads_keep_order_and_validate_each_revision_page(self):
         from threading import Barrier
         barrier=Barrier(4,timeout=4)
