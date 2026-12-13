@@ -88,3 +88,13 @@ test('sampling must be explicitly opted in',()=>{
   assert.deepEqual(transferLimits({download:4,upload:10,sampling:true}),{download:4,upload:10,sampling:true})
   assert.deepEqual(transferLimits({download:4,upload:10,sampling:'false'}),{download:4,upload:10})
 })
+
+test('active package progress keeps verification and publication distinct from job totals', () => {
+  const job={phase:'preparing',stage:'sync',created:'73',failed:'2',verification:{checked:90,total:100,finished:20}}
+  assert.deepEqual(libraryProgress(job),{heading:'Controle van actieve pakketten',detail:'90 van 100 documenten · hele opdracht 75 verwerkt',percent:90,active:true})
+  const publishing=libraryProgress({...job,verification:{checked:100,total:100,finished:32}})
+  assert.equal(publishing.heading,'Afhandeling van actieve pakketten')
+  assert.equal(publishing.percent,32)
+  assert.equal(libraryProgress({...job,phase:'completed'}).percent,100)
+  assert.equal(libraryProgress({...job,verification:null}).percent,null)
+})

@@ -164,6 +164,17 @@ def pilot_issue(blobs, credential, account, job):
                 userModified=bool((info.get("lastModifiedBy") or {}).get("user")))
 
 
+def verification_counts(metadata):
+    try:
+        counts=json.loads(metadata.get("diagnostics","{}"))["verifyprogress"]
+        checked,total,finished=counts
+        if all(type(n) is int for n in counts) and 0<=finished<=checked<=total<=4000 and total:
+            return dict(checked=checked,total=total,finished=finished)
+    except (ValueError,TypeError,KeyError):
+        pass
+    return None
+
+
 @ui.route(route="operator/{action}", methods=["GET", "POST"], auth_level=func.AuthLevel.ANONYMOUS)
 def operator_route(req: func.HttpRequest):
     try:
@@ -188,7 +199,10 @@ def operator_route(req: func.HttpRequest):
                         if (m.get("kind")=="library" and m.get("sync") in ("current","changes","history")
                                 and m.get("phase") in ("requested","preparing")):
                             item["limits"]=transfer_limits.load(blobs,m["job"])[0]
-                            item["downloadactive"]=(m.get("pipelinestages") or "").split(",").count("download")
+                            stages=(m.get("pipelinestages") or "").split(",")
+                            item["downloadactive"]=stages.count("download")
+                            if "verify" in stages:
+                                item["verification"]=verification_counts(m)
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})

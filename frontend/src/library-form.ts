@@ -25,6 +25,7 @@ export type ProgressJob = {
   skipped?: string
   conflicted?: string
   failed?: string
+  verification?: {checked:number,total:number,finished:number} | null
   importactive?: string
   importlimit?: string
   importwaiting?: string
@@ -66,6 +67,16 @@ export function libraryProgress(job: ProgressJob) {
   const done = inventory ? Number(job.scanned || 0) : phase === 'preview' ? total :
     [job.created, job.updated, job.skipped, job.conflicted, job.failed].reduce<number>((n,v) => n + Number(v || 0), 0)
   if (job.stage === 'sync') {
+    const verification = job.verification
+    if (phase === 'preparing' && verification && verification.total > 0) {
+      const {checked,total,finished} = verification
+      const publishing = checked === total
+      const step = publishing ? 'Afhandeling' : 'Controle'
+      const processed = publishing ? finished : checked
+      return {heading: step + ' van actieve pakketten',
+        detail: number.format(processed) + ' van ' + number.format(total) + ' documenten · hele opdracht ' + number.format(done) + ' verwerkt',
+        percent: Math.floor(100 * processed / total), active}
+    }
     return {heading: terminal ? 'Synchronisatie verwerkt' : 'Synchronisatie in uitvoering',
       detail: number.format(done) + ' documenten verwerkt', percent: terminal ? 100 : null, active}
   }

@@ -246,6 +246,22 @@ def release(job,pending,limit,verify_limit=2):
             data.update(current)
 
 
+def verification_progress(pending):
+    """Count only selected members in current verification leases."""
+    total=checked=finished=0
+    for data in pending:
+        if data["step"]!="verify":
+            continue
+        local=data["local"]
+        for key in local["package"]["ids"]:
+            item=local["outcomes"][key]
+            total+=1
+            if item["import"]["phase"] in ("verified","failed","mismatch"):
+                checked+=1
+                finished+=int(bool(item.get("outcome")))
+    return [checked,total,finished]
+
+
 def sample(job,pending):
     depth=store.download_depth(job.credential)
     now=int(time())
@@ -255,5 +271,5 @@ def sample(job,pending):
         elapsed=int(job.state.get("downloadempty") or 0)+now-int(previous)
     def files(stage):
         return str(sum(len(d["local"]["package"]["ids"]) for d in pending if d["step"]==stage))
-    return dict(downloaddepth="" if depth is None else str(depth),downloadsample=str(now),
+    return dict(verifyprogress=verification_progress(pending),downloaddepth="" if depth is None else str(depth),downloadsample=str(now),
                 downloadfiles=files("download"),downloadready=files("prepared"),downloadempty=str(elapsed))
