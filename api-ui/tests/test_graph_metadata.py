@@ -7,6 +7,33 @@ from source_inventory import GRAPH, SourceGraph
 
 
 class MetadataTests(unittest.TestCase):
+    def test_parallel_destination_membership_only_reuses_success_within_delivery(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import Mock
+        from graph_metadata import DestinationReads
+        from source_inventory import validate_drive
+        reads=DestinationReads()
+        identity=object()
+        lookup=Mock(return_value=[{"id":"drive"}])
+        def verify(_):
+            graph=SourceGraph.__new__(SourceGraph)
+            graph.collection=lookup
+            reads.validate(graph,identity,"site","drive")
+            validate_drive(graph,"site","drive")
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(verify,range(249)))
+        lookup.assert_called_once()
+        lookup.return_value=[]
+        for user,site,drive in ((object(),"site","drive"),(identity,"other","drive"),(identity,"site","other")):
+            graph=SourceGraph.__new__(SourceGraph)
+            graph.collection=lookup
+            with self.assertRaisesRegex(ValueError,"outside"):
+                reads.validate(graph,user,site,drive)
+        reads.close()
+        with self.assertRaisesRegex(ValueError,"outside"):
+            verify(0)
+        self.assertEqual(lookup.call_count,5)
+
     @patch("graph_metadata.HTTPSConnection")
     def test_only_graph_get_requests_reuse_the_same_connection(self, connect):
         source = SourceGraph.__new__(SourceGraph)

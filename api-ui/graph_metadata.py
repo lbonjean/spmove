@@ -60,10 +60,24 @@ class DestinationReads:
 
     def __init__(self):
         from queue import LifoQueue
+        from threading import Lock
         self.idle = LifoQueue(maxsize=3)
+        self.drive_lock = Lock()
+        self.drive = None
+
+    def validate(self, graph, credential, site, drive):
+        """One successful membership lookup per delivery, identity and site/drive."""
+        from source_inventory import validate_drive
+        with self.drive_lock:
+            if self.drive and self.drive[0] is credential and self.drive[1:] == (site, drive):
+                graph._validated_drive = (site, drive)
+                return
+            validate_drive(graph, site, drive)
+            self.drive = (credential, site, drive)
 
     def close(self):
         from queue import Empty
+        self.drive = None
         while True:
             try:
                 self.idle.get_nowait().close()

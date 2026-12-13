@@ -267,7 +267,7 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None):
     return rows
 
 
-def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None, scanned=None):
+def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None, scanned=None, staged_item=None):
     if mode not in ("history", "current"):
         raise ValueError("Invalid revision mode")
     validate_drive(graph,site_id,drive_id)
@@ -275,7 +275,14 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
     metadata = item + "?$select=id,eTag,file,size"
     # A direct scan already read the same Graph file before this download.
     # Only use a bound current row. A fresh post-read check remains mandatory.
-    if scanned is not None:
+    if staged_item is not None:
+        # The destination path lookup just established the staged file identity.
+        if (getattr(graph,"side",None)!="destination" or scanned is not None
+                or staged_item.get("id")!=item_id or not isinstance(staged_item.get("file"),dict)
+                or type(staged_item.get("size")) is not int or staged_item["size"]<0):
+            raise ValueError("Invalid staged file")
+        before=staged_item
+    elif scanned is not None:
         if (mode!="current" or not expected_etag or scanned["id"]!=item_id
                 or scanned["etag"]!=expected_etag or len(scanned["versions"])!=1
                 or type(scanned["versions"][0]["bytes"]) is not int or scanned["versions"][0]["bytes"]<0):
@@ -289,7 +296,7 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
         raise ValueError("Source file changed during inventory")
     rows=read_revisions(graph,item,before,mode,buffer=buffer,current_blocks=current_blocks)
     after = graph.metadata(metadata)
-    if (after["eTag"] != before["eTag"] or (scanned is not None and
+    if (after["eTag"] != before["eTag"] or ((scanned is not None or staged_item is not None) and
             (after.get("id")!=item_id or "file" not in after or after.get("size")!=before["size"]))):
         raise ValueError("Source file changed during inventory")
     if current_blocks is not None and mode=="current":

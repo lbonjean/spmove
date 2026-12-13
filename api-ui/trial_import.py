@@ -476,7 +476,7 @@ class Trial:
         resolved = self.saved("resolutions.json")
         item = self.request("destination-item", GRAPH + "/drives/" + segment(intent["driveId"]) +
                             "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
-                            "?$select=id,eTag,cTag,size,sharepointIds")
+                            "?$select=id,eTag,cTag,size,sharepointIds,file")
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
             raise TrialError("DestinationIdentityMismatch")
         if getattr(self,"metadata_only",False) is True and not recovering:
@@ -494,7 +494,13 @@ class Trial:
         graph.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         graph.token = self.credential.get_token("https://graph.microsoft.com/.default").token
         self.operation = "destination-readback"
-        dest = inventory(graph, intent["siteId"], intent["driveId"], item["id"])
+        reads = vars(graph.pressure).get("destination_reads") if graph.pressure else None
+        if (reads is not None and not recovering and isinstance(item.get("file"),dict)
+                and item.get("eTag") and type(item.get("size")) is int):
+            reads.validate(graph,self.credential,intent["siteId"],intent["driveId"])
+            dest = inventory(graph, intent["siteId"], intent["driveId"], item["id"], staged_item=item)
+        else:
+            dest = inventory(graph, intent["siteId"], intent["driveId"], item["id"])
         result = compare_selected(source["revisions"], dest["revisions"], resolved, self.state.get("versionmode", "history"))
         self.report("recovery-comparison.json" if recovering else "comparison.json", dict(result, observed=dest["revisions"]))
         fields = ",".join(sorted({d["field"] for d in result["differences"]}))

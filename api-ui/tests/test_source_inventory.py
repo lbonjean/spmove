@@ -27,6 +27,23 @@ class Source:
 
 
 class InventoryTests(unittest.TestCase):
+    def test_staged_path_lookup_preserves_full_history_hashing_and_live_postcheck(self):
+        from unittest.mock import Mock
+        item=dict(id="item",file={},size=7,eTag="same")
+        source=Source()
+        with self.assertRaisesRegex(ValueError,"Invalid staged"):
+            inventory(source,"site","library","item",staged_item=item)
+        source.side="destination"
+        source.metadata=Mock(return_value=item)
+        result=inventory(source,"site","library","item",staged_item=item)
+        self.assertEqual([r["sha256"] for r in result["revisions"]],
+                         [hashlib.sha256(b).hexdigest() for b in source.payloads.values()])
+        source.metadata.assert_called_once()
+        for change in (dict(id="other"),dict(eTag="changed"),dict(size=8)):
+            source.metadata.return_value=dict(item,**change)
+            with self.assertRaisesRegex(ValueError,"changed"):
+                inventory(source,"site","library","item",staged_item=item)
+
     def test_current_only_reads_no_historical_payload(self):
         source = Source()
         source.payloads = {"/content":b"current"}
