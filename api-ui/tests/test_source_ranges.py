@@ -58,7 +58,8 @@ class RangeTests(TestCase):
         self.graph.http.open.assert_called_once()
         self.assertEqual(connect.call_args.args,("tenant.sharepoint.com",))
         self.assertEqual([c.kwargs["headers"] for c in sock.request.call_args_list],
-                         [{"Range":"bytes=8-15"},{"Range":"bytes=16-18"}])
+                         [{"Range":value,"User-Agent":"NONISV|Lubon|SPMove/0.1"}
+                          for value in ("bytes=8-15","bytes=16-18")])
         self.assertTrue(all(c.args==("GET",first.url.split(".com")[1]) for c in sock.request.call_args_list))
         self.assertEqual(self.blocks.direct_ranges,2)
         self.assertEqual(self.blocks.reused_ranges,1)

@@ -6,7 +6,7 @@ from threading import local
 from time import monotonic
 from urllib.error import HTTPError, URLError
 
-from source_inventory import GRAPH, MetadataConnectionLost, SourceGraph
+from source_inventory import GRAPH, MetadataConnectionLost, SourceGraph, TRANSFER_AGENT
 
 
 class Reader:
@@ -36,7 +36,7 @@ class Reader:
             pressure.check()
         try:
             connection.request("GET", url.removeprefix("https://graph.microsoft.com"),
-                               headers={"Authorization": "Bearer " + self.source.token})
+                               headers={"Authorization": "Bearer " + self.source.token, "User-Agent":TRANSFER_AGENT})
             with connection.getresponse() as response:
                 if pressure:
                     pressure.observe(response.status,response.headers,getattr(self.source,"side","other")+"-info")
@@ -97,7 +97,7 @@ class DriveReads:
         try:
             pressure.check()
             conn.request("GET", url.removeprefix("https://graph.microsoft.com"),
-                         headers={"Authorization":"Bearer " + token, "Accept":"application/json"})
+                         headers={"Authorization":"Bearer " + token, "Accept":"application/json","User-Agent":TRANSFER_AGENT})
             with conn.getresponse() as response:
                 if response.status not in (200, 404):
                     raise HTTPError(GRAPH, response.status, "Metadata read failed", response.headers, None)

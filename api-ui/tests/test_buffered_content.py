@@ -90,9 +90,10 @@ class BufferedContentTests(unittest.TestCase):
             self.assertEqual([v.args[0] for v in self.connect.call_args_list], ["graph.microsoft.com", HOST])
             self.assertEqual(self.graph.request.call_args_list, [
                 call("GET", "/v1.0/drives/drive/items/"+key+"/content",
-                     headers={"Authorization":"Bearer fixture"}) for key in self.scanned])
+                     headers={"Authorization":"Bearer fixture","User-Agent":"NONISV|Lubon|SPMove/0.1"}) for key in self.scanned])
             self.assertEqual(self.site.request.call_args_list, [
-                call("GET", "/sites/source/download?ticket=temporary"+key, headers={}) for key in self.scanned])
+                call("GET", "/sites/source/download?ticket=temporary"+key,
+                     headers={"User-Agent":"NONISV|Lubon|SPMove/0.1"}) for key in self.scanned])
         self.graph.close.assert_called_once()
         self.site.close.assert_called_once()
         self.assertEqual(self.package.progress["package"], dict(transfers=dict(graph=248,site=248,redirected=249)))

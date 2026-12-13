@@ -35,10 +35,11 @@ def download(package):
             work["singleRevisionBlobs"]=True
         scanned={row["id"]:row for row in package.progress["batch"]["documents"]
                  if not row.get("omission")}
-    buffered=download_check.candidates(scanned,resumed)
+    trusted=(package.state.get("trustImport") is True
+             and all(child.state.get("trustImport") is True for child in package.members))
+    buffered=download_check.candidates(scanned,resumed,expand=trusted)
     block_items=set()
-    if (package.state.get("trustImport") is True
-            and all(child.state.get("trustImport") is True for child in package.members)):
+    if trusted:
         block_items=download_check.candidates(scanned,resumed,blocks=True)
     projected={}
     if len(package.members)>1:

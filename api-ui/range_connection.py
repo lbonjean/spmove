@@ -55,7 +55,8 @@ class RangeConnection:
             self.reused+=1
         try:
             # This connection never receives the Graph token, even on a redirect.
-            self.connection.request("GET",self.path,headers={"Range":f"bytes={start}-{end}"})
+            from source_inventory import TRANSFER_AGENT
+            self.connection.request("GET",self.path,headers={"Range":f"bytes={start}-{end}","User-Agent":TRANSFER_AGENT})
             response=self.connection.getresponse()
         except (ConnectionResetError,BrokenPipeError):
             self.close()

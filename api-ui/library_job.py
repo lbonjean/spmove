@@ -289,6 +289,10 @@ class LibraryJob(Trial):
                 return item
         except TrialError as error:
             if error.code == "HTTP404":
+                if (self.state.get("sync") in ("history","changes") and not expand_versions
+                        and "~" in path.rsplit("/",1)[-1]):
+                    from path_identity import existing_tilde
+                    return existing_tilde(self,path)
                 return None
             raise
 

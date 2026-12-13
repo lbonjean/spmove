@@ -18,6 +18,7 @@ import source_ranges
 from source_ranges import RevisionSizeMismatch
 
 GRAPH = "https://graph.microsoft.com/v1.0"
+TRANSFER_AGENT = "NONISV|Lubon|SPMove/0.1"
 
 
 class MetadataConnectionLost(urllib.error.URLError):
@@ -56,7 +57,9 @@ def _client_context():
 def transfer_opener():
     # Handlers, redirects, request headers and credentials stay per reader.
     https = urllib.request.HTTPSHandler(context=_client_context())
-    return urllib.request.build_opener(DownloadRedirect(), https)
+    opener = urllib.request.build_opener(DownloadRedirect(), https)
+    opener.addheaders = [("User-Agent", TRANSFER_AGENT)]
+    return opener
 
 
 class SourceGraph:

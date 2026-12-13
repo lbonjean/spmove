@@ -167,6 +167,38 @@ def active_limit(job,data,now):
                 and not state.get("partial") and not state.get("error"))
 
 
+def isolated_precondition(data,outcomes,now):
+    """A refused conditional move after JobEnd does not measure import capacity."""
+    work=data["local"].get("package",{})
+    state=work.get("import",{})
+    clock=data.get("serviceClock",{})
+    if (len(outcomes)<100 or data.get("error") or data.get("limited") or data.get("attempts")
+            or not 0<data.get("submittedAt",0)<=data.get("terminalObservedAt",0)<=now
+            or work.get("deferred") or work.get("sampleFailure")
+            or len(work.get("ids",[]))!=len(outcomes) or set(work["ids"])!=outcomes.keys()
+            or state.get("trustImport") is not True or not state.get("importid")
+            or state.get("phase")!="verified" or state.get("partial") or state.get("error")
+            or clock.get("ambiguous") or not clock.get("JobEnd")
+            or (clock.get("issue") and clock.get("notices")!={"warning+none":1})
+            or any(k.endswith(("-429","-503")) for k in data.get("pressurecounts",{}))):
+        return False
+    refused=0
+    for result in outcomes.values():
+        child=result.get("import",{})
+        if (result.get("previous") or child.get("phase")!="verified" or child.get("trustImport") is not True
+                or child.get("assurance")!="metadata" or not child.get("destinationetag")):
+            return False
+        if (result.get("outcome")=="created" and result.get("contentverified")=="metadata"
+                and "written" in result):
+            continue
+        if (result.get("outcome")!="conflicted" or result.get("reason")!="DestinationChangedBeforePublish"
+                or result.get("conflictStage")!="moveHTTP412" or not result.get("publishing")
+                or result.get("moveobserved") or "written" in result):
+            return False
+        refused+=1
+    return refused==1
+
+
 def capacity(job,cursor,states):
     """Probe acknowledged imports separately from verified publications."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
@@ -191,12 +223,17 @@ def capacity(job,cursor,states):
         verify.update(limit=2,success=0)
         return min(2,window["limit"])
     done=[d for d in states if d["step"]=="done"]
+    hold=False
     for data in done:
         local=data["local"]
         outcomes=import_outcomes(local)
         if (not outcomes or any(o.get("outcome")!="created" for o in outcomes.values())
                 or local.get("package",{}).get("import",{}).get("partial")
                 or local.get("package",{}).get("sampleFailure")):
+            if (outcomes and not vars(job).get("destination_paused") and not vars(job).get("download_paused")
+                    and isolated_precondition(data,outcomes,now)):
+                hold=True
+                continue  # A stronger stop on another package still takes priority.
             # Do not cancel work already accepted by SharePoint.
             window.update(limit=max(1,window["limit"]-1),success=0)
             verify.update(success=0)
@@ -205,6 +242,11 @@ def capacity(job,cursor,states):
         for slot,key in ((window,"admitted"),(verify,"verifyadmitted")):
             if data.get(key)==slot["limit"]:
                 slot["success"]=min(3,slot["success"]+1)
+    if hold:
+        # Neither promote this delivery nor shorten an existing cooldown.
+        window["success"]=verify["success"]=0
+        cursor["probeafter"]=max(cursor.get("probeafter",0),now+60)
+        return window["limit"]
     if (now<cursor.get("probeafter",0) or vars(job).get("destination_paused")
             or window["limit"]+verify["limit"]>=MAX_PACKAGES-2):
         return window["limit"]

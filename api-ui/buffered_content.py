@@ -36,7 +36,8 @@ class BufferedReader:
         pressure = self.source.pressure
         if pressure:
             pressure.check()
-        headers = {}
+        from source_inventory import TRANSFER_AGENT
+        headers = {"User-Agent":TRANSFER_AGENT}
         if origin == "graph.microsoft.com":
             headers["Authorization"] = "Bearer " + self.source.token
         elif origin != self.host:
@@ -62,7 +63,7 @@ class BufferedReader:
             connection.close()
             raise URLError("Source request interrupted") from None
         if reused:
-            self.counts["graph" if headers else "site"] += 1
+            self.counts["graph" if origin=="graph.microsoft.com" else "site"] += 1
         return connection, response
 
     def receive(self, origin, path, size):

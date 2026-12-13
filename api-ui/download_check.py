@@ -21,11 +21,20 @@ def item_error(error):
     return ITEM_ERRORS[error.code]
 
 
-def candidates(scanned, resumed, *, blocks=False):
+def candidates(scanned, resumed, *, blocks=False, expand=False):
     groups = Counter()
     selected = {}
     remaining = MAX_BUFFER
-    for key, row in scanned.items():
+    rows=scanned.items()
+    if expand and not blocks:
+        # Spend only the same 32 MiB budget. Preserve every previously
+        # eligible small file and use remaining space for the smallest peers.
+        def rank(pair):
+            versions=pair[1]["versions"]
+            n=versions[0]["bytes"] if len(versions)==1 else None
+            return n if type(n) is int else ITEM_BUFFER+1
+        rows=sorted(rows,key=rank)
+    for key, row in rows:
         parent = row.get("deltaparent")
         count = row.get("parentcount")
         if (key in resumed or not parent or row.get("serial") or not row.get("etag")
@@ -39,7 +48,7 @@ def candidates(scanned, resumed, *, blocks=False):
             # Keep ranged transfers, including their recovery, on the ordinary path.
             if not ITEM_BUFFER < size <= BLOCK:
                 continue
-        elif 0 <= size <= min(MAX_FILE, remaining):
+        elif 0 <= size <= min(ITEM_BUFFER if expand else MAX_FILE, remaining):
             remaining -= size
         else:
             continue

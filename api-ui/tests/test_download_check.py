@@ -105,7 +105,7 @@ class DownloadCheckTests(TestCase):
             def receive():
                 path=sock.request.call_args.args[1]
                 if origin==HOST:
-                    self.assertFalse(sock.request.call_args.kwargs["headers"])
+                    self.assertEqual(sock.request.call_args.kwargs["headers"],{"User-Agent":"NONISV|Lubon|SPMove/0.1"})
                     return Response(200,b"abc")
                 self.assertEqual(origin,"graph.microsoft.com")
                 if path.endswith("/9/content"):
@@ -157,7 +157,7 @@ class DownloadCheckTests(TestCase):
                 request=sock.request.call_args
                 address=request.args[1]
                 if origin==HOST:
-                    self.assertFalse(request.kwargs["headers"])
+                    self.assertEqual(request.kwargs["headers"],{"User-Agent":"NONISV|Lubon|SPMove/0.1"})
                     self.payloads.append(address)
                     if throttle and "tempauth=temporary" in address:
                         failed=Response(429,b"never expose",location="https://invalid")
@@ -589,6 +589,36 @@ class DownloadCheckTests(TestCase):
         self.assertEqual(download_check.candidates(rows,{"5":"staged"},blocks=True),
                          set(rows)-{"1","2","4","5"})
         self.assertFalse(download_check.candidates(rows,{"5":"staged","6":"staged"},blocks=True))
+
+    def test_expanded_buffer_preserves_the_small_group_and_never_exceeds_budget(self):
+        rows={r["id"]:r for r in self.rows}
+        for i,row in enumerate(self.rows):
+            row["versions"]=[dict(bytes=download_check.ITEM_BUFFER if i<20 else download_check.MAX_FILE)]
+        before=download_check.candidates(rows,{})
+        after=download_check.candidates(rows,{},expand=True)
+        self.assertEqual(len(before),20)
+        self.assertTrue(before<after)
+        self.assertEqual(len(after),29)
+        self.assertLessEqual(sum(rows[k]["versions"][0]["bytes"] for k in after),download_check.MAX_BUFFER)
+        self.assertFalse(after & download_check.candidates(rows,{},blocks=True))
+        removed=download_check.candidates(rows,{"0":"staged","21":"IncompleteRevision"},expand=True)
+        self.assertFalse({"0","21"} & removed)
+
+    def test_medium_buffered_members_still_need_a_fresh_post_download_check(self):
+        payload=b"x"*(download_check.MAX_FILE+1)
+        for row,item in zip(self.rows,self.source.items):
+            row["versions"][0]["bytes"]=item["size"]=len(payload)
+        self.source.items[1]["eTag"]="changed"
+        self.source.open=Mock(side_effect=lambda url:io.BytesIO(payload))
+        self.source.collection=Mock(side_effect=lambda url:[{"id":"src"}] if "/drives?" in url else [
+            dict(id="1.0",size=len(payload),lastModifiedBy=dict(user=dict(id="author")),
+                 lastModifiedDateTime="2026-01-02T03:04:05Z")])
+        self.package.state["trustImport"]=True
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(self.work["downloadcheck"],dict(requests=1,matched=39))
+        self.assertEqual(self.work["deferred"],{"1":"RevisionChanged"})
+        self.assertEqual(self.source.open.call_count,40)
+        self.assertEqual(len(self.source.after),2)
 
     def test_hash_mode_and_existing_download_checkpoint(self):
         for child in self.package.members:
