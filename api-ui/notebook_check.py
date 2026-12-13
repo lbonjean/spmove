@@ -151,7 +151,7 @@ def sample(job, page, *, rest=False):
     return ",".join(report) or "none"
 
 
-def component_reads(job,target,row,state,*,rest=False):
+def component_reads(job,target,row,state,*,rest=False,structure=False):
     from urllib.error import HTTPError
     from uuid import UUID, uuid5
     from trial_import import Trial
@@ -178,8 +178,17 @@ def component_reads(job,target,row,state,*,rest=False):
     original = GRAPH+"/drives/"+segment(state["sourcedrive"])+"/items/"+segment(row["id"])
     if source.metadata(original+"?$select=eTag")["eTag"] != row["etag"]:
         return "changed"
-    if rest:
-        result = rest_match(job,staged["sharepointIds"]["listItemUniqueId"],expected)
+    if rest or structure:
+        if structure:
+            if not staged.get("eTag") or not staged.get("id"):
+                return "identity"
+            comparison=child.saved("comparison.json")
+            observed,=comparison["observed"]
+            if comparison["verified"] is not False or observed["sha256"]==expected["sha256"]:
+                return "inconsistent"
+            result=compare_section(source,original,target,dest+segment(staged["id"]),expected,observed)
+        else:
+            result = rest_match(job,staged["sharepointIds"]["listItemUniqueId"],expected)
         after = target.metadata(url)
         if (after["id"] != staged["id"] or after["eTag"] != staged["eTag"]
                 or source.metadata(original+"?$select=eTag")["eTag"] != row["etag"]):
@@ -202,3 +211,69 @@ def component_reads(job,target,row,state,*,rest=False):
             or source.metadata(original+"?$select=eTag")["eTag"] != row["etag"]):
         return "changed"
     return "-".join(checks)
+
+
+def compare_section(source, original, target, item, expected, observed):
+    """Classify a stable MS-ONESTORE difference without exporting any bytes."""
+    from hashlib import sha256
+    from uuid import UUID
+    values=[]
+    for reader,url,revision in ((source,original,expected),(target,item,observed)):
+        size=revision["bytes"]
+        if not 1024<=size<=1024*1024:
+            return "outside-budget"
+        with reader.open(url+"/content") as body:
+            data=body.read(size+1)
+        if len(data)!=size or sha256(data).hexdigest()!=revision["sha256"]:
+            return "unstable"
+        if data[:16]!=UUID("7b5c52e4-d88c-4da7-aeb1-5378d02996d3").bytes_le:
+            return "unknown-format"
+        values.append(data)
+    left,right=values
+    fields=((16,32,"file"),(128,144,"ancestor"),(144,148,"name-crc"),
+            (212,228,"version"),(236,252,"deny-version"))
+    flags=set()
+    for pos,(a,b) in enumerate(zip(left[:1024],right[:1024])):
+        if a!=b:
+            flags.add(next((name for lo,hi,name in fields if lo<=pos<hi),"other-header"))
+    if left[1024:]!=right[1024:]:
+        flags.add("body")
+    return ",".join(sorted(flags)) or "equal"
+
+
+def inspect_stopped_section(job,progress):
+    """One bounded read-only probe per current pass with a failed section draw."""
+    from urllib.error import HTTPError,URLError
+    from azure.core.exceptions import AzureError
+    from source_inventory import SourceGraph
+    from trial_import import TrialError
+    cursor=progress["sync"]
+    if (cursor.get("sampledstopped")!="yes" or "sectioncheck" in cursor
+            or job.state.get("sync")!="current"):
+        return
+    for row in progress["batch"]["documents"]:
+        outcome=progress["outcomes"].get(row["id"],{})
+        state=outcome.get("import",{})
+        if (outcome.get("outcome")!="failed" or outcome.get("publishing") or outcome.get("previous")
+                or state.get("phase")!="mismatch" or state.get("sampled") is not True
+                or state.get("fields")!="sha256" or not row["path"].casefold().endswith(".one")
+                or not 1024<=row["versions"][0]["bytes"]<=1024*1024):
+            continue
+        try:
+            target=SourceGraph.__new__(SourceGraph)
+            target.side="destination"
+            target.http=job.http
+            target.pressure=getattr(job.guard,"pressure",None)
+            target.token=job.credential.get_token("https://graph.microsoft.com/.default").token
+            result=component_reads(job,target,row,state,structure=True)
+        except (HTTPError,TrialError) as error:
+            if error.code in (429,503,"HTTP429","HTTP503"):
+                raise
+            if isinstance(error,HTTPError):
+                error.close()
+            result="unavailable"
+        except (AzureError,KeyError,ValueError,TypeError,IndexError,URLError,TimeoutError):
+            result="unknown"
+        cursor["sectioncheck"]=result
+        job.checkpoint(progress)
+        return

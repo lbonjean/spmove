@@ -87,3 +87,42 @@ class NotebookReads(TestCase):
         with self.assertRaises(HTTPError):
             rest_match(job,uid,expected)
         job.guard.pressure.observe.assert_called_with(429,{"Retry-After":"120"})
+
+    def test_section_probe_separates_header_and_body_without_returning_bytes(self):
+        from notebook_check import compare_section
+        from uuid import UUID
+        raw=UUID("7b5c52e4-d88c-4da7-aeb1-5378d02996d3").bytes_le+bytes(1200)
+        def evidence(data):
+            return dict(bytes=len(data),sha256=sha256(data).hexdigest())
+        for positions,flags in [([16],"file"),([140,144],"ancestor,name-crc"),([212,248],"deny-version,version"),
+                                ([303,1000,1024],"body,other-header"),([1100],"body")]:
+            other=bytearray(raw)
+            for pos in positions:
+                other[pos]=42
+            source,target=Mock(),Mock()
+            source.open.return_value=BytesIO(raw)
+            target.open.return_value=BytesIO(other)
+            self.assertEqual(compare_section(source,"a",target,"b",evidence(raw),evidence(other)),flags)
+        source.open.return_value=BytesIO(b"short")
+        self.assertEqual(compare_section(source,"a",target,"b",evidence(raw),evidence(other)),"unstable")
+        self.assertEqual(compare_section(source,"a",target,"b",dict(bytes=1024**2+1),{}),"outside-budget")
+
+    @patch("notebook_check.component_reads",return_value="body")
+    def test_only_a_stopped_unpublished_section_is_probed_once(self,read):
+        from notebook_check import inspect_stopped_section
+        job=Mock(state=dict(sync="current"))
+        row=dict(id="file",path="folder/a.one",versions=[dict(bytes=32000)])
+        state=dict(phase="mismatch",sampled=True,fields="sha256")
+        outcome={"outcome":"failed","import":state}
+        progress=dict(batch=dict(documents=[row]),sync={},outcomes=dict(file=outcome))
+        inspect_stopped_section(job,progress)
+        progress["sync"]["sampledstopped"]="yes"
+        with patch.dict(outcome,publishing=True):
+            inspect_stopped_section(job,progress)
+        read.assert_not_called()
+        inspect_stopped_section(job,progress)
+        inspect_stopped_section(job,progress)
+        read.assert_called_once()
+        job.checkpoint.assert_called_once()
+        self.assertEqual(progress["sync"],dict(sampledstopped="yes",sectioncheck="body"))
+        self.assertEqual(outcome["outcome"],"failed")

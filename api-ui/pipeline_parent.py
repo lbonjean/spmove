@@ -342,7 +342,9 @@ def reconcile(job,progress,save,*,expanded=False,deadline=None):
                     notified[key]=dict(stage=stage,at=time())
         if first_pass and not cooling and not job.state.get("limited"):
             from import_diagnostics import review
+            from notebook_check import inspect_stopped_section
             review(job,progress)
+            inspect_stopped_section(job,progress)
         if (first_pass and not cooling and not job.state.get("limited") and len(remaining)==len(pending)
                 and sum(d["step"] in ("readback","verify") for d in pending)<verify_limit
                 and monotonic()<deadline):
