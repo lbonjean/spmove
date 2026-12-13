@@ -27,6 +27,9 @@ export type ProgressJob = {
   conflicted?: string
   failed?: string
   verification?: {checked:number,total:number,finished:number} | null
+  uploading?: number
+  submitted?: number
+  awaitingverification?: number
   importactive?: string
   importlimit?: string
   importwaiting?: string

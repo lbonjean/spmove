@@ -204,6 +204,9 @@ def operator_route(req: func.HttpRequest):
                             item["limits"]=transfer_limits.load(blobs,m["job"])[0]
                             stages=(m.get("pipelinestages") or "").split(",")
                             item["downloadactive"]=stages.count("download")
+                            item["uploading"]=stages.count("import")
+                            item["submitted"]=stages.count("status")
+                            item["awaitingverification"]=stages.count("readback")
                             if "verify" in stages:
                                 item["verification"]=verification_counts(m)
                         if m.get("phase") in ("preparing","completed") and m.get("sync"):

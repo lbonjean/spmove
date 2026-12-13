@@ -105,7 +105,8 @@ def capacity(job,cursor,states):
     waiting=any(d["step"]=="readback" for d in states)
     # A full set of independently acknowledged jobs is evidence of admission
     # only. Never count them as completed or infer additional Graph capacity.
-    if (not waiting and 2<=window["limit"]<maximum
+    restart=(window["limit"]==1 and window["success"]>=1 and not vars(job).get("download_paused"))
+    if (not waiting and (restart or window["limit"]>=2) and window["limit"]<maximum
             and any(d["step"]=="prepared" for d in states)
             and not any(d.get("error") or d["step"] in ("uncertain","fallback") or
                         d.get("local",{}).get("package",{}).get("import",{}).get("partial")
@@ -119,7 +120,7 @@ def capacity(job,cursor,states):
                     and state.get("lastevent")!="JobError" and d.get("polls",0)<4):
                 accepted.add(state["importid"])
         if len(accepted)>=window["limit"]:
-            window.update(limit=min(maximum,MAX_PACKAGES-2-verify["limit"],window["limit"]+2),
+            window.update(limit=min(maximum,MAX_PACKAGES-2-verify["limit"],window["limit"]+(1 if restart else 2)),
                           success=0)
             cursor["probeafter"]=now+60
             return window["limit"]

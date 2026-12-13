@@ -95,8 +95,8 @@ def retry(job,data,error,pressure):
 
 
 def source_warning(stage, pressure):
-    """Only a successful source download may signal low headroom without rejection."""
-    return (stage=="download" and pressure.low and not pressure.status and bool(pressure.signals)
+    """A successful stage with only source warnings leaves SharePoint polling available."""
+    return (stage in ("download","verify","import") and pressure.low and not pressure.status and bool(pressure.signals)
             and set(pressure.signals)<={"source-info-low","source-content-low"})
 
 
@@ -139,7 +139,7 @@ def consume(stage,body):
                 # successful checkpoint must not restart cooldown on each poll.
                 if until and data.pop("limited",None):
                     data["error"]=""
-                if until and time()-until<300:
+                if (until and time()-until<300) or (stage=="verify" and store.download_pause(job)>time()):
                     job.state["parallel"]="1"
                 elif stage=="verify":
                     job.state["parallel"]="3" if data.get("verifyadmitted")==1 else "2"

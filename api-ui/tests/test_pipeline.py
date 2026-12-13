@@ -868,6 +868,21 @@ class PipelineTests(TestCase):
         self.assertNotIn("created",cursor)
         self.assertEqual(buffer.capacity(self.job,cursor,[dict(jobs[0],limited="HTTP429")]),1)
 
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_resume_second_import_lane_only_after_success_and_quiet_window(self,clock):
+        import pipeline_buffer as buffer
+        cursor=dict(importwindow=dict(limit=1,success=0),probeafter=1100)
+        states=[dict(step="status",local=dict(package={"import":dict(phase="submitted",importid=str(uuid4()))})),
+                dict(step="prepared")]
+        self.assertEqual(buffer.capacity(self.job,cursor,states),1)
+        clock.return_value=1101
+        self.assertEqual(buffer.capacity(self.job,cursor,states),1)
+        cursor["importwindow"]["success"]=1
+        self.job.download_paused=True
+        self.assertEqual(buffer.capacity(self.job,cursor,states),1)
+        self.job.download_paused=False
+        self.assertEqual(buffer.capacity(self.job,cursor,states),2)
+
     def test_pre_dispatch_split_can_restart_empty_pipeline_without_claiming_submitted_rows(self):
         for row in self.rows:
             row.update(serial=True,workid=row["workid"]+"/serial")
@@ -1017,7 +1032,9 @@ class PipelineTests(TestCase):
         headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18"}
         pressure.observe(200,headers,"source-info")
         self.assertTrue(worker.source_warning("download",pressure))
-        self.assertFalse(worker.source_warning("verify",pressure))
+        self.assertTrue(worker.source_warning("verify",pressure))
+        self.assertTrue(worker.source_warning("import",pressure))
+        self.assertFalse(worker.source_warning("status",pressure))
         pressure.observe(200,headers,"destination-info")
         self.assertFalse(worker.source_warning("download",pressure))
         pressure=Pressure()

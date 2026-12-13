@@ -194,6 +194,7 @@ onUnmounted(()=>clearInterval(timer))
   <p v-if="downloadDetail(j)">{{downloadDetail(j)}}</p>
   <template v-if="j.limits">
    <p>Actieve pakketten · download {{j.downloadactive || 0}} van {{j.limits.download}} · upload en import {{j.importactive || 0}} van {{j.limits.upload}}</p>
+   <p v-if="j.submitted!=null">Pakketten · upload en indiening {{j.uploading}} · bij SharePoint ingediend, wachtend op eindstatus {{j.submitted}} · wachtend op controle {{j.awaitingverification}}</p>
    <small>De downloadteller omvat alle documenten in een pakket tot het hele pakket is opgehaald.</small>
    <TransferLimits :allowSampling="j.sync==='current' && j.sampledstopped!=='yes'" :value="j.limits"  :save="values=>changeLimits(j.job,values)"/>
   </template>
