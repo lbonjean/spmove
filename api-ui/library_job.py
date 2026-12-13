@@ -591,15 +591,19 @@ class LibraryJob(Trial):
         staged = None
         acknowledged = False
         if not existing:
-            from staging_index import publication_item,staged_by_name
+            from staging_index import current_media,move_observation,publication_item,staged_by_name
             if not previous and child.state.get("package"):
-                staged = publication_item(vars(self).get("publication_index"),child,intent,row)
+                staged=current_media(self,child,intent,row)
+                if staged is not None:
+                    outcome["mediaById"]=True
+                else:
+                    staged = publication_item(vars(self).get("publication_index"),child,intent,row)
             if staged is None:
                 staged=staged_by_name(child,intent)
             if staged is None:
                 staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
                                       "?$select=id,eTag,cTag,size,file,sharepointIds")
-            else:
+            elif not outcome.get("mediaById"):
                 outcome["publicationlisted"] = True
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
                 raise TrialError("StagedIdentityMismatch")
@@ -637,6 +641,8 @@ class LibraryJob(Trial):
                         replacement.restore(self, progress, row)
                     outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish",
                                    conflictStage="move"+error.code)
+                    if error.code=="HTTP412" and not previous and outcome.get("mediaById"):
+                        outcome["moveObservation"]=move_observation(self,staged,intent)
                     return
                 if error.code=="HTTP400":
                     outcome["failureStage"]="publish-new-file"

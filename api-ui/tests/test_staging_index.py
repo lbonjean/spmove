@@ -155,9 +155,59 @@ class StagingIndexTests(TestCase):
         self.assertIsNone(lookup())
         child.state.update(trustImport=True,stagedid="0")
         self.assertEqual(lookup(),self.items[0])
-        for name in ("0.JPG","0.jpeg","0.png"):
+        for name in ("0.JPG","0.jpeg","0.png","0.AVI"):
             item=dict(self.items[0],name=name)
             self.assertIsNone(publication_item({name:item},child,dict(self.intent,name=name),
                                                dict(row,path="sub/"+name)))
         row["path"]="sub/other.txt"
         self.assertIsNone(lookup())
+
+    def test_move_reads_current_media_by_id_only_with_exact_staging_membership(self):
+        from staging_index import current_media
+        job=Mock(state=dict(destdrive="dst"))
+        row=dict(path="sub/0.png",versions=[dict(bytes=3)])
+        child=self.children[0]
+        child.state.update(sync="current",trustImport=True,stagedid="0",destdrive="dst",
+                           phase="verified",destinationetag="v1")
+        intent=dict(self.intent,name="0.png")
+        current=dict(self.items[0],name=intent["name"],eTag="v2")
+        job.request.return_value=current
+        self.assertEqual(current_media(job,child,intent,row),current)
+        self.assertTrue(job.request.call_args.args[1].startswith(GRAPH+"/drives/dst/items/0?$select="))
+        self.assertNotIn("staged_observation",vars(child))
+        for change in (dict(id="other"),dict(name="else"),dict(parentReference={}),
+                       dict(parentReference=dict(id="another",driveId="dst")),
+                       dict(sharepointIds=dict(listItemUniqueId=str(uuid4()))),dict(size=4),
+                       dict(file=None),dict(remoteItem={}),dict(folder={}),dict(eTag="")):
+            job.request.return_value=dict(current,**change)
+            with self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+                current_media(job,child,intent,row)
+        job.request.reset_mock()
+        for change in (dict(sync="history"),dict(trustImport=False),dict(stagedid=""),dict(phase="failed")):
+            self.assertIsNone(current_media(job,Mock(state=dict(child.state,**change)),intent,row))
+        job.request.assert_not_called()
+
+    def test_media_refusal_is_classified_with_no_second_write(self):
+        from library_job import LibraryJob
+        child=self.children[0]
+        child.state.update(sync="current",trustImport=True,stagedid="0",destdrive="dst",
+                           phase="verified",destinationetag="v1")
+        child.saved=Mock(return_value=dict(self.intent,name="0.png"))
+        job=LibraryJob(dict(child.state),Mock(),Mock())
+        job.revalidate=Mock(return_value=True)
+        row=dict(path="sub/0.png",id="item",versions=[dict(bytes=3)])
+        current=dict(self.items[0],name="0.png",eTag="v2")
+        for response,kind in ((dict(current,eTag="v3"),"metadata"),(dict(current,cTag="new"),"content"),
+                              (dict(current,id="other"),"identity"),(TrialError("HTTP404"),"unavailable")):
+            outcome={}
+            progress=dict(inline=True,folders={"sub":{"id":"final"}},outcomes={"item":outcome})
+            job.request=Mock(side_effect=[current,TrialError("HTTP412"),response])
+            job.publish(row,progress,child,None)
+            self.assertEqual(outcome["moveObservation"],kind)
+            self.assertEqual(outcome["outcome"],"conflicted")
+            self.assertEqual(outcome["conflictStage"],"moveHTTP412")
+            self.assertNotIn("written",outcome)
+            self.assertEqual([x.args[0] for x in job.request.call_args_list],
+                             ["read-staged-file","publish-new-file","read-staged-file"])
+            self.assertEqual(job.request.call_args_list[1].kwargs["etag"],"v2")
+        self.assertEqual(job.revalidate.call_count,4)

@@ -245,7 +245,8 @@ class Trial:
                                   siteVersion=str(web["UIVersion"]))
                     if (getattr(self,"prepared_package",False) and mode=="current"
                             and self.state.get("sync")=="current" and self.state.get("trustImport") is True
-                            and self.progress["package"].get("orderTrial") is True
+                            and (self.progress["package"].get("orderTrial") is True
+                                 or self.progress["package"].get("preferredOrder") is True)
                             and not self.progress["package"].get("deferred")
                             and 64<=len(members)<=249):
                         # The immutable target fixes the XML order on redelivery.

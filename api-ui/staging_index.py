@@ -5,6 +5,55 @@ from source_inventory import GRAPH, children_page, segment
 from trial_import import TrialError
 
 
+MEDIA=(".jpg",".jpeg",".png",".avi")
+
+
+def current_media(job,child,intent,row):
+    """Re-read the verified temporary item by ID just before its conditional move."""
+    state=child.state
+    name=intent["name"]
+    if (state.get("trustImport") is not True or state.get("sync")!="current"
+            or state.get("versionmode")!="current" or state.get("phase")!="verified"
+            or not state.get("package") or not state.get("stagedid") or not name.casefold().endswith(MEDIA)
+            or name!=row["path"].rsplit("/",1)[-1] or not state.get("destinationetag")
+            or not intent.get("folderId") or not intent.get("driveId")
+            or intent["driveId"]!=state.get("destdrive") or intent["driveId"]!=job.state.get("destdrive")):
+        return None
+    item=job.request("read-staged-file",GRAPH+"/drives/"+segment(intent["driveId"])+"/items/"+
+                     segment(state["stagedid"])+"?$select=id,name,eTag,cTag,size,file,parentReference,sharepointIds,remoteItem,folder")
+    if (not isinstance(item,dict) or item.get("id")!=state["stagedid"] or item.get("name")!=name
+            or not isinstance(item.get("parentReference"),dict)
+            or item["parentReference"].get("id")!=intent["folderId"]
+            or item["parentReference"].get("driveId")!=intent["driveId"]
+            or not isinstance(item.get("sharepointIds"),dict) or item.get("remoteItem") is not None
+            or "folder" in item or item.get("size")!=row["versions"][0]["bytes"]):
+        raise TrialError("StagedIdentityMismatch")
+    child.staged_observation=item
+    if take_observation(child,intent) is None:
+        raise TrialError("StagedIdentityMismatch")
+    return item
+
+
+def move_observation(job,staged,intent):
+    """Classify a refused move with one GET. Never resend the move."""
+    from urllib.error import URLError
+    try:
+        item=job.request("read-staged-file",GRAPH+"/drives/"+segment(job.state["destdrive"])+"/items/"+
+                         segment(staged["id"])+"?$select=id,name,eTag,cTag,size,file,parentReference,sharepointIds")
+        ref=item.get("parentReference") or {}
+        if (item.get("id")!=staged["id"] or item.get("name")!=intent["name"]
+                or ref.get("driveId")!=job.state["destdrive"] or ref.get("id")!=intent["folderId"]
+                or (item.get("sharepointIds") or {}).get("listItemUniqueId")!=intent["target"]["fileId"]):
+            return "identity"
+        if not item.get("eTag") or not item.get("cTag") or not staged.get("cTag"):
+            return "incomplete"
+        if item.get("size")!=staged.get("size") or item["cTag"]!=staged["cTag"]:
+            return "content"
+        return "metadata" if item["eTag"]!=staged["eTag"] else "unchanged"
+    except (TrialError,URLError,TimeoutError,ConnectionError,ValueError,TypeError,KeyError,AttributeError):
+        return "unavailable"
+
+
 def listing(package):
     drive = package.state["destdrive"]
     folder = package.saved("folder.json")["id"]
@@ -144,9 +193,9 @@ def publication_item(index, child, intent, row):
     """A fresh hint can supply only the same item and ETag for a conditional PATCH."""
     if not index or intent["name"] != row["path"].rsplit("/",1)[-1]:
         return None
-    # Image ETags have changed between the listing and the conditional move.
+    # Media ETags have changed between the listing and the conditional move.
     # Require the ordinary per-item path check and revalidation when needed.
-    if intent["name"].casefold().endswith((".jpg",".jpeg",".png")):
+    if intent["name"].casefold().endswith(MEDIA):
         return None
     item = index.get(intent["name"])
     if (not item or item.get("eTag") != child.state.get("destinationetag")

@@ -332,39 +332,69 @@ class PipelineTests(TestCase):
             self.assertEqual(store.throttle(self.job,60),220)
         self.assertEqual(data["due"],220)
 
-    def test_one_new_queue_group_owns_the_order_trial_after_a_single_overlap(self):
+    def test_publication_order_assignment_and_legacy_trial_are_pinned_to_the_group(self):
         self.job.transfer_limits={"trustImport":True,"download":4,"upload":6}
         self.rows[:]=[dict(id=str(n),path=f"entry-{n}.png",workid=f"0/{n}",etag="tag",
                            versions=[dict(bytes=1024)]) for n in range(450)]
         cursor=self.progress["sync"]
-        cursor["lastimporterror"]=dict(errors=1,absent=1,stagingNumber=True,overlaps=1)
         first=self.group()
-        self.assertEqual(cursor["orderTrial"],first["key"])
-        self.assertTrue(first["local"]["package"]["orderTrial"])
+        self.assertTrue(first["local"]["package"]["preferredOrder"])
         second=parent.initial(self.job,self.progress,self.progress["pipeline"][1])
-        self.assertNotIn("orderTrial",second["local"]["package"])
-        parent.choose_order_trial(self.job,self.progress,self.progress["pipeline"][1])
-        self.assertEqual(cursor["orderTrial"],first["key"])
+        self.assertTrue(second["local"]["package"]["preferredOrder"])
+        self.assertEqual(cursor["orderProbes"],{first["key"]:"waiting",second["key"]:"waiting"})
         self.assertTrue(worker.bound(self.job,first,first["key"]))
+        cursor["orderTrial"]=first["key"]
+        replay=parent.initial(self.job,self.progress,self.progress["pipeline"][0])
+        self.assertTrue(replay["local"]["package"]["orderTrial"])
+        self.assertNotIn("preferredOrder",replay["local"]["package"])
 
-    def test_order_trial_excludes_unknown_overlap_partial_and_history(self):
+    def test_order_trial_excludes_singletons_strict_serial_and_history(self):
         group=dict(ids=list(range(128)),child=str(uuid4()))
         cursor=self.progress["sync"]
-        self.job.transfer_limits={"trustImport":True}
-        hint=dict(errors=1,absent=1,stagingNumber=True,overlaps=1)
-        for change in (dict(errors=2),dict(absent=0),dict(stagingNumber=False),dict(overlaps=2)):
-            cursor["lastimporterror"]=dict(hint,**change)
-            parent.choose_order_trial(self.job,self.progress,group)
-            self.assertNotIn("orderTrial",cursor)
-        cursor["lastimporterror"]=hint
-        parent.choose_order_trial(self.job,self.progress,dict(group,ids=["one"]))
-        parent.choose_order_trial(self.job,self.progress,dict(group,upgrades=["history"]))
-        self.job.transfer_limits={"trustImport":False}
-        parent.choose_order_trial(self.job,self.progress,group)
-        self.job.transfer_limits={"trustImport":True}
+        self.job.transfer_limits=dict(trustImport=True,upload=3)
+        parent.choose_order(self.job,self.progress,dict(group,ids=["one"]))
+        parent.choose_order(self.job,self.progress,dict(group,upgrades=["history"]))
+        self.job.transfer_limits=dict(trustImport=False,upload=3)
+        parent.choose_order(self.job,self.progress,group)
+        self.job.transfer_limits=dict(trustImport=True,upload=1)
+        parent.choose_order(self.job,self.progress,group)
+        self.job.transfer_limits=dict(trustImport=True,upload=3)
         self.job.state["sync"]="history"
-        parent.choose_order_trial(self.job,self.progress,group)
-        self.assertNotIn("orderTrial",cursor)
+        parent.choose_order(self.job,self.progress,group)
+        self.assertNotIn("orderProbes",cursor)
+
+    def test_only_three_confirmed_number_sets_enable_more_groups(self):
+        cursor=self.progress["sync"]
+        self.job.transfer_limits=dict(trustImport=True,upload=3)
+        def reserve():
+            group=dict(ids=list(range(64)),child=str(uuid4()))
+            parent.choose_order(self.job,self.progress,group)
+            return group
+        probes=[reserve() for _ in range(3)]
+        self.assertTrue(all(g["highestFirst"] for g in probes))
+        self.assertNotIn("highestFirst",reserve())
+        def closed(group,*,changed=0,outcome="created",notice="warning+none",**fields):
+            work=dict(group,renumbered=changed)
+            work["import"]=dict(phase="verified",importid=str(uuid4()),trustImport=True,**fields)
+            rows={i:dict(outcome=outcome,contentverified="metadata") for i in group["ids"]}
+            return dict(local=dict(package=work,outcomes=rows),step="done",key=group["child"],
+                        serviceClock=dict(JobEnd="ok",issue=True,notices={notice:1}))
+        for g in probes[:2]:
+            parent.observe_order(cursor,closed(g))
+        self.assertNotIn("highestFirst",reserve())
+        from copy import deepcopy
+        for args in (dict(changed=1),dict(changed=None),dict(partial=True),dict(outcome="conflicted"),dict(notice="error")):
+            snapshot=deepcopy(cursor)
+            parent.observe_order(cursor,closed(probes[2],**args))
+            self.assertNotIn("highestFirst",reserve())
+            cursor.clear()
+            cursor.update(snapshot)
+        parent.observe_order(cursor,closed(probes[2]))
+        admitted=reserve()
+        self.assertTrue(admitted["highestFirst"])
+        parent.observe_order(cursor,closed(admitted,error="ImportErrors"))
+        self.assertNotIn("highestFirst",reserve())
+        self.assertEqual(len(cursor["orderProbes"]),3)
 
     def test_duplicate_delivery_cannot_advance_twice(self):
         data=self.group()
