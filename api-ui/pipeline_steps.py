@@ -58,6 +58,8 @@ def download(package):
             rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
                            expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item),
                            trust_import=state.get("trustImport") is True)
+            if blocks is not None and getattr(blocks,"source_responses",None):
+                package.progress["outcomes"][item]["sourceResponses"]=blocks.source_responses
             child.guard()
             child.report("inventory.json",rows)
         if (rows["siteId"],rows["driveId"],rows["itemId"])!=(site,drive,item):
@@ -89,6 +91,8 @@ def download(package):
                 raise
             if isinstance(exc,RevisionSizeMismatch):
                 package.progress["outcomes"][key]["sizeMismatchAt"]=exc.observation
+                if exc.transfer:
+                    package.progress["outcomes"][key]["transfer"]=exc.transfer
             return code
     with (readers(source) as metadata, buffered_content.readers(package,source,buffered,scanned) as bind,
             ThreadPoolExecutor(max_workers=3) as uploads):

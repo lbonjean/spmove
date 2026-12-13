@@ -14,6 +14,9 @@ import urllib.request
 from datetime import datetime, timezone
 from uuid import UUID
 
+import source_ranges
+from source_ranges import RevisionSizeMismatch
+
 GRAPH = "https://graph.microsoft.com/v1.0"
 
 
@@ -21,24 +24,23 @@ class MetadataConnectionLost(urllib.error.URLError):
     """A fixed-origin Graph GET lost its connection without an HTTP response."""
 
 
-class RevisionSizeMismatch(ValueError):
-    """Keep the original classification while identifying the first divergent read."""
-
-    def __init__(self, *, before_content):
-        super().__init__("Revision size changed or transfer was incomplete")
-        self.observation = "version-list" if before_content else "content"
-
-
 class DownloadRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        if urllib.parse.urlsplit(newurl).scheme != "https":
+        target=urllib.parse.urlsplit(newurl)
+        if target.scheme != "https":
             raise ValueError("Insecure download redirect")
+        interval=getattr(req,"_content_interval",None)
+        if interval and (target.netloc.lower()!=interval[0] or target.fragment or "\\" in newurl):
+            raise ValueError("Invalid content redirect")
         redirected = super().redirect_request(req, fp, code, msg, headers, newurl)
         if redirected:
             redirected.remove_header("Authorization")
             if getattr(req, "_length_probe", False):
                 # Graph requires the range on the actual download request.
                 redirected.add_header("Range", "bytes=0-0")
+            elif interval:
+                redirected._content_interval=interval
+                redirected.add_header("Range", f"bytes={interval[1]}-{interval[2]}")
         return redirected
 
 
@@ -76,10 +78,21 @@ class SourceGraph:
         reader.pressure = getattr(self,"pressure",None)
         return reader
 
-    def open(self, url, offset=0, *, length_probe=False):
+    def open(self, url, offset=0, *, length_probe=False, interval=None):
         if not url.startswith(GRAPH + "/"):
             raise ValueError("Unexpected Graph URL")
         request = urllib.request.Request(url)
+        if interval is not None:
+            site,drive=getattr(self,"_validated_drive",None) or ("","")
+            host=site.partition(",")[0].lower()
+            prefix=GRAPH+"/drives/"+segment(drive)+"/items/"
+            start,end=interval
+            if (self.side!="source" or not drive or not re.fullmatch(r"[a-z0-9-]+\.sharepoint\.com",host)
+                    or length_probe or offset or type(start) is not int or type(end) is not int
+                    or not 0<=start<=end or not url.startswith(prefix)
+                    or not re.fullmatch(r"[^/?#]+/content",url[len(prefix):])):
+                raise ValueError("Invalid source interval")
+            request._content_interval=(host,start,end)
         if length_probe:
             if offset or self.side != "source" or not url.endswith("/content"):
                 raise ValueError("Invalid length probe")
@@ -325,6 +338,13 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
         if trust_import and current_blocks is None and (buffer is None or version["size"] > min(buffer["remaining"],4*1024*1024)):
             rows.append(dict(label=label,utc=instant,bytes=version["size"],trustImport=True,**author))
             continue  # stage_revision streams these directly from the source.
+        if (trust_import and mode=="current" and current_blocks is not None
+                and version["size"]>=source_ranges.MIN_SIZE and isinstance(graph,SourceGraph)
+                and graph.side=="source" and getattr(graph,"_validated_drive",None)
+                and re.fullmatch(r"[a-z0-9-]+\.sharepoint\.com",graph._validated_drive[0].partition(",")[0].lower())):
+            current_blocks.source_responses=source_ranges.stream(graph,url,version["size"],current_blocks)
+            rows.append(dict(label=label,utc=instant,bytes=version["size"],trustImport=True,**author))
+            continue
         digest = None if trust_import else hashlib.sha256()
         size = 0
         cached = bytearray() if buffer is not None and version["size"] <= min(buffer["remaining"], 4*1024*1024) else None

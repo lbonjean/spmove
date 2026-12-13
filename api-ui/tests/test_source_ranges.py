@@ -1,0 +1,157 @@
+from io import BytesIO
+from unittest import TestCase
+from unittest.mock import Mock,patch
+from urllib.error import HTTPError
+
+import source_ranges as ranges
+from source_inventory import DownloadRedirect,GRAPH,RevisionSizeMismatch,SourceGraph,inventory
+
+
+def reply(data,status=206,**headers):
+    response=BytesIO(data)
+    response.status=status
+    response.headers={"Content-Length":str(len(data)),**headers}
+    return response
+
+
+class RangeTests(TestCase):
+    def setUp(self):
+        scale=patch.multiple(ranges,MIB=1,MIN_SIZE=12,SPAN=8)
+        scale.start()
+        self.addCleanup(scale.stop)
+        self.site="tenant.sharepoint.com,site,web"
+        self.url=GRAPH+"/drives/d%21/items/file/content"
+        self.graph=SourceGraph.__new__(SourceGraph)
+        self.graph.token="fixture"
+        self.graph.side="source"
+        self.graph._validated_drive=(self.site,"d!")
+        self.graph.http=Mock()
+        self.graph.collection=Mock(return_value=[dict(id="1.0",size=19,
+            lastModifiedBy=dict(user=dict(id="author")),lastModifiedDateTime="2026-03-01T10:00:00Z")])
+        self.graph.metadata=Mock(return_value=dict(file={},eTag="same",size=19,id="file"))
+        self.blocks=Mock()
+        self.content=bytearray()
+        self.blocks.write.side_effect=self.content.extend
+        self.payload=b"abcdefghijklmno1234"
+
+    def parts(self):
+        return [reply(self.payload[first:last+1],**{"Content-Range":f"bytes {first}-{last}/19"})
+                for first,last in [(0,7),(8,15),(16,18)]]
+
+    def read(self,trust=True):
+        return inventory(self.graph,self.site,"d!","file",mode="current",trust_import=trust,
+                         expected_etag="same",current_blocks=self.blocks)
+
+    def test_graph_receives_no_range_and_only_validated_redirect_receives_interval(self):
+        self.graph.open(self.url,interval=(8,15))
+        request=self.graph.http.open.call_args.args[0]
+        self.assertTrue(request.has_header("Authorization"))
+        self.assertFalse(request.has_header("Range"))
+        handler=DownloadRedirect()
+        sent=handler.redirect_request(request,None,302,"",{},"https://tenant.sharepoint.com/file")
+        self.assertEqual(sent.get_header("Range"),"bytes=8-15")
+        self.assertFalse(sent.has_header("Authorization"))
+        for redirected in ("https://other.sharepoint.com/x","https://user@tenant.sharepoint.com/x",
+                           "http://tenant.sharepoint.com/x","https://tenant.sharepoint.com/x#fragment"):
+            for original in (request,sent):
+                with self.assertRaises(ValueError):
+                    handler.redirect_request(original,None,302,"",{},redirected)
+
+    def test_source_only_validated_drive_current_content_and_unsigned_integer_bounds(self):
+        for url in (self.url.replace("d%21","another"),self.url+"?unexpected",self.url.replace("/content","/versions/1.0/content")):
+            with self.assertRaises(ValueError):
+                self.graph.open(url,interval=(0,7))
+        for options in (dict(interval=(2,1)),dict(interval=(-1,0)),dict(interval=(0,True)),
+                        dict(interval=(0,7),length_probe=True),dict(interval=(0,7),offset=4)):
+            with self.assertRaises(ValueError):
+                self.graph.open(self.url,**options)
+        self.graph.side="destination"
+        with self.assertRaises(ValueError):
+            self.graph.open(self.url,interval=(0,7))
+        self.graph.http.open.assert_not_called()
+
+    def test_contiguous_ranges_still_require_a_complete_identity_check(self):
+        parts=self.parts()
+        self.graph.http.open.side_effect=parts
+        observed=self.read()
+        self.assertEqual(self.payload,self.content)
+        self.assertEqual(self.blocks.source_responses,3)
+        requests=self.graph.http.open.call_args_list
+        self.assertEqual([c.args[0]._content_interval[1:] for c in requests],[(0,7),(8,15),(16,18)])
+        self.assertTrue(all(c.args[0].full_url==self.url for c in requests))
+        self.assertTrue(all(p.closed for p in parts))
+        self.blocks.finish.assert_called_once()
+        self.assertEqual(self.graph.metadata.call_count,2)
+        self.assertNotIn("fixture",str(observed))
+        self.assertNotIn("sha256",observed["revisions"][0])
+        self.assertNotIn("sourceResponses",observed["revisions"][0])
+
+    def test_no_commit_for_changed_etag_even_when_all_ranges_arrive(self):
+        self.graph.http.open.side_effect=self.parts()
+        before=self.graph.metadata.return_value
+        self.graph.metadata.side_effect=[before,dict(before,eTag="changed")]
+        with self.assertRaisesRegex(ValueError,"Source file changed"):
+            self.read()
+        self.blocks.finish.assert_not_called()
+
+    def test_first_response_can_be_full_and_hash_mode_keeps_the_ordinary_get(self):
+        self.graph.http.open.return_value=reply(self.payload,200)
+        self.read()
+        self.assertEqual(self.blocks.source_responses,1)
+        self.assertEqual(self.payload,self.content)
+        self.graph.http.open.assert_called_once()
+        self.graph.http.reset_mock()
+        self.graph.http.open.return_value=reply(self.payload,200)
+        result=self.read(trust=False)
+        self.assertIn("sha256",result["revisions"][0])
+        self.assertFalse(hasattr(self.graph.http.open.call_args.args[0],"_content_interval"))
+
+    def test_malformed_overlapping_or_truncated_parts_never_publish_or_reopen(self):
+        for kind,bad in (
+            ("range",reply(b"abcdefgh",**{"Content-Range":"bytes 7-14/19"})),
+            ("range",reply(b"abcdefgh",**{"Content-Range":"bytes 8-15/20"})),
+            ("length",reply(b"abc",**{"Content-Range":"bytes 8-15/19"})),
+            ("short",reply(b"ab",**{"Content-Range":"bytes 8-15/19","Content-Length":"8"})),
+            ("extra",reply(b"123456789",**{"Content-Range":"bytes 8-15/19","Content-Length":"8"})),
+            ("encoding",reply(b"abcdefgh",**{"Content-Encoding":"gzip"})),
+            ("status",reply(self.payload,200)),
+        ):
+            with self.subTest(kind=kind):
+                self.graph.http.open.reset_mock()
+                self.graph.http.open.side_effect=[self.parts()[0],bad]
+                with self.assertRaises(RevisionSizeMismatch) as caught:
+                    self.read()
+                evidence=caught.exception.transfer
+                self.assertEqual((evidence["reason"],evidence["expected"],evidence["complete"]),(kind,19,1))
+                self.assertEqual(set(evidence),{"expected","received","complete","reason"})
+                self.assertEqual(self.graph.http.open.call_count,2)
+                self.blocks.finish.assert_not_called()
+
+    def test_throttle_stops_the_stream_without_another_request(self):
+        self.graph.pressure=Mock()
+        self.graph.http.open.side_effect=[self.parts()[0],HTTPError("",429,"",{"Retry-After":"42"},None)]
+        with self.assertRaises(HTTPError):
+            self.read()
+        self.graph.pressure.observe.assert_called_with(429,{"Retry-After":"42"},"source-content")
+        self.assertEqual(self.graph.http.open.call_count,2)
+        self.blocks.finish.assert_not_called()
+
+    def test_unsatisfied_range_is_a_member_mismatch_and_never_resubmitted(self):
+        error=HTTPError("",416,"",{},BytesIO())
+        self.graph.http.open.side_effect=[self.parts()[0],error]
+        with self.assertRaises(RevisionSizeMismatch) as caught:
+            self.read()
+        self.assertEqual(caught.exception.transfer,dict(reason="unsatisfied",received=8,expected=19,complete=1))
+        self.assertEqual(self.graph.http.open.call_count,2)
+        self.assertTrue(error.fp.closed)
+        self.blocks.finish.assert_not_called()
+
+    def test_even_very_large_sources_have_a_fixed_upper_request_bound(self):
+        def part(url,*,interval):
+            first,last=interval
+            self.assertEqual(first%4,0)
+            return reply(b"x"*(last-first+1),**{"Content-Range":f"bytes {first}-{last}/1599"})
+        graph=Mock()
+        graph.open.side_effect=part
+        self.assertEqual(ranges.stream(graph,self.url,1599,self.blocks),16)
+        self.assertEqual(len(self.content),1599)
