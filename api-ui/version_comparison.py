@@ -2,14 +2,14 @@
 from source_inventory import utc_instant
 
 
-def compare_selected(expected, observed, resolutions, mode="history"):
+def compare_selected(expected, observed, resolutions, mode="history", *, metadata_only=False):
     # Current-only preserves the selected snapshot; destination-native labels may differ.
     if mode == "current" and len(expected) == len(observed) == 1:
         observed = [dict(observed[0], label=expected[0]["label"])]
-    return compare_versions(expected, observed, resolutions)
+    return compare_versions(expected, observed, resolutions, metadata_only=metadata_only)
 
 
-def compare_versions(expected, observed, resolutions):
+def compare_versions(expected, observed, resolutions, *, metadata_only=False):
     """Return a report without document bytes, credentials or identity lookup data."""
     differences = []
     actual = {}
@@ -34,7 +34,9 @@ def compare_versions(expected, observed, resolutions):
             continue
         dest = actual[label]
         fields = {"authorId": resolutions[label]["destinationAuthorId"],
-                  "utc": version["utc"], "sha256": version["sha256"], "bytes": version["bytes"]}
+                  "utc": version["utc"], "bytes": version["bytes"]}
+        if not metadata_only:
+            fields["sha256"] = version["sha256"]
         for field, wanted in fields.items():
             found = dest[field]
             if field == "utc":

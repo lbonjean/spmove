@@ -105,6 +105,8 @@ def retry_rename(job,progress,row):
             or "pipeline" in progress or "package" in progress or not progress.get("inline")
             or row.get("renameRetry") or row["id"] in progress["batch"].get("removed",[])):
         return False
+    if vars(job).get("transfer_limits",{}).get("trustImport"):
+        return False  # Never relax previously failed byte-verified repair criteria.
     audit_result=result.get("postaudit")
     state=result.get("import",{})
     proof=state.get("contentproof",{})

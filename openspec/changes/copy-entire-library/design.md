@@ -83,3 +83,9 @@ A waiting verification may use a further slot after 24 durable creations in a fu
 When an active package reports download pressure or a low source quota, defer additional prefetch while at least three prepared packages and more than a full import window remain ready. Resume as that reserve drains. Existing stages retain the global backoff and operator ceilings. This preserves capacity for source ETag checks required before dispatch and publication.
 
 Keep repeated names in separate packages, even under distinct destination folders. Moving a verified file while renaming it failed the final audit in the live test. Retain recovery support for previously submitted manifests containing unique temporary names. Never assume a successful staging comparison proves a renamed publication.
+
+## Import trust and rate reporting
+
+Pin the owner's explicit trust setting on each new child and package. Reuse that decision on redelivery and keep stopped sample markers intact. A successful import plus stable metadata can authorize publication in this mode. Unknown dispatch and partial errors cannot. Encrypt staging as before. Omit file SHA-256 and keep the transport checksum for encrypted uploads. Preserve the baseline's assurance mode and refuse a strict overwrite when the original digest is unavailable.
+
+Maintain a bounded minute series of published counters in existing control metadata. Calculate the hour from the closest available observation at least 3600 and at most 3720 seconds old. Freeze elapsed duration at completion. Suppress readings without a sufficient time basis.

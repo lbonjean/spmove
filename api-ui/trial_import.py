@@ -283,7 +283,8 @@ class Trial:
         if source_rows is None:
             with timed(getattr(self,"timing",None),"source"):
                 source_rows = inventory(source, site_id, drive_id, item_id, mode=mode,
-                                        buffer=getattr(self,"buffer",None), expected_etag=self.state.get("sourceetag"))
+                                        buffer=getattr(self,"buffer",None), expected_etag=self.state.get("sourceetag"),
+                                        trust_import=self.state.get("trustImport") is True)
         rows = source_rows["revisions"]
         save("preparing", labels=",".join(r["label"] for r in rows),
              authorcount=str(len({r["authorId"] for r in rows})))
@@ -354,6 +355,8 @@ class Trial:
         return source_rows, resolved
 
     def stage_private(self,blob,source,url,row,site_id,drive_id,item_id,destination,package_id):
+        if (row.get("trustImport") is True) != (self.state.get("trustImport") is True):
+            raise TrialError("StagedRevisionMismatch")
         stage_revision(blob, source, url, row, {
                 "job": self.job, "revision": row["label"], "item": item_id, "library": drive_id,
                 "sourcetenant": os.environ["SOURCE_TENANT_ID"], "sourcesite": site_id,
@@ -378,7 +381,7 @@ class Trial:
             with timed(stats,"privatesnapshot"):
                 snapshot = blob.create_snapshot()["snapshot"]
             data = self.blobs.get_blob_client("content", self.job + "/" + name, snapshot=snapshot)
-            digest = hashlib.sha256()
+            digest = None if row.get("trustImport") is True else hashlib.sha256()
             with timed(stats,"azuretransfer"):
                 with timed(stats,"privateinitial"):
                     download = data.download_blob()
@@ -386,11 +389,12 @@ class Trial:
                     raise TrialError("StagedRevisionMismatch")
                 cost = upload_encrypted(content, name, download.chunks(), key, digest, size=download.size)
             self.cipher_ns = getattr(self,"cipher_ns",0) + cost
-            if digest.hexdigest() != row["sha256"]:
+            if digest is not None and digest.hexdigest() != row["sha256"]:
                 raise TrialError("StagedRevisionMismatch")
-            staged[row["label"]] = dict(name=name, snapshot=snapshot, sha256=digest.hexdigest(), bytes=row["bytes"])
+            staged[row["label"]] = dict(name=name, snapshot=snapshot, bytes=row["bytes"],
+                **(dict(trustImport=True) if digest is None else dict(sha256=digest.hexdigest())))
         # Frozen library files are ETag-checked immediately before dispatch.
-        # The encrypted upload above is hashed against the original revision.
+        # Only the full and sample modes hash content during encrypted upload.
         if not self.state.get("sourceetag") and inventory(source, site_id, drive_id, item_id, mode=mode) != source_rows:
             raise TrialError("SourceChanged")
         return staged
@@ -476,6 +480,8 @@ class Trial:
             self.read_back(save)
 
     def read_back(self, save, recovering=False):
+        if recovering and self.state.get("trustImport") is True:
+            raise TrialError("ImportConfirmationRequired")
         intent = self.saved("intent.json")
         if recovering:
             settings = self.request("destination-version-settings", self.site + "/_api/web/lists(guid'" +
@@ -483,7 +489,6 @@ class Trial:
             save("dispatching", minor=str(bool(settings["EnableMinorVersions"])).lower(),
                  checkout=str(bool(settings["ForceCheckout"])).lower())
         source = self.saved("inventory.json")
-        resolved = self.saved("resolutions.json")
         from staging_index import take_observation
         item = None if recovering else take_observation(self,intent)
         self.used_listing = item is not None
@@ -493,6 +498,13 @@ class Trial:
                             "?$select=id,eTag,cTag,size,sharepointIds,file")
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
             raise TrialError("DestinationIdentityMismatch")
+        if self.state.get("trustImport") is True:
+            if not item.get("eTag") or item.get("size")!=source["revisions"][0]["bytes"]:
+                save("mismatch",fields="bytes",differences="1")
+                return
+            save("verified",assurance="metadata",destinationetag=item["eTag"],differences="0")
+            return
+        resolved = self.saved("resolutions.json")
         if getattr(self,"metadata_only",False) is True and not recovering:
             from sample_check import metadata
             observed=metadata(self,intent,item,source,resolved)
@@ -629,7 +641,8 @@ def prepare_current(members, source, api, settings, stats=None):
             state = child.state
             try:
                 results.append(inventory(reader,state["sourcesite"],state["sourcedrive"],state["sourceitem"],
-                                         mode="current",buffer=buffer,expected_etag=state["sourceetag"]))
+                                         mode="current",buffer=buffer,expected_etag=state["sourceetag"],
+                                         trust_import=state.get("trustImport") is True))
             except (ValueError, urllib.error.HTTPError) as error:
                 # A private index allows the scheduler to isolate just this member.
                 error.member_index = members.index(child)

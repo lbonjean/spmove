@@ -45,9 +45,10 @@ class InventoryBlocks:
 
 
 def stage_revision(blob, source, url, row, metadata, payload=None):
-    expected = dict(metadata, sha256=row["sha256"])
+    trusted = row.get("trustImport") is True
+    expected = dict(metadata, verification="metadata") if trusted else dict(metadata, sha256=row["sha256"])
     if payload is not None:
-        if len(payload) != row["bytes"] or hashlib.sha256(payload).hexdigest() != row["sha256"]:
+        if len(payload) != row["bytes"] or (not trusted and hashlib.sha256(payload).hexdigest() != row["sha256"]):
             raise ValueError("Buffered revision differs")
         try:
             blob.upload_blob(payload, metadata=expected, overwrite=False)

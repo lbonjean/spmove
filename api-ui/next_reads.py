@@ -15,6 +15,8 @@ def key(state):
 
 
 def read_ahead(job, progress, seconds):
+    if vars(job).get("transfer_limits",{}).get("trustImport"):
+        return
     package = progress.get("package",{})
     if (progress.get("sync",{}).get("mode") != "current" or not progress.get("inline")
             or package.get("import",{}).get("phase") != "submitted"

@@ -448,6 +448,9 @@ class LibraryJob(Trial):
             sourceitem=row["id"], sourceetag=row["etag"], file=quote(row["path"].rsplit("/", 1)[-1], safe=""), encodedfile="yes")
         for key in ("ended", "selected", "selectedbytes", "compatible", "scanned", "cleaned"):
             initial.pop(key, None)
+        initial.pop("ratewindow",None)
+        if vars(self).get("transfer_limits",{}).get("trustImport") is True:
+            initial["trustImport"]=True
         if progress.get("inline"):
             child_state = library_document.advance(self, progress, outcome, initial)
             if child_state["phase"] == "verified" and not already_verified:
@@ -474,10 +477,14 @@ class LibraryJob(Trial):
                 outcome["publishing"] = True
                 self.checkpoint(progress)
             child = Trial(child_state, self.blobs, self.credential)
+            child.guard = getattr(self,"guard",None)
             with timed(progress.get("sync",{}).get("solo") if not child_state.get("package") else None,"publish"):
                 self.publish(row, progress, child, existing)
 
     def revalidate(self, child, item, *, publication=False):
+        if child.state.get("trustImport") is True:
+            from import_metadata import matches
+            return matches(child, item, self.state["destdrive"])
         graph = SourceGraph.__new__(SourceGraph)
         graph.side = "destination"
         graph.pressure = getattr(getattr(self,"guard",None),"pressure",None)
@@ -497,7 +504,10 @@ class LibraryJob(Trial):
             revisions=read_revisions(graph,url,item,"history")
         else:
             revisions=inventory(graph,site,drive,item["id"])["revisions"]
-        verified = compare_selected(child.saved("inventory.json")["revisions"], revisions,
+        expected = child.saved("inventory.json")["revisions"]
+        if any(v.get("trustImport") for v in expected):
+            return False  # A full check cannot be inferred from earlier metadata.
+        verified = compare_selected(expected, revisions,
                                     child.saved("resolutions.json"), self.state["versionmode"])["verified"]
         if verified and self.state["versionmode"] == "current" and len(revisions) == 1:
             child.verified_label = revisions[0]["label"]
@@ -576,6 +586,9 @@ class LibraryJob(Trial):
                     raise TrialError("VerifiedStagingChanged")
                 # The conditional move still requires this exact rechecked ETag.
                 outcome["rechecked"] = True
+            if previous and child.state.get("trustImport") and not self.revalidate(child, staged):
+                outcome.update(outcome="failed",reason="StagedMetadataMismatch")
+                return
             if previous:
                 try:
                     replacement.park(self, progress, row, old, intent)
@@ -612,7 +625,7 @@ class LibraryJob(Trial):
                 existing = self.optional_item(row["path"])
         if not acknowledged and (not existing or existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted):
             raise TrialError("PublishedIdentityMismatch")
-        reused = not previous and self.unchanged_content(child,staged,existing)
+        reused = not previous and not child.state.get("trustImport") and self.unchanged_content(child,staged,existing)
         if not reused and child.state.get("contentproof"):
             proof=child.state["contentproof"]
             if not staged:
@@ -646,11 +659,15 @@ class LibraryJob(Trial):
                 return
             outcome["contentverified"]=("metadata" if child.state.get("assurance")=="metadata"
                                         else "staged-sha256-and-ctag")
+        if child.state.get("trustImport") is True:
+            outcome["contentverified"]="metadata"
         proof = dict(sourceetag=row["etag"],destinationid=existing["id"],destinationetag=existing["eTag"])
         if self.state["versionmode"] == "current" and isinstance(getattr(child,"verified_label",None),str):
             proof["destinationlabel"] = child.verified_label
         if outcome.get("contentverified")=="metadata":
             proof["metadataChild"]=child.job
+            if child.state.get("trustImport") is True:
+                proof["trustImport"]=True
         if child.state.get("sampled") is True:
             outcome["sampled"]=True
         self.baseline_blob(row).upload_blob(json.dumps(proof).encode(), overwrite=True)

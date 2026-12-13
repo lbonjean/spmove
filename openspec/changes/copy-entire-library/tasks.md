@@ -39,3 +39,4 @@
 - [x] 5.4 Expose independent transfer ceilings in the SWA, test live changes and protect settings against other owners and stale edits.
 - [ ] 5.5 Measure and tune toward 250 decimal GB/hour of verified destination publications over a full hour during the ITCE rehearsal. Preserve existing file protections and report limiting factors.
 - [x] 5.6 Test and activate optional current-only random destination hashing in the published SWA. Verify sampled and metadata-only counts separately and require full checks before relying on a metadata-only baseline.
+- [x] 5.7 Replace browser rates with durable hourly and job averages and test the independent import and metadata option, including conflicts, errors and history.

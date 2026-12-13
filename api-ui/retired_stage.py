@@ -15,6 +15,8 @@ def recycle(job):
     state = job.state
     key = state["parsertrial"]
     progress = job.progress()
+    if progress["outcomes"][key].get("import",{}).get("trustImport"):
+        return "review"
     old = progress["previous"][key]
     new = progress["outcomes"][key]
     child_id = str(uuid5(UUID(job.job), key))

@@ -51,16 +51,21 @@ def classify(job, row, existing, outcome):
             if actual!=uuid5(child_id,row["path"].rsplit("/",1)[-1]):
                 outcome.update(outcome="conflicted",reason="ExistingDestinationUnverified")
                 return
+            if proof.get("trustImport") and not vars(job).get("transfer_limits",{}).get("trustImport"):
+                outcome.update(outcome="conflicted",reason="ExistingDestinationUnverified")
+                return
             reader=copy(job)
-            reader.state=dict(job.state,versionmode="current")
+            reader.state=dict(job.state,versionmode=scope)
             child=Trial(dict(reader.state,job=str(child_id)),job.blobs,job.credential)
+            child.guard=getattr(job,"guard",None)
+            child.state["trustImport"]=vars(job).get("transfer_limits",{}).get("trustImport") is True
             try:
                 match=reader.revalidate(child,existing)
             except ResourceNotFoundError:
                 match=False
             after=job.optional_item(row["path"])
             label=getattr(child,"verified_label",None)
-            if (not match or not label or (proof.get("destinationlabel") and proof["destinationlabel"]!=label)
+            if (not match or (scope=="current" and not label) or (proof.get("destinationlabel") and proof["destinationlabel"]!=label)
                     or not after or after.get("id")!=existing["id"] or after.get("eTag")!=existing["eTag"]
                     or (after.get("sharepointIds") or {}).get("listItemUniqueId")!=existing["sharepointIds"]["listItemUniqueId"]):
                 outcome.update(outcome="conflicted",reason="ExistingDestinationUnverified")

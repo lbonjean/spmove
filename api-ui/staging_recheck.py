@@ -26,6 +26,8 @@ def eligible(row, result):
 
 def inspect(job, row, result, *, missing_only=False):
     state = result["import"]
+    if not missing_only and (state.get("trustImport") or vars(job).get("transfer_limits",{}).get("trustImport")):
+        return "review"
     identity = str(uuid5(UUID(job.job),row["workid"]))
     if (state.get("job") != identity or result.get("child") != identity or state.get("parent") != job.job
             or state.get("sourceitem") != row["id"] or state.get("sourceetag") != row["etag"]

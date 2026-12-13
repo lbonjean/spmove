@@ -10,7 +10,9 @@ MAXIMUM = {"download": 8, "upload": 10}
 
 
 def validate(values):
-    if (not isinstance(values, dict) or set(values)-{"sampling"} != set(MAXIMUM)
+    if (not isinstance(values, dict) or set(values)-{"sampling","trustImport"} != set(MAXIMUM)
+            or type(values.get("trustImport",False)) is not bool
+            or (values.get("trustImport") and values.get("sampling"))
             or type(values.get("sampling",False)) is not bool
             or any(type(values[k]) is not int or not 1 <= values[k] <= cap for k, cap in MAXIMUM.items())):
         raise ValueError("Kies 1 tot 8 downloadpakketten en 1 tot 10 uploadpakketten.")

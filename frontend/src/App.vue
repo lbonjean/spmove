@@ -197,8 +197,9 @@ onUnmounted(()=>clearInterval(timer))
    <small>De downloadteller omvat alle documenten in een pakket tot het hele pakket is opgehaald.</small>
    <TransferLimits :allowSampling="j.sync==='current' && j.sampledstopped!=='yes'" :value="j.limits"  :save="values=>changeLimits(j.job,values)"/>
   </template>
-  <p v-if="j.sampledstopped==='yes'" role="alert">Steekproef gestopt na een afwijking. Nieuwe pakketten krijgen volledige controle.</p>
-  <p v-if="j.limits?.sampling || Number(j.metadataonly) || Number(j.sampled)">Nieuwe bestanden · SHA-256 gecontroleerd {{Number(j.created||0)-Number(j.metadataonly||0)}} (waarvan {{j.sampled||0}} steekproeven) · alleen metadata gecontroleerd {{j.metadataonly||0}} ({{volume(j.metadatabytes)}})</p>
+  <p v-if="j.sampledstopped==='yes' && j.limits && !j.limits.trustImport" role="alert">Steekproef gestopt na een afwijking. Nieuwe pakketten krijgen volledige controle.</p>
+  <p v-if="j.limits?.trustImport">Nieuwe pakketten vertrouwen op de import en metadata.</p>
+  <p v-if="j.limits?.trustImport || j.limits?.sampling || Number(j.metadataonly) || Number(j.sampled)">Gekopieerd · SHA-256 gecontroleerd {{Number(j.created||0)+Number(j.updated||0)-Number(j.metadataonly||0)}} (waarvan {{j.sampled||0}} steekproeven) · alleen metadata gecontroleerd {{j.metadataonly||0}} ({{volume(j.metadatabytes)}})</p>
   <p v-if="failureDetail(j)">{{failureDetail(j)}}</p>
   <details v-if="Number(j.warnings)">
    <summary>{{j.warnings}} waarschuwingen<span v-if="Number(j.fieldwarnings)"> · {{j.fieldwarnings}} over mapvelden</span></summary>

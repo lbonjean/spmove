@@ -269,7 +269,7 @@ def report(save, progress, phase="preparing", **extra):
         if o.get("retrying") and not o.get("outcome"):
             totals["conflicted" if o["retrying"]=="conflicted" else "failed"] += 1
     written = cursor["writtenbytes"]+sum(o.get("written",0) for o in results if o.get("outcome") in ("created","updated"))
-    metadata=[o for o in results if o.get("outcome")=="created" and o.get("contentverified")=="metadata"]
+    metadata=[o for o in results if o.get("outcome") in ("created","updated") and o.get("contentverified")=="metadata"]
     extra.update(sampledstopped=cursor.get("sampledstopped",""),metadataonly=str(cursor.get("metadataonly",0)+len(metadata)),
                  metadatabytes=str(cursor.get("metadatabytes",0)+sum(o.get("written",0) for o in metadata)),
                  sampled=str(cursor.get("sampled",0)+sum(bool(o.get("sampled")) and o.get("outcome")=="created" for o in results)))
@@ -346,7 +346,7 @@ def run(job, save):
                 return
             retry_mismatches(job,progress)
             report(save,progress,parserretry="done")
-    if (not job.state.get("notebookroots") and "onetoc2=" in job.state.get("difffields","")
+    if (not vars(job).get("transfer_limits",{}).get("trustImport") and not job.state.get("notebookroots") and "onetoc2=" in job.state.get("difffields","")
             and job.state.get("sync") == "current"):
         from notebook_check import check
         try:
@@ -361,7 +361,7 @@ def run(job, save):
         except (KeyError,ValueError,ResourceNotFoundError,TimeoutError,URLError):
             status = "unknown"
         save("preparing",notebookroots=status)
-    if (job.state.get("sync") == "current" and cursor["page"] and "package" not in progress
+    if (not vars(job).get("transfer_limits",{}).get("trustImport") and job.state.get("sync") == "current" and cursor["page"] and "package" not in progress
             and "tagged=" in job.state.get("notebookroots","") and not job.state.get("notebookrest")):
         from notebook_check import sample
         try:
@@ -461,13 +461,12 @@ def run(job, save):
         for outcome in outcomes.values():
             library_document.retain(job,outcome)
             cursor[outcome["outcome"]] += 1
-            if outcome["outcome"]=="created":
+            if outcome["outcome"] in ("created","updated"):
                 if outcome.get("contentverified")=="metadata":
                     cursor["metadataonly"]=cursor.get("metadataonly",0)+1
                     cursor["metadatabytes"]=cursor.get("metadatabytes",0)+outcome["written"]
                 if outcome.get("sampled"):
                     cursor["sampled"]=cursor.get("sampled",0)+1
-            if outcome["outcome"] in ("created","updated"):
                 cursor["writtenbytes"] += outcome.get("written",0)
         cursor["folders"] += len(batch["folders"])
         cursor["deleted"] += len(batch["removed"])

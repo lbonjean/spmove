@@ -257,8 +257,8 @@ def validate_drive(graph,site_id,drive_id):
             graph._validated_drive = (site_id, drive_id)
 
 
-def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None):
-    """Hash every selected byte. The caller validates the drive and brackets reads with ETags."""
+def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trust_import=False):
+    """Read selected revisions. The caller validates the drive and brackets reads with ETags."""
     stream = graph.collection(item + "/versions")
     versions = list(islice(stream, 1)) if mode == "current" else list(stream)
     if not versions or len({v["id"] for v in versions}) != len(versions):
@@ -269,12 +269,18 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None):
         author = revision_identity(graph, item, version)
         instant = utc_instant(version["lastModifiedDateTime"])
         url = item + ("/content" if index == 0 else f"/versions/{segment(label)}/content")
-        digest = hashlib.sha256()
+        if trust_import and current_blocks is None and (buffer is None or version["size"] > min(buffer["remaining"],4*1024*1024)):
+            if index == 0 and version["size"] != before["size"]:
+                raise ValueError("Revision size changed or transfer was incomplete")
+            rows.append(dict(label=label,utc=instant,bytes=version["size"],trustImport=True,**author))
+            continue  # stage_revision streams these directly from the source.
+        digest = None if trust_import else hashlib.sha256()
         size = 0
         cached = bytearray() if buffer is not None and version["size"] <= min(buffer["remaining"], 4*1024*1024) else None
         with graph.open(url) as content:
             while chunk := content.read(1024 * 1024):
-                digest.update(chunk)
+                if digest is not None:
+                    digest.update(chunk)
                 size += len(chunk)
                 if current_blocks is not None and mode=="current" and cached is None:
                     if size>version["size"]:
@@ -288,11 +294,11 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None):
         if size != version["size"] or (index == 0 and size != before["size"]):
             raise ValueError("Revision size changed or transfer was incomplete")
         rows.append(dict(label=label, utc=instant,
-                         bytes=size, sha256=digest.hexdigest(), **author))
+                         bytes=size, **(dict(trustImport=True) if trust_import else dict(sha256=digest.hexdigest())), **author))
     return rows
 
 
-def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None, scanned=None, staged_item=None):
+def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None, expected_etag=None, current_blocks=None, scanned=None, staged_item=None, trust_import=False):
     if mode not in ("history", "current"):
         raise ValueError("Invalid revision mode")
     validate_drive(graph,site_id,drive_id)
@@ -319,7 +325,7 @@ def inventory(graph, site_id, drive_id, item_id, mode="history", *, buffer=None,
         raise ValueError("Expected a versioned source file")
     if expected_etag and before["eTag"] != expected_etag:
         raise ValueError("Source file changed during inventory")
-    rows=read_revisions(graph,item,before,mode,buffer=buffer,current_blocks=current_blocks)
+    rows=read_revisions(graph,item,before,mode,buffer=buffer,current_blocks=current_blocks,trust_import=trust_import)
     after = graph.metadata(metadata)
     if (after["eTag"] != before["eTag"] or ((scanned is not None or staged_item is not None) and
             (after.get("id")!=item_id or "file" not in after or after.get("size")!=before["size"]))):

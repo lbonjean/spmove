@@ -354,9 +354,11 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             from import_diagnostics import review
             from notebook_check import inspect_stopped_section
             review(job,progress)
-            inspect_stopped_section(job,progress)
+            if not vars(job).get("transfer_limits",{}).get("trustImport"):
+                inspect_stopped_section(job,progress)
             from publication_audit import audit
-            audit(job,progress)
+            if not vars(job).get("transfer_limits",{}).get("trustImport"):
+                audit(job,progress)
             from revision_diagnostics import inspect_deferred
             inspect_deferred(job,progress)
             from sync_recovery import refresh_deferred

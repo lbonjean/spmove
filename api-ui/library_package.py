@@ -254,6 +254,9 @@ def initialize(job,progress,members):
                      sourceitem=identity, sourceetag=row["etag"], encodedfile="yes",
                      file=quote(row["path"].split("/")[-1],safe=""), package=key)
         state.pop("cleaned",None)
+        state.pop("ratewindow",None)
+        if vars(job).get("transfer_limits",{}).get("trustImport") is True:
+            state["trustImport"]=True
         progress["outcomes"][identity] = {"child":child, "import":state}
     progress["package"] = {"ids":ids, "child":key}
 

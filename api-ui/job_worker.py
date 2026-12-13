@@ -136,6 +136,15 @@ def run_job(job_id):
                 if delivery is not None:
                     values.update(delivery.snapshot())
                 state = dict(state, phase=phase, **values)
+                if state.get("kind")=="library" and state.get("sync") and phase in ("preparing","completed"):
+                    from publication_rate import record
+                    if not state.get("ratestart"):
+                        try:
+                            stamp=blobs.get_blob_client("jobs",state["job"]+"/selection.json").get_blob_properties().creation_time
+                            state["ratestart"]=str(int(stamp.timestamp()))
+                        except (ResourceNotFoundError,AttributeError,TypeError):
+                            pass
+                    record(state,int(datetime.now(timezone.utc).timestamp()))
                 compact_metadata(state)
                 control.set_container_metadata(state, lease=lease, etag=props.etag,
                                                match_condition=MatchConditions.IfNotModified)

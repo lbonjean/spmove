@@ -1,5 +1,8 @@
 """Authenticated UI endpoints for the two-site trial behind the linked SWA backend."""
 import base64
+from datetime import datetime
+from time import time
+from publication_rate import rates
 import json
 import os
 import urllib.error
@@ -203,6 +206,9 @@ def operator_route(req: func.HttpRequest):
                             item["downloadactive"]=stages.count("download")
                             if "verify" in stages:
                                 item["verification"]=verification_counts(m)
+                        if m.get("phase") in ("preparing","completed") and m.get("sync"):
+                            now = datetime.fromisoformat(m["ended"]).timestamp() if m.get("ended") else time()
+                            item.update(rates(m,int(now)))
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
@@ -293,7 +299,7 @@ def operator_route(req: func.HttpRequest):
                     state["authormapjob"] = str(UUID(policy["authorMapJob"]))
                 if action == "sync":
                     from library_sync import start
-                    state.update(sync=data["sync"],phase="requested",stage="sync")
+                    state.update(ratestart=str(int(time())),sync=data["sync"],phase="requested",stage="sync")
                     direct = LibraryJob(state,blobs,credential)
                     state["versionmode"] = start(direct)["mode"]
                     from library_inventory import compatible

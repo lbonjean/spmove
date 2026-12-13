@@ -106,7 +106,8 @@ def _append_document(objects, entries, references, target, inventory, staged, re
         label = row["label"]
         blob = staged[label]
         user = resolutions[label]
-        if (row["sha256"] != blob["sha256"] or row["bytes"] != blob["bytes"]
+        trusted = row.get("trustImport") is True and blob.get("trustImport") is True
+        if ((not trusted and row["sha256"] != blob["sha256"]) or row["bytes"] != blob["bytes"]
                 or not blob["snapshot"] or not re.fullmatch(r"[A-Za-z0-9_-]+\.dat", blob["name"])):
             raise ValueError(f"Unverified staged content for {label}")
         if user["sourceAuthorId"] != row["authorId"] or not user["destinationLogin"]:

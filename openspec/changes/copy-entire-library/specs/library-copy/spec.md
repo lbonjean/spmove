@@ -242,3 +242,27 @@ A current-only job MAY retry a missing JPEG once as a new, isolated package when
 #### Scenario: Inconclusive evidence
 - **WHEN** an import result is uncertain, an identity differs, a destination is present or recovery was already attempted
 - **THEN** do not issue another import for the omission
+
+### Requirement: Explicit import and metadata trust
+The owner SHALL be able to select import and metadata trust for a direct current, changes or history job at submission or during execution. This explicit choice supersedes the content comparison and sampling requirements for newly admitted work only. The default SHALL remain full content verification. The system SHALL distinguish metadata-only creations and updates from hashed results.
+
+#### Scenario: An acknowledged import in metadata mode
+- **WHEN** an import finishes successfully in this mode
+- **THEN** omit document hashing, random checks and destination content downloads, including retries
+- **AND** require the expected identity, version count, sizes, authors, timestamps and history labels, with conditional publication and stable final identity and ETag
+
+#### Scenario: Incomplete evidence
+- **WHEN** the service reports errors, completion is ambiguous, or the metadata differs
+- **THEN** withhold success and keep existing failures visible without silently falling back to content downloads
+
+#### Scenario: Protect previous copies
+- **WHEN** a later pass encounters an existing destination file
+- **THEN** preserve independent edits and unknown files and require a matching source-bound baseline
+- **AND** do not represent earlier metadata-only evidence as a digest in a strict pass
+
+### Requirement: Durable publication rates
+The SWA SHALL show decimal GB per hour and documents per minute over the entire direct job and the past hour using elapsed wall time and successful creations and updates.
+
+#### Scenario: Reload during copying
+- **WHEN** the operator reopens the job
+- **THEN** retain server measurements, include waiting time and withhold the hourly reading until a complete hour is available

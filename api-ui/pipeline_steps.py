@@ -31,7 +31,8 @@ def download(package):
         except ResourceNotFoundError:
             blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
             rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
-                           expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item))
+                           expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item),
+                           trust_import=state.get("trustImport") is True)
             child.guard()
             child.report("inventory.json",rows)
         if (rows["siteId"],rows["driveId"],rows["itemId"])!=(site,drive,item):
@@ -165,7 +166,7 @@ def advance(job,data,save):
             # SharePoint reports package totals. Only JobEnd with a positive
             # partial count permits independent checks of new current files.
             files=str(state.get("files",""))
-            if (state.get("error")=="ImportErrors" and state.get("operation")=="migration-service"
+            if (not state.get("trustImport") and state.get("error")=="ImportErrors" and state.get("operation")=="migration-service"
                     and files.isdecimal() and 0<int(files)<len(outcomes)
                     and job.state.get("sync")=="current" and state.get("versionmode")=="current"
                     and all(not item.get("previous") for item in outcomes.values())):
@@ -180,7 +181,7 @@ def advance(job,data,save):
         return "readback",0
     if step!="verify":
         raise TrialError("InvalidPackageStage")
-    if state["phase"]=="imported" and not any(r.get("omission") for r in progress["batch"]["documents"]):
+    if not state.get("trustImport") and state["phase"]=="imported" and not any(r.get("omission") for r in progress["batch"]["documents"]):
         import sample_check
         if sample_check.prepare(job,package,data,save)=="retry":
             return "verify",30

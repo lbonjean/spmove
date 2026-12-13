@@ -28,7 +28,7 @@ class DirectReadTests(TestCase):
         source=Mock()
         source.independent_reader.side_effect=lambda: object()
         barrier=Barrier(4,timeout=4)
-        def read(reader,site,drive,item,mode,buffer,expected_etag):
+        def read(reader,site,drive,item,mode,buffer,expected_etag,trust_import=False):
             self.assertEqual(expected_etag,item)
             if int(item)<4:
                 barrier.wait()

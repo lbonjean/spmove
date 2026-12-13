@@ -5,21 +5,17 @@ import ts from 'typescript';
 
 const source = readFileSync(new URL('../src/library-form.ts',import.meta.url),'utf8');
 const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ES2022}}).outputText;
-const {downloadDetail,failureDetail,libraryOptions,volume,libraryProgress,transferLimits,publicationMeter} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
+const {downloadDetail,failureDetail,libraryOptions,volume,libraryProgress,transferLimits,publicationRate} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
 
-test('publication rates use elapsed time and include only published documents and decimal bytes',()=>{
-  const measure=publicationMeter()
-  const job={phase:'preparing',created:'10',updated:'2',writtenbytes:'500'}
-  assert.match(measure(job,1000),/één minuut/)
-  const next={...job,created:'22',updated:'3',failed:'90',skipped:'10',writtenbytes:'25000500'}
-  assert.equal(measure(next,61000),'13 documenten/min · 1,5 GB/u · gemiddelde over 60 s')
-  for(let i=2;i<=5;i++) measure(next,i*60000+1000)
-  assert.equal(measure(next,361000),'0 documenten/min · 0 GB/u · gemiddelde over 300 s')
-  assert.match(measure({...next,writtenbytes:'25000501'},376000),/< 0,01 GB/)
-  assert.match(measure(job,391000),/één minuut/)
-  assert.match(measure(next,600000),/één minuut/)
-  assert.equal(measure({...next,phase:'completed'},660000),'')
-  assert.equal(measure({...next,created:null},670000),'')
+test('publication rates survive reloads and distinguish full hour from job average',()=>{
+  const job={jobrate:{documents:13,gb:1.5}}
+  assert.match(publicationRate(job),/nog geen volledig meetuur/)
+  assert.equal(publicationRate({...job,hourrate:{documents:0,gb:0}}),'Afgelopen uur · 0 GB/u · 0 documenten/min\nHele opdracht · 1,5 GB/u · 13 documenten/min')
+  assert.match(publicationRate({jobrate:{documents:1,gb:0.001}}),/< 0,01 GB/)
+  assert.equal(publicationRate({}),'')
+})
+test('metadata mode excludes random hashing',()=>{
+  assert.deepEqual(transferLimits({download:1,upload:4,trustImport:true,sampling:true}),{download:1,upload:4,trustImport:true})
 })
 
 test('whole-library defaults, a positive cap and current-only mode produce explicit preview options', () => {

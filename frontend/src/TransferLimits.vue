@@ -26,7 +26,7 @@ async function apply(){
   const limits=transferLimits(draft.value)
   await props.save({...limits,revision:draft.value.revision})
   dirty.value=false
-  message.value='Opgeslagen. De Worker gebruikt de maxima bij de volgende verdeling.'
+  message.value='Opgeslagen. De nieuwe instellingen gelden bij de volgende verdeling.'
  }catch(e){problem.value=(e as Error).message}
  finally{saving.value=false}
 }
@@ -42,16 +42,21 @@ async function apply(){
    <label>Upload en import in SharePoint (1–10)
     <input required type="number" min="1" max="10" step="1" v-model.number="draft.upload" @input="edit"/>
    </label>
-   <label v-if="allowSampling" class="sampling">
+   <label class="sampling">
+    <input type="checkbox" v-model="draft.trustImport" @change="draft.sampling=false;edit()"/>
+    Vertrouw op import en metadata
+    <small>Geen inhoudshashes, steekproeven of downloads uit de doelbibliotheek. Bij gelijke metadata kunnen inhoudsverschillen onopgemerkt blijven.</small>
+   </label>
+   <label v-if="allowSampling && !draft.trustImport" class="sampling">
     <input type="checkbox" v-model="draft.sampling" @change="edit"/>
     Steekproef bij nieuwe bestanden
     <small>Per importpakket één willekeurige SHA-256-controle per begonnen groep van 100. Overige bestanden worden op identiteit, grootte, versie, auteur en tijdstip gecontroleerd.</small>
    </label>
   </fieldset>
   <template v-if="save">
-   <small>Lopende pakketten worden afgewerkt. De verificatie blijft actief.</small>
+   <small>Wijzigingen gelden voor nieuwe pakketten. Lopende pakketten behouden hun controlewijze.</small>
    <div class="buttons">
-    <Button type="button" label="Maxima opslaan" :disabled="saving||!dirty" @click="apply"/>
+    <Button type="button" label="Instellingen opslaan" :disabled="saving||!dirty" @click="apply"/>
     <Button type="button" label="Wijzigingen annuleren" outlined :disabled="saving||!dirty" @click="reset"/>
    </div>
    <p role="status" v-if="message">{{message}}</p>
