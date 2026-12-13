@@ -656,6 +656,12 @@ class LibraryJob(Trial):
             after = self.optional_item(row["path"])
         if (not verified or not after or after["id"] != existing["id"] or after["eTag"] != existing["eTag"]
                 or after.get("sharepointIds",{}).get("listItemUniqueId")!=wanted):
+            if child.state.get("trustImport") is True:
+                fields=vars(child).get("metadata_fields") or "identity"
+                if verified and after and after.get("id")==existing["id"] and after.get("eTag")!=existing["eTag"]:
+                    fields="etag"
+                child.state["fields"]=fields
+                outcome["import"]["fields"]=fields
             outcome.update(outcome="failed", reason="PublishedVerificationMismatch")
             return
         if reused:

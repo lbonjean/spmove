@@ -142,3 +142,46 @@ def retry_rename(job,progress,row):
         previous=dict(id=proof["id"],etag=audit_result["etag"]))
     job.checkpoint(progress)
     return True
+
+
+def inspect_metadata(job,progress):
+    """Diagnose at most two past metadata failures. Never change their outcomes."""
+    from import_metadata import matches
+    inspected=0
+    for result in progress["outcomes"].values():
+        state=result.get("import",{})
+        if (result.get("outcome")!="failed" or result.get("reason")!="PublishedVerificationMismatch"
+                or not result.get("moveobserved") or result.get("previous") or result.get("metadataAudit") not in (None,"invalid-metadata")
+                or state.get("trustImport") is not True or not state.get("stagedid") or state.get("fields") not in (None,"invalid-metadata")
+                or state.get("phase")!="verified" or state.get("parent")!=job.job
+                or state.get("job")!=result.get("child") or state.get("destdrive")!=job.state.get("destdrive")):
+            continue
+        row=next((r for r in progress["batch"]["documents"] if r["id"]==state.get("sourceitem")),None)
+        if not row or str(uuid5(UUID(job.job),row["workid"]))!=result["child"]:
+            continue
+        try:
+            child=Trial(state,job.blobs,job.credential)
+            child.guard=job.guard
+            item=job.optional_item(row["path"])
+            guid=child.saved("intent.json")["target"]["fileId"]
+            if (not item or item.get("id")!=state["stagedid"]
+                    or (item.get("sharepointIds") or {}).get("listItemUniqueId")!=guid):
+                detail="identity"
+            elif matches(child,item,state["destdrive"]):
+                detail=vars(child).get("metadata_fallback","matches-later")
+            else:
+                detail=child.metadata_fields
+        except (TrialError,HTTPError) as error:
+            if error.code in ("HTTP429","HTTP503",429,503):
+                raise
+            if isinstance(error,HTTPError):
+                error.close()
+            detail="unavailable"
+        except (AzureError,ValueError,TypeError,KeyError,IndexError,URLError,TimeoutError):
+            detail="unknown"
+        result["metadataAudit"]=detail
+        inspected+=1
+        if inspected==2:
+            break
+    if inspected:
+        job.checkpoint(progress)

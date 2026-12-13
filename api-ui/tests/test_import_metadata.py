@@ -64,6 +64,43 @@ class TrustTests(TestCase):
                 self.assertFalse(job.revalidate(self.child,self.item))
             self.assertFalse(any("/content" in call.args[1] for call in self.child.request.call_args_list))
 
+    def test_author_fallback_is_bound_to_the_same_revision_and_time(self):
+        job=LibraryJob(self.state,Mock(),Mock())
+        missing=dict(self.version,lastModifiedBy={})
+        for change in ({},dict(id="other"),dict(lastModifiedDateTime="2026-02-01T00:00:00Z"),
+                       dict(lastModifiedBy={"user":{"id":"foreign"}})):
+            self.child.request=Mock(side_effect=[{"value":[missing]},dict(self.version,**change)])
+            self.assertEqual(job.revalidate(self.child,self.item),not change)
+            self.assertTrue(self.child.request.call_args.args[1].endswith("/listItem/versions/1.0"))
+        for key,reason in (("id","version-label"),("size","version-size"),("lastModifiedDateTime","version-time")):
+            version=dict(self.version)
+            del version[key]
+            self.child.request=Mock(return_value={"value":[version]})
+            self.assertFalse(job.revalidate(self.child,self.item))
+            self.assertEqual(self.child.metadata_fields,reason)
+
+    def test_read_only_diagnosis_keeps_failed_outcome(self):
+        from publication_audit import inspect_metadata
+        from uuid import uuid5,UUID
+        job=LibraryJob(self.state,Mock(),Mock())
+        job.guard=Mock()
+        job.checkpoint=Mock()
+        job.optional_item=Mock(return_value=self.item)
+        key=str(uuid5(UUID(job.job),"work"))
+        state=dict(self.state,parent=job.job,job=key,stagedid="id",sourceitem="src",phase="verified")
+        result=dict(outcome="failed",reason="PublishedVerificationMismatch",moveobserved=True,
+                    child=key,**{"import":state})
+        progress=dict(batch=dict(documents=[dict(id="src",path="file",workid="work")]),outcomes={"src":result})
+        changed=dict(self.version,lastModifiedDateTime="2026-02-01T00:00:00Z")
+        with patch("publication_audit.Trial",return_value=self.child):
+            self.child.request=Mock(return_value={"value":[changed]})
+            inspect_metadata(job,progress)
+            inspect_metadata(job,progress)
+        self.child.request.assert_called_once()
+        job.checkpoint.assert_called_once()
+        self.assertEqual(result["metadataAudit"],"utc")
+        self.assertEqual(result["outcome"],"failed")
+
     def test_history_requires_all_labels_and_rejects_foreign_next_link(self):
         job=LibraryJob(self.state,Mock(),Mock())
         self.child.state.update(versionmode="history")
