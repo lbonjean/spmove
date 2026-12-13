@@ -81,3 +81,44 @@ class CheckpointTests(unittest.TestCase):
                       current_blocks=InventoryBlocks(blob,Mock()))
         blob.stage_block.assert_not_called()
         blob.commit_block_list.assert_not_called()
+
+
+class InflightBlockTests(unittest.TestCase):
+    def test_only_one_block_per_file_can_be_in_flight_and_finish_joins_the_tail(self):
+        from checkpoint import InventoryBlocks
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        from unittest.mock import Mock
+        blob=Mock()
+        waiting=Event()
+        release=Event()
+        parts=[]
+        def stage(block_id,data):
+            waiting.set()
+            if not release.wait(5):
+                raise TimeoutError
+            parts.append((block_id,len(data)))
+        blob.stage_block.side_effect=stage
+        with ThreadPoolExecutor(max_workers=1) as uploads:
+            sink=InventoryBlocks(blob,Mock(),uploads)
+            sink.write(b"x"*BLOCK)
+            self.assertTrue(waiting.wait(5))
+            sink.write(b"tail")
+            self.assertEqual(parts,[])
+            release.set()
+            sink.finish()
+        self.assertEqual(parts,[("0000000000000000",BLOCK),(f"{BLOCK:016x}",4)])
+        blob.commit_block_list.assert_not_called()
+
+    def test_background_failure_surfaces_before_inventory_can_be_saved(self):
+        from checkpoint import InventoryBlocks
+        from concurrent.futures import ThreadPoolExecutor
+        from unittest.mock import Mock
+        blob=Mock()
+        blob.stage_block.side_effect=ConnectionError()
+        with ThreadPoolExecutor(max_workers=1) as uploads:
+            sink=InventoryBlocks(blob,Mock(),uploads)
+            sink.write(b"x"*BLOCK)
+            with self.assertRaises(ConnectionError):
+                sink.finish()
+        blob.commit_block_list.assert_not_called()

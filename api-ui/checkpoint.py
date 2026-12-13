@@ -8,7 +8,9 @@ BLOCK = 4 * 1024 * 1024
 
 class InventoryBlocks:
     """Stage private blocks during hashing. Only stage_revision can commit them."""
-    def __init__(self,blob,guard):
+    def __init__(self,blob,guard,executor=None):
+        self.executor=executor
+        self.inflight=None
         self.blob=blob
         self.guard=guard
         self.pending=bytearray()
@@ -22,10 +24,22 @@ class InventoryBlocks:
     def finish(self):
         if self.pending:
             self._stage(len(self.pending))
+        self._wait()
+
+    def _wait(self):
+        if self.inflight is not None:
+            self.inflight.result()
+            self.inflight=None
 
     def _stage(self,length):
+        # Overlap one uncommitted block per file with the next source read.
+        self._wait()
         self.guard()
-        self.blob.stage_block(block_id=f"{self.offset:016x}",data=bytes(self.pending[:length]))
+        args=dict(block_id=f"{self.offset:016x}",data=bytes(self.pending[:length]))
+        if self.executor is None:
+            self.blob.stage_block(**args)
+        else:
+            self.inflight=self.executor.submit(self.blob.stage_block,**args)
         self.offset+=length
         del self.pending[:length]
 

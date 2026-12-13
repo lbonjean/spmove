@@ -144,3 +144,53 @@ class PackageEncryptionTests(unittest.TestCase):
         result=stage_current(Mock(job="p"),members,prepared,Mock(),Mock(),b"",{})
         self.assertEqual([x[1] for x in result],list(range(6)))
         self.assertEqual(peak,2)
+
+
+class ParallelTransferTests(unittest.TestCase):
+    def test_sdk_parallel_blocks_keep_digest_order_and_conditional_commit(self):
+        from azure.core.pipeline.transport import HttpResponse, RequestsTransport
+        from azure.storage.blob import ContainerClient
+        from threading import Barrier, Lock
+        from urllib.parse import parse_qs,urlsplit
+        from xml.etree import ElementTree
+        import time
+
+        blocks={}
+        calls=[]
+        rendezvous=Barrier(3,timeout=5)
+        lock=Lock()
+        class Capture(RequestsTransport):
+            def send(self,request,**kwargs):
+                params=parse_qs(urlsplit(request.url).query)
+                op=params["comp"][0]
+                with lock:
+                    calls.append((op,request))
+                    if op=="block":
+                        seq=len(blocks)
+                        blocks[params["blockid"][0]]=request.body
+                if op=="block" and seq<3:
+                    rendezvous.wait()
+                    if seq==0:
+                        time.sleep(0.02)
+                response=HttpResponse(request,None)
+                response.body=lambda:b""
+                response.status_code=200 if op=="properties" else 201
+                response.headers={"x-ms-snapshot":"2026-01-01T00:00:00.0000000Z"}
+                return response
+        digest=hashlib.sha256()
+        payload=b"".join(bytes([n])*1024**2 for n in range(16))+b"tail"
+        chunks=(payload[i:i+1024**2] for i in range(0,len(payload),1024**2))
+        with ContainerClient("https://example.blob.core.windows.net","test",transport=Capture()) as container:
+            upload_encrypted(container,"file",chunks,bytes(32),digest,size=len(payload))
+        self.assertEqual([op for op,_ in calls],["block"]*5+["blocklist","properties","snapshot"])
+        commit=calls[-3][1]
+        self.assertEqual(commit.headers["If-None-Match"],"*")
+        encrypted=b"".join(blocks[n.text] for n in ElementTree.fromstring(commit.body))
+        self.assertEqual(base64.b64decode(calls[-2][1].headers["x-ms-blob-content-md5"]),
+                         hashlib.md5(encrypted,usedforsecurity=False).digest())
+        iv=base64.b64decode(commit.headers["x-ms-meta-IV"])
+        decryptor=Cipher(algorithms.AES(bytes(32)),modes.CBC(iv)).decryptor()
+        decoded=decryptor.update(encrypted)+decryptor.finalize()
+        unpadder=padding.PKCS7(128).unpadder()
+        self.assertEqual(unpadder.update(decoded)+unpadder.finalize(),payload)
+        self.assertEqual(digest.digest(),hashlib.sha256(payload).digest())

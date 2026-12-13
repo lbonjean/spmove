@@ -221,7 +221,7 @@ class Trial:
                         if blob.download_blob().readall() != xml:
                             raise TrialError("ManifestCheckpointMismatch") from None
                     blob.create_snapshot()
-                    cost = upload_encrypted(manifests, name, [xml], key)
+                    cost = upload_encrypted(manifests, name, [xml], key, size=len(xml))
                     if isinstance(cost,int):
                         add(stats,"crypto",cost)
             with timed(stats,"sourcetag"):
@@ -563,7 +563,10 @@ def upload_encrypted(container, name, chunks, key, digest=None, *, size=None):
         blob.upload_blob(payload, metadata=metadata, overwrite=False,
                          content_settings=ContentSettings(content_md5=transport_md5.digest()))
     else:
-        blob.upload_blob(ciphertext(), metadata=metadata, overwrite=False)
+        # The SDK consumes the cipher stream in order and parallelizes only
+        # complete block transfers. Commit remains conditional on absence.
+        options={"max_concurrency":3} if size is not None and size>=16*1024*1024 else {}
+        blob.upload_blob(ciphertext(), metadata=metadata, overwrite=False, **options)
         blob.set_http_headers(ContentSettings(content_md5=transport_md5.digest()))
     blob.create_snapshot()
     return cipher_ns

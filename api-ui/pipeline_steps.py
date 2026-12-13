@@ -28,7 +28,7 @@ def download(package):
         try:
             rows=child.saved("inventory.json")
         except ResourceNotFoundError:
-            blocks=InventoryBlocks(revision_blob(0),child.guard) if mode=="current" else None
+            blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
             rows=inventory(reader,site,drive,item,mode=mode,buffer=child.buffer,
                            expected_etag=state["sourceetag"],current_blocks=blocks,scanned=scanned.get(item))
             child.guard()
@@ -50,7 +50,7 @@ def download(package):
             if not code or mode!="current" or package.job_owner.state.get("sync")!="current":
                 raise
             return code
-    with ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
+    with ThreadPoolExecutor(max_workers=3) as uploads, ThreadPoolExecutor(max_workers=min(5,package.lanes)) as pool:
         errors=list(pool.map(isolated,package.members))
     if any(errors):
         if all(errors):
