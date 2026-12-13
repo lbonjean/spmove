@@ -2,13 +2,13 @@
 from concurrent.futures import ThreadPoolExecutor
 from threading import local
 from time import time
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import AzureError, ResourceNotFoundError
 
 from checkpoint import InventoryBlocks
 import download_check
 from copy_timing import timed
 from graph_metadata import readers
-from library_package import Package, publish_ready
+from library_package import CURRENT_ITEMS, Package, publish_ready
 from source_inventory import GRAPH,RevisionSizeMismatch,inventory,segment,validate_drive
 from trial_import import TrialError
 
@@ -24,6 +24,8 @@ def download(package):
         raise TrialError("InvalidPackageStage")
     scanned = {}
     if mode=="current" and package.job_owner.state.get("sync")=="current":
+        if not resumed:
+            work["singleRevisionBlobs"]=True
         scanned={row["id"]:row for row in package.progress["batch"]["documents"]
                  if not row.get("omission")}
     buffered=download_check.candidates(scanned,resumed)
@@ -154,6 +156,51 @@ def prepare(package):
                 raise TrialError("SourceChangedSincePreview")
 
 
+def cleanup_current(job,progress):
+    """Only newly staged current packages have exactly one content blob per child.
+
+    The manifest belongs to the package and is cleaned separately. Keep the
+    ordinary per-child cleanup on any uncertainty, including partial responses.
+    """
+    from uuid import UUID,uuid5
+    work=progress["package"]
+    state=work["import"]
+    rows=progress["batch"]["documents"]
+    if (work.get("singleRevisionBlobs") is not True or job.state.get("sync")!="current"
+            or state.get("phase")!="verified" or not state.get("importid") or state.get("partial")
+            or state.get("trustImport") is not True or work.get("deferred")
+            or state.get("job")!=work["child"] or state.get("parent")!=job.job
+            or not 2<=len(rows)<=CURRENT_ITEMS or [row["id"] for row in rows]!=work["ids"]):
+        return
+    children=[]
+    names=set()
+    for row in rows:
+        result=progress["outcomes"][row["id"]]
+        child=result["import"]
+        key=str(uuid5(UUID(job.job),row["workid"]))
+        if (len(row["versions"])!=1 or child.get("phase")!="verified" or child.get("cleaned")
+                or child.get("assurance")!="metadata" or child.get("versionmode")!="current"
+                or child.get("parent")!=job.job or child.get("package")!=work["child"]
+                or child.get("job")!=key or result.get("child")!=key or child.get("sourceitem")!=row["id"]
+                or result.get("outcome") or result.get("publishing") or result.get("previous")):
+            return
+        names.add(key+"/"+key+"-revision-0.dat")
+        children.append(child)
+    if len(names)!=len(children):
+        return
+    job.guard()
+    container=job.blobs.get_container_client("content")
+    try:
+        responses=list(container.delete_blobs(*sorted(names),delete_snapshots="include",raise_on_any_failure=False))
+    except AzureError:
+        return
+    if len(responses)!=len(names) or any(r.status_code!=202 for r in responses):
+        return
+    for child in children:
+        child["cleaned"]="yes"
+    work["batchedCleanup"]=len(children)
+
+
 def publish(job,progress):
     rows=progress["batch"]["documents"]
     outcomes=progress["outcomes"]
@@ -266,6 +313,7 @@ def advance(job,data,save):
         job.guard()
         with timed(package.timing,"verifycleanup"):
             cleanup(job.blobs,state["job"])
+            cleanup_current(job,progress)
         update("verified",cleaned="yes")
     if work.get("historyStaging"):
         # Existing destination identities and conditional swaps stay with

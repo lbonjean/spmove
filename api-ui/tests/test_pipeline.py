@@ -697,6 +697,50 @@ class PipelineTests(TestCase):
         self.assertEqual(self.save.call_args.kwargs["importlimit"],"1")
         self.assertTrue(all(r["serial"] for r in self.rows[60:77]))
 
+    def test_current_cleanup_batches_only_verified_member_payloads(self):
+        from azure.core.exceptions import HttpResponseError
+        self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
+        data=self.group()
+        local=data["local"]
+        work=local["package"]
+        self.job.source=Mock()
+        self.job.source.return_value.collection.return_value=[{"id":"src"}]
+        def read(reader,site,drive,item,**kwargs):
+            return dict(siteId=site,driveId=drive,itemId=item,revisions=[dict(label="1.0",bytes=3)])
+        with patch.object(steps,"inventory",side_effect=read),patch.object(Trial,"stage_private"):
+            self.assertEqual(steps.advance(self.job,data,Mock()),("package",0))
+        self.assertTrue(work["singleRevisionBlobs"])
+        state=work["import"]
+        state.update(phase="verified",importid=str(uuid4()))
+        children=[v["import"] for v in local["outcomes"].values()]
+        for child in children:
+            child.update(phase="verified",assurance="metadata")
+        expected=sorted(c["job"]+"/"+c["job"]+"-revision-0.dat" for c in children)
+        container=Mock()
+        with patch.object(self.blobs,"get_container_client",return_value=container) as get:
+            for record,change in ((work,dict(singleRevisionBlobs=False)),(state,dict(partial=True)),
+                                  (state,dict(importid=None)),(state,dict(phase="imported")),
+                                  (children[-1],dict(job=str(uuid4()))),(children[1],dict(versionmode="history")),
+                                  (children[0],dict(phase="mismatch")),(children[0],dict(package="other"))):
+                with patch.dict(record,change):
+                    steps.cleanup_current(self.job,local)
+            get.assert_not_called()
+            success=[Mock(status_code=202) for _ in children]
+            container.delete_blobs.side_effect=[HttpResponseError(),success[:-1],
+                                                [Mock(status_code=403),*success[1:]],success]
+            for _ in range(3):
+                steps.cleanup_current(self.job,local)
+                self.assertFalse(any(c.get("cleaned") for c in children))
+            data.update(step="verify")
+            with patch("job_worker.cleanup") as cleanup,patch.object(steps,"publish",return_value=0),patch("staging_index.publication_index"):
+                self.assertEqual(steps.advance(self.job,data,Mock()),("done",0))
+                cleanup.assert_called_once_with(self.job.blobs,work["child"])
+            get.assert_called_with("content")
+            container.delete_blobs.assert_called_with(*expected,delete_snapshots="include",raise_on_any_failure=False)
+            self.assertEqual(work["batchedCleanup"],len(children))
+            self.assertTrue(all(c["cleaned"]=="yes" for c in children))
+            self.assertTrue(all(not v.get("outcome") for v in local["outcomes"].values()))
+
     def test_queue_publication_waits_for_closed_package_and_preserves_last_cleanup(self):
         from threading import Barrier, get_ident
         data=self.group()
