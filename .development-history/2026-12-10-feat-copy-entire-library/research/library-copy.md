@@ -368,3 +368,7 @@ A bounded read-only probe on separately assigned small Office items compared the
 ### Bound current revision refresh
 
 For isolated, never submitted assignments, verify the live item by its exact library path. Only an unchanged ID and file name, correct drive and parent, a new ETag and a valid current byte count permit one new queue assignment. Retain the old ETag, disallow a second automatic refresh, reapply the destination absence check and keep the normal final verification. Eight such live items were refreshed and reached prepared state by 01:29 UTC. All eight private inventories matched the original source identities and the sizes from the refreshed observations. This is staging evidence only.
+
+### Live refresh and prior fallback reconciliation
+
+At 01:41 UTC all fourteen refreshed items, including six from the isolated fallback group, were published. The stored source identity and size matched the refreshed row, the source ETag differed from the prior observation and each verified comparison had a matching SHA-256. Among the 40 reassigned legacy members, 38 ordinary documents and one 6,416-byte notebook index had matching hashes. One notebook component remained unpublished due to a mismatch. The fourteen and forty are overlapping populations. The job advanced from 9,737 creations and 30,733,387,378 bytes at 00:41:16 to 11,420 and 40,309,944,650 bytes at 01:41:24 UTC, about 9.56 GB/h. Sampling remained stopped at the end of the interval. Five imports were active. The 39 open errors were notebook components.
