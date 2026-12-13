@@ -161,6 +161,11 @@ class Trial:
             content = package_container(provision["DataContainerUri"])
             manifests = package_container(provision["MetadataContainerUri"])
         try:
+            # Keep parallel timings private to each member until all uploads join.
+            if stats is not None:
+                for member in members:
+                    if member is not self:
+                        member.timing = {}
             with timed(stats,"stage"):
                 if len(members)>1 and mode=="current":
                     payloads = stage_current(self, members, prepared, source, content, key, drive)
@@ -172,6 +177,9 @@ class Trial:
                         payloads.append((source_rows, staged, resolved))
             for member in members:
                 add(stats,"crypto",getattr(member,"cipher_ns",0))
+                if stats is not None and member is not self:
+                    for metric, elapsed in member.timing.items():
+                        add(stats,metric,elapsed)
             with timed(stats,"targetfolder"):
                 folder_name = "spmove-" + self.job
                 try:
@@ -357,11 +365,13 @@ class Trial:
             started = time.perf_counter_ns()
             self.stage_private(blob,source,item+path,row,site_id,drive_id,item_id,drive["id"],package_id)
             add(stats,"restage",time.perf_counter_ns()-started)
-            snapshot = blob.create_snapshot()["snapshot"]
+            with timed(stats,"privatesnapshot"):
+                snapshot = blob.create_snapshot()["snapshot"]
             data = self.blobs.get_blob_client("content", self.job + "/" + name, snapshot=snapshot)
             digest = hashlib.sha256()
             with timed(stats,"azuretransfer"):
-                download = data.download_blob()
+                with timed(stats,"privateinitial"):
+                    download = data.download_blob()
                 if download.size != row["bytes"]:
                     raise TrialError("StagedRevisionMismatch")
                 cost = upload_encrypted(content, name, download.chunks(), key, digest, size=download.size)

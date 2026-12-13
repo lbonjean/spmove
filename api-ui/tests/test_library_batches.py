@@ -144,6 +144,7 @@ class BatchTests(unittest.TestCase):
         self.job.state.update(submitter=str(uuid4()),upn="user@example.test")
         self.assertTrue(library_package.start(self.job,progress,rows))
         package_id = progress["package"]["child"]
+        progress["sync"] = {"timing": {}}
         site = self.state["site"]
         replies = {"graph-site":dict(id="target",webUrl=site),
             "destination-libraries":{"value":[{"id":"dst"}]},
@@ -159,6 +160,7 @@ class BatchTests(unittest.TestCase):
         def request(operation,*args,**kwargs):
             return replies[operation]
         def stage(child,source,source_rows,content,key,drive,package_id,prefix):
+            child.timing.update(restage=5,privatesnapshot=7,privateinitial=11,azuretransfer=19)
             return {"1.0":dict(name=prefix+"r.dat",snapshot="snapshot",sha256="a"*64,bytes=1)}
         revision = dict(label="1.0",authorId="author",utc="2026-01-01T00:00:00Z",sha256="a"*64,bytes=1)
         with patch.dict(os.environ,SOURCE_TENANT_ID=str(uuid4()),SOURCE_CLIENT_ID="client",SOURCE_CLIENT_SECRET="fake"), \
@@ -168,6 +170,8 @@ class BatchTests(unittest.TestCase):
                 patch.object(Trial,"request",side_effect=request) as calls,patch.object(Trial,"verify",side_effect=TrialError("HTTP503")):
             with self.assertRaisesRegex(TrialError, "HTTP503"):
                 library_package.advance(self.job,progress)
+        for metric, total in dict(restage=10,privatesnapshot=14,privateinitial=22,azuretransfer=38).items():
+            self.assertEqual(progress["sync"]["timing"][metric], total)
         self.assertEqual(sum(call.args[0]=="create-migration-job" for call in calls.call_args_list),1)
         self.assertEqual(sum(call.args[0]=="resolve-submitter" for call in calls.call_args_list),1)
         manifest = ET.fromstring(self.blobs.blobs[("manifest",package_id+"/Manifest.xml")].data)
