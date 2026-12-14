@@ -4,6 +4,8 @@
     "FUNCTIONS_WORKER_RUNTIME": "python",
     "AzureWebJobsStorage": "UseDevelopmentStorage=true",
     "AzureWebJobsStorage__accountName": "exampletrialstorage",
+    "SPMOVE_INSTANCE": "example",
+    "SPMOVE_JOB_ACTIONS": "false",
     "SOURCE_TENANT_ID": "00000000-0000-0000-0000-000000000001",
     "SOURCE_CLIENT_ID": "00000000-0000-0000-0000-000000000002",
     "SOURCE_SITE_ID": "example.sharepoint.com,site-guid,web-guid",

@@ -1,20 +1,43 @@
 """One-document operator trial. A private control container is the submission boundary."""
+import json
 import logging
 import os
 from typing import List
 
 import azure.functions as func
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+from azure.core.exceptions import AzureError, ResourceModifiedError, ResourceNotFoundError
 from azure.identity import ManagedIdentityCredential
 from azure.storage.blob import BlobServiceClient
 
 from trial_import import Trial, TrialError
 
 from operator_api import ui
+from operator_identity import assign_roles
 
 app = func.FunctionApp()
 app.register_functions(ui)
+
+
+@app.route(route="roles", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
+def operator_roles(req: func.HttpRequest):
+    """Reserved by SWA auth.rolesSource. The linked provider blocks direct access."""
+    from job_worker import clients
+
+    roles = []
+    # Also deny browser traffic during the transition from the old SWA routes.
+    if not (req.headers.get("Origin") or req.headers.get("X-MS-CLIENT-PRINCIPAL")):
+        try:
+            payload = req.get_json()
+            if isinstance(payload, dict):
+                payload.pop("accessToken", None)
+                with clients() as (blobs, _):
+                    roles = assign_roles(blobs, payload)
+        except (AzureError, KeyError, ValueError, RecursionError):
+            # Never include callback contents or transport errors in logs.
+            logging.warning("SWA role assignment unavailable")
+    return func.HttpResponse(json.dumps({"roles": roles}), mimetype="application/json",
+                             headers={"Cache-Control": "no-store"})
 
 
 @app.timer_trigger(schedule="0 */1 * * * *", arg_name="timer", use_monitor=True)
