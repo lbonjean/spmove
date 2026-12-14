@@ -634,6 +634,28 @@ class PipelineTests(TestCase):
         local["batch"]["documents"][0]["versions"][0]["bytes"]=70_000_000
         self.assertEqual(steps.first_status_delay(self.job,data,local),68)
 
+    def test_medium_mail_delay_requires_a_clean_acknowledged_additional_import(self):
+        state=dict(trustImport=True,sync="current",versionmode="current",phase="submitted",importid="ok")
+        for n,delay in ((63,15),(64,50),(120,50),(121,51),(148,60),(173,68),(179,68),(180,68)):
+            rows=[dict(id=str(i),path=f"m/{i}.eml",versions=[dict(bytes=1024)]) for i in range(n)]
+            work={"ids":[row["id"] for row in rows],"import":state}
+            local=dict(package=work,batch=dict(documents=rows))
+            data=dict(protectNumbers=True,admitted=2)
+            self.assertEqual(steps.first_status_delay(self.job,data,local),delay)
+            if n!=148:
+                continue
+            for record,change in ((data,dict(admitted=1)),(data,dict(admitted=None)),(data,dict(reservedPeer="peer")),
+                    (data,dict(protectNumbers=False)),(data,dict(overlapProbe=True)),(data,dict(polls=1)),
+                    (data,dict(attempts=1)),(data,dict(limited="quota")),(data,dict(error="failure")),
+                    (state,dict(phase="dispatching")),(state,dict(importid=None)),(state,dict(partial=True)),
+                    (state,dict(trustImport=False)),(state,dict(sync="changes")),(state,dict(versionmode="history")),
+                    (work,dict(deferred={"x":"failed"})),(rows[0],dict(versions=[dict(bytes=60_000_000)]))):
+                with self.subTest(change=change),patch.dict(record,change):
+                    self.assertEqual(steps.first_status_delay(self.job,data,local),15)
+            for row in rows[:30]:
+                row["path"]="regular-file.pdf"
+            self.assertEqual(steps.first_status_delay(self.job,data,local),15)
+
     def test_large_import_waits_in_queue_without_changing_later_status_intervals(self):
         self.rows[:]=self.rows[:1]
         self.rows[0]["versions"][0]["bytes"]=230_000_000

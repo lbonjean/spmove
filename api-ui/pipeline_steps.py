@@ -529,6 +529,15 @@ def first_status_delay(job,data,progress):
             if mail_group(progress):
                 return 95
         return 68
+    if (64<=count<180 and type(data.get("admitted")) is int and data["admitted"]>=2
+            and data.get("protectNumbers") and not data.get("reservedPeer")
+            and not data.get("limited") and not data.get("error")
+            and state.get("phase")=="submitted" and state.get("importid")):
+        # Preserve early checks for a sole import and the leader of a pair.
+        # Allow three mail files per second plus ten seconds for setup.
+        from import_clock import mail_group
+        if mail_group(progress, minimum=64):
+            return max(50,min(68,10+(count+2)//3))
     if count<64:
         rows=progress["batch"]["documents"]
         size=sum(row["versions"][0]["bytes"] for row in rows)
