@@ -2964,6 +2964,7 @@ class PipelineTests(TestCase):
             self.assertEqual(send.call_args.kwargs,dict(delay=30))
             saved=store.read(blob)
             self.assertEqual(saved["due"],1060)
+            self.assertEqual(saved["rangeReview"],"direct")
             self.assertEqual(saved["local"]["package"]["import"],work["import"])
             send.reset_mock()
             now.return_value=1030

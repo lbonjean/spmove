@@ -12,7 +12,11 @@ from copy_timing import timed
 from library_job import LibraryJob,claim_key
 import pipeline_store as store
 import pipeline_steps
+from transfer_limits import MAXIMUM
 from trial_import import TrialError
+
+
+MULTIPLE_IMPORTS=tuple(str(n) for n in range(2,MAXIMUM["upload"]+1))
 
 
 class SharedPressure(Pressure):
@@ -279,18 +283,13 @@ def overlap_notice(data):
             and bool(clock.get("JobStart")) and not any(clock.get(k) for k in ("JobEnd","ambiguous","issue")))
 
 
-def range_notice(parent,data):
-    """Recheck a sole protected range once, between two regular status deliveries."""
-    if (parent.get("sync")!="current" or parent.get("limited")
-            or data.get("step")!="status" or data.get("polls")!=1 or data.get("attempts")
-            or data.get("limited") or data.get("error") or data.get("pollFault")
-            or not data.get("protectNumbers") or not data.get("stagingOpened")):
-        return False
-    stages=(parent.get("pipelinestages") or "").split(",")
-    limit=parent.get("importlimit")
-    if (not isinstance(limit,str) or not limit.isdecimal() or not 2<=int(limit)<=10
-            or parent.get("importactive")!="1" or stages.count("status")!=1
-            or "import" in stages or stages.count("prepared")<2 or stages.count("readback")>=3):
+def range_progress(data,*,fresh=False):
+    """Keep the original poll boundary unless a short first check has now progressed."""
+    if (data.get("step")!="status" or data.get("attempts") or data.get("limited")
+            or data.get("error") or data.get("pollFault") or not data.get("protectNumbers")
+            or not data.get("stagingOpened")
+            or not (data.get("polls")==1 or (fresh and data.get("polls")==2
+                                            and data.get("firstStatusDelay")==15))):
         return False
     work=data["local"]["package"]
     state=work["import"]
@@ -298,17 +297,20 @@ def range_notice(parent,data):
     report=data.get("serviceReport",{})
     if report.get("retries") or report.get("sqlWaitMs"):
         return False
-    if clock.get("issue"):
+    if fresh or clock.get("issue"):
         # A single unclassified warning is also common on successful jobs.
         # A later creation count can invite a fresh number check only. It
         # cannot establish that the range is free or the import is complete.
         count=report.get("created")
         submitted,received,polled=data.get("submittedAt"),report.get("received"),data.get("lastPollAt")
-        if (clock.get("notices")!={"warning+none":1} or not clock.get("earlyIssue")
-                or not clock.get("JobQueued") or report.get("event")!="JobProgress"
+        if (not clock.get("JobQueued") or report.get("event")!="JobProgress"
                 or type(count) is not int or not 1<=count<=len(work["ids"])
                 or not all(type(t) in (float,int) for t in (submitted,received,polled))
                 or not 0<submitted<=received<=polled):
+            return False
+        if clock.get("issue") and (clock.get("notices")!={"warning+none":1} or not clock.get("earlyIssue")):
+            return False
+        if fresh and (polled-received>5 or count*2<len(work["ids"])):
             return False
     return (state.get("phase")=="submitted" and bool(state.get("importid"))
             and state.get("trustImport") is True and state.get("versionmode")=="current"
@@ -316,6 +318,38 @@ def range_notice(parent,data):
             and bool(work.get("firstNumber")) and 64<=len(work["ids"])<=249
             and state.get("lastevent")=="JobProgress" and bool(clock.get("JobStart"))
             and not any(clock.get(k) for k in ("JobEnd","ambiguous")))
+
+
+def range_notice(parent,data):
+    """Only notify for a sole protected upload with work ready to follow it."""
+    stages=(parent.get("pipelinestages") or "").split(",")
+    if (parent.get("sync")!="current" or parent.get("limited") or data.get("rangeReview")
+            or parent.get("importlimit") not in MULTIPLE_IMPORTS
+            or parent.get("importactive")!="1" or stages.count("status")!=1
+            or "import" in stages or "prepared" not in stages or stages.count("readback")>=3):
+        return False
+    return range_progress(data,fresh=stages.count("prepared")==1 or data.get("polls")!=1)
+
+
+def plan_range_review(parent,data):
+    """Record the one notification with this status save. Never advance the poll."""
+    if data.get("rangeReview") or parent.get("sync")!="current" or parent.get("limited"):
+        return
+    if overlap_notice(data):
+        # A first poll can already wake the coordinator for an overlap
+        # probe. If the event was too early, a later fresh one can qualify.
+        if data.get("protectNumbers"):
+            data["rangeReview"]="overlap"
+        return
+    if range_notice(parent,data):
+        data["rangeReview"]="direct"
+        return 30
+    # Two status workers may finish together while both still see a peer.
+    # Only the leased parent can later establish that exactly one remains.
+    if (data.get("polls")==1 and parent.get("importactive") in MULTIPLE_IMPORTS
+            and parent.get("importlimit") in MULTIPLE_IMPORTS
+            and range_progress(data,fresh=True)):
+        data["rangeReview"]="pending"
 
 
 def consume(stage,body):
@@ -330,7 +364,8 @@ def consume(stage,body):
             data=store.read(blob)
             if data["step"]!=stage or data["due"]>time():
                 return
-            first_poll=stage=="status" and not data.get("polls")
+            polls=data.get("polls",0)
+            first_poll=stage=="status" and not polls
             state=control_properties(blobs,blobs.get_container_client("spmove-job-"+parent)).metadata
             if (state.get("job")!=parent or state.get("phase")!="preparing" or state.get("kind")!="library"
                     or state.get("sync") not in ("current","changes","history")):
@@ -426,6 +461,10 @@ def consume(stage,body):
                     counts[label]=counts.get(label,0)+count
                 for category,sample in pressure.minimum.items():
                     remember_minimum(data.setdefault("quotaMinimum",{}),stage+"-"+category,sample)
+            review=None
+            if (stage==data["step"]=="status" and data.get("polls")==polls+1
+                    and not pressure.status and not pressure.low):
+                review=plan_range_review(state,data)
             store.expect_delivery(data)
             save(data)
         if data["step"] in store.STAGES:
@@ -435,7 +474,7 @@ def consume(stage,body):
         if (data["step"] not in store.STAGES or (stage,data["step"]) in (("download","package"),("import","status"))
                 or (first_poll and data["step"]=="status" and overlap_notice(data))):
             store.send(credential,parent)
-        elif first_poll and not pressure.status and not pressure.low and range_notice(state,data):
+        elif review:
             # Only the parent ID. Never shorten the polling delay or use
             # this stale view to grant capacity, allocate a folder or post an import.
-            store.send(credential,parent,delay=30)
+            store.send(credential,parent,delay=review)

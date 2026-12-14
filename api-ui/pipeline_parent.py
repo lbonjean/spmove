@@ -540,6 +540,40 @@ def schedule_probe(job,progress,pending):
     store.send(job.credential,job.job,delay=max(4,due-time()))
 
 
+def schedule_range_review(job,progress,pending,limit,verify_limit):
+    """Revisit a held list range once when the other imports finished first."""
+    data=next((d for d in pending if d["step"]=="status" and d.get("rangeReview")=="pending"),None)
+    if not data or data.get("polls")!=1:
+        return
+    cursor=progress["sync"]
+    limits=vars(job).get("transfer_limits",{})
+    if (cursor.get("rangeReviewed")==data["key"] or limit<2
+            or job.state.get("sync")!="current" or job.state.get("limited")
+            or limits.get("trustImport") is not True or limits.get("upload",1)<2
+            or not vars(job).get("defer_folders") or vars(job).get("destination_paused")
+            or vars(job).get("download_paused") or buffer.occupied(pending)!=1
+            or not any(d["step"]=="prepared" for d in pending)
+            or sum(d["step"]=="readback" for d in pending)>=verify_limit
+            or any(d.get("error") or d.get("limited") for d in pending)):
+        return
+    from pipeline_worker import range_progress
+    if not range_progress(data,fresh=True):
+        return
+    work=data["local"]["package"]
+    first=work["firstNumber"]
+    observed=vars(job).get("observed_list_id")
+    now=time()
+    polled=data["lastPollAt"]
+    if (type(first) is not int or type(observed) is not int or not 0<first<=observed<first+len(work["ids"])-1
+            or not 0<=now-polled<=42 or not 15<=data.get("due",0)-now<=60):
+        return
+    # Persist only the deduplication marker. Delivery loss still leaves the
+    # regular status and timer untouched. The next lease must query the list.
+    cursor["rangeReviewed"]=data["key"]
+    job.checkpoint(progress)
+    store.send(job.credential,job.job,delay=max(4,polled+30-time()))
+
+
 def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
@@ -698,6 +732,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                     notified[key]=dict(stage=stage,at=time())
         if not cooling and len(remaining)==len(pending):
             schedule_probe(job,progress,pending)
+            schedule_range_review(job,progress,pending,limit,verify_limit)
         if first_pass and not cooling and not job.state.get("limited") and not vars(job).get("destination_paused"):
             from import_diagnostics import review
             from notebook_check import inspect_stopped_section
