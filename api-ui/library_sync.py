@@ -201,10 +201,16 @@ def resolve_page(job, cursor, progress):
                     folders.append(row)
                 elif "file" in item and row["etag"] and type(item.get("size")) is int and item["size"] >= 0:
                     row["versions"] = [{"bytes":item["size"]}]
-                    if not history and files and item["id"] in files:
-                        row["deltaparent"]=item["parentReference"]["id"]
-                        if row["deltaparent"] in child_counts:
-                            row["parentcount"]=child_counts[row["deltaparent"]]
+                    if files and item["id"] in files:
+                        parent=item["parentReference"]["id"]
+                        if not history:
+                            row["deltaparent"]=parent
+                        elif parent in child_counts:
+                            # A scheduling hint only. History candidates stay
+                            # separate from the current-version delta shortcut.
+                            row["historyparent"]=parent
+                        if parent in child_counts:
+                            row["parentcount"]=child_counts[parent]
                     documents.append(row)
                 else:
                     raise TrialError("UnsupportedLibraryItem")

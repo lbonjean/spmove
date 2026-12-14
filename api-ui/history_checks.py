@@ -1,7 +1,7 @@
 """Verify unchanged single-version neighbours in a full history pass."""
 from concurrent.futures import ThreadPoolExecutor
 from copy import copy
-from threading import local
+from threading import Lock, local
 from time import monotonic
 from urllib.error import HTTPError
 
@@ -46,6 +46,46 @@ def candidates(progress, rows, settings):
         yield row
 
 
+def common_parent(rows):
+    """Spend no more than one folder request per sixteen eligible neighbours."""
+    if len(rows)<16:
+        return None
+    parent=rows[0].get("historyparent")
+    if not isinstance(parent,str) or not parent:
+        return None
+    limit=999*(len(rows)//16)
+    if all(r.get("historyparent")==parent and type(r.get("parentcount")) is int
+           and len(rows)<=r["parentcount"]<=limit for r in rows):
+        return parent
+
+
+def confirm_source(job,source,rows,parent,pool,deadline):
+    """Read the live folder after the target checks. Re-read uncertain items individually."""
+    from history_snapshot import observe
+    pressure=source.pressure
+    if not rows or pressure.low or monotonic()>=deadline:
+        return []
+    job.guard()
+    hints={r["id"]:dict(name=r["path"].rsplit("/",1)[-1],size=r["versions"][0]["bytes"],
+                        eTag=r["etag"],parentReference=dict(id=parent)) for r in rows}
+    confirmed=observe(source,job.state["sourcedrive"],hints,dict.fromkeys(hints,False))
+    pressure.check()
+    verified=[]
+    def check(row):
+        return row["id"] in confirmed or source_matches(job,source,row)
+    for offset in range(0,len(rows),3):
+        wave=rows[offset:offset+3]
+        if (pressure.low or monotonic()>=deadline) and any(r["id"] not in confirmed for r in wave):
+            break
+        checks=list(pool.map(check,wave))
+        pressure.check()
+        for row,valid in zip(wave,checks,strict=True):
+            if not valid:
+                return verified
+            verified.append(row["id"])
+    return verified
+
+
 def skip_prefix(job, progress, rows, settings, source, deadline):
     """Only the leased owner records skips. Never parallelize a replacement or import."""
     pressure = getattr(getattr(job, "guard", None), "pressure", None)
@@ -61,6 +101,10 @@ def skip_prefix(job, progress, rows, settings, source, deadline):
     if len(group) < 3:
         return False
     thread = local()
+    # This evidence is scoped to one read-only prefix. Never use a previous
+    # invocation's favourable sample to authorize another combined observation.
+    probe=(Lock(),{}) if len(group)>=9 else None
+    source_parent=common_parent(group)
 
     def unchanged(row):
         if not hasattr(thread, "reader"):
@@ -78,9 +122,9 @@ def skip_prefix(job, progress, rows, settings, source, deadline):
                     or existing.get("size") != row["versions"][0]["bytes"]
                     or ref.get("driveId") != reader.state["destdrive"] or ref.get("id") != progress["folders"][parent]["id"]):
                 return False
-            replacement.classify(reader, row, existing, outcome)
+            replacement.classify(reader, row, existing, outcome, skip_probe=probe)
             return (outcome.get("outcome") == "skipped" and not outcome.get("previous")
-                    and source_matches(reader, source, row))
+                    and (bool(source_parent) or source_matches(reader, source, row)))
         except HTTPError as error:
             if error.code not in (400, 403, 404):
                 raise
@@ -106,7 +150,13 @@ def skip_prefix(job, progress, rows, settings, source, deadline):
                 accepted.append(row["id"])
             if not all(verified):
                 break
+        if source_parent:
+            accepted=confirm_source(job,source,group[:len(accepted)],source_parent,pool,deadline)
     job.guard()
+    if probe and probe[1]:
+        totals=progress["sync"].setdefault("historyExpansion",{})
+        for key,count in probe[1].items():
+            totals[key]=totals.get(key,0)+count
     for key in accepted:
         progress["outcomes"][key] = dict(outcome="skipped", reason="")
     return bool(accepted)

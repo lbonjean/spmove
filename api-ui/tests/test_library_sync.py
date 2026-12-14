@@ -890,7 +890,7 @@ class DirectDeltaTests(TestCase):
                 observed.append(len(versions))
                 return listing(files,len(observed))
             if "/items/dir?" in url:
-                return dict(id="dir",folder={},root={})
+                return dict(id="dir",folder={"childCount":count},root={})
             key=url.split("/items/")[1].split("?")[0].split("/")[0]
             if url.endswith("/versions"):
                 versions.append(key)
@@ -913,6 +913,7 @@ class DirectDeltaTests(TestCase):
         self.assertTrue(all([v["label"] for v in r["versions"]]==["2.0","1.0"] for r in rows))
         self.assertNotIn("private-fixture",json.dumps(progress))
         self.assertTrue(all("deltaparent" not in row for row in rows))
+        self.assertTrue(all(row["historyparent"]=="dir" and row["parentcount"]==200 for row in rows))
         self.job.checkpoint.assert_called_once()
 
     def test_incomplete_or_foreign_history_observations_require_individual_reads(self):

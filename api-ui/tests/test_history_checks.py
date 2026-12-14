@@ -113,6 +113,150 @@ class HistoryReadTests(TestCase):
         self.assertEqual(list(self.progress["outcomes"]), ["0"])
         self.assertNotIn("pipeline", self.progress)
 
+    def trusted_prefix(self, alter=None):
+        for row in self.rows:
+            child=uuid4()
+            self.save_proof(row,metadataChild=str(child),trustImport=True)
+            self.case.targets[row["path"]].update(cTag="content",sharepointIds=dict(
+                listItemUniqueId=str(uuid5(child,row["path"]))))
+        version=dict(id="1.0",size=3,lastModifiedDateTime="2026-01-01T00:00:00Z",
+                     lastModifiedBy=dict(user=dict(id="dest")))
+        evidence={"inventory.json":dict(revisions=[dict(label="1.0",bytes=3,utc="2026-01-01T00:00:00+00:00",
+                                                         trustImport=True)]),
+                  "resolutions.json":{"1.0":dict(destinationAuthorId="dest")}}
+        def lookup(path,*,expand_versions=False):
+            item=self.case.targets[path]
+            if not expand_versions:
+                return item
+            expanded=dict(item,versions=[dict(version)],**{"@microsoft.graph.downloadUrl":"private-hint"})
+            return alter(path,expanded) if alter else expanded
+        self.job.optional_item.side_effect=lookup
+        saved=self.enterContext(patch.object(Trial,"saved",side_effect=evidence.__getitem__))
+        verified=self.enterContext(patch.object(Trial,"request",return_value=dict(value=[version])))
+        return saved,verified
+
+    def test_combine_only_the_second_path_and_revision_read_after_three_independent_matches(self):
+        saved,versions=self.trusted_prefix()
+        with patch("replacement.park") as park,patch.object(Trial,"submit") as submit:
+            self.assertTrue(self.check())
+            park.assert_not_called()
+            submit.assert_not_called()
+        self.assertEqual(self.progress["sync"]["historyExpansion"],dict(requests=3,match=3,combined=31))
+        self.assertEqual(versions.call_count,3)
+        self.assertEqual(self.job.optional_item.call_count,68)
+        self.assertEqual(saved.call_count,68)
+        self.assertEqual(self.read.call_count,34)
+        self.assertEqual(list(self.progress["outcomes"]),[r["id"] for r in self.rows])
+        self.assertNotIn("private-hint",json.dumps(self.progress))
+        self.assertTrue(all(v==dict(outcome="skipped",reason="") for v in self.progress["outcomes"].values()))
+        # A later invocation with favourable historical counts must establish
+        # three new independent matches before it can combine a path read.
+        self.progress["outcomes"].clear()
+        self.assertTrue(self.check())
+        self.assertEqual(versions.call_count,6)
+
+    def test_ambiguous_expansion_stops_combining_and_keeps_separate_confirmation(self):
+        def paged(path,item):
+            if path==self.rows[3]["path"]:
+                item["versions@odata.nextLink"]="private-continuation"
+            return item
+        _,versions=self.trusted_prefix(paged)
+        self.assertTrue(self.check())
+        self.assertEqual(len(self.progress["outcomes"]),34)
+        self.assertGreaterEqual(versions.call_count,32)
+        self.assertEqual(self.progress["sync"]["historyExpansion"]["fallback"],1)
+        self.assertNotIn("private-continuation",json.dumps(self.progress))
+
+    def test_expanded_author_mismatch_stops_at_the_first_discrepancy(self):
+        def changed(path,item):
+            if path==self.rows[4]["path"]:
+                item["versions"][0]["lastModifiedBy"]=dict(user=dict(id="other"))
+            return item
+        self.trusted_prefix(changed)
+        self.assertTrue(self.check())
+        self.assertEqual(list(self.progress["outcomes"]),["0","1","2","3"])
+        self.assertEqual(self.progress["sync"]["historyExpansion"]["disagreed"],1)
+        self.assertNotIn("pipeline",self.progress)
+        self.job.request.assert_not_called()
+
+    def test_changed_source_proof_can_never_supply_a_combined_skip_or_replacement(self):
+        _,versions=self.trusted_prefix()
+        self.save_proof(self.rows[3],sourceetag="changed")
+        self.assertTrue(self.check())
+        self.assertEqual(list(self.progress["outcomes"]),["0","1","2"])
+        self.assertIn("old-3/versions"," ".join(call.args[1] for call in versions.call_args_list))
+        self.assertNotIn("pipeline",self.progress)
+
+    def test_quota_rejection_during_a_combined_check_never_commits_partial_results(self):
+        def pressure(path,item):
+            if path==self.rows[6]["path"]:
+                raise TrialError("HTTP429")
+            return item
+        self.trusted_prefix(pressure)
+        with self.assertRaisesRegex(TrialError,"HTTP429"):
+            self.check()
+        self.assertEqual(self.progress["outcomes"],{})
+        self.assertNotIn("historyExpansion",self.progress["sync"])
+
+    def source_folder(self):
+        for row in self.rows:
+            row.update(historyparent="live-parent",parentcount=34)
+        return [dict(id=row["id"],name=row["path"],eTag=row["etag"],size=3,file={},
+                     parentReference=dict(id="live-parent",driveId="src")) for row in self.rows]
+
+    def test_one_live_source_observation_after_both_destination_observations_per_file(self):
+        _,versions=self.trusted_prefix()
+        folder=self.source_folder()
+        def metadata(url):
+            self.assertIn("/drives/src/items/live-parent/children?",url)
+            self.assertEqual(self.job.optional_item.call_count,68)
+            self.assertFalse(self.progress["outcomes"])
+            return dict(value=list(reversed(folder)))
+        self.source.metadata.side_effect=metadata
+        self.assertTrue(self.check())
+        self.assertEqual(versions.call_count,3)
+        self.assertEqual(self.source.metadata.call_count,1)
+        self.read.assert_not_called()
+        self.assertEqual(list(self.progress["outcomes"]),[r["id"] for r in self.rows])
+
+    def test_missing_and_changed_metadata_require_fresh_individual_read_and_ordered_stop(self):
+        folder=self.source_folder()
+        folder[2]["name"]="renamed"
+        folder[6]["eTag"]="new"
+        folder[3]["parentReference"]["driveId"]="elsewhere"
+        folder.pop(0)
+        self.source.metadata.side_effect=lambda url:dict(value=folder)
+        def confirm(_,url):
+            key=url.split("/items/")[1].split("?")[0]
+            return dict(id=key,eTag="new" if key=="6" else "src-tag")
+        self.read.side_effect=confirm
+        self.assertTrue(self.check())
+        self.assertEqual(list(self.progress["outcomes"]),[str(i) for i in range(6)])
+        self.assertEqual(self.read.call_count,4)
+        self.assertNotIn("pipeline",self.progress)
+
+    def test_history_folder_ambiguity_falls_back_and_throttling_cannot_skip_a_row(self):
+        items=self.source_folder()
+        self.source.metadata.side_effect=HTTPError("private",429,"wait",{},None)
+        with self.assertRaises(HTTPError):
+            self.check()
+        self.assertFalse(self.progress["outcomes"])
+        self.source.metadata.side_effect=lambda url:dict(value=[*items,items[-1]])
+        self.read.side_effect=lambda _,url:dict(id=url.split("/items/")[1].split("?")[0],eTag="src-tag")
+        self.assertTrue(self.check())
+        self.assertEqual(self.read.call_count,34)
+        self.assertEqual(len(self.progress["outcomes"]),34)
+
+    def test_large_or_mixed_folders_preserve_individual_final_source_checks(self):
+        self.source_folder()
+        for change in (dict(parentcount=1999),dict(historyparent="elsewhere"),dict(parentcount=None)):
+            self.read.reset_mock()
+            self.progress["outcomes"].clear()
+            with patch.dict(self.rows[-1],change):
+                self.assertTrue(self.check())
+                self.assertEqual(self.read.call_count,34)
+                self.source.metadata.assert_not_called()
+
     def test_never_race_a_closed_duplicate_or_special_file(self):
         row = self.rows[3]
         def eligible():

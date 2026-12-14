@@ -20,7 +20,28 @@ def single_label(job, row, existing, proof):
     return values[0].get("id")
 
 
-def classify(job, row, existing, outcome):
+def live_baseline(job,reader,row,child,existing,proof,probe):
+    """Only an unchanged 1.0 skip candidate may combine two live metadata reads."""
+    path=row["path"]
+    eligible=(probe and job.state.get("sync")=="history" and job.state["versionmode"]=="history"
+              and reader.state["versionmode"]=="current" and child.state["trustImport"]
+              and proof.get("trustImport") is True and proof.get("sourceetag")==row["etag"]
+              and proof.get("destinationlabel")=="1.0" and len(row["versions"])==1
+              and row["versions"][0].get("label")=="1.0" and existing.get("cTag")
+              and "~" not in path.rsplit("/",1)[-1])
+    if eligible:
+        from import_metadata import combined_metadata,compare_expansion
+        wanted=existing["sharepointIds"]["listItemUniqueId"]
+        combined=combined_metadata(job,path,child,existing,wanted,probe)
+        if combined is not None:
+            return combined
+    match=reader.revalidate(child,existing)
+    if eligible and match and vars(child).get("verified_metadata"):
+        return match,compare_expansion(job,path,child,existing,wanted,probe)
+    return match,job.optional_item(path)
+
+
+def classify(job, row, existing, outcome, *, skip_probe=None):
     """Only direct synchronization can replace a baseline. No matches by name alone."""
     mode = job.state["versionmode"]
     direct = bool(job.state.get("sync"))
@@ -60,10 +81,9 @@ def classify(job, row, existing, outcome):
             child.guard=getattr(job,"guard",None)
             child.state["trustImport"]=vars(job).get("transfer_limits",{}).get("trustImport") is True
             try:
-                match=reader.revalidate(child,existing)
+                match,after=live_baseline(job,reader,row,child,existing,proof,skip_probe)
             except ResourceNotFoundError:
-                match=False
-            after=job.optional_item(row["path"])
+                match,after=False,None
             label=getattr(child,"verified_label",None)
             if (not match or (scope=="current" and not label) or (proof.get("destinationlabel") and proof["destinationlabel"]!=label)
                     or not after or after.get("id")!=existing["id"] or after.get("eTag")!=existing["eTag"]

@@ -149,6 +149,11 @@ def combined_check(job,path,child,existing,wanted,stats):
             or child.state.get("phase")!="verified" or child.state.get("parent")!=job.job
             or not child.state.get("package") or child.state.get("partial") or notebook(path)):
         return None
+    return combined_metadata(job,path,child,existing,wanted,stats)
+
+
+def combined_metadata(job,path,child,existing,wanted,stats):
+    """Use only the second live path observation, after three independent comparisons."""
     lock,counts=stats
     with lock:
         missing=counts.get("missingAuthor",0)
