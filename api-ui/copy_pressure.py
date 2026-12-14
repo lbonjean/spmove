@@ -54,7 +54,7 @@ class Pressure:
                 self.low = True
             elif status not in (429,503):
                 return
-            if category not in ("source-info","source-content","destination-info","destination-content",
+            if category not in ("source-info","source-content","destination-info","destination-absent","destination-content",
                                 "destination-write","destination-sharepoint"):
                 category="other"
             code=str(status) if status in (429,503) else "low"
@@ -116,7 +116,8 @@ class CoordinatorPressure(Pressure):
                 if self.advisory_until<=time():
                     self.advisory_until=throttle(self.job,advisory_delay(headers),"download-pressure")
                 self.job.download_paused=True
-            elif (200<=status<300 and signal in ("destination-info-low","destination-write-low")
+            elif (((200<=status<300 and signal in ("destination-info-low","destination-write-low"))
+                   or (status==404 and signal=="destination-absent-low"))
                     and vars(self.job).get("queue_coordinator") is True):
                 self.source_only=False
                 if self.publish_until<=time():

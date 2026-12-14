@@ -1,8 +1,15 @@
 """Ephemeral absence hints for package planning. Never use them to publish."""
 from collections import Counter
 
+from copy_pressure import CoordinatorPressure
 from source_inventory import GRAPH, children_page, segment
 from trial_import import TrialError
+
+
+def planning_paused(job):
+    # A shallow planning copy shares the guard with its leased coordinator.
+    pressure=getattr(getattr(job,"guard",None),"pressure",None)
+    return isinstance(pressure,CoordinatorPressure) and vars(pressure.job).get("destination_paused") is True
 
 
 def folder_names(job, folder, pages=2):
@@ -11,7 +18,7 @@ def folder_names(job, folder, pages=2):
     url = root + "?$select=id,name,parentReference&$top=999"
     visited, names, ids = set(), set(), set()
     for _ in range(pages):
-        if not children_page(root,url) or url in visited:
+        if planning_paused(job) or not children_page(root,url) or url in visited:
             return None
         visited.add(url)
         try:

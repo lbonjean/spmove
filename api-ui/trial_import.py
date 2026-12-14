@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from checkpoint import stage_revision
 from copy_timing import timed, add
-from copy_pressure import LocalBackoff
+from copy_pressure import CoordinatorPressure, LocalBackoff
 from copy_pressure import width
 from author_resolution import DirectoryUnavailable, resolve_revisions
 from migration_manifest import package_manifests
@@ -106,6 +106,13 @@ class Trial:
             raise
         except urllib.error.HTTPError as error:
             if pressure:
+                # Only optional_item's non-root Graph path lookup expects
+                # absence. Preserve all error handling and the quota reset.
+                if (error.code==404 and operation=="destination-path" and category=="destination-info"
+                        and isinstance(pressure,CoordinatorPressure)
+                        and vars(pressure.job).get("queue_coordinator") is True
+                        and url.startswith(GRAPH+"/drives/"+segment(self.state["destdrive"])+"/root:/")):
+                    category="destination-absent"
                 pressure.observe(error.code,error.headers,category)
             delay = (error.headers or {}).get("Retry-After", "")
             failure=TrialError("HTTP" + str(error.code), delay)

@@ -1,11 +1,12 @@
 from contextlib import contextmanager
+from copy import copy
 from datetime import datetime, timezone, timedelta
 from unittest import TestCase
 from unittest.mock import patch, Mock
 from urllib.error import HTTPError
 from uuid import uuid4
 
-from copy_pressure import choose, width, Pressure
+from copy_pressure import choose, width, CoordinatorPressure, Pressure
 from job_worker import run_job
 from library_job import LibraryJob
 from test_library_copy import Blobs
@@ -110,6 +111,71 @@ class PressureTests(TestCase):
             saved=blobs.get_container_client("spmove-job-"+state["job"]).metadata
             self.assertEqual(saved.get("limited",""),expected)
             self.assertEqual(saved["parallel"],"4" if expected else "8")
+
+    def planning_job(self):
+        state=dict(sync="current",versionmode="current",job=str(uuid4()),destdrive="dst",sourcedrive="src",
+                   site="https://target.sharepoint.com/sites/test")
+        job=LibraryJob(state,Mock(),Mock())
+        job.pipeline_enabled=job.queue_coordinator=True
+        job.credential.get_token.return_value.token="test"
+        job.guard=Mock()
+        job.checkpoint=Mock()
+        pressure=job.guard.pressure=CoordinatorPressure(job)
+        pressure.destination_reads=Mock()
+        low={"RateLimit-Limit":"1250","RateLimit-Remaining":"100","RateLimit-Reset":"27"}
+        return job,pressure,low
+
+    @patch("pipeline_store.throttle",return_value=10**11)
+    def test_missing_optional_path_obeys_reset_without_collapsing_submission_capacity(self,throttle):
+        from library_package import start
+        job,pressure,low=self.planning_job()
+        rows=[dict(id=str(n),etag=str(n),path=f"d/{n}.txt",versions=[dict(bytes=1024)]) for n in range(6)]
+        progress=dict(folders={"d":{"id":"d"}},outcomes={})
+        pressure.destination_reads.get.side_effect=HTTPError("",404,"absent",low,None)
+        self.assertTrue(start(copy(job),progress,rows,limit=249,skip_existing=True))
+        throttle.assert_called_once_with(job,28,"publication-pressure")
+        self.assertTrue(pressure.destination_only and job.destination_paused)
+        self.assertEqual(pressure.signals,{"destination-absent-low":1})
+        self.assertEqual(pressure.destination_reads.get.call_count,1)
+        self.assertEqual(progress["package"]["ids"],["0"])
+        self.assertFalse(any(row.get("serial") for row in rows))
+        self.assertEqual(list(progress["outcomes"]),["0"])
+        pressure.observe(429,{"Retry-After":"120"},"destination-info")
+        self.assertFalse(pressure.destination_only)
+        self.assertEqual(pressure.delay,120)
+
+    def test_absence_scope_does_not_cover_missing_root_errors_or_an_inactive_coordinator(self):
+        for operation,uri,code,active in (
+                ("destination-path","root",404,True),("plan-folder","root:/item",404,True),
+                ("destination-path","root:/item",403,True),("destination-path","root:/item",404,False),
+                ("destination-path","root:/item",503,True),("destination-path","root:/item",429,True)):
+            job,pressure,low=self.planning_job()
+            job.queue_coordinator=active
+            pressure.destination_reads.get.side_effect=HTTPError("",code,"issue",low,None)
+            with self.subTest(operation=operation,code=code,active=active),patch("pipeline_store.throttle") as throttle:
+                with self.assertRaisesRegex(TrialError,"HTTP"+str(code)):
+                    job.request(operation,"https://graph.microsoft.com/v1.0/drives/dst/"+uri)
+                self.assertFalse(pressure.destination_only)
+                self.assertTrue(pressure.low)
+                self.assertFalse(vars(job).get("destination_paused"))
+                self.assertNotIn("destination-absent-low",pressure.signals)
+                throttle.assert_not_called()
+
+    @patch("pipeline_store.throttle",return_value=10**11)
+    def test_quota_on_incomplete_folder_listing_never_becomes_an_absence(self,throttle):
+        from library_package import start
+        job,pressure,low=self.planning_job()
+        def partial(url,*args):
+            pressure.observe(200,low,"destination-info")
+            return {"value":[],"@odata.nextLink":url+"&$skiptoken=next"}
+        pressure.destination_reads.get.side_effect=partial
+        rows=[dict(id=str(n),etag=str(n),path=f"d/{n}.txt",versions=[dict(bytes=1024)]) for n in range(20)]
+        progress=dict(folders={"d":{"id":"d","nameverified":True}},outcomes={})
+        self.assertFalse(start(copy(job),progress,rows,limit=249,skip_existing=True))
+        self.assertFalse(progress["outcomes"])
+        self.assertFalse(any(r.get("serial") for r in rows))
+        self.assertEqual(pressure.destination_reads.get.call_count,1)
+        throttle.assert_called_once_with(job,28,"publication-pressure")
 
     def test_job_backs_off_and_stops_promotion_for_both_sides(self):
         for code in (429,503):
