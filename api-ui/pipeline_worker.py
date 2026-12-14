@@ -156,6 +156,8 @@ def retry(job,data,error,pressure):
         data["limited"]=code
         data["pressurestage"]=data["step"]
         data["due"]=store.throttle(job,seconds)
+        from graph_refusal import record_move
+        record_move(data,pressure,seconds)
         if data["attempts"]<=10:
             return
     if phase=="dispatching" and data["step"]=="import":

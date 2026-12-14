@@ -1,9 +1,8 @@
 """Short, durable waits for an explicitly refused move of a new OneNote section."""
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
-import json
 from math import ceil
 
+from graph_refusal import category
 from trial_import import TrialError
 
 
@@ -16,19 +15,7 @@ def refusal(response):
     known=("locked","resourceLocked","fileLocked","itemLocked","lockMismatch","lockOwnerMismatch",
            "lockNotFoundOrAlreadyExpired","notAllowed","accessDenied","virusDetected","malwareDetected",
            "invalidRequest","generalException","sharingViolation","fileCheckedOut","checkedOut")
-    category="unknown"
-    try:
-        detail=json.loads(response.read(8192)).get("error")
-        for _ in range(6):
-            if not isinstance(detail,dict):
-                break
-            code=detail.get("code")
-            if isinstance(code,str):
-                category=next((k for k in known if k.casefold()==code.casefold()),category)
-            detail=detail.get("innerError",detail.get("innererror"))
-    except (ValueError,TypeError,AttributeError,OSError,HTTPException,RecursionError):
-        pass
-    return category
+    return category(response,known)
 
 
 def eligible(job,data,local):

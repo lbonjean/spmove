@@ -20,7 +20,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from checkpoint import stage_revision
 from copy_timing import timed, add
-from copy_pressure import CoordinatorPressure, LocalBackoff
+from copy_pressure import CoordinatorPressure, LocalBackoff, Pressure
 from copy_pressure import width
 from author_resolution import DirectoryUnavailable, resolve_revisions
 from migration_manifest import package_manifests
@@ -121,6 +121,11 @@ class Trial:
             if operation=="publish-new-file" and error.code==423 and "section_delivery" in vars(self):
                 from section_lock import refusal
                 failure.lock_code=refusal(error)
+            if (operation=="publish-new-file" and method=="PATCH" and etag and category=="destination-write"
+                    and error.code in (429,503) and isinstance(pressure,Pressure)
+                    and vars(pressure).get("publishing") is True):
+                from graph_refusal import observe_move
+                observe_move(pressure,error,delay)
             error.close()
             raise failure from None
 
