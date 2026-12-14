@@ -363,6 +363,32 @@ def recover_publication(job,progress,pressure):
 
 
 def publish(job,progress):
+    """Only independent tenant GETs can overlap within one publication lane."""
+    pressure=getattr(getattr(job,"guard",None),"pressure",None)
+    work=progress.get("package",{})
+    state=work.get("import",{})
+    source=job.state.get("sourcetenant")
+    target=job.state.get("desttenant")
+    if (source and target and source.casefold()!=target.casefold()
+            and job.state.get("sync")=="current" and job.state.get("versionmode")=="current"
+            and state.get("phase")=="verified" and state.get("trustImport") is True
+            and state.get("versionmode")=="current" and state.get("importid") and not state.get("partial")
+            and not work.get("historyStaging") and not work.get("deferred")
+            and 64<=len(work.get("ids",[]))<=CURRENT_ITEMS
+            and pressure and vars(pressure).get("publishing") is True
+            and vars(pressure).get("source_reads") and vars(pressure).get("destination_reads")):
+        # One bounded pool for the whole delivery. A resumed or serial item
+        # never receives a pool from publish_ready.
+        with ThreadPoolExecutor(max_workers=3) as readers:
+            job.publication_reader_pool=readers
+            try:
+                return publish_groups(job,progress)
+            finally:
+                del job.publication_reader_pool
+    return publish_groups(job,progress)
+
+
+def publish_groups(job,progress):
     rows=progress["batch"]["documents"]
     outcomes=progress["outcomes"]
     pressure=getattr(getattr(job,"guard",None),"pressure",None)

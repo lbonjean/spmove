@@ -413,6 +413,36 @@ class LibraryJob(Trial):
                         self.state["desttenant"], self.state["destdrive"], mode or self.state["versionmode"], row["path"]))
         return self.blobs.get_blob_client("jobs", "library-baselines/" + hashlib.sha256(key.encode()).hexdigest() + ".json")
 
+    def publication_reads(self,source,url,row):
+        """Join the two live observations before a conditional move can start."""
+        pressure=getattr(source,"pressure",None)
+        pool=vars(pressure).get("source_reads") if pressure else None
+        stats=vars(self).get("publication_times")
+        def read_source():
+            with timed(stats,"pubsource"):
+                return pool.metadata(source,url) if pool is not None else source.metadata(url)
+        readers=vars(self).get("paired_reads")
+        if (readers is None or pool is None or pressure is not getattr(self.guard,"pressure",None)
+                or pressure.low or pressure.status or stats is None):
+            return read_source(),False,None
+        pressure.check()
+        start=time.perf_counter_ns()
+        task=readers.submit(read_source)
+        try:
+            existing=self.optional_item(row["path"])
+        finally:
+            # Drain the source reader even on a failed path lookup. A hard
+            # limit from either tenant takes precedence over a local error.
+            try:
+                current=task.result()
+            finally:
+                pressure.check()
+        elapsed=time.perf_counter_ns()-start
+        add(stats,"puboverlap",max(0,stats["pubsource"]+stats.get("pubpath",0)-elapsed))
+        # A long source GET must not age an early absence observation.
+        # A visible item always goes to the ordinary identity check.
+        return current,existing is not None or elapsed<=1_000_000_000,existing
+
     def document(self, row, progress):
         outcomes = progress["outcomes"]
         outcome = outcomes.setdefault(row["id"], {})
@@ -431,14 +461,11 @@ class LibraryJob(Trial):
         from dispatch_check import fresh_publication
         fresh=(already_verified and outcome.get("publishing") and not outcome.get("previous")
                and outcome["import"].get("trustImport") is True and fresh_publication(self,row))
+        path_read=False
         if fresh:
             self.used_publication_source=True
         else:
-            with timed(vars(self).get("publication_times"),"pubsource"):
-                source = self.source()
-                pressure = getattr(source,"pressure",None)
-                pool = vars(pressure).get("source_reads") if pressure else None
-                current = pool.metadata(source,url) if pool is not None else source.metadata(url)
+            current,path_read,existing=self.publication_reads(self.source(),url,row)
             fresh=current["eTag"]==row["etag"] and matches_delta_file(row,current,self.state["sourcedrive"])
         if not fresh:
             if outcome.get("previous", {}).get("parked"):
@@ -452,7 +479,8 @@ class LibraryJob(Trial):
                     return
             outcome.update(outcome="failed", reason="SourceChangedSincePreview")
             return
-        existing = self.optional_item(row["path"])
+        if not path_read:
+            existing = self.optional_item(row["path"])
         if not outcome.get("child") and existing:
             replacement.classify(self, row, existing, outcome)
             if outcome.get("outcome"):

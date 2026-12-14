@@ -1,13 +1,16 @@
 from copy import deepcopy
+from threading import Barrier, Event
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from uuid import uuid4,uuid5,UUID
 
+from copy_pressure import LocalBackoff, Pressure
 from dispatch_check import publication_group,fresh_publication
 from library_job import LibraryJob
 from library_package import publish_ready
 from pipeline_steps import publish as publish_queue
+from trial_import import TrialError
 
 
 class PublicationSourceTests(TestCase):
@@ -139,3 +142,103 @@ class PublicationSourceTests(TestCase):
                 row["parentcount"]=folder
             self.assertFalse(publication_group(self.source,"src",self.progress,self.rows[:count]))
         self.source.metadata.assert_not_called()
+
+    def paired(self):
+        self.job.state.update(parallel="3",sourcetenant="origin",desttenant="destination")
+        pressure=Pressure()
+        pressure.publishing=True
+        pressure.destination_reads=Mock()
+        pressure.source_reads=Mock()
+        self.job.guard.pressure=self.source.pressure=self.source.independent_reader.return_value.pressure=pressure
+        pack=self.progress["package"]
+        for n in range(10,66):
+            key=str(n)
+            self.rows.append(dict(self.rows[0],id=key,etag=key,path="dir/"+key+".txt"))
+            self.files.append(dict(self.files[0],id=key,eTag=key,name=key+".txt"))
+            ident=str(uuid5(UUID(self.job.job),key))
+            member=dict(self.progress["outcomes"]["0"]["import"],sourceitem=key,sourceetag=key,job=ident)
+            self.progress["outcomes"][key]={"child":ident,"import":member}
+            pack["ids"].append(key)
+        for row in self.rows:
+            row["parentcount"]=2000
+        self.progress["batch"]=dict(documents=self.rows)
+        self.progress["sync"]["timing"]={}
+        return pressure
+
+    def test_pair_both_reads_per_member_and_preserve_collisions_and_source_changes(self):
+        pressure=self.paired()
+        gates=[Barrier(2,timeout=4) for _ in self.rows]
+        existing={"id":"external"}
+        def metadata(reader,url):
+            index=int(url.split("?")[0].rsplit("/",1)[1])
+            gates[index].wait()
+            return self.files[index] if index!=7 else dict(self.files[index],eTag="new")
+        def path(name):
+            index=int(name.split("/")[1].split(".")[0])
+            gates[index].wait()
+            return existing if index==15 else None
+        def publish(row,local,child,found):
+            self.assertNotEqual(row["id"],"7")
+            self.assertIs(found,existing if row["id"]=="15" else None)
+            local["outcomes"][row["id"]]["outcome"]="conflicted" if found else "created"
+        pressure.source_reads.metadata.side_effect=metadata
+        with patch.object(LibraryJob,"optional_item",side_effect=path) as paths,patch.object(
+                LibraryJob,"publish",side_effect=publish) as moves:
+            self.assertEqual(publish_queue(self.job,self.progress),0)
+        self.assertEqual((paths.call_count,pressure.source_reads.metadata.call_count,moves.call_count),(66,66,65))
+        self.assertEqual(self.progress["outcomes"]["7"]["reason"],"SourceChangedSincePreview")
+        self.assertEqual(self.progress["outcomes"]["15"]["outcome"],"conflicted")
+        self.assertNotIn("publication_reader_pool",vars(self.job))
+        self.assertNotIn("private",str(self.progress))
+
+    def test_path_error_drains_the_reader_and_does_not_ignore_remote_backoff(self):
+        pressure=self.paired()
+        failed=Event()
+        def metadata(reader,url):
+            self.assertTrue(failed.wait(3))
+            pressure.observe(429,{"Retry-After":"17"},"source-info")
+            raise HTTPError("",429,"",{},None)
+        def path(name):
+            failed.set()
+            raise TrialError("HTTP403")
+        pressure.source_reads.metadata.side_effect=metadata
+        with patch.object(LibraryJob,"optional_item",side_effect=path),patch.object(LibraryJob,"publish") as moves:
+            with self.assertRaises(LocalBackoff):
+                publish_queue(self.job,self.progress)
+        moves.assert_not_called()
+        self.assertEqual(pressure.status,429)
+        self.assertGreaterEqual(pressure.delay,17)
+        self.assertNotIn("publication_reader_pool",vars(self.job))
+
+    def test_pressure_keeps_the_serial_source_check_first(self):
+        pressure=self.paired()
+        pressure.low=True
+        pressure.source_reads.metadata.return_value=dict(self.files[0],eTag="changed")
+        with patch.object(LibraryJob,"optional_item") as paths,patch.object(LibraryJob,"publish") as moves:
+            self.assertEqual(publish_queue(self.job,self.progress),0)
+        paths.assert_not_called()
+        moves.assert_not_called()
+
+    def test_slow_source_discards_an_early_absence_and_retains_a_visible_collision(self):
+        pressure=self.paired()
+        self.job.publication_times={}
+        pressure.source_reads.metadata.return_value=self.files[0]
+        from concurrent.futures import ThreadPoolExecutor
+        seen={"id":"external"}
+        with ThreadPoolExecutor(max_workers=1) as self.job.paired_reads,patch.object(
+                self.job,"optional_item",side_effect=[None,seen]),patch(
+                    "library_job.time.perf_counter_ns",side_effect=[0,1_000_000_001,0,1_000_000_001]):
+            self.assertEqual(self.job.publication_reads(self.source,"url",self.rows[0]),(self.files[0],False,None))
+            self.assertEqual(self.job.publication_reads(self.source,"url",self.rows[0]),(self.files[0],True,seen))
+
+    def test_skip_parallel_reads_for_same_tenant_or_outside_fresh_current_groups(self):
+        self.paired()
+        for state,work,changes in ((dict(desttenant="ORIGIN"),{},{}), (dict(sync="history"),{},{}),
+                ({},dict(historyStaging=True),{}), ({},dict(deferred={"k":"failed"}),{}),
+                ({},dict(ids=["k"]),{}), ({},{},dict(partial=True)), ({},{},dict(trustImport=False))):
+            def serial(job,progress):
+                self.assertNotIn("publication_reader_pool",vars(job))
+            pack=self.progress["package"]
+            with self.subTest(state=state,work=work,changes=changes),patch.dict(self.job.state,state), \
+                    patch.dict(pack,work),patch.dict(pack["import"],changes),patch("pipeline_steps.publish_groups",serial):
+                publish_queue(self.job,self.progress)

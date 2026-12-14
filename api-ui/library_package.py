@@ -413,6 +413,8 @@ def publish_ready(job,progress,rows,*,source_window=None):
         worker.version_probe = vars(job).get("version_probe")
         worker._source = source.independent_reader()
         worker.source_publication=observations.get(identity)
+        if source_window is not None and state.get("trustImport") is True:
+            worker.paired_reads=vars(job).get("publication_reader_pool")
         # The owner already persisted all publication intents. This path can
         # only publish the verified child and never submit or park another file.
         if not state.get("cleaned"):
