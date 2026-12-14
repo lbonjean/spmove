@@ -229,6 +229,44 @@ def pause_service(job,data,pressure):
     return True
 
 
+def publication_delay(state,data,until,now):
+    """Spread simultaneous recoveries after a refused move. A sample can only add a wait."""
+    if (not until or not 0<=now-until<120 or state.get("sync")!="current"
+            or data.get("step")!="verify" or data.get("pressurestage")!="verify"
+            or data.get("error") not in ("HTTP503","SharedBackoff") or not data.get("attempts")):
+        return 0
+    pause=data.get("publicationPause")
+    work=data["local"]["package"]
+    service=work.get("import",{})
+    if (not isinstance(pause,dict) or pause.get("status")!=503 or pause.get("reason")!="serviceUnavailable"
+            or service.get("phase")!="verified" or service.get("cleaned")!="yes"
+            or service.get("versionmode")!="current" or service.get("trustImport") is not True
+            or not service.get("importid") or service.get("error") or service.get("partial")
+            or work.get("deferred") or work.get("historyStaging")):
+        return 0
+    # Admission widths may repeat as peers finish. Use the existing coordinator
+    # totals to order only distinct sizes, never to identify a file or allow a move.
+    try:
+        stages=state["pipelinestages"].split(",")
+        if not 2<=stages.count("verify")<=3 or not 0<=now-int(state["downloadsample"])<=150:
+            return 0
+        snapshot=json.loads(state["diagnostics"])
+        files,sizes=snapshot["packagefiles"],snapshot["packagebytes"]
+        if not isinstance(files,list) or not isinstance(sizes,list) or len(stages)>16:
+            return 0
+        peers=[(n,b) for s,n,b in zip(stages,files,sizes,strict=True) if s=="verify"]
+        if any(type(n) is not int or not 1<=n<=249 or type(b) is not int or b<0 for n,b in peers):
+            return 0
+        rows=data["local"]["batch"]["documents"]
+        current=(len(work["ids"]),sum(v["bytes"] for r in rows for v in r["versions"]))
+        if len(set(peers))!=len(peers) or current not in peers:
+            return 0
+        delay=60*sorted(peers).index(current)
+        return delay if until+delay>now else 0
+    except (AttributeError,KeyError,TypeError,ValueError,RecursionError):
+        return 0
+
+
 def set_parallel(job,data,pressure,hard_until,until):
     """Keep hard and destination recovery separate from a short source pause."""
     stage=data["step"]
@@ -405,8 +443,15 @@ def consume(stage,body):
                 until=max(until,store.deadline(job,"service-pressure"))
             if (pressure.publishing or pressure.admitting) and until<=time():
                 until=max(until,store.deadline(job,"publication-pressure"))
-            if until>time():
+            now=time()
+            delay=publication_delay(state,data,hard_until,now) if pressure.publishing and until<=now else 0
+            if until>now:
                 data["due"]=until
+            elif delay:
+                # The shared pause expired. Only this publisher waits, leaving
+                # status, import and download subject to their own normal gates.
+                data.pop("limited",None)
+                data.update(error="",publicationRamp=delay,due=hard_until+delay)
             else:
                 # Publish expiry before a long download or verification starts.
                 # Otherwise the coordinator keeps seeing the old rejection

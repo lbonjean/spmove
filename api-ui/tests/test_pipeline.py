@@ -3025,6 +3025,77 @@ class PipelineTests(TestCase):
             with patch.dict(obj,change):
                 self.assertFalse(worker.overlap_notice(data))
 
+    def recovery_group(self):
+        data=self.group()
+        data.update(step="verify",error="HTTP503",limited="HTTP503",attempts=4,pressurestage="verify",
+                    publicationPause=dict(status=503,reason="serviceUnavailable"))
+        work=data["local"]["package"]
+        work["import"]=dict(phase="verified",cleaned="yes",versionmode="current",importid="accepted",trustImport=True)
+        n=len(work["ids"])
+        size=sum(v["bytes"] for r in data["local"]["batch"]["documents"] for v in r["versions"])
+        state=dict(self.job.state,downloadsample="198",pipelinestages="verify,status,verify",
+                   diagnostics=json.dumps(dict(packagefiles=[n,1,1],packagebytes=[size,100,100])))
+        return data,state,n,size
+
+    def test_expired_unavailable_move_can_only_delay_a_larger_verifier(self):
+        data,state,n,size=self.recovery_group()
+        def delay(at=202):
+            return worker.publication_delay(state,data,200,at)
+        self.assertEqual(delay(),60)
+        self.assertEqual(delay(199),0)
+        self.assertEqual(delay(260),0)
+        for obj,change in ((data,dict(step="status")),(data,dict(attempts=0)),(data,dict(pressurestage="import")),
+                           (data,dict(error="HTTP429")),(data["publicationPause"],dict(reason="unknown")),
+                           (data["local"]["package"]["import"],dict(trustImport=False)),
+                           (data["local"]["package"],dict(historyStaging=True)),
+                           (state,dict(sync="history")),(state,dict(downloadsample="50")),
+                           (state,dict(pipelinestages="verify,readback,prepared")),
+                           (state,dict(diagnostics="{")),(state,dict(diagnostics="{}"))):
+            with self.subTest(change=change),patch.dict(obj,change):
+                self.assertEqual(delay(),0)
+        for files,sizes,extra in (([n,n,n],[size,100,size],0),([n,1,n],[size,100,size+1],0),
+                                  ([n,1,n],[size,100,size-1],60),([n,1,1],[size+1,1,1],0),
+                                  ([n,1],[size,1,2],0),([n,1,True],[size,100,0],0)):
+            with patch.dict(state,diagnostics=json.dumps(dict(packagefiles=files,packagebytes=sizes))):
+                self.assertEqual(delay(),extra)
+        with patch.dict(state,pipelinestages="verify,verify,verify"):
+            state["diagnostics"]=json.dumps(dict(packagefiles=[n,2,1],packagebytes=[size,100,100]))
+            self.assertEqual(delay(),120)
+            self.assertEqual(delay(320),0)
+
+    def test_delayed_publisher_preserves_attempts_and_obeys_extended_pause(self):
+        data,state,_,_=self.recovery_group()
+        self.blobs.get_container_client("spmove-job-"+self.uid).set_container_metadata(state)
+        key=data["key"]
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        @contextmanager
+        def clients(*,stage):
+            yield self.blobs,self.job.credential
+        @contextmanager
+        def lock(_):
+            yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
+        def consume(at,deadline):
+            with patch("pipeline_worker.time",return_value=at),patch.object(
+                    store,"deadline",side_effect=lambda job,scope="pressure":deadline if scope=="pressure" else 0):
+                worker.consume("verify",(self.uid+"/"+key).encode())
+            return store.read(blob)
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(
+                store,"send") as send,patch.object(steps,"advance",return_value=("done",0)) as advance:
+            waiting=consume(190,200)
+            self.assertEqual((waiting["limited"],waiting["due"]),("HTTP503",200))
+            paused=consume(205,200)
+            self.assertNotIn("limited",paused)
+            self.assertEqual((paused["step"],paused["publicationRamp"],paused["attempts"],paused["due"]),
+                             ("verify",60,4,260))
+            send.assert_called_with(self.job.credential,self.uid,key,"verify",55)
+            self.assertEqual(consume(255,200)["due"],260)
+            self.assertEqual(consume(260,315)["due"],315)
+            advance.assert_not_called()
+            self.assertEqual(consume(315,315)["step"],"done")
+            advance.assert_called_once()
+            self.assertEqual(advance.call_args.args[0].state["parallel"],"1")
+
     def test_expired_backoff_clears_on_progress_but_preserves_new_pressure(self):
         data=self.group()
         data.update(limited="HTTP429",error="HTTP429",attempts=1,due=150,resumeReaders=3)
