@@ -908,6 +908,54 @@ class PipelineTests(TestCase):
         for call in package.request.call_args_list:
             self.assertEqual(len(call.args),2)
 
+    def test_long_wait_uses_one_poll_for_comparison_without_accepting_its_job_end(self):
+        self.rows[:]=self.rows[:1]
+        self.job.transfer_limits=dict(download=2,upload=10,trustImport=True)
+        data=self.group()
+        data.update(step="status",submittedAt=100,polls=14,diagnosis="JobQueued+present0of1")
+        work=data["local"]["package"]
+        uid=str(uuid4())
+        state=work["import"]=dict(data["local"]["outcomes"]["0"]["import"],job=work["child"],
+            phase="submitted",importid=uid,lastevent="JobQueued",cursor="18")
+        replies=[dict(Logs=[dict(Event="JobEnd",JobId=uid,TotalErrors=0)],NextToken=22),
+                 dict(value=[]),dict(Logs=[],NextToken=18)]
+        with patch.object(Package,"request",side_effect=replies) as request,patch.object(
+                Package,"saved",return_value=dict(id="folder")),patch.object(steps,"time",return_value=1000),patch.object(
+                Package,"submit") as submit:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            self.assertEqual(data["statusReview"],"JobEnd+present0of1")
+            self.assertEqual(data["lastPollAt"],1000)
+            self.assertEqual(state["cursor"],"18")
+            self.assertEqual(state["phase"],"submitted")
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            self.assertEqual([x.args[0] for x in request.call_args_list],
+                             ["migration-progress","import-members","migration-progress"])
+            self.assertTrue(request.call_args_list[0].args[1].endswith("nextToken=0)"))
+            self.assertTrue(request.call_args_list[2].args[1].endswith("nextToken=18)"))
+            submit.assert_not_called()
+
+    @patch.object(steps,"time",return_value=1000)
+    def test_long_wait_comparison_excludes_early_faulted_and_uncertain_imports(self,clock):
+        data=dict(submittedAt=100,polls=15,diagnosis="JobProgress+present2of5")
+        state=dict(trustImport=True,versionmode="current",importid=str(uuid4()),cursor="8",lastevent="JobProgress")
+        self.assertTrue(steps.review_due(self.job,data,state))
+        for change in (dict(submittedAt=101),dict(polls=14),dict(diagnosis="unknown"),dict(diagnosis="unavailable"),
+                       dict(statusReview="JobQueued"),dict(error="StageError"),dict(pollFault="HTTP500")):
+            self.assertFalse(steps.review_due(self.job,dict(data,**change),state))
+        for change in (dict(trustImport=False),dict(versionmode="all"),dict(importid=""),dict(cursor="0"),
+                       dict(lastevent="JobError"),dict(partial=True),dict(error="ImportErrors")):
+            self.assertFalse(steps.review_due(self.job,data,dict(state,**change)))
+
+    def test_wait_diagnostics_propagate_progress_500_and_throttles(self):
+        package=Mock(site=self.job.state["site"],state=dict(importid=str(uuid4()),destdrive="dst"))
+        package.saved.return_value={"id":"folder"}
+        for code in ("HTTP500","HTTP429","HTTP503"):
+            package.request.side_effect=TrialError(code)
+            with self.assertRaisesRegex(TrialError,code):
+                steps.diagnose_wait(package)
+        package.request.side_effect=[dict(Logs=[dict(Event="JobQueued")]),TrialError("HTTP500")]
+        self.assertEqual(steps.diagnose_wait(package),"JobQueued+unavailable")
+
     def test_completed_slot_refills_without_advancing_or_reissuing_peer(self):
         self.group()
         self.rows.append(dict(id="extra",workid="0/extra",path="extra.txt",versions=[dict(bytes=3)],etag="t"))

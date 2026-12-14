@@ -156,7 +156,7 @@ class StagingIndexTests(TestCase):
         self.assertIsNone(lookup())
         child.state.update(trustImport=True,stagedid="0")
         self.assertEqual(lookup(),self.items[0])
-        for name in ("0.JPG","0.jpeg","0.png","0.AVI"):
+        for name in ("0.JPG","0.jpeg","0.png","0.AVI","0.MP4","0.Mov"):
             item=dict(self.items[0],name=name)
             self.assertIsNone(publication_item({name:item},child,dict(self.intent,name=name),
                                                dict(row,path="sub/"+name)))
@@ -166,16 +166,17 @@ class StagingIndexTests(TestCase):
     def test_move_reads_current_media_by_id_only_with_exact_staging_membership(self):
         from staging_index import current_media
         job=Mock(state=dict(destdrive="dst"))
-        row=dict(path="sub/0.png",versions=[dict(bytes=3)])
         child=self.children[0]
         child.state.update(sync="current",trustImport=True,stagedid="0",destdrive="dst",
                            phase="verified",destinationetag="v1")
-        intent=dict(self.intent,name="0.png")
-        current=dict(self.items[0],name=intent["name"],eTag="v2")
-        job.request.return_value=current
-        self.assertEqual(current_media(job,child,intent,row),current)
-        self.assertTrue(job.request.call_args.args[1].startswith(GRAPH+"/drives/dst/items/0?$select="))
-        self.assertNotIn("staged_observation",vars(child))
+        for name in ("0.png","0.MP4","0.Mov"):
+            row=dict(path="sub/"+name,versions=[dict(bytes=3)])
+            intent=dict(self.intent,name=name)
+            current=dict(self.items[0],name=name,eTag="v2")
+            job.request.return_value=current
+            self.assertEqual(current_media(job,child,intent,row),current)
+            self.assertTrue(job.request.call_args.args[1].startswith(GRAPH+"/drives/dst/items/0?$select="))
+            self.assertNotIn("staged_observation",vars(child))
         for change in (dict(id="other"),dict(name="else"),dict(parentReference={}),
                        dict(parentReference=dict(id="another",driveId="dst")),
                        dict(sharepointIds=dict(listItemUniqueId=str(uuid4()))),dict(size=4),
@@ -193,11 +194,11 @@ class StagingIndexTests(TestCase):
         child=self.children[0]
         child.state.update(sync="current",trustImport=True,stagedid="0",destdrive="dst",
                            phase="verified",destinationetag="v1")
-        child.saved=Mock(return_value=dict(self.intent,name="0.png"))
+        child.saved=Mock(return_value=dict(self.intent,name="0.mp4"))
         job=LibraryJob(dict(child.state),Mock(),Mock())
         job.revalidate=Mock(return_value=True)
-        row=dict(path="sub/0.png",id="item",versions=[dict(bytes=3)])
-        current=dict(self.items[0],name="0.png",eTag="v2")
+        row=dict(path="sub/0.mp4",id="item",versions=[dict(bytes=3)])
+        current=dict(self.items[0],name="0.mp4",eTag="v2")
         for response,kind in ((dict(current,eTag="v3"),"metadata"),(dict(current,cTag="new"),"content"),
                               (dict(current,id="other"),"identity"),(TrialError("HTTP404"),"unavailable")):
             outcome={}

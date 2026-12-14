@@ -409,6 +409,19 @@ def first_status_delay(job,data,progress):
     return 15
 
 
+def review_due(job,data,state):
+    """Spend one scheduled poll on a comparison with the first event page."""
+    submitted=data.get("submittedAt")
+    diagnosis=data.get("diagnosis") or ""
+    return (data["polls"]>=15 and type(submitted) in (float,int) and 0<submitted<=time()-900
+            and bool(diagnosis) and "unavailable" not in diagnosis and "unknown" not in diagnosis
+            and "statusReview" not in data and not data.get("error") and not data.get("pollFault")
+            and job.state.get("sync")=="current" and state.get("trustImport") is True
+            and state.get("versionmode")=="current" and not state.get("partial") and not state.get("error")
+            and bool(state.get("importid")) and state.get("cursor") not in (0,"0","",None)
+            and state.get("lastevent") in ("JobQueued","JobStart","JobProgress","JobWarning"))
+
+
 def advance(job,data,save):
     from job_worker import cleanup
     progress=selected(data["local"])
@@ -467,6 +480,11 @@ def advance(job,data,save):
             package.status_only=True
             package.service_clock=data.setdefault("serviceClock",{})
             data["polls"]=data.get("polls",0)+1
+            if review_due(job,data,state):
+                # Do not advance the real cursor or interpret this as an acknowledgement.
+                data["statusReview"]=diagnose_wait(package)
+                data["lastPollAt"]=time()
+                return "status",60
             package.verify(update)
             if state["phase"]=="submitted":
                 data["lastPollAt"]=time()
@@ -557,12 +575,13 @@ def diagnose_wait(package):
     import json
     from uuid import UUID,uuid5
     import re
-    from urllib.error import HTTPError
     job_id=str(UUID(package.state["importid"]))
     flags=set()
+    reading_events=True
     try:
-        result=package.request("import-events",package.site+
+        result=package.request("migration-progress",package.site+
             f"/_api/site/GetMigrationJobProgress(jobId='{job_id}',nextToken=0)")
+        reading_events=False
         payload=result.get("GetMigrationJobProgress",result)
         logs=payload["Logs"]
         if isinstance(logs,dict):
@@ -590,7 +609,7 @@ def diagnose_wait(package):
         found={item.get("sharepointIds",{}).get("listItemUniqueId") for item in children["value"]}
         flags.add(f"present{len(expected & found)}of{len(expected)}")
     except (TrialError,HTTPError) as error:
-        if error.code in (429,503,"HTTP429","HTTP503"):
+        if error.code in (429,503,"HTTP429","HTTP503") or (reading_events and error.code in (500,"HTTP500")):
             raise
         if isinstance(error,HTTPError):
             error.close()

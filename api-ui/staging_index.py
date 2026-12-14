@@ -5,7 +5,7 @@ from source_inventory import GRAPH, children_page, segment
 from trial_import import TrialError
 
 
-MEDIA=(".jpg",".jpeg",".png",".avi")
+MEDIA=(".jpg",".jpeg",".png",".avi",".mp4",".mov")
 
 
 def current_media(job,child,intent,row):
@@ -199,7 +199,7 @@ def publication_item(index, child, intent, row):
     if not index or intent["name"] != row["path"].rsplit("/",1)[-1]:
         return None
     # Media ETags have changed between the listing and the conditional move.
-    # Require the ordinary per-item path check and revalidation when needed.
+    # Require a fresh item read and revalidation when needed.
     if intent["name"].casefold().endswith(MEDIA):
         return None
     item = index.get(intent["name"])
