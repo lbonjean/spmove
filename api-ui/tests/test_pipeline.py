@@ -2703,6 +2703,68 @@ class PipelineTests(TestCase):
         parent.schedule_probe(self.job,saved,pending)
         send.assert_called_once_with(self.job.credential,self.uid,delay=18)
 
+    def test_range_notice_rechecks_parent_only_between_regular_polls(self):
+        self.rows[:]=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",versions=[dict(bytes=3_000_000)])
+                      for n in range(180)]
+        data=self.group()
+        key=data["key"]
+        data.update(step="status",protectNumbers=True,stagingOpened=True,due=0)
+        work=data["local"]["package"]
+        self.assertGreaterEqual(len(work["ids"]),64)
+        work["firstNumber"]=1000
+        work["import"]=dict(phase="submitted",importid=str(uuid4()),trustImport=True,
+                            versionmode="current",lastevent="JobProgress")
+        control=self.blobs.get_container_client("spmove-job-"+self.uid)
+        control.metadata.update(pipelinestages="prepared,status,prepared",importlimit="3",importactive="1")
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        @contextmanager
+        def clients(*,stage):
+            yield self.blobs,self.job.credential
+        @contextmanager
+        def lock(_):
+            yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
+        def poll(job,current,save):
+            current.update(serviceClock=dict(JobStart="start"),polls=current.get("polls",0)+1)
+            return "status",60
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send") as send, \
+                patch.object(steps,"advance",side_effect=poll),patch.object(worker,"time",return_value=1000) as now:
+            body=(self.uid+"/"+key).encode()
+            worker.consume("status",body)
+            self.assertEqual(send.call_count,2)
+            self.assertEqual(send.call_args_list[0].args,(self.job.credential,self.uid,key,"status",60))
+            self.assertEqual(send.call_args.args,(self.job.credential,self.uid))
+            self.assertEqual(send.call_args.kwargs,dict(delay=30))
+            saved=store.read(blob)
+            self.assertEqual(saved["due"],1060)
+            self.assertEqual(saved["local"]["package"]["import"],work["import"])
+            send.reset_mock()
+            now.return_value=1030
+            worker.consume("status",body)
+            send.assert_not_called()
+            now.return_value=1060
+            worker.consume("status",body)
+            send.assert_called_once_with(self.job.credential,self.uid,key,"status",60)
+
+    def test_range_notice_needs_a_single_healthy_acknowledgement_and_waiting_work(self):
+        state=dict(phase="submitted",importid=str(uuid4()),trustImport=True,versionmode="current",lastevent="JobProgress")
+        owner=dict(sync="current",pipelinestages="prepared,status,prepared",importactive="1",importlimit="5")
+        clock=dict(JobStart="started")
+        work={"import":state,"firstNumber":20,"ids":list(range(64))}
+        data=dict(step="status",polls=1,protectNumbers=True,stagingOpened=True,
+                  serviceClock=clock,local=dict(package=work))
+        self.assertTrue(worker.range_notice(owner,data))
+        for obj,change in ((owner,dict(sync="history")),(owner,dict(importactive="2")),(owner,dict(importlimit="1")),
+                           (owner,dict(pipelinestages="prepared,status")),(owner,dict(limited="quota")),
+                           (owner,dict(pipelinestages="prepared,status,import,prepared")),
+                           (data,dict(limited="quota")),(data,dict(polls=2)),(data,dict(protectNumbers=False)),
+                           (data,dict(stagingOpened=False)),(data,dict(attempts=1)),(data,dict(pollFault="HTTP500")),
+                           (clock,dict(ambiguous=True)),(clock,dict(issue=True)),(clock,dict(JobEnd="end")),
+                           (state,dict(importid=None)),(state,dict(lastevent="JobWarning")),(state,dict(partial=True)),
+                           (state,dict(trustImport=False)),(work,dict(firstNumber=None)),(work,dict(ids=[1]))):
+            with patch.dict(obj,change):
+                self.assertFalse(worker.range_notice(owner,data))
+
     def test_first_healthy_poll_can_request_only_a_marked_overlap_recheck(self):
         item=dict(phase="submitted",lastevent="JobProgress",importid=str(uuid4()))
         clock=dict(JobStart="start")

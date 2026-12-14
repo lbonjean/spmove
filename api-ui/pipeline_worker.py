@@ -279,6 +279,30 @@ def overlap_notice(data):
             and bool(clock.get("JobStart")) and not any(clock.get(k) for k in ("JobEnd","ambiguous","issue")))
 
 
+def range_notice(parent,data):
+    """Recheck a sole protected range once, between two regular status deliveries."""
+    if (parent.get("sync")!="current" or parent.get("limited")
+            or data.get("step")!="status" or data.get("polls")!=1 or data.get("attempts")
+            or data.get("limited") or data.get("error") or data.get("pollFault")
+            or not data.get("protectNumbers") or not data.get("stagingOpened")):
+        return False
+    stages=(parent.get("pipelinestages") or "").split(",")
+    limit=parent.get("importlimit")
+    if (not isinstance(limit,str) or not limit.isdecimal() or not 2<=int(limit)<=10
+            or parent.get("importactive")!="1" or stages.count("status")!=1
+            or "import" in stages or stages.count("prepared")<2 or stages.count("readback")>=3):
+        return False
+    work=data["local"]["package"]
+    state=work["import"]
+    clock=data.get("serviceClock",{})
+    return (state.get("phase")=="submitted" and bool(state.get("importid"))
+            and state.get("trustImport") is True and state.get("versionmode")=="current"
+            and not state.get("error") and not state.get("partial") and not work.get("historyStaging")
+            and bool(work.get("firstNumber")) and 64<=len(work["ids"])<=249
+            and state.get("lastevent")=="JobProgress" and bool(clock.get("JobStart"))
+            and not any(clock.get(k) for k in ("JobEnd","ambiguous","issue")))
+
+
 def consume(stage,body):
     from job_worker import clients,control_properties
     parent,key=(str(UUID(v)) for v in body.decode().split("/"))
@@ -395,3 +419,7 @@ def consume(stage,body):
         if (data["step"] not in store.STAGES or (stage,data["step"]) in (("download","package"),("import","status"))
                 or (first_poll and data["step"]=="status" and overlap_notice(data))):
             store.send(credential,parent)
+        elif first_poll and not pressure.status and not pressure.low and range_notice(state,data):
+            # Only the parent ID. Never shorten the polling delay or use
+            # this stale view to grant capacity, allocate a folder or post an import.
+            store.send(credential,parent,delay=30)
