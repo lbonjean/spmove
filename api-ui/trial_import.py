@@ -637,8 +637,24 @@ class Trial:
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
             raise TrialError("DestinationIdentityMismatch")
         if self.state.get("trustImport") is True:
-            if not item.get("eTag") or item.get("size")!=source["revisions"][0]["bytes"]:
-                save("mismatch",fields="bytes",differences="1")
+            # Keep only safe evidence from this same metadata response. A missing
+            # concurrency token is not evidence that SharePoint changed the size.
+            actual = item.get("size")
+            valid_size = type(actual) is int and 0 <= actual < 2**63
+            tag = item.get("eTag")
+            valid_tag = isinstance(tag, str) and bool(tag.strip())
+            expected = source["revisions"][0]["bytes"]
+            if not valid_tag or not valid_size or actual != expected:
+                fields = []
+                extra = {}
+                if not valid_tag:
+                    fields.append("missingETag")
+                if not valid_size:
+                    fields.append("invalidSize")
+                elif actual != expected:
+                    fields.append("bytes")
+                    extra["stagedbytes"] = str(actual)
+                save("mismatch",fields=",".join(fields),differences=str(len(fields)),**extra)
                 return
             save("verified",assurance="metadata",stagedid=item["id"],destinationetag=item["eTag"],differences="0")
             return

@@ -229,6 +229,28 @@ class TrustTests(TestCase):
                 self.assertFalse(job.revalidate(self.child,self.item))
             self.assertFalse(any("/content" in call.args[1] for call in self.child.request.call_args_list))
 
+    def test_unpublished_metadata_rejection_separates_size_and_tag_without_another_request(self):
+        for change, fields, extra in (
+                (dict(eTag=None), "missingETag", {}),
+                (dict(eTag=" "), "missingETag", {}),
+                (dict(eTag={"private":"value"}), "missingETag", {}),
+                (dict(size=None), "invalidSize", {}),
+                (dict(size=True), "invalidSize", {}),
+                (dict(size=-1), "invalidSize", {}),
+                (dict(size="sensitive"), "invalidSize", {}),
+                (dict(size=2**63), "invalidSize", {}),
+                (dict(size=5.0), "invalidSize", {}),
+                (dict(size=0), "bytes", dict(stagedbytes="0")),
+                (dict(size=10), "bytes", dict(stagedbytes="10")),
+                (dict(size=1,eTag=""), "missingETag,bytes", dict(stagedbytes="1"))):
+            with self.subTest(change=change):
+                self.child.request=Mock(return_value=dict(self.item,**change))
+                save=Mock()
+                self.child.read_back(save)
+                save.assert_called_once_with("mismatch",fields=fields,differences=str(len(fields.split(","))),**extra)
+                self.child.request.assert_called_once()
+                self.assertEqual(self.child.request.call_args.args[0],"destination-item")
+
     def test_author_fallback_is_bound_to_the_same_revision_and_time(self):
         job=LibraryJob(self.state,Mock(),Mock())
         missing=dict(self.version,lastModifiedBy={})
