@@ -828,7 +828,8 @@ SMALL_BLOB=512*1024
 
 def azure_width(package,pressure,prepared=None):
     """Recheck the live pressure and the immutable revisions before widening Azure transfers."""
-    if (vars(package).get("blob_lanes")!=6 or not pressure or pressure.status or pressure.low
+    width=vars(package).get("blob_lanes")
+    if (type(width) is not int or width not in (6,8) or not pressure or pressure.status or pressure.low
             or package.state.get("versionmode")!="current" or package.state.get("sync")!="current"
             or package.state.get("trustImport") is not True):
         return 4
@@ -838,7 +839,7 @@ def azure_width(package,pressure,prepared=None):
             if (len(versions)!=1 or versions[0].get("trustImport") is not True
                     or not 0<=versions[0]["bytes"]<=SMALL_BLOB):
                 return 4
-    return 6
+    return width
 
 
 def save_intents(members,documents,drive,folder,site,*,parallel,workers=4):

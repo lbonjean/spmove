@@ -23,7 +23,7 @@ class BlobLaneTests(TestCase):
         self.rows[0]["versions"][0]["bytes"]=SMALL_BLOB
         self.assertEqual(lanes(),6)
         with patch.dict(self.work,child=self.work["child"][:-1]+"2"):
-            self.assertEqual(lanes(),6)
+            self.assertEqual(lanes(),8)
         for obj,change in ((self.job.state,dict(sync="history")),(self.job.state,dict(limited="quota")),
                            (self.data,dict(attempts=1)),(self.data,dict(admitted=4)),(self.data,dict(admitted=0)),
                            (self.data,dict(stagingOpened=False)),(self.data,dict(protectNumbers=False)),
@@ -40,26 +40,48 @@ class BlobLaneTests(TestCase):
             row["path"]+=".txt"
         self.assertEqual(lanes(),4)
 
+    def test_first_five_azure_transfers_use_stable_groups_without_increasing_graph_capacity(self):
+        for last,expected in (("2",[8,8,6,6,6,4]),("d",[6,6,6,4,4,4])):
+            with patch.dict(self.work,child=self.work["child"][:-1]+last):
+                for position,desired in enumerate(expected,1):
+                    with patch.dict(self.data,admitted=position):
+                        self.assertEqual(blob_lanes(self.job,self.data,self.local),desired)
+                        with patch.dict(self.data,attempts=1):
+                            self.assertEqual(blob_lanes(self.job,self.data,self.local),4)
+                        with patch.dict(self.job.state,limited="quota"):
+                            self.assertEqual(blob_lanes(self.job,self.data,self.local),4)
+
     def test_revision_and_live_pressure_rechecked_before_snapshot_transfers(self):
+        for workers in (6,8):
+            with self.subTest(workers=workers):
+                self.check_pressure(workers)
+
+    def check_pressure(self,workers):
         pressure=SimpleNamespace(status=0,low=False)
-        package=SimpleNamespace(blob_lanes=6,state=self.state)
+        package=SimpleNamespace(blob_lanes=workers,state=self.state)
         revision=dict(bytes=SMALL_BLOB,trustImport=True)
         row=dict(revisions=[revision])
         evidence=[(row,None)]
-        self.assertEqual(azure_width(package,pressure),6)
-        self.assertEqual(azure_width(package,pressure,evidence),6)
+        self.assertEqual(azure_width(package,pressure),workers)
+        self.assertEqual(azure_width(package,pressure,evidence),workers)
         self.assertEqual(azure_width(package,None),4)
         for obj,change in ((vars(pressure),dict(low=True)),(vars(pressure),dict(status=429)),
-                           (vars(package),dict(blob_lanes=8)),(self.state,dict(trustImport=False)),
+                           (vars(package),dict(blob_lanes=9)),(vars(package),dict(blob_lanes=8.0)),
+                           (self.state,dict(trustImport=False)),
                            (revision,dict(trustImport=False)),(revision,dict(bytes=SMALL_BLOB+1)),
                            (row,dict(revisions=[])),(row,dict(revisions=[revision]*2))):
             with self.subTest(change=change),patch.dict(obj,change):
                 self.assertEqual(azure_width(package,pressure,evidence),4)
 
-    def test_six_azure_transfers_share_four_private_recheck_slots_and_keep_manifest_order(self):
+    def test_wider_azure_transfers_share_four_private_recheck_slots_and_keep_manifest_order(self):
+        for workers in (6,8):
+            with self.subTest(workers=workers):
+                self.check_order(workers)
+
+    def check_order(self,workers):
         small=Barrier(4,timeout=5)
-        transfers=Barrier(6,timeout=5)
-        reading=Barrier(6,timeout=5)
+        transfers=Barrier(workers,timeout=5)
+        reading=Barrier(workers,timeout=5)
         source=Mock()
         guard=Lock()
         current=peak=starts=0
@@ -87,7 +109,7 @@ class BlobLaneTests(TestCase):
             reading.wait()
             return dict(siteId="site",itemId=str(index),driveId="src",
                         revisions=[dict(label="1.0",bytes=1,trustImport=True)])
-        for i in range(6):
+        for i in range(workers):
             child=Mock(state=dict(self.state,package="p",sourceetag="before"),job=str(i),timing={},cipher_ns=0)
             blob=child.blobs.get_blob_client.return_value
             blob.create_snapshot.return_value=dict(snapshot=str(i))
@@ -96,12 +118,12 @@ class BlobLaneTests(TestCase):
             child.stage_content=Trial.stage_content.__get__(child)
             child.saved.side_effect=lambda name,i=i:saved(i,name)
             members.append(child)
-        prepared=prepared_evidence(members,workers=6)
+        prepared=prepared_evidence(members,workers=workers)
         with patch("trial_import.upload_encrypted",side_effect=upload):
-            result=stage_current(Mock(job="p"),members,prepared,source,Mock(),b"",dict(id="dst"),workers=6)
-        self.assertEqual((peak,starts,current),(4,6,0))
-        self.assertEqual([r[2] for r in result],list(range(6)))
-        self.assertEqual([r[1]["1.0"]["snapshot"] for r in result],[str(i) for i in range(6)])
+            result=stage_current(Mock(job="p"),members,prepared,source,Mock(),b"",dict(id="dst"),workers=workers)
+        self.assertEqual((peak,starts,current),(4,workers,0))
+        self.assertEqual([r[2] for r in result],list(range(workers)))
+        self.assertEqual([r[1]["1.0"]["snapshot"] for r in result],[str(i) for i in range(workers)])
         source.open.assert_not_called()
         source.independent_reader.return_value.open.assert_not_called()
         for member in members:
