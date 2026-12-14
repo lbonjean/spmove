@@ -159,6 +159,12 @@ def retry(job,data,error,pressure):
         from graph_refusal import record_move
         record_move(data,pressure,seconds)
         if data["attempts"]<=10:
+            received=vars(pressure).pop("received_mail",None)
+            if (received and data["step"]=="download" and phase=="preparing" and code=="HTTP503"
+                    and received[0].job==data["key"] and received[0].job_owner is job
+                    and received[0].progress["package"] is data["local"]["package"]):
+                from mail_pause import retain
+                retain(*received,require_all=True)
             return
     if phase=="dispatching" and data["step"]=="import":
         data.update(step="readback",due=max(data["due"],time()+60),attempts=0)

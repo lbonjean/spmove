@@ -1,4 +1,4 @@
-"""Retain completed mail bodies privately across a sibling's quota pause."""
+"""Retain completed mail bodies privately across a shared pause."""
 from uuid import UUID
 
 from azure.core import MatchConditions
@@ -57,7 +57,7 @@ def blob(package):
     return package.blobs.get_blob_client("content",str(UUID(package.job))+"/paused-mail.dat")
 
 
-def retain(package,scanned,allowed):
+def retain(package,scanned,allowed,*,require_all=False):
     work=package.progress["package"]
     if work.get("pausedMail") or work.get("pausedMailWrite"):
         return
@@ -72,6 +72,8 @@ def retain(package,scanned,allowed):
         if isinstance(data,bytes) and data and len(data)==allowed.get(url):
             positions.append(i)
             chunks.append(data)
+    if require_all and len(positions)!=len(package.members):
+        return
     selected=selection(package,scanned,allowed,positions)
     if not selected:
         return

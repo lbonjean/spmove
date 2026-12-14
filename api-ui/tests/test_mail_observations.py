@@ -4,6 +4,7 @@ import os
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from uuid import uuid4
 
 from azure.core import MatchConditions
@@ -283,6 +284,105 @@ class MailObservationTests(TestCase):
         for child in package.members:
             self.assertIsNone(self.blobs.get_blob_client("jobs", child.job+"/inventory.json").data)
             self.assertIsNone(self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat").data)
+
+    def refused_after_receipt(self, status=503, *, missing=False, unavailable=False):
+        from copy_pressure import Pressure
+        from pipeline_worker import retry
+        package = self.warm()
+        work = package.progress["package"]
+        private = self.blobs.get_blob_client("content",package.job+"/paused-mail.dat")
+        pressure = self.owner.guard.pressure = Pressure()
+        pressure.downloading = True
+        data = dict(step="download",key=package.job,local=package.progress)
+        def stop(url, **kwargs):
+            if "/children?" in url:
+                self.assertEqual(len(self.bodies),228)
+                pressure.observe(status,{"Retry-After":"121"},"source-info")
+                raise HTTPError("https://graph.microsoft.com",status,"Busy",{},None)
+            return self.metadata(url,**kwargs)
+        def write(body,metadata,overwrite):
+            self.assertEqual(data["due"],700)
+            self.assertFalse(overwrite)
+            self.assertEqual(body,b"ABC"*228)
+            if unavailable:
+                raise AzureError("offline")
+            private.data = body
+            props = SimpleNamespace(etag="v",metadata=metadata,size=len(body))
+            private.download_blob = Mock(return_value=SimpleNamespace(
+                properties=props,size=len(body),readall=lambda:body))
+            return {"etag":"v"}
+        private.upload_blob = Mock(side_effect=write)
+        with patch.object(Reader,"metadata",side_effect=stop), self.assertRaises(HTTPError) as err:
+            download(package)
+        private.upload_blob.assert_not_called()
+        if missing:
+            package.members[-1].buffer.clear()
+        with patch("pipeline_store.throttle",return_value=700) as pause:
+            retry(self.owner,data,err.exception,pressure)
+        pause.assert_called_once_with(self.owner,121)
+        self.assertEqual((data["step"],data["due"],data["limited"]),("download",700,f"HTTP{status}"))
+        self.assertNotIn("received_mail",vars(pressure))
+        for field in ("fixture-token","signed-location","synthetic-bearer","/content","ABCABC"):
+            self.assertNotIn(field,json.dumps(data))
+        for child in package.members:
+            self.assertIsNone(self.blobs.get_blob_client("jobs",child.job+"/inventory.json").data)
+            self.assertIsNone(self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat").data)
+        self.owner.guard.pressure = Pressure()
+        return Package(work["import"],self.owner,package.progress),private
+
+    def test_metadata_503_after_complete_receipt_rechecks_before_staging_without_redownload(self):
+        package,private = self.refused_after_receipt()
+        work = package.progress["package"]
+        self.assertEqual(work["pausedMailWrite"],228)
+        private.upload_blob.assert_called_once()
+        self.assertEqual(download(package),0)
+        self.assertEqual(work["transfers"]["carried"],228)
+        self.assertEqual(len(self.bodies),228)
+        self.assertEqual(work["downloadcheck"]["matched"],228)
+        self.assertEqual(len(self.reads),4)
+        self.assertEqual(len(self.versions),6)
+        self.assertNotIn("pausedMail",work)
+
+    def test_remote_429_cannot_create_a_new_private_buffer(self):
+        package,private = self.refused_after_receipt(429)
+        private.upload_blob.assert_not_called()
+        self.assertNotIn("pausedMail",package.progress["package"])
+
+    def test_change_during_postcheck_pause_cannot_commit_the_old_payload(self):
+        package,_ = self.refused_after_receipt()
+        self.items[311]["eTag"] = "changed"
+        self.assertEqual(download(package),0)
+        self.assertEqual(package.progress["package"]["deferred"],{"311":"RevisionChanged"})
+        child = package.members[311-228]
+        self.assertIsNone(self.blobs.get_blob_client("jobs",child.job+"/inventory.json").data)
+        self.assertIsNone(self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat").data)
+
+    def test_content_503_is_never_an_observation_failure(self):
+        from copy_pressure import Pressure
+        package = self.warm()
+        pressure = self.owner.guard.pressure = Pressure()
+        pressure.downloading = True
+        package.buffer_lanes = 1
+        def body(origin,path,size):
+            if len(self.bodies)==32:
+                pressure.observe(503,{},"source-content")
+                raise HTTPError("https://graph.microsoft.com",503,"Busy",{},None)
+            return self.receive(origin,path,size)
+        with patch.object(BufferedReader,"receive",side_effect=body), self.assertRaises(HTTPError):
+            download(package)
+        self.assertNotIn("received_mail",vars(pressure))
+        self.assertNotIn("pausedMail",package.progress["package"])
+
+    def test_missing_body_disallows_the_entire_postcheck_buffer(self):
+        package,private = self.refused_after_receipt(missing=True)
+        private.upload_blob.assert_not_called()
+        self.assertNotIn("pausedMail",package.progress["package"])
+
+    def test_failed_private_write_preserves_the_original_pause_and_ordinary_download(self):
+        package,private = self.refused_after_receipt(unavailable=True)
+        self.assertEqual(package.progress["package"]["pausedMailWrite"],"unavailable")
+        self.assertEqual(download(package),0)
+        self.assertEqual(len(self.bodies),456)
 
     def test_restricted_selection_and_held_work_never_read_the_optional_blob(self):
         package = self.package()

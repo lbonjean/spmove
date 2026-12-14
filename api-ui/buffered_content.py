@@ -173,7 +173,18 @@ def readers(package, source, buffered, scanned):
         bounded = BufferedReader(reader, host, allowed, listing, paused)
         readers.append(bounded)
         return bounded
+    def received_before_refusal():
+        # Invocation-local only. First publish the shared pause in retry(),
+        # then consider the private buffer under this same package lease.
+        pressure=source.pressure
+        if (pressure and pressure is getattr(package.guard,"pressure",None)
+                and getattr(pressure,"downloading",False) and pressure.status==503
+                and pressure.signals.get("source-info-503")==1
+                and not any(k.endswith(("-429","-503")) and k!="source-info-503" for k in pressure.signals)
+                and not work.get("pausedMailWrite") and len(allowed)==len(package.members)):
+            pressure.received_mail=(package,scanned,allowed)
     bind.listing = listing
+    bind.received_before_refusal = received_before_refusal
     try:
         yield bind
     except LocalBackoff:

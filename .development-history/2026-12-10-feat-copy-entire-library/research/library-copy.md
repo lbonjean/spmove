@@ -1458,3 +1458,9 @@ On 173 comparable service intervals, a replay used the eight most recent complet
 ### 2026-12-14 — Detect completed medium mail imports on the first delivery
 
 Among 35 successful protected secondary mail admissions of 64 to 179 members, 34 needed a second status call after the default 15-second delay. The 4,705 files spent 1,435 aggregate package seconds between service completion and detection. Replaying a first delivery after ten seconds plus one second per three files, bounded to 50 through 68 seconds, estimated 673 aggregate seconds and one follow-up. A fixed 60-second delay estimated 829 seconds and two follow-ups. This approximation distributes each package's observed queue overhead across its calls. The intervals overlap, so the difference is not a wall clock saving. Leave the first slot, paired leader, overlap probe, deferred files, retries, status interval and completion rules unchanged.
+
+### 2026-12-14 — Repeated transfers after a refused metadata observation
+
+At 15:34 UTC one package of 249 messages and 4,284,674 bytes recorded 498 redirected reads. Its first projection covered all 249 items. The second projection read all 13 parent pages following a source metadata 503. Active downloading totaled 140 seconds. A refusal of a content stream remains ineligible. A complete package interrupted by a 503 in the grouped post-read check can use the existing private mail buffer only after the emergency pause is durable.
+
+The 228-member fixture issued no second content reads. It repeated all three version checks and both complete listings on the next delivery. A changed ETag withheld that member. Missing bytes, a content refusal, HTTP 429 and a private write failure never permit a partial buffer. The original 121-second service delay survived the simulated private write failure.

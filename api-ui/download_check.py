@@ -210,13 +210,22 @@ def published_versions(package,reader,scanned,buffered,listing=None):
     return present if len(present)>=64 else {}
 
 
-def finish(package, reader, results, pool, projected=None):
+def finish(package, reader, results, pool, projected=None, *, received_before_refusal=None):
     indices = [i for i,result in enumerate(results) if isinstance(result,dict)]
     if not indices:
         return
     members = [package.members[i] for i in indices]
     sample={} if (projected or len(members)>=64) and package.state.get("trustImport") is True else None
-    checked = grouped(reader,members,package.progress,after_download=True,observations=sample,projected=projected)
+    try:
+        checked = grouped(reader,members,package.progress,after_download=True,observations=sample,projected=projected)
+    except HTTPError as error:
+        # All body reads have joined. No inventory or revision has been
+        # committed yet. Never retain a rejected or incomplete content read.
+        from copy_pressure import LocalBackoff
+        if (received_before_refusal and error.code==503 and not isinstance(error,LocalBackoff)
+                and len(indices)==len(results)==len(package.members)):
+            received_before_refusal()
+        raise
     confirmed=set()
     if sample:
         totals=package.progress["package"].setdefault("revisioncheck",{})

@@ -270,6 +270,12 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** retain no tokens or signed locations, put no content in queue or control records and repeat version observations and the final source check before staging
 - **AND** reject invalid buffer evidence, preserve normal reads for remaining files and remove temporary data through ordinary package cleanup
 
+#### Scenario: A source metadata refusal follows the last buffered mail download
+- **WHEN** a complete current-only mail assignment in metadata mode receives HTTP 503 on the grouped post-download source check before staging any member
+- **THEN** persist the unchanged shared delay first and permit the same bounded private buffer only if all assigned messages were fully received
+- **AND** keep no partial or mixed buffer, refuse this optimization on content errors, HTTP 429 or exhausted attempts, and preserve the original pause if storage is unavailable
+- **AND** repeat the live revision and source checks before staging, with conditional reads, identity checks and cleanup as for a sibling pause
+
 #### Scenario: Checking a destination folder with more than eight pages
 - **WHEN** an unrestricted current copy in metadata mode has at least 128 eligible mail candidates from the same large source folder
 - **THEN** allow the coordinator to inspect one corresponding destination folder beyond eight pages, bounded by 31 pages, the estimated source folder size and at least eight candidates per page

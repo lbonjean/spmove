@@ -168,7 +168,8 @@ def download(package):
             results=list(pool.map(remaining,package.members))
             if listing:
                 listing.clear()
-            download_check.finish(package,metadata,results,pool,projected)
+            download_check.finish(package,metadata,results,pool,projected,
+                                  received_before_refusal=bind.received_before_refusal if bind else None)
     if None in results or interrupted:
         work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v and v!="paused"}
         pending={k:v for k,v in paused.items() if k not in work["downloaded"]}
