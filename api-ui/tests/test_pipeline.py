@@ -2952,6 +2952,46 @@ class PipelineTests(TestCase):
         parent.schedule_probe(self.job,saved,pending)
         send.assert_called_once_with(self.job.credential,self.uid,delay=18)
 
+    @patch.object(store,"send")
+    @patch.object(parent,"time",return_value=1000)
+    def test_parent_rechecks_a_single_verifier_only_once_near_recovery(self,now,send):
+        cursor=self.progress["sync"]
+        cursor.update(importwindow=dict(limit=1,success=1),verifywindow=dict(limit=1,success=2),probeafter=951)
+        self.job.transfer_limits=dict(download=2,upload=10,trustImport=True)
+        def packet(step,phase):
+            rows=[dict(id=str(n),path=f"m/{n}.eml",versions=[dict(bytes=1024)]) for n in range(249)]
+            state=dict(phase=phase,importid=str(uuid4()),sync="current",versionmode="current",trustImport=True)
+            work={"ids":[r["id"] for r in rows],"import":state}
+            local=dict(package=work,batch=dict(documents=rows),
+                       outcomes={k:{"import":{"phase":phase}} for k in work["ids"]})
+            return dict(step=step,local=local,submittedAt=800,terminalObservedAt=900,protectNumbers=True)
+        active=packet("status","submitted")
+        verify=packet("verify","verified")
+        verify["verifyadmitted"]=1
+        waiting=packet("readback","imported")
+        pending=[active,verify,waiting,dict(step="prepared"),dict(step="prepared")]
+        for obj,change in ((self.job.state,dict(sync="history")),(self.job.state,dict(limited="HTTP503")),
+                (vars(self.job),dict(download_paused=True)),(vars(self.job),dict(destination_paused=True)),
+                (self.job.transfer_limits,dict(trustImport=False)),(cursor,dict(probeafter=909)),
+                (cursor,dict(verifyprobeafter=1020)),(cursor,dict(probeafter=1061)),
+                (cursor["verifywindow"],dict(limit=2)),(active,dict(polls=4)),(active,dict(protectNumbers=False)),
+                (waiting,dict(sectionReadyAt=1010)),(waiting,dict(error="SharedBackoff")),
+                (verify,dict(verifyadmitted=2)),(verify["local"]["package"],dict(deferred={"x":"failed"})),
+                (waiting["local"]["package"]["import"],dict(partial=True)),(pending[-1],dict(step="download"))):
+            with self.subTest(change=change),patch.dict(obj,change):
+                parent.schedule_probe(self.job,self.progress,pending)
+        send.assert_not_called()
+        parent.schedule_probe(self.job,self.progress,pending)
+        saved=self.job.progress()
+        self.assertEqual(saved["sync"]["scheduledProbe"],951)
+        self.assertEqual(saved["sync"]["verifywindow"],dict(limit=1,success=2))
+        parent.schedule_probe(self.job,saved,pending)
+        send.assert_called_once_with(self.job.credential,self.uid,delay=20)
+        send.reset_mock()
+        saved["sync"]["probeafter"]=1045
+        parent.schedule_probe(self.job,saved,pending)
+        send.assert_called_once_with(self.job.credential,self.uid,delay=45)
+
     def test_range_notice_rechecks_parent_only_between_regular_polls(self):
         self.rows[:]=[dict(id=str(n),path=f"file-{n}.txt",workid=f"0/{n}",etag="tag",versions=[dict(bytes=3_000_000)])
                       for n in range(180)]

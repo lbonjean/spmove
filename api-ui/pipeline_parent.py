@@ -519,14 +519,14 @@ def schedule_probe(job,progress,pending):
     """Recheck a sole acknowledged import at the next permitted probe."""
     cursor=progress["sync"]
     due=cursor.get("probeafter",0)
-    remaining=due-time()
+    now=time()
+    remaining=due-now
     if (job.state.get("sync")!="current" or job.state.get("limited")
-            or not 0<remaining<=60 or cursor.get("scheduledProbe")==due
+            or not due or not -90<=remaining<=60 or cursor.get("scheduledProbe")==due
             or cursor["importwindow"]["limit"]!=1 or buffer.occupied(pending)!=1
             or vars(job).get("transfer_limits",{}).get("upload",1)<2
             or vars(job).get("destination_paused") or vars(job).get("download_paused")
             or sum(d["step"]=="prepared" for d in pending)<2
-            or sum(d["step"]=="readback" for d in pending)>=cursor["verifywindow"]["limit"]
             or any(d.get("error") or d.get("limited") for d in pending)):
         return
     active=next((d for d in pending if d["step"]=="status"),None)
@@ -536,11 +536,29 @@ def schedule_probe(job,progress,pending):
     if (state.get("phase")!="submitted" or not state.get("importid") or state.get("lastevent")=="JobError"
             or state.get("partial") or state.get("error")):
         return
+    delay=4
+    waiting=[d for d in pending if d["step"]=="readback"]
+    if len(waiting)>=cursor["verifywindow"]["limit"]:
+        # A newly admitted verifier can pass 24 durable creations between
+        # timer ticks. Allow one parent review, never a new service poll.
+        verifying=[d for d in pending if d["step"]=="verify"]
+        if (cursor["verifywindow"]["limit"]!=1 or len(verifying)!=1
+                or cursor.get("verifyprobeafter",0)>max(due,now)
+                or job.transfer_limits.get("trustImport") is not True
+                or not active.get("protectNumbers") or state.get("trustImport") is not True
+                or verifying[0].get("verifyadmitted")!=1
+                or not all(buffer.readback_ready(d,now) for d in waiting)
+                or not all(d.get("protectNumbers") and buffer.clean_import(d,now)
+                           and import_clock.mail_group(d["local"]) for d in waiting+verifying)):
+            return
+        delay=20
+    elif remaining<=0:
+        return
     # This wake-up carries only the parent ID. It cannot grant an import
     # reservation or alter the status poll interval. Timer recovery remains.
     cursor["scheduledProbe"]=due
     job.checkpoint(progress)
-    store.send(job.credential,job.job,delay=max(4,due-time()))
+    store.send(job.credential,job.job,delay=max(delay,due-time()))
 
 
 def schedule_range_review(job,progress,pending,limit,verify_limit):
