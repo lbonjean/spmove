@@ -1,5 +1,6 @@
 """One concurrency budget per leased direct copy. No cross-job state."""
 from threading import Lock
+from time import time
 from urllib.error import HTTPError
 
 
@@ -38,6 +39,7 @@ class Pressure:
         self.low = False
         self.signals = {}
         self.minimum = {}
+        self.source_yield_until=0
 
     def observe(self, status, headers, category="other"):
         headers = headers or {}
@@ -64,6 +66,10 @@ class Pressure:
                 reset = str(headers.get("RateLimit-Reset",""))
                 sample = [int(remaining),int(limit),int(reset) if len(reset)<=5 and reset.isdecimal() else None]
                 remember_minimum(self.minimum,category,sample)
+                if status==200 and category=="source-info" and sample[0]*10<=sample[1]:
+                    # The last tenth can run out even with a single reader.
+                    # This local deadline uses only the current quota window.
+                    self.source_yield_until=max(self.source_yield_until,time()+advisory_delay(headers))
             return key
 
     def check(self):

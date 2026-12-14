@@ -487,15 +487,20 @@ def outstanding(progress,imported):
 def extend(job,progress,pending=()):
     from library_sync import resolve_page
     batch=progress["batch"]
-    if (job.state.get("sync")!="current" or "next" not in batch or batch.get("aheadreason")
+    if (job.state.get("sync")!="current" or vars(job).get("download_paused")
+            or "next" not in batch or batch.get("aheadreason")
             or batch.get("ahead",0)>=48 or len(batch["documents"])>=8000):
         return False
     if len(batch["documents"])>=2000 and outstanding(progress,completed_imports(pending))>=2000:
         return False
     reader=copy(job)
     reader.checkpoint=lambda _: None
+    reader.lookahead=True
     shadow={}
-    resolve_page(reader,dict(progress["sync"],link=batch["next"]),shadow)
+    if resolve_page(reader,dict(progress["sync"],link=batch["next"]),shadow) is False:
+        # A soft source pause leaves the entire optional page uncommitted.
+        job.download_paused=True
+        return False
     page=shadow["batch"]
     old=batch["documents"]+batch["folders"]
     # Delta pages often repeat unchanged ancestors. Keep the original row and

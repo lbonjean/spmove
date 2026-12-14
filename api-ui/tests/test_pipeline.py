@@ -2081,6 +2081,65 @@ class PipelineTests(TestCase):
         self.assertEqual(self.progress["pipeline"],before["pipeline"])
         self.assertEqual(self.progress["batch"]["documents"],rows)
 
+    def test_optional_page_yields_only_at_a_group_boundary_without_skipping_rows(self):
+        from copy import deepcopy
+        from copy_pressure import CoordinatorPressure
+        import pipeline_buffer as buffer
+        job=self.job
+        job.source=Mock()
+        job.checkpoint=Mock()
+        source=job.source.return_value
+        source.pressure=job.guard.pressure=CoordinatorPressure(job)
+        link=self.progress["sync"]["link"]
+        self.progress["batch"]["next"]=link+"?next"
+        before=deepcopy(self.progress)
+        requested=[]
+        def metadata(url):
+            if url==link+"?next":
+                return {"value":[dict(id=f"dir{i}") for i in range(8)],"@odata.deltaLink":link+"?end"}
+            key=url.split("/items/")[1].split("?")[0]
+            if key=="root":
+                return dict(id=key,folder={},root={})
+            requested.append(key)
+            if key=="dir0" and requested.count(key)==1:
+                source.pressure.observe(200,{"RateLimit-Limit":"1250","RateLimit-Remaining":"120",
+                                             "RateLimit-Reset":"7"},"source-info")
+            return dict(id=key,name=key,eTag="a",parentReference=dict(id="root",driveId="src"),folder={})
+        source.metadata.side_effect=metadata
+        self.assertFalse(buffer.extend(job,self.progress))
+        self.assertTrue(job.download_paused)
+        self.assertEqual(self.progress,before)
+        self.assertCountEqual(requested,[f"dir{i}" for i in range(4)])
+        self.assertGreater(store.download_pause(job),0)
+        self.assertEqual(store.deadline(job),0)
+        self.assertFalse(buffer.extend(job,self.progress))
+        self.assertEqual(source.metadata.call_count,6)
+        job.checkpoint.assert_not_called()
+        job.download_paused=False
+        source.pressure=job.guard.pressure=CoordinatorPressure(job)
+        self.assertTrue(buffer.extend(job,self.progress))
+        self.assertNotIn("next",self.progress["batch"])
+        self.assertEqual(self.progress["batch"]["end"],link+"?end")
+        self.assertEqual([r["id"] for r in self.progress["batch"]["folders"]],[f"dir{i}" for i in range(8)])
+        self.assertEqual(self.progress["sync"],before["sync"])
+        job.checkpoint.assert_called_once_with(self.progress)
+
+    def test_soft_source_pause_keeps_short_plan_eligible_and_avoids_folder_schema_work(self):
+        import library_sync as sync
+        self.progress["pipeline"]=[dict(ids=[])]
+        self.progress["batch"].update(documents=self.rows[:1],folders=[dict(path="folder")],next="next")
+        def postpone(job,*args):
+            job.download_paused=True
+            return False
+        with patch.object(parent.buffer,"extend",side_effect=postpone) as read:
+            self.assertFalse(parent.refill(self.job,self.progress,look_ahead=True))
+            read.assert_called_once()
+        self.assertEqual(self.progress["pipeline"],[dict(ids=[])])
+        self.assertNotIn("refillblocked",self.progress)
+        with patch.object(self.job,"source") as source:
+            self.assertFalse(sync.apply_folders(self.job,self.progress,float("inf"),self.save))
+            source.assert_not_called()
+
     def test_completed_work_frees_capacity_without_losing_evidence_or_advancing_delta(self):
         import pipeline_buffer as buffer
         from copy import deepcopy
@@ -3021,6 +3080,90 @@ class PipelineTests(TestCase):
             now.return_value=116
             steps.recover_publication(self.job,local,pressure)
             self.assertEqual(self.job.state["parallel"],"2")
+
+    def test_source_exhaustion_delays_next_publication_group_only_until_reset(self):
+        data=self.group()
+        local=data["local"]
+        work=local["package"]
+        work["import"]=dict(phase="verified",versionmode="current",importid=str(uuid4()),trustImport=True)
+        keys=work["ids"]
+        pressure=worker.SharedPressure(self.job)
+        pressure.publishing=True
+        self.job.guard.pressure=pressure
+        self.job.state["parallel"]="3"
+        self.job.checkpoint=Mock()
+        published=[]
+        def finish(job,progress,rows,*,source_window):
+            # An earlier look-ahead may never be reused across queue invocations.
+            if not published:
+                source_window["discard"]=True
+                pressure.observe(200,{"RateLimit-Limit":"1250","RateLimit-Remaining":"125",
+                                      "RateLimit-Reset":"8"},"source-info")
+            else:
+                self.assertNotIn("discard",source_window)
+            for row in rows[:3]:
+                self.assertNotIn(row["id"],published)
+                progress["outcomes"][row["id"]]["outcome"]="created"
+                published.append(row["id"])
+            return True
+        with patch.object(worker,"time",return_value=100) as now,patch.object(steps,"time",side_effect=now), \
+                patch.object(store,"time",side_effect=now),patch("copy_pressure.time",side_effect=now), \
+                patch.object(steps,"publish_ready",side_effect=finish):
+            self.assertEqual(steps.publish(self.job,local),9)
+            self.assertEqual(published,keys[:3])
+            self.job.checkpoint.assert_called_once_with(local)
+            self.assertEqual(work["sourceQuotaPauses"],1)
+            self.assertTrue(worker.source_warning("verify",pressure))
+            self.assertEqual(store.download_pause(self.job),109)
+            self.assertEqual(store.deadline(self.job),0)
+            self.assertEqual(store.deadline(self.job,"publication-pressure"),0)
+            now.return_value=109
+            self.assertEqual(steps.publish(self.job,local),0)
+            self.assertEqual(published,keys)
+
+    def test_verifier_uses_latest_source_reset_even_after_an_earlier_advisory(self):
+        pressure=worker.SharedPressure(self.job)
+        pressure.publishing=True
+        with patch.object(worker,"time",return_value=100) as now,patch.object(store,"time",side_effect=now), \
+                patch("copy_pressure.time",side_effect=now):
+            headers={"RateLimit-Limit":"1250","RateLimit-Reset":"5"}
+            pressure.observe(200,dict(headers,**{"RateLimit-Remaining":"126"}),"source-info")
+            self.assertEqual(pressure.advisory_until,106)
+            self.assertEqual(pressure.source_yield_until,0)
+            now.return_value=102
+            pressure.observe(200,dict(headers,**{"RateLimit-Remaining":"73","RateLimit-Reset":"7"}),"source-info")
+            self.assertEqual(pressure.source_yield_until,110)
+            self.assertEqual(pressure.publish_until,0)
+            now.return_value=111
+            pressure.observe(200,dict(headers,**{"RateLimit-Remaining":"200"}),"source-info")
+            self.assertEqual(pressure.source_yield_until,110)
+            pressure.observe(429,{"Retry-After":"60"},"source-info")
+            self.assertFalse(worker.source_warning("verify",pressure))
+            self.assertEqual(pressure.status,429)
+            self.assertEqual(pressure.delay,60)
+
+    def test_scoped_yield_never_suppresses_unrelated_work_or_a_real_rejection(self):
+        data=self.group()
+        local=data["local"]
+        state=dict(phase="verified",versionmode="current",importid=str(uuid4()),trustImport=True)
+        local["package"]["import"]=state
+        pressure=worker.SharedPressure(self.job)
+        pressure.publishing=True
+        pressure.source_yield_until=114
+        self.job.guard.pressure=pressure
+        self.job.checkpoint=Mock()
+        with patch.object(steps,"time",return_value=100),patch.object(steps,"publish_ready",return_value=True):
+            for change in (dict(partial=True),dict(phase="dispatching"),dict(importid=None),
+                           dict(trustImport=False),dict(versionmode="history")):
+                with patch.dict(state,change):
+                    self.assertEqual(steps.publish(self.job,local),0)
+            pressure.publish_until=120
+            self.assertEqual(steps.publish(self.job,local),20)
+            pressure.publish_until=0
+            pressure.status=429
+            with patch.object(steps,"publish_ready",side_effect=TrialError("HTTP429")):
+                with self.assertRaisesRegex(TrialError,"HTTP429"):
+                    steps.publish(self.job,local)
 
     def test_only_a_recent_expired_source_advisory_uses_paired_readers(self):
         data=self.group()

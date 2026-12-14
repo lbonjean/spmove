@@ -807,6 +807,57 @@ class DirectDeltaTests(TestCase):
                        dict(parentReference=dict(id="new",driveId="src"))):
             self.assertFalse(matches_delta_file(row,dict(self.item,**change),"src"))
 
+    def test_current_page_reuses_a_fresh_folder_but_never_a_delta_path_or_previous_page(self):
+        events=[dict(id="base"),dict(id="dir",name="old",folder={"childCount":4}),self.item]
+        def metadata(url):
+            if url==self.link:
+                return self.page(events)
+            if "/items/base?" in url:
+                return dict(id="base",folder={},root={})
+            self.assertIn("/items/dir?",url)
+            return dict(id="dir",name=name,eTag="v",folder={"childCount":93},
+                        parentReference=dict(id="base",driveId="src"))
+        self.source.metadata.side_effect=metadata
+        for name in ("Live","Renamed"):
+            self.source.metadata.reset_mock()
+            progress={}
+            sync.resolve_page(self.job,self.cursor,progress)
+            row,=progress["batch"]["documents"]
+            self.assertEqual(row["path"],name+"/a.docx")
+            self.assertEqual(row["parentcount"],93)
+            self.assertEqual(self.source.metadata.call_count,3)
+            self.assertNotIn("private-fixture",json.dumps(progress))
+
+    def test_foreign_folder_is_never_reused_as_a_parent(self):
+        self.source.metadata.side_effect=[self.page([dict(id="dir"),self.item]),
+            dict(id="dir",name="wrong",folder={},parentReference=dict(id="base",driveId="elsewhere"))]
+        with self.assertRaisesRegex(sync.TrialError,"UnexpectedSourceIdentity"):
+            sync.resolve_page(self.job,self.cursor,{})
+        self.job.checkpoint.assert_not_called()
+
+    def test_ordinary_page_finishes_and_lookahead_can_finish_from_cached_metadata(self):
+        from copy_pressure import Pressure
+        self.source.pressure=Pressure()
+        self.source.pressure.source_yield_until=float("inf")
+        self.source.metadata.side_effect=[self.page([self.item]),dict(id="dir",folder={},root={})]
+        progress={}
+        sync.resolve_page(self.job,self.cursor,progress)
+        self.assertEqual(progress["batch"]["documents"][0]["id"],"file")
+        self.job.lookahead=True
+        self.source.pressure.source_yield_until=0
+        events=[dict(self.item,id=str(i),name=f"{i}.txt") for i in range(8)]
+        def metadata(url):
+            if url==self.link:
+                return self.page(events)
+            self.source.pressure.source_yield_until=float("inf")
+            return dict(id="dir",folder={},root={})
+        self.source.metadata.side_effect=metadata
+        self.source.metadata.reset_mock()
+        progress={}
+        sync.resolve_page(self.job,self.cursor,progress)
+        self.assertEqual(len(progress["batch"]["documents"]),8)
+        self.assertEqual(self.source.metadata.call_count,2)
+
     def test_last_event_supersedes_complete_record_and_incomplete_rows_use_live_fetch(self):
         for final in (dict(id="file"),dict(id="file",deleted={}),dict(self.item,remoteItem={"id":"other"}),
                       dict(self.item,parentReference={"id":"dir"}),dict(self.item,size=True)):

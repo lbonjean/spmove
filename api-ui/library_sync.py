@@ -134,7 +134,8 @@ def read_delta(source, drive, cursor, *, files=None):
 def resolve_page(job, cursor, progress):
     source, drive = job.source(), job.state["sourcedrive"]
     history = cursor["mode"]=="history" and job.state.get("sync")=="history"
-    files = {} if history or (cursor["mode"]=="current" and job.state.get("sync")=="current") else None
+    current=cursor["mode"]=="current" and job.state.get("sync")=="current"
+    files = {} if history or current else None
     events, key, link = read_delta(source, drive, cursor, files=files)
     for identity in list(events):
         if not events[identity] and identity in cursor.get("closedIds",{}):
@@ -143,6 +144,7 @@ def resolve_page(job, cursor, progress):
     base = GRAPH + "/drives/" + segment(drive) + "/items/"
     parents = {}
     child_counts = {}
+    pressure=getattr(source,"pressure",None) if current and vars(job).get("lookahead") else None
 
     def fetch(reader, identity):
         if files and identity in files:
@@ -167,18 +169,35 @@ def resolve_page(job, cursor, progress):
                 parent_path(folder["parentReference"]["id"],seen | {identity}) + component(folder["name"]) + "/")
         return parents[identity]
 
+    def remember_folder(item,path):
+        # A folder returned by the independent item GET can also be the
+        # parent of later rows in this page. Never trust a delta path.
+        if (current and item["id"] not in parents and isinstance(item.get("folder"),dict)
+                and "file" not in item and not item.get("remoteItem")):
+            parents[item["id"]]=path
+            count=item["folder"].get("childCount")
+            if type(count) is int and count>=0:
+                child_counts[item["id"]]=count
+
     items = [i for i,deleted in events.items() if not deleted]
     documents, folders = [], []
     with graph_metadata.readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
         if history:
             files = history_snapshot.observe(reader,drive,files,events)
         for index in range(0,len(items),4):
-            for item in pool.map(lambda identity: fetch(reader,identity),items[index:index+4]):
+            group=items[index:index+4]
+            if pressure and vars(pressure).get("source_yield_until",0)>time.time() and not pressure.status:
+                # Cached delta files whose parents are known need no further request.
+                if any(i not in files or files[i]["parentReference"]["id"] not in parents for i in group):
+                    return False
+            for item in pool.map(lambda identity: fetch(reader,identity),group):
                 if "root" in item:
+                    remember_folder(item,"")
                     continue
                 path = parent_path(item["parentReference"]["id"],set()) + component(item["name"])
                 row = dict(id=item["id"],path=path,etag=item.get("eTag"),workid=str(cursor["page"])+"/"+item["id"])
                 if "folder" in item:
+                    remember_folder(item,path+"/")
                     folders.append(row)
                 elif "file" in item and row["etag"] and type(item.get("size")) is int and item["size"] >= 0:
                     row["versions"] = [{"bytes":item["size"]}]
@@ -235,6 +254,10 @@ def apply_folders(job, progress, deadline, save):
     batch = progress["batch"]
     if batch.get("processed",0) == len(batch["folders"]):
         return True
+    def paused():
+        return progress.get("pipeline") and (vars(job).get("destination_paused") or vars(job).get("download_paused"))
+    if paused():
+        return False
     source = job.source()
     schemas = []
     for graph, side in ((source,"source"),(DestinationReader(job),"dest")):
@@ -251,7 +274,7 @@ def apply_folders(job, progress, deadline, save):
 
     with graph_metadata.readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
         for index in range(batch.get("processed",0),len(batch["folders"]),4):
-            if time.monotonic() >= deadline or (progress.get("pipeline") and vars(job).get("destination_paused")):
+            if time.monotonic() >= deadline or paused():
                 job.checkpoint(progress)
                 report(save,progress)
                 return False

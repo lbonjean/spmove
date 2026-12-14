@@ -369,12 +369,24 @@ def publish(job,progress):
     # Read a short run of siblings together while respecting the two or
     # three target lanes and each group's own durable intent checkpoint.
     source_window={}
+    work=progress.get("package",{})
+    state=work.get("import",{})
+    can_pause=(job.state.get("sync")=="current" and state.get("phase")=="verified"
+               and state.get("trustImport") is True and state.get("versionmode")=="current"
+               and bool(state.get("importid")) and not state.get("partial") and not work.get("historyStaging"))
     for i,row in enumerate(rows):
         if outcomes[row["id"]].get("outcome"):
             continue
         # Respect destination capacity at a durable group boundary. Never
         # interrupt an in-flight conditional move to obey a soft warning.
         until=vars(pressure).get("publish_until",0) if pressure is not None else 0
+        if can_pause and pressure and not pressure.status:
+            source_until=vars(pressure).get("source_yield_until",0)
+            if source_until>time():
+                # The last publication group is checkpointed. Resume with
+                # fresh source observations under the same package identity.
+                work["sourceQuotaPauses"]=work.get("sourceQuotaPauses",0)+1
+                until=max(until,source_until)
         if until>time():
             return max(1,until-time())
         recover_publication(job,progress,pressure)

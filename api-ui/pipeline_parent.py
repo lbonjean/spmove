@@ -357,6 +357,8 @@ def refill(job,progress,*,look_ahead=False,pending=()):
             available=ordinary
         elif look_ahead and buffer.extend(job,progress,pending):
             return True
+        elif vars(job).get("download_paused"):
+            return False
     planner=copy(job)
     planner.checkpoint=lambda data: None
     scratch=dict(outcomes={},folders=progress["folders"])
@@ -371,6 +373,8 @@ def refill(job,progress,*,look_ahead=False,pending=()):
         # Do not spend destination quota probing a plan we will discard.
         if buffer.extend(job,progress,pending):
             return True
+        if vars(job).get("download_paused"):
+            return False
         can_extend=False
     if splitting:
         # A fresh work ID cannot reopen an abandoned package, even after a crash.
@@ -399,6 +403,8 @@ def refill(job,progress,*,look_ahead=False,pending=()):
             # The scratch plan has no durable ID or notification yet. Replan
             # against the enlarged batch and recheck all destination paths.
             return True
+        if vars(job).get("download_paused"):
+            return False
     # A previous scan may have been empty while singletons were in flight.
     # A successful selection invalidates that result for the next refill.
     progress.pop("refillblocked",None)
@@ -710,20 +716,21 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             elif (not progress.get("refillblocked") or merged) and refill(job,progress,look_ahead=pages_read<2,pending=pending):
                 grew=len(progress["pipeline"])==len(remaining)
                 return reconcile(job,progress,save,pages_read=pages_read+int(grew),deadline=deadline)
-            elif vars(job).get("destination_paused") or vars(job).get("preflight_wait"):
+            elif vars(job).get("destination_paused") or vars(job).get("download_paused") or vars(job).get("preflight_wait"):
                 # Leave unchecked work eligible at the next admission.
                 progress.pop("refillblocked",None)
                 if vars(job).get("preflight_wait"):
                     job.checkpoint(progress)
             elif pages_read==0 and buffer.extend(job,progress,pending):
                 return reconcile(job,progress,save,pages_read=1,deadline=deadline)
-            elif not progress.get("refillblocked") and not vars(job).get("defer_folders"):
+            elif (not progress.get("refillblocked") and not vars(job).get("defer_folders")
+                  and not vars(job).get("download_paused")):
                 progress["refillblocked"]=True
                 job.checkpoint(progress)
         batch=progress["batch"]
         # The coordinator is the sole folder writer. Spend only a short slice
         # on attributes after notifying every eligible stage and refilling.
-        if (not download_paused and not vars(job).get("destination_paused") and not vars(job).get("defer_folders")
+        if (not vars(job).get("download_paused") and not vars(job).get("destination_paused") and not vars(job).get("defer_folders")
                 and job.state.get("sync")=="current" and not cooling and not job.state.get("limited")
                 and len(remaining)==len(pending) and batch.get("processed",0)<len(batch["folders"])
                 and monotonic()+2<deadline and any(d["step"] in ("import","status","verify") for d in pending)):
