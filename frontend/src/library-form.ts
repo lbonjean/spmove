@@ -33,7 +33,7 @@ export type ProgressJob = {
   flowpause?: 'shared'|'source'|'destination'
   submitted?: number
   importidle?: number
-  importwait?: {seconds:number,event:'pending'|'JobQueued'|'JobStart'|'JobProgress'|'JobWarning'|'JobError'}
+  importwait?: {seconds:number,event:'pending'|'JobQueued'|'JobStart'|'JobProgress'|'JobWarning'|'JobError',delayed?:number}
   awaitingverification?: number
   importactive?: string
   importlimit?: string
@@ -149,6 +149,9 @@ export function downloadDetail(job: ProgressJob) {
     : job.flowpause==='destination' ? ' Doelquotum laag bij deze meting. Nieuwe imports en publicaties wachten.'
     : job.flowpause==='shared' ? ' Gedeelde wachttijd actief bij deze meting.' : ''
   const wait = job.importwait
+  const delayed = job.submitted && wait?.delayed && Number.isInteger(wait.delayed) &&
+    wait.delayed>1 && wait.delayed<=job.submitted && wait.seconds>=900
+    ? ` Van de ${job.submitted} ingediende pakketten wachten er ${wait.delayed} al minstens 15 minuten op de eindstatus.` : ''
   const event = wait && {pending:'nog geen melding',JobQueued:'in de wachtrij',JobStart:'gestart',
     JobProgress:'voortgang gemeld',JobWarning:'waarschuwing',JobError:'fout gemeld'}[wait.event]
   const delay = job.submitted && wait && wait.seconds>=120 && event
@@ -156,7 +159,7 @@ export function downloadDetail(job: ProgressJob) {
   const idle = job.importactive==='0' && Number(job.importwaiting)>0 && !job.submitted && !job.uploading &&
     job.importidle && job.importidle>=60
     ? ` Er staan pakketten klaar. Sinds ${Math.floor(job.importidle/60)} min is bij de metingen geen actieve import gemeld.` : ''
-  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten${preparing} · klaar voor import ${count(job.downloadready)} documenten${imports}${pause}${delay}${idle}`
+  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten${preparing} · klaar voor import ${count(job.downloadready)} documenten${imports}${pause}${delayed}${delay}${idle}`
 }
 
 export type Limits = {download:number,upload:number,revision?:string,sampling?:boolean,trustImport?:boolean}

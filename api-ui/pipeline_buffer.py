@@ -5,6 +5,7 @@ import json
 from trial_import import TrialError
 from time import time
 
+from import_clock import LONG_WAIT_SECONDS
 import pipeline_store as store
 from transfer_limits import DEFAULT, MAXIMUM
 
@@ -199,6 +200,48 @@ def isolated_precondition(data,outcomes,now):
     return refused==1
 
 
+def long_wait_only(job,states,now):
+    """All occupied lanes have fresh, unchanged, nonterminal acknowledgements."""
+    if (job.state.get("sync")!="current" or job.state.get("limited")
+            or vars(job).get("transfer_limits",{}).get("trustImport") is not True
+            or vars(job).get("download_paused") or vars(job).get("destination_paused")):
+        return False
+    seen=set()
+    for data in states:
+        if (data["step"] not in ("status","prepared","package","download")
+                or data.get("limited") or data.get("error") or data.get("attempts")
+                or data.get("pollFault") or data.get("pressurestage")):
+            return False
+        if data["step"]!="status":
+            continue
+        work=data["local"]["package"]
+        state=work.get("import",{})
+        clock=data.get("serviceClock",{})
+        diagnosis=data.get("diagnosis","")
+        key=state.get("importid")
+        if (state.get("phase")!="submitted" or not key or key in seen
+                or state.get("trustImport") is not True or state.get("versionmode")!="current"
+                or state.get("partial") or state.get("error") or work.get("deferred")
+                or data.get("polls",0)<15 or type(data.get("submittedAt")) not in (int,float)
+                or type(data.get("lastPollAt")) not in (int,float)
+                or not 0<data["submittedAt"]<=now-LONG_WAIT_SECONDS
+                or not now-90<data.get("lastPollAt",0)<=now or data.get("terminalObservedAt")
+                or not clock.get("JobQueued") or clock.get("JobEnd") or clock.get("ambiguous")
+                or (clock.get("issue") and clock.get("notices")!={"warning+none":1})
+                or not isinstance(diagnosis,str) or not diagnosis or data.get("statusReview")!=diagnosis):
+            return False
+        events,_,count=diagnosis.rpartition("+present")
+        have,_,total=count.partition("of")
+        labels=set(events.split("+"))
+        if (not have.isdecimal() or total!=str(len(work["ids"])) or int(have)>=len(work["ids"])
+                or not labels.issubset({"JobQueued","JobStart","JobProgress","JobWarning"})
+                or "JobQueued" not in labels or state.get("lastevent") not in labels
+                or state.get("lastevent") not in ("JobQueued","JobStart","JobProgress")):
+            return False
+        seen.add(key)
+    return bool(seen) and len(seen)==occupied(states)
+
+
 def capacity(job,cursor,states):
     """Probe acknowledged imports separately from verified publications."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
@@ -255,6 +298,16 @@ def capacity(job,cursor,states):
     # the full quiet window for all other probes, including a third import.
     recovering=now<cursor.get("verifyprobeafter",0)
     if recovering and (window["limit"]!=1 or sum(d["step"]=="prepared" for d in states)<2):
+        return window["limit"]
+    # A reset to one can otherwise block unrelated work until every older
+    # import has finished. Count each of them and allow only one fresh probe.
+    used=sum(d["step"]=="status" for d in states)
+    if (not recovering and window["limit"]==1 and cursor.get("probeafter")
+            and cursor.get("largesuccess",0)>0 and 1<=used<min(maximum,MAX_PACKAGES-2-verify["limit"])
+            and sum(d["step"]=="prepared" for d in states)>=2
+            and long_wait_only(job,states,now)):
+        window.update(limit=used+1,success=0)
+        cursor["probeafter"]=now+STEP_SECONDS
         return window["limit"]
     waiting=any(d["step"]=="readback" for d in states)
     if (not recovering and window["limit"]==1 and maximum>=2 and cursor.get("largesuccess",0)>0

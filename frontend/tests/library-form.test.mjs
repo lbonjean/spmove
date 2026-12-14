@@ -108,6 +108,11 @@ test('queue distinguishes zero, unavailable and staged work for this job', () =>
   assert.match(downloadDetail({...job,submitted:1,importwait}),/wacht 6 min op de eindstatus.*waarschuwing/)
   assert.doesNotMatch(downloadDetail({...job,submitted:0,importwait}),/eindstatus/)
   assert.doesNotMatch(downloadDetail({...job,submitted:1,importwait:{...importwait,seconds:119}}),/eindstatus/)
+  const slow={...job,submitted:5,importwait:{...importwait,seconds:900,delayed:3}}
+  assert.match(downloadDetail(slow),/Van de 5 ingediende pakketten wachten er 3 al minstens 15 minuten/)
+  for(const changed of [{delayed:6},{delayed:1},{delayed:2.5},{seconds:899}]){
+    assert.doesNotMatch(downloadDetail({...slow,importwait:{...slow.importwait,...changed}}),/al minstens/)
+  }
 })
 
 test('transfer settings have separate integer ceilings and no extra fields',()=>{

@@ -11,6 +11,7 @@ import download_check
 import transfer_pause
 from copy_timing import timed
 from graph_metadata import readers
+from import_clock import LONG_WAIT_SECONDS
 from library_package import CURRENT_ITEMS, Package, publish_ready
 from source_inventory import GRAPH,RevisionSizeMismatch,inventory,segment,validate_drive
 from trial_import import TrialError
@@ -413,7 +414,7 @@ def review_due(job,data,state):
     """Spend one scheduled poll on a comparison with the first event page."""
     submitted=data.get("submittedAt")
     diagnosis=data.get("diagnosis") or ""
-    return (data["polls"]>=15 and type(submitted) in (float,int) and 0<submitted<=time()-900
+    return (data["polls"]>=15 and type(submitted) in (float,int) and 0<submitted<=time()-LONG_WAIT_SECONDS
             and bool(diagnosis) and "unavailable" not in diagnosis and "unknown" not in diagnosis
             and "statusReview" not in data and not data.get("error") and not data.get("pollFault")
             and job.state.get("sync")=="current" and state.get("trustImport") is True

@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 import json
 from uuid import UUID
+from transfer_limits import MAXIMUM
 
 
 def observe(clock, job_id, events):
@@ -31,11 +32,13 @@ def observe(clock, job_id, events):
 
 HOUR = 3_600_000
 EVENTS = ("pending","JobQueued","JobStart","JobProgress","JobWarning","JobError")
+LONG_WAIT_SECONDS = 15*60
 
 
 def oldest(pending,now):
     """Elapsed time since acknowledgement, measured on the worker clock."""
     first=None
+    delayed=0
     for data in pending:
         if data["step"]!="status":
             continue
@@ -46,16 +49,31 @@ def oldest(pending,now):
             return None
         if first is None or submitted<first[0]:
             first=(submitted,state.get("lastevent") or "pending")
+        if now-submitted>=LONG_WAIT_SECONDS:
+            delayed+=1
     if first and first[1] in EVENTS:
-        return [int(now-first[0]),first[1]]
+        result=[int(now-first[0]),first[1]]
+        if delayed>1:
+            result.append(delayed)
+        return result
     return None
 
 
 def public_wait(metadata):
     try:
-        seconds,event=json.loads(metadata.get("diagnostics","{}"))["importwait"]
+        record=json.loads(metadata.get("diagnostics","{}"))["importwait"]
+        if not isinstance(record,list) or len(record) not in (2,3):
+            return None
+        seconds,event=record[:2]
         if type(seconds) is int and 0<=seconds<=31*86400 and event in EVENTS:
-            return dict(seconds=seconds,event=event)
+            result=dict(seconds=seconds,event=event)
+            if len(record)==3:
+                count=record[2]
+                stages=metadata.get("pipelinestages")
+                submitted=stages.split(",").count("status") if isinstance(stages,str) else 0
+                if type(count) is int and 2<=count<=submitted<=MAXIMUM["upload"] and seconds>=LONG_WAIT_SECONDS:
+                    result["delayed"]=count
+            return result
     except (ValueError,TypeError,KeyError):
         pass
     return None

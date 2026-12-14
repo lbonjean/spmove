@@ -3075,6 +3075,51 @@ class AdmissionOrderTests(TestCase):
         return dict(step=stage,key=str(uuid4()),local=dict(package=package,batch=dict(documents=rows),
                                                          outcomes={k:{} for k in ids}))
 
+    @patch("pipeline_buffer.time",return_value=1000)
+    def test_long_acknowledgements_keep_their_slots_during_one_post_cooldown_probe(self,clock):
+        from pipeline_buffer import capacity
+        self.job.transfer_limits=dict(download=2,upload=5,trustImport=True)
+        active=[self.work("status",1),self.work("status",5),self.work("status",1)]
+        for i,data in enumerate(active):
+            service=dict(JobQueued="queued")
+            label="JobQueued+present0of1"
+            if i==1:
+                service.update(JobStart="started",issue=True,notices={"warning+none":1})
+                label="JobProgress+JobQueued+JobStart+JobWarning+present2of5"
+            data.update(submittedAt=100,polls=15,lastPollAt=950,diagnosis=label,statusReview=label,
+                        serviceClock=service)
+            data["local"]["package"]["import"].update(phase="submitted",importid=str(uuid4()),
+                trustImport=True,versionmode="current",lastevent="JobProgress" if i==1 else "JobQueued")
+        peers=[*active,self.small,self.large]
+        def limits(items=peers,**changes):
+            cursor=dict(importwindow=dict(limit=1,success=0),probeafter=999,largesuccess=1,
+                        withheldImports={"previous":{}})
+            cursor.update(changes)
+            return capacity(self.job,cursor,items)
+        self.assertEqual(limits(),4)
+        self.assertEqual(limits([active[0],self.small,self.large]),2)
+        self.assertEqual(limits(peers[:-1]),1)
+        for stage in ("uncertain","readback","verify","import","fallback"):
+            self.assertEqual(limits([*peers,self.work(stage,1)]),1)
+        for change in (dict(probeafter=1001),dict(verifyprobeafter=1001),dict(largesuccess=0),
+                       dict(withheldImports={"a":{},"b":{}})):
+            self.assertEqual(limits(**change),1)
+        for field in ("destination_paused","download_paused"):
+            with patch.dict(vars(self.job),{field:True}):
+                self.assertEqual(limits(),1)
+        for obj,changes in ((self.job.transfer_limits,[dict(upload=3),dict(trustImport=False)]),
+                            (active[0],[dict(lastPollAt=910),dict(submittedAt=101),dict(polls=14),
+                                        dict(statusReview="JobEnd"),dict(pollFault="HTTP500"),
+                                        dict(limited="HTTP429"),dict(error="SharedBackoff")]),
+                            (active[1]["serviceClock"],[dict(ambiguous=True),dict(JobEnd="ended"),
+                                                       dict(notices={"error":1})]),
+                            (active[1]["local"]["package"]["import"],[dict(lastevent="JobError"),
+                                dict(importid=active[0]["local"]["package"]["import"]["importid"]),
+                                dict(partial=True),dict(phase="dispatching")])):
+            for change in changes:
+                with patch.dict(obj,change):
+                    self.assertEqual(limits(),1,change)
+
     def test_only_one_large_import_moves_ahead_of_small_packages(self):
         from pipeline_buffer import admission_order
         waiting=self.work("readback",5)

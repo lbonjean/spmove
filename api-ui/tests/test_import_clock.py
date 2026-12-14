@@ -51,6 +51,24 @@ class ImportClockTests(TestCase):
         for bad in ([10,"private"],[-1,"JobError"],[True,"JobStart"],None):
             self.assertIsNone(public_wait(dict(diagnostics=json.dumps(dict(importwait=bad)))))
 
+    def test_long_wait_count_includes_only_aged_acknowledged_imports(self):
+        def submission(start,stage="status"):
+            state=dict(phase="submitted",importid="private",lastevent="JobQueued")
+            return dict(step=stage,submittedAt=start,local=dict(package={"import":state}))
+        rows=[submission(100),submission(50),submission(101),submission(1,"verify"),submission(1,"import")]
+        value=oldest(rows,1000)
+        self.assertEqual(value,[950,"JobQueued",2])
+        metadata=dict(kind="library",sync="current",importwait=value,
+                      pipelinestages="status,status,status,verify,import")
+        compact_metadata(metadata)
+        self.assertEqual(public_wait(metadata),dict(seconds=950,event="JobQueued",delayed=2))
+        for invalid in (True,"private",0,1,4,50):
+            output=public_wait(dict(metadata,diagnostics=json.dumps(dict(importwait=[950,"JobQueued",invalid]))))
+            self.assertEqual(output,dict(seconds=950,event="JobQueued"))
+        for stages in ("status,import,verify",None,False):
+            self.assertNotIn("delayed",public_wait(dict(metadata,pipelinestages=stages)))
+        self.assertNotIn("delayed",public_wait(dict(metadata,diagnostics=json.dumps(dict(importwait=[880,"JobQueued",2])))))
+
     def test_only_confirmed_intervals_crossing_a_full_hour(self):
         cursor={}
         record(cursor,[event(30,60),event(0,40),event(50,65),event(75,3599.999)])
