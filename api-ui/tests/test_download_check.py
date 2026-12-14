@@ -244,6 +244,45 @@ class DownloadCheckTests(TestCase):
         for child in self.package.members:
             self.assertEqual(child.saved("inventory.json")["revisions"],expected)
 
+    def test_large_mail_parent_preserves_two_complete_listings_and_dispatch_observation(self):
+        from trial_import import verify_before_dispatch
+        self.mail_package()
+        for row in self.rows:
+            row["parentcount"]=11867
+        calls=[]
+        def page(url):
+            root,query=url.split("?")
+            self.assertTrue(root.endswith("/items/folder/children"))
+            self.assertNotIn("downloadUrl",query)
+            n=int(query.split("=")[-1]) if query.startswith("page=") else 0
+            calls.append(n)
+            data=dict(value=self.source.items[n::12])
+            if n<11:
+                data["@odata.nextLink"]=root+"?page="+str(n+1)
+            return data
+        self.source.metadata=page
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        verify_before_dispatch(self.source,self.package.members,self.progress)
+        self.assertEqual(calls,list(range(12))*3)
+        self.assertEqual(self.work["mailcheck"],dict(requests=12,eligible=100,matched=97))
+        for field in ("sourcecheck","downloadcheck"):
+            self.assertEqual(self.work[field],dict(requests=12,matched=100))
+        self.assertEqual(len(self.version_calls()),3)
+        self.assertEqual(len(set(self.source.opened)),100)
+
+    def test_large_mail_buffer_needs_the_same_density_and_bounds(self):
+        self.mail_package()
+        rows={r["id"]:r for r in self.rows}
+        for row in self.rows:
+            row["parentcount"]=11867
+        self.assertFalse(download_check.candidates(rows,{}))
+        self.assertEqual(len(download_check.candidates(rows,{},expand=True)),100)
+        resumed={str(i):"staged" for i in range(5)}
+        self.assertFalse(download_check.candidates(rows,resumed,expand=True))
+        for row in self.rows:
+            row["path"]="dir/file.txt"
+        self.assertFalse(download_check.candidates(rows,{},expand=True))
+
     def test_84_remaining_mail_files_still_fit_two_complete_eight_page_checks(self):
         self.mail_package()
         for row in self.rows:

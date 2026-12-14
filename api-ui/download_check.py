@@ -3,7 +3,7 @@ from collections import Counter, defaultdict
 from urllib.error import HTTPError
 
 from checkpoint import BLOCK
-from dispatch_check import folder_items, grouped, MIN_PER_PAGE
+from dispatch_check import folder_items, grouped, large_mail, MAIL_PAGES, MIN_PER_PAGE, NORMAL_PAGES, PAGE_SIZE
 from source_inventory import GRAPH, read_revisions, revision_author, segment, utc_instant, validate_drive
 
 # Bounded independently of the Azure host and package byte target.
@@ -38,7 +38,8 @@ def candidates(scanned, resumed, *, blocks=False, expand=False):
         parent = row.get("deltaparent")
         count = row.get("parentcount")
         if (key in resumed or not parent or row.get("serial") or not row.get("etag")
-                or type(count) is not int or not MIN_PER_PAGE <= count <= 8 * 999 or len(row["versions"]) != 1):
+                or type(count) is not int or count<MIN_PER_PAGE or len(row["versions"]) != 1
+                or (count>NORMAL_PAGES*PAGE_SIZE and not (expand and not blocks and large_mail(row)))):
             continue
         size = row["versions"][0]["bytes"]
         if type(size) is not int:
@@ -55,7 +56,7 @@ def candidates(scanned, resumed, *, blocks=False, expand=False):
         selected[key] = parent
         groups[parent] += 1
     return {key for key,parent in selected.items() if groups[parent] >= MIN_PER_PAGE
-            and scanned[key]["parentcount"] <= 999 * (groups[parent] // MIN_PER_PAGE)}
+            and scanned[key]["parentcount"] <= PAGE_SIZE * (groups[parent] // MIN_PER_PAGE)}
 
 
 def read(child, reader, row, observed=None, *, blocks=None):
@@ -154,18 +155,18 @@ def published_versions(package,reader,scanned,buffered,listing=None):
     (parent,extension),rows=max(groups.items(),key=lambda entry:len(entry[1]))
     kind=version_counter(extension)
     count=max(row["parentcount"] for row in rows.values())
-    # A quota pause may leave 64–191 files in a previously dense folder.
-    # Use the same minimum density as the bounded buffer selection. The
-    # eight-page maximum and three independent version reads still apply.
-    pages=min(8,len(rows)//MIN_PER_PAGE)
-    if len(rows)<64 or not len(rows)<=count<=999*pages:
+    # Keep the original three independent reads and density requirement.
+    # Larger mail folders use only metadata fields, never signed locations.
+    large=kind=="mailcheck" and count>NORMAL_PAGES*PAGE_SIZE
+    pages=min(MAIL_PAGES if large else NORMAL_PAGES,len(rows)//MIN_PER_PAGE)
+    if len(rows)<64 or not len(rows)<=count<=PAGE_SIZE*pages:
         return {}
     drive=package.state["sourcedrive"]
     stats=dict(requests=0)
     fields="id,eTag,file,folder,package,size,remoteItem,publication,lastModifiedBy,lastModifiedDateTime,name,parentReference"
     # Leave room for the original projection if the provider rejects
     # selecting temporary locations on the first listing request.
-    extended=kind=="mailcheck" and listing is not None and count<=999*(pages-1)
+    extended=not large and kind=="mailcheck" and listing is not None and count<=PAGE_SIZE*(pages-1)
     items=folder_items(reader,drive,parent,rows,pages,stats,
                        fields+(",sharepointIds,@microsoft.graph.downloadUrl" if extended else ""))
     if extended and not items and stats["requests"]==1:

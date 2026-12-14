@@ -6,7 +6,16 @@ from urllib.error import HTTPError
 from source_inventory import GRAPH, children_page, segment
 
 MIN_PER_PAGE = 8
+NORMAL_PAGES = 8
+MAIL_PAGES = 16
+PAGE_SIZE = 999
 PUBLICATION_AGE = 1
+
+
+def large_mail(row):
+    count=row.get("parentcount")
+    return (type(count) is int and NORMAL_PAGES*PAGE_SIZE<count<=MAIL_PAGES*PAGE_SIZE
+            and row.get("path","").casefold().endswith(".eml"))
 
 
 def publication_group(source,drive,progress,chosen):
@@ -84,15 +93,25 @@ def grouped(reader,members,progress,*,after_download=False,observations=None):
             groups[(state["sourcedrive"],parent)][key]=(index,row["etag"])
     stats={"requests":0,"matched":0}
     checked=set()
+    trusted=(progress.get("sync",{}).get("mode")=="current"
+             and all(child.state.get("trustImport") is True for child in members))
     for (drive,parent),expected in sorted(groups.items(),key=lambda entry:-len(entry[1])):
-        # A soft pause can leave only a fraction of a dense group downloaded.
-        limit=min(8-stats["requests"],len(expected)//(4 if after_download else MIN_PER_PAGE))
-        if not limit:
+        if stats["requests"]>=MAIL_PAGES or len(expected)<(4 if after_download else MIN_PER_PAGE):
             break
+        # A pause can leave only a fraction of a dense group. Extend the
+        # request budget only for enough trusted mail in this exact parent.
+        counts=[rows[key].get("parentcount") for key in expected]
+        pages=NORMAL_PAGES
+        density=4 if after_download else MIN_PER_PAGE
+        if trusted and len(expected)>=MIN_PER_PAGE*(NORMAL_PAGES+1):
+            large=sum(large_mail(rows[key]) for key in expected)
+            if large and all(type(n) is int and n<=PAGE_SIZE*(large//MIN_PER_PAGE) for n in counts):
+                pages=MAIL_PAGES
+                density=MIN_PER_PAGE
+        limit=min(pages-stats["requests"],len(expected)//density)
         # A previous parent lookup supplies a cost hint only. Old checkpoints
         # and large folders stay on direct checks without a discovery request.
-        counts=[rows[key].get("parentcount") for key in expected]
-        if not all(type(count) is int and len(expected)<=count<=999*limit for count in counts):
+        if limit<=0 or not all(type(count) is int and len(expected)<=count<=PAGE_SIZE*limit for count in counts):
             continue
         sizes={k:rows[k]["versions"][0]["bytes"] for k in expected} if after_download else None
         checked.update(matches(reader,drive,parent,expected,limit,stats,sizes,observations))
@@ -129,7 +148,7 @@ def folder_items(reader,drive,parent,expected,limit,stats,fields):
     """Only return requested identities from a complete, unambiguous listing."""
     base=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(parent)
     root=base+"/children"
-    url=root+"?$select="+fields+"&$top=999"
+    url=root+"?$select="+fields+"&$top="+str(PAGE_SIZE)
     seen=set()
     found={}
     try:

@@ -114,6 +114,36 @@ class DispatchCheckTests(TestCase):
         self.assertEqual(self.work["sourcecheck"],dict(requests=1,matched=19))
         self.assertEqual(self.source.metadata.call_count,181)
 
+    def test_large_mail_folder_limits_and_fallback_for_partial_or_changed_members(self):
+        self.progress["sync"]=dict(mode="current")
+        for member,row in zip(self.members,self.progress["batch"]["documents"]):
+            member.state["trustImport"]=True
+            row.update(parentcount=11867,path=row["id"]+".eml")
+        pages=[]
+        def fetch(url):
+            if "/children?" in url:
+                pages.append(url)
+                return {"value":self.items[:99],"@odata.nextLink":self.next+str(len(pages))} if len(pages)==1 else {
+                    "value":[],"@odata.nextLink":self.next+str(len(pages))}
+            return self.items[int(url.split("/items/")[1].split("?")[0])]
+        self.source.metadata.side_effect=fetch
+        verify_before_dispatch(self.source,self.members,self.progress)
+        self.assertEqual(self.work["sourcecheck"],dict(requests=16,matched=0))
+        self.assertEqual(self.source.metadata.call_count,16+len(self.items))
+        for row in self.progress["batch"]["documents"]:
+            row["parentcount"]=15985
+        verify_before_dispatch(self.source,self.members,self.progress)
+        self.assertEqual(self.work["sourcecheck"],dict(requests=0,matched=0))
+        for row in self.progress["batch"]["documents"]:
+            row["parentcount"]=11867
+        self.members[3].state["trustImport"]=False
+        verify_before_dispatch(self.source,self.members,self.progress)
+        self.assertEqual(self.work["sourcecheck"],dict(requests=0,matched=0))
+        self.members[3].state["trustImport"]=True
+        self.source.metadata.side_effect=[{"value":self.items[:-1]},dict(eTag="new")]
+        with self.assertRaisesRegex(TrialError,"SourceChangedSincePreview"):
+            verify_before_dispatch(self.source,self.members,self.progress)
+
     def test_incomplete_listing_obeys_request_budget_and_never_approves_partial_hits(self):
         pages=[]
         def fetch(url):
