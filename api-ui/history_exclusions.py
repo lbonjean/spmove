@@ -5,6 +5,7 @@ from time import monotonic
 from uuid import UUID
 
 from trial_import import TrialError
+import job_control
 
 
 BINDING=("submitter","sourcetenant","sourcesite","sourcedrive","desttenant","destsite","destdrive")
@@ -21,6 +22,7 @@ def latest(job):
                 or state.get("sync") not in ("current","history")
                 or not all(state.get(key) and state[key]==job.state.get(key) for key in BINDING)):
             continue
+        state=job_control.control_state(state)
         if container.name!="spmove-job-"+str(UUID(state["job"])):
             raise TrialError("InvalidPriorCopy")
         ended=datetime.fromisoformat(state["ended"])

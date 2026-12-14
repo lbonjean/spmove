@@ -7,7 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, unquote
 
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 
 import copy_timing
 from copy_pressure import width
@@ -18,6 +18,7 @@ import history_packages
 import history_snapshot
 from parser_trial import prepare_history
 import import_clock
+import job_gate
 import graph_metadata
 import library_document
 import library_package
@@ -90,9 +91,20 @@ def promote(job, cursor):
     except ResourceNotFoundError:
         if cursor["prior"] is not None:
             raise TrialError("DeltaCheckpointChanged") from None
+    if gate := job_gate.of(job):
+        gate.completing("completed", promote=True)
     kwargs = (dict(overwrite=True,etag=cursor["prior"],match_condition=MatchConditions.IfNotModified)
               if cursor["prior"] is not None else dict(overwrite=False))
-    blob.upload_blob(json.dumps(value).encode(), **kwargs)
+    try:
+        blob.upload_blob(json.dumps(value).encode(), **kwargs)
+    except (ResourceExistsError, ResourceModifiedError):
+        # A retry of the original conditional write can race a lost response.
+        try:
+            if json.loads(blob.download_blob().readall()) == value:
+                return True
+        except ResourceNotFoundError:
+            pass
+        raise TrialError("DeltaCheckpointChanged") from None
     return True
 
 
@@ -132,6 +144,7 @@ def read_delta(source, drive, cursor, *, files=None):
 
 
 def resolve_page(job, cursor, progress):
+    job_gate.check(job, force=True)
     source, drive = job.source(), job.state["sourcedrive"]
     history = cursor["mode"]=="history" and job.state.get("sync")=="history"
     current=cursor["mode"]=="current" and job.state.get("sync")=="current"
@@ -185,6 +198,7 @@ def resolve_page(job, cursor, progress):
         if history:
             files = history_snapshot.observe(reader,drive,files,events)
         for index in range(0,len(items),4):
+            job_gate.check(job)
             group=items[index:index+4]
             if pressure and vars(pressure).get("source_yield_until",0)>time.time() and not pressure.status:
                 # Cached delta files whose parents are known need no further request.
@@ -223,6 +237,7 @@ def resolve_page(job, cursor, progress):
                 return revisions(reader,drive,row,"history")
 
             for index in range(0,len(documents),4):
+                job_gate.check(job)
                 group = documents[index:index+4]
                 histories = pool.map(read_history,group)
                 for row,versions in zip(group,histories):
@@ -280,6 +295,7 @@ def apply_folders(job, progress, deadline, save):
 
     with graph_metadata.readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
         for index in range(batch.get("processed",0),len(batch["folders"]),4):
+            job_gate.check(job)
             if time.monotonic() >= deadline or paused():
                 job.checkpoint(progress)
                 report(save,progress)
@@ -385,6 +401,7 @@ def close_results(job,cursor,batch,outcomes,warnings):
 
 
 def run(job, save):
+    job_gate.check(job, force=True)
     claim_destination(job.blobs,job.state)
     if job.state.get("sealedpackage"):
         from parser_trial import continue_parser
@@ -499,6 +516,7 @@ def run(job, save):
             # A folder-only continuation still requires the normal metadata pass.
             continue
         for position, row in enumerate(batch["documents"]):
+            job_gate.check(job)
             if time.monotonic() >= deadline:
                 report(save,progress)
                 job.continue_ready = "package" not in progress
@@ -570,5 +588,28 @@ def run(job, save):
         progress.update(outcomes={}, warnings={}, folders={"":progress["folders"][""]})
         job.checkpoint(progress)
         report(save,progress)
-    advanced = promote(job,cursor)
+    finish(job, progress, save)
+
+
+def finish(job, progress, save):
+    """Replay only the final conditional checkpoint after an interrupted completion."""
+    cursor = progress["sync"]
+    if "end" not in cursor or any(key in progress for key in ("pipeline", "batch", "package")):
+        raise TrialError("IncompleteDelta")
+    gate = job_gate.of(job)
+    if gate and gate.value["status"] != "completing":
+        gate.check(force=True)
+        if (gate.value["pending"] or cursor.get("withheldImports") or cursor.get("withheldDispatches")
+                or job.state.get("unconfirmed") not in (None, "", "0")):
+            report(save, progress, "review", checkpoint="retained", error="ImportConfirmationRequired",
+                   remaining="unknown")
+            return
+    try:
+        advanced = promote(job,cursor)
+    except TrialError as error:
+        if not gate or gate.value["status"] != "completing" or error.code != "DeltaCheckpointChanged":
+            raise
+        gate.rejected_checkpoint()
+        save("failed", **gate.value["result"]["changes"])
+        return
     report(save,progress,"completed",checkpoint="saved" if advanced else "retained")

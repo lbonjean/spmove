@@ -10,6 +10,8 @@ param sourceSiteId string
 param storageOperatorIp string = ''
 param deployRbac bool = false
 param deploySecrets bool = false
+@description('Enable job actions only after all older consumers have drained and the instance is reconciled.')
+param enableJobActions bool = false
 @description('Keep one billed Flex instance ready on each queue from coordination through import. Disable after the transfer.')
 param warmTransfer bool = false
 @description('Use RollingUpdate for compatible Worker releases that can share queue and checkpoint formats.')
@@ -25,6 +27,11 @@ var trial = 'spmove-${suffix}'
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
   name: 'id-${trial}'
   location: location
+}
+// This identity proves SWA sign-in only. It receives no Worker or storage permissions.
+resource swaIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-swa-${trial}'
+  location: staticSiteLocation
 }
 resource network 'Microsoft.Network/virtualNetworks@2024-05-01' = {
   name: 'vnet-${trial}'
@@ -211,6 +218,8 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'AzureWebJobsStorage__credential', value: 'managedidentity' }
         { name: 'AzureWebJobsStorage__clientId', value: identity.properties.clientId }
         { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
+        { name: 'SPMOVE_INSTANCE', value: instance }
+        { name: 'SPMOVE_JOB_ACTIONS', value: string(enableJobActions) }
         { name: 'SOURCE_TENANT_ID', value: sourceTenantId }
         { name: 'SOURCE_CLIENT_ID', value: sourceClientId }
         { name: 'SOURCE_SITE_ID', value: sourceSiteId }
@@ -228,15 +237,51 @@ resource swa 'Microsoft.Web/staticSites@2024-04-01' = {
   name: 'swa-${trial}'
   location: staticSiteLocation
   sku: { name: 'Standard', tier: 'Standard' }
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${swaIdentity.id}': {} }
+  }
   properties: {}
+}
+resource swaSettings 'Microsoft.Web/staticSites/config@2024-04-01' = {
+  parent: swa
+  name: 'appsettings'
+  properties: {
+    DESTINATION_DELEGATED_CLIENT_ID: destinationDelegatedClientId
+    OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID: swaIdentity.properties.clientId
+  }
 }
 resource backend 'Microsoft.Web/staticSites/linkedBackends@2024-04-01' = {
   parent: swa
   name: 'worker'
   properties: { backendResourceId: worker.id, region: location }
 }
+// Linking creates the platform provider. Read its own registration after the link
+// instead of substituting the Entra app ID used for browser sign-in.
+resource linkedAuth 'Microsoft.Web/sites/config@2025-03-01' existing = {
+  parent: worker
+  name: 'authsettingsV2'
+}
+module backendProtection 'modules/linked-backend-auth.bicep' = {
+  name: 'linked-auth-${trial}'
+  params: {
+    workerName: worker.name
+    linkedClientId: linkedAuth.properties.identityProviders.azureStaticWebApps.registration.clientId
+  }
+  dependsOn: [backend]
+}
+output deployedInstance string = instance
+output subscriptionId string = subscription().subscriptionId
 output destinationTenantId string = tenant().tenantId
+output delegatedClientId string = destinationDelegatedClientId
 output workerPrincipalId string = identity.properties.principalId
 output workerClientId string = identity.properties.clientId
+output workerIdentityResourceId string = identity.id
+output swaPrincipalId string = swaIdentity.properties.principalId
+output swaClientId string = swaIdentity.properties.clientId
+output swaIdentityResourceId string = swaIdentity.id
+output staticSite string = swa.name
+output functionName string = worker.name
+output storageAccount string = storage.name
 output siteHostname string = swa.properties.defaultHostname
 output vaultUri string = vault.properties.vaultUri

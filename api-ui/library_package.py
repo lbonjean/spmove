@@ -221,6 +221,7 @@ def verify_member(child):
 
 
 def start(job, progress, rows, *, limit=None,skip_existing=False):
+    from job_gate import check
     minimum=1 if limit is not None else 2
     if len(rows) < minimum:
         return False
@@ -231,6 +232,7 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
         probe=absence_probe(job,rows,progress["folders"])
 
     def absent(row):
+        check(job)
         if row["id"] in progress["outcomes"] or (probe and planning_paused(job)):
             return False
         parent = row["path"].rpartition("/")[0]

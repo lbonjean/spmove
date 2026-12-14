@@ -289,6 +289,7 @@ def parent_target(job, progress, path):
 
 def prepare_folders(job, frozen, progress, save, deadline, reader):
     from source_inventory import GRAPH, segment
+    from job_gate import check
     cursor = progress["copy"]
     if "" not in progress["folders"]:
         root = job.optional_item("")
@@ -305,6 +306,7 @@ def prepare_folders(job, frozen, progress, save, deadline, reader):
         columns = {}
         folder_metadata.warning(progress["warnings"], "", "*", "schema", "DestinationFolderSchemaUnavailable")
     while cursor["folders"] < frozen["folders"]:
+        check(job, force=True)
         offset = cursor["folders"]
         rows = job.saved(f"inventory/folders/{offset}.json")["rows"]
         if len(rows) != min(frozen["pageSize"], frozen["folders"] - offset):
@@ -352,6 +354,7 @@ def archive(job, progress, kind, offset):
 
 
 def copy(job, frozen, progress, save, reader):
+    from job_gate import check
     deadline = time.monotonic() + 100
     progress["inline"] = True
     cursor = progress.setdefault("copy", dict(documents=0, folders=0, created=0, skipped=0,
@@ -360,12 +363,14 @@ def copy(job, frozen, progress, save, reader):
         return
     outcomes = progress.setdefault("outcomes", {})
     while cursor["documents"] < frozen["documents"]:
+        check(job, force=True)
         offset = cursor["documents"]
         rows = job.saved(f"inventory/documents/{offset}.json")["rows"]
         if len(rows) != min(frozen["pageSize"], frozen["documents"] - offset):
             raise TrialError("IncompleteEnumeration")
         rows = selected_rows(rows, job.state["versionmode"])
         for position, row in enumerate(rows):
+            check(job)
             if "package" in progress:
                 if not library_package.advance(job, progress):
                     job.summary(save, frozen, progress)

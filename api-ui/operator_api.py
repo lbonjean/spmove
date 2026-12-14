@@ -1,22 +1,22 @@
 """Authenticated UI endpoints for the two-site trial behind the linked SWA backend."""
-import base64
-from datetime import datetime
 from time import time
-from publication_rate import rates
-from import_clock import public_hour, public_idle, public_wait
 import json
 import os
 import urllib.error
 from urllib.parse import quote, unquote, urlsplit
-from uuid import UUID, uuid4
+from uuid import UUID, uuid4, uuid5
 
 import azure.functions as func
-from azure.core.exceptions import ResourceModifiedError, ResourceNotFoundError
+from azure.core.exceptions import AzureError, ResourceModifiedError, ResourceNotFoundError
 
 from job_worker import clients
+import job_control
+import job_index
+import job_overview
+from operator_identity import verified_operator
+from job_summary import transfer_snapshot
 import inventory_cancel
 import package_continuation
-import failure_index
 import transfer_limits
 from source_inventory import GRAPH, SourceGraph, segment
 from trial_import import Trial, TrialError
@@ -32,24 +32,6 @@ ui = func.Blueprint()
 def response(data, status=200):
     return func.HttpResponse(json.dumps(data), status_code=status, mimetype="application/json",
                              headers={"Cache-Control": "no-store"})
-
-
-def operator(req, policy):
-    encoded = req.headers.get("X-MS-CLIENT-PRINCIPAL", "")
-    try:
-        principal = json.loads(base64.b64decode(encoded, validate=True))
-    except (ValueError, UnicodeError):
-        raise PermissionError from None
-    if not isinstance(principal, dict) or principal.get("identityProvider") != "aad":
-        raise PermissionError
-    account = policy["operators"].get(principal.get("userId", ""))
-    if (not account or "authenticated" not in principal.get("userRoles", [])
-            or principal.get("userDetails", "").casefold() != account["upn"].casefold()
-            or account["tenant"] != os.environ["DESTINATION_TENANT_ID"]):
-        raise PermissionError
-    if req.method == "POST" and req.headers.get("Origin") != policy["origin"]:
-        raise PermissionError
-    return account
 
 
 def libraries(graph, site):
@@ -103,9 +85,13 @@ def confirm_library(blobs, credential, account, policy, data):
     control = blobs.get_container_client("spmove-job-" + job)
     with control.acquire_lease(lease_duration=60) as lease:
         props = control.get_container_properties()
-        state = props.metadata
-        if state.get("kind") != "library" or state.get("submitter") != account["id"]:
+        state = job_control.control_state(props.metadata)
+        if (state.get("kind") != "library" or state.get("job") != job
+                or state.get("submitter") != account["id"]):
             raise PermissionError
+        decision = job_control.load(blobs, state)
+        if decision["stop"] or decision["archived"]:
+            raise job_control.Conflict
         trial = LibraryJob(state, blobs, credential)
         selection = trial.saved("selection.json")
         delegated_source, delegated_destination, sites = verified_sites(blobs, account, policy, selection)
@@ -140,8 +126,9 @@ def confirm_library(blobs, credential, account, policy, data):
         from library_batches import accepts
         if not accepts(frozen, trial.settings(), state["versionmode"]):
             raise ValueError("De versie-instellingen zijn gewijzigd. Maak een nieuwe preview.")
+        job_control.confirm(blobs, state)
         claim_destination(blobs, state)
-        control.set_container_metadata(dict(state, phase="requested"), lease=lease, etag=props.etag,
+        control.set_container_metadata(job_control.control_record(dict(state, phase="requested")), lease=lease, etag=props.etag,
                                        match_condition=MatchConditions.IfNotModified)
     return {"job":job}
 
@@ -149,7 +136,7 @@ def confirm_library(blobs, credential, account, policy, data):
 def pilot_issue(blobs, credential, account, job):
     """Only the submitter can request a single mismatched pilot file."""
     key = str(UUID(job))
-    state = blobs.get_container_client("spmove-job-" + key).get_container_properties().metadata
+    state = job_control.control_state(blobs.get_container_client("spmove-job-" + key).get_container_properties().metadata)
     if (state.get("job") != key or state.get("submitter") != account["id"] or state.get("kind") != "library"
             or state.get("phase") != "completed" or state.get("failed") != "1"
             or not state.get("limit","").isdecimal() or not 1 <= int(state["limit"]) <= 10):
@@ -170,54 +157,33 @@ def pilot_issue(blobs, credential, account, job):
                 userModified=bool((info.get("lastModifiedBy") or {}).get("user")))
 
 
-def flow_pause(metadata):
-    try:
-        pause=json.loads(metadata.get("diagnostics","{}"))["flowpause"]
-        if pause in ("shared","source","destination"):
-            return pause
-    except (ValueError,TypeError,KeyError):
-        pass
-    return None
-
-
-def verification_counts(metadata):
-    try:
-        counts=json.loads(metadata.get("diagnostics","{}"))["verifyprogress"]
-        checked,total,finished=counts
-        if all(type(n) is int for n in counts) and 0<=finished<=checked<=total<=4000 and total:
-            return dict(checked=checked,total=total,finished=finished)
-    except (ValueError,TypeError,KeyError):
-        pass
-    return None
-
-
-def transfer_snapshot(metadata):
-    """Return only totals by fixed stage from one existing coordinator sample."""
-    if not metadata.get("downloadsample") or metadata.get("phase")!="preparing":
-        return None
-    try:
-        stages=metadata["pipelinestages"].split(",")
-        diagnostics=json.loads(metadata["diagnostics"])
-        files=diagnostics["packagefiles"]
-        sizes=diagnostics["packagebytes"]
-        if (not isinstance(files,list) or not isinstance(sizes,list)
-                or not 1<=len(stages)<=16 or len(files)!=len(stages) or len(sizes)!=len(stages)):
-            return None
-        totals={key:dict(packages=0,files=0,bytes=0)
-                for key in ("download","package","prepared","import","status","verify")}
-        for stage,count,size in zip(stages,files,sizes,strict=True):
-            if type(count) is not int or not 1<=count<=249 or type(size) is not int or size<0:
-                return None
-            row=totals[{"ready":"package","readback":"verify"}.get(stage,stage)]
-            row["packages"]+=1
-            row["files"]+=count
-            row["bytes"]+=size
-            if row["bytes"]>2**53-1:
-                return None
-        held=(diagnostics.get("selection") or {}).get("folderhold") is True
-        return dict(stages=totals,folderhold=held and bool(totals["import"]["packages"] or totals["status"]["packages"]))
-    except (ValueError,TypeError,KeyError,AttributeError):
-        return None
+def manage_job(blobs, account, policy, action, data):
+    """Authorize against the actual parent. Decisions are independent of its Worker lease."""
+    if not job_control.enabled():
+        raise job_index.Unavailable
+    state, decision = job_overview.authorize(blobs, account, policy, data.get("job"), supervision=True)
+    if action == "cancel" and set(data) == {"job"}:
+        if state["submitter"].lower() != account["id"]:
+            raise PermissionError
+        key = str(uuid5(UUID(state["job"]), "cancel-inventory"))
+        revision = decision["revision"]
+    else:
+        fields = {"job", "revision", "key"}
+        if action == "archive":
+            fields.add("archived")
+            if type(data.get("archived")) is not bool:
+                raise ValueError("Kies of je de opdracht wilt archiveren.")
+            if not data["archived"]:
+                action = "unarchive"
+        if (set(data) != fields or not job_index.identifier(data["key"])
+                or type(data["revision"]) is not int or data["revision"] < 0):
+            raise ValueError("Ongeldig verzoek. Vernieuw de opdrachten.")
+        key, revision = data["key"], data["revision"]
+    value = job_control.decide(blobs, state, action=action, actor=account["id"], key=key, revision=revision)
+    job_overview.refresh_job(blobs, state["job"])
+    phase = job_control.phase(state, value)
+    return response(dict(job=state["job"], phase=phase, revision=value["revision"], archived=value["archived"]),
+                    202 if phase == "stopping" else 200)
 
 
 @ui.route(route="operator/{action}", methods=["GET", "POST"], auth_level=func.AuthLevel.ANONYMOUS)
@@ -225,81 +191,41 @@ def operator_route(req: func.HttpRequest):
     try:
         with clients() as (blobs, credential):
             policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
-            account = operator(req, policy)
+            account = verified_operator(blobs, req, policy)
             action = req.route_params["action"]
-            if req.method == "GET" and action == "jobs":
-                out = []
-                for row in blobs.list_containers(name_starts_with="spmove-job-", include_metadata=True):
-                    m = row.metadata
-                    if m.get("submitter") == account["id"] and m.get("kind") != "library-document":
-                        item = {k: unquote(m.get(k,"")) if k in ("file", "sourcename", "destname") else m.get(k) for k in (
-                            "job","file","phase","kind","sync","deleted","checkpoint","sourcename","destname","versionmode","limit","selected","available",
-                            "currentbytes","currentcompatible","selectedbytes","writtenbytes","versioncount","foldercount","compatible","scanned","created","updated",
-                            "skipped","conflicted","failed","notebookfailed","warnings","fieldwarnings","cleaned","revisions","differences","mapped","fallback","operation","error",
-                            "metadataonly","metadatabytes","sampledstopped","sampled","importactive","importlimit","importwaiting","downloaddepth","downloadfiles","downloadready","downloadempty","downloadsample",
-                            "scannedfolders","stage","retryafter","itemhint","sourcedrive","previouslyclosed")}
-                        if (m.get("kind") == "library" and m.get("phase") in (*inventory_cancel.INVENTORY, "preview")
-                                and inventory_cancel.requested(blobs, m["job"])):
-                            item["phase"] = "cancelled" if m["phase"] == "preview" else "cancelling"
-                        if (m.get("kind")=="library" and m.get("sync") in ("current","changes","history")
-                                and m.get("phase") in ("requested","preparing")):
-                            item["limits"]=transfer_limits.load(blobs,m["job"])[0]
-                            stages=(m.get("pipelinestages") or "").split(",")
-                            item["downloadactive"]=stages.count("download")
-                            item["packaging"]=stages.count("package")
-                            if snapshot:=transfer_snapshot(m):
-                                item["transfer"]=snapshot
-                            if m.get("downloadsample") and (pause:=flow_pause(m)):
-                                item["flowpause"]=pause
-                            item["uploading"]=stages.count("import")
-                            item["submitted"]=stages.count("status")
-                            if not item["submitted"] and not item["uploading"] and (idle:=public_idle(m)):
-                                item["importidle"]=idle
-                            if item["submitted"] and (wait:=public_wait(m)):
-                                item["importwait"]=wait
-                            item["awaitingverification"]=stages.count("readback")
-                            if "verify" in stages:
-                                item["verification"]=verification_counts(m)
-                        if package_continuation.eligible(m):
-                            item["continueRemaining"]=True
-                        if package_continuation.status_eligible(m):
-                            item["continueStatus"]=True
-                        if m.get("unconfirmed"):
-                            item["unconfirmed"]=m["unconfirmed"]
-                        if m.get("withheldslots"):
-                            item["withheldslots"]=m["withheldslots"]
-                            item["withheldfiles"]=m["withheldfiles"]
-                        if (m.get("phase") in ("preparing","completed") or item.get("continueRemaining")) and m.get("sync"):
-                            now = datetime.fromisoformat(m["ended"]).timestamp() if m.get("ended") else time()
-                            item.update(rates(m,int(now)))
-                            if info:=public_hour(m):
-                                item["servicehour"]=info
-                            if failure:=failure_index.public_issue(m):
-                                item["packageissue"]=failure
-                            if causes:=failure_index.public_causes(m):
-                                item["reportedcauses"]=causes
-                        item["lastchange"] = row.last_modified.isoformat()
-                        out.append(item)
-                return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})
-            if req.method != "POST" or action not in ("continue", "limits", "sync", "pilot-issue", "cancel", "counts", "libraries", "grants", "submit", "preview", "confirm"):
+            if req.method == "GET" and action in ("jobs", "all-jobs"):
+                return response(job_overview.list_jobs(blobs, account, policy, action, req.params))
+            if req.method != "POST" or action not in ("continue", "limits", "sync", "pilot-issue", "cancel", "stop", "archive", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
+            if not isinstance(data, dict):
+                raise ValueError("Ongeldige invoer.")
+            if action in ("stop", "archive", "cancel"):
+                return manage_job(blobs, account, policy, action, data)
+            if action in ("continue", "limits", "pilot-issue", "confirm"):
+                state, decision = job_overview.authorize(blobs, account, policy, data.get("job"))
+                if action != "pilot-issue" and (decision["stop"] or decision["archived"]):
+                    raise job_control.Conflict
             if action == "continue":
                 try:
-                    return response(package_continuation.continue_remaining(blobs,credential,account,data),202)
+                    result = package_continuation.continue_remaining(blobs,credential,account,data)
+                    job_overview.refresh_job(blobs, state["job"])
+                    return response(result, 202)
                 except (TrialError,ResourceModifiedError,ResourceNotFoundError,ValueError,KeyError):
                     return response({"message":"De pakketstatus kon niet veilig worden bevestigd. Vernieuw de opdracht."},409)
             if action == "limits":
                 try:
-                    return response(transfer_limits.update(blobs,account,data))
+                    result = transfer_limits.update(blobs,account,data)
+                    job_overview.refresh_job(blobs, state["job"])
+                    return response(result)
                 except ResourceModifiedError:
                     return response({"message":"De instellingen zijn intussen gewijzigd. Vernieuw de opdracht."},409)
             if action == "pilot-issue":
                 return response(pilot_issue(blobs, credential, account, data["job"]))
-            if action == "cancel":
-                return response(inventory_cancel.request_stop(blobs, account, data), 202)
             if action == "confirm":
-                return response(confirm_library(blobs, credential, account, policy, data), 202)
+                result = confirm_library(blobs, credential, account, policy, data)
+                job_overview.refresh_job(blobs, state["job"])
+                return response(result, 202)
             limits = None
             if action == "sync" and isinstance(data,dict) and "limits" in data:
                 limits = transfer_limits.validate(data.pop("limits"))
@@ -342,7 +268,7 @@ def operator_route(req: func.HttpRequest):
                      "sourcetenant":os.environ["SOURCE_TENANT_ID"], "desttenant":os.environ["DESTINATION_TENANT_ID"],
                      "sourceclient":os.environ["SOURCE_CLIENT_ID"], "destclient":os.environ["AZURE_CLIENT_ID"],
                      "job": str(uuid4()), "upn": account["upn"],
-                     "submitter": account["id"], "phase": "requested"}
+                     "submitter": account["id"], "instance":account["instance"], "phase": "requested"}
             trial = Trial(state, blobs, credential)
             # Delegated ownership does not prove either unattended identity can read the selected library.
             try:
@@ -385,7 +311,7 @@ def operator_route(req: func.HttpRequest):
                     if limits is not None:
                         transfer_limits.save(blobs,state["job"],limits)
                     claim_destination(blobs,state)
-                blobs.create_container("spmove-job-" + state["job"], metadata=state)
+                job_overview.create_job(blobs, state)
                 return response({"job":state["job"]}, 202)
             name = data["file"].strip()
             parts = name.split("/")
@@ -411,11 +337,19 @@ def operator_route(req: func.HttpRequest):
                 raise PermissionError
             trial.package_user(user, account["id"])
             state.update({k:data[k] for k in ("sourcedrive","destdrive")}, file=quote(item["name"], safe=""), sourceitem=item["id"], encodedfile="yes")
+            for name, drive, choices in (("sourcename","sourcedrive",source_libs), ("destname","destdrive",dest_libs)):
+                label = next((row.get("name") for row in choices if row["id"] == data[drive]), None)
+                if label:
+                    state[name] = quote(label, safe="")
             if policy.get("authorMapJob"):
                 state["authormapjob"] = str(UUID(policy["authorMapJob"]))
             claim_destination(blobs, state)
-            blobs.create_container("spmove-job-" + state["job"], metadata=state)
+            job_overview.create_job(blobs, state)
             return response({"job":state["job"]}, 202)
+    except (job_control.Conflict, job_control.Stopping):
+        return response({"message":"De opdracht of de lijst is intussen gewijzigd. Vernieuw het overzicht."}, 409)
+    except (job_index.Unavailable, job_control.Unavailable):
+        return response({"message":"Het overzicht of de bediening is tijdelijk niet beschikbaar."}, 503)
     except AccessError as error:
         retry_sign_in = error.sign_in or (error.operation == "owner-check" and error.code == "SiteOwnerRequired")
         detail = " · ".join(str(v) for v in (str(error), error.site, error.principal) if v)
@@ -428,6 +362,8 @@ def operator_route(req: func.HttpRequest):
         return response({"message":str(error)[:160]}, 400)
     except (ResourceNotFoundError, KeyError):
         return response({"message":"De configuratie of koppeling ontbreekt."}, 503)
+    except AzureError:
+        return response({"message":"De opslag is tijdelijk niet beschikbaar. Vernieuw het overzicht."}, 503)
     except TrialError as error:
         if error.code == "FullSyncRequired":
             return response({"message":"Voer voor deze bibliotheken eerst een volledige synchronisatie uit."}, 409)
@@ -441,7 +377,7 @@ def session_start(req: func.HttpRequest):
     try:
         with clients() as (blobs, _):
             policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
-            account = operator(req, policy)
+            account = verified_operator(blobs, req, policy)
             data = req.get_json()
             if not isinstance(data, dict) or set(data) != {"source", "destination"}:
                 raise ValueError("Ongeldige sitekeuze.")
@@ -460,7 +396,7 @@ def session_callback(req: func.HttpRequest):
     try:
         with clients() as (blobs, _):
             policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
-            account = operator(req, policy)
+            account = verified_operator(blobs, req, policy)
             # Only the same-origin callback page relays a code. Never accept tokens,
             # identities or callback values from the URL, or return provider errors.
             if len(req.get_body()) > 20000:

@@ -3,38 +3,32 @@ import json
 import os
 import unittest
 from unittest.mock import patch
-from types import SimpleNamespace
-from operator_api import operator, selected
+from operator_api import selected
+from overview_fixture import OWNER, TENANT, configure, login as sign_in, request, Store
+import job_overview
+from uuid import uuid4
 from job_worker import cleanup_due
 from datetime import datetime, timezone, timedelta
 
 
 class BoundaryTests(unittest.TestCase):
     def test_jobs_return_issue_categories_only_for_the_submitter_without_reading_logs(self):
-        from contextlib import nullcontext
-        from unittest.mock import Mock
-        from operator_api import operator_route
-        blobs=Mock()
-        policy=dict(source={},destination={})
-        blobs.get_container_client.return_value.get_container_properties.return_value.metadata={"policy":json.dumps(policy)}
-        def row(owner,reason):
-            return SimpleNamespace(last_modified=datetime.now(timezone.utc),metadata=dict(
-                submitter=owner,job=owner,phase="completed",kind="library",sync="current",failed="2",
-                diagnostics=json.dumps(dict(issue=reason,detail="private path",packageissue=["download","HTTP404",2]))))
-        blobs.list_containers.return_value=[row("mine","RevisionChanged,private path"),row("foreign","HTTP403")]
-        req=SimpleNamespace(method="GET",route_params={"action":"jobs"})
-        with patch("operator_api.clients",return_value=nullcontext((blobs,Mock()))), \
-                patch("operator_api.operator",return_value={"id":"mine"}):
-            response=operator_route.build().get_user_function()(req)
-        self.assertEqual(response.status_code,200)
-        items=json.loads(response.get_body())["jobs"]
-        self.assertEqual(len(items),1)
-        self.assertEqual(items[0]["reportedcauses"],["RevisionChanged"])
-        self.assertEqual(items[0]["packageissue"]["reason"],"HTTP404")
-        for text in ("HTTP403","private","diagnostics","foreign"):
-            self.assertNotIn(text,json.dumps(items))
-        blobs.get_blob_client.assert_not_called()
-        blobs.get_container_client.assert_called_once_with("spmove-ui")
+        blobs = Store(configure(self))
+        principal = sign_in(blobs)
+        for owner, reason in [(OWNER, "RevisionChanged,private path"), (str(uuid4()), "HTTP403")]:
+            blobs.add(owner, sync="current", failed="2", diagnostics=json.dumps(
+                dict(issue=reason, detail="private path", packageissue=["download", "HTTP404", 2])))
+        job_overview.reconcile(blobs, blobs.list_containers())
+        blobs.cost.clear()
+        status, response = request(blobs, principal)
+        self.assertEqual(status, 200)
+        items = response["jobs"]
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]["reportedcauses"], ["RevisionChanged"])
+        self.assertEqual(items[0]["packageissue"]["reason"], "HTTP404")
+        for text in ("HTTP403", "private", "diagnostics", "foreign"):
+            self.assertNotIn(text, json.dumps(items))
+        self.assertEqual(blobs.cost, dict(parent=1, read=3, page=1))
 
     def test_only_aggregate_counts_for_current_sample_reach_the_owner(self):
         from operator_api import transfer_snapshot
@@ -63,17 +57,15 @@ class BoundaryTests(unittest.TestCase):
                        dict(packagebytes=[True]),dict(packagefiles=[0])):
             self.assertIsNone(transfer_snapshot(dict(sample,diagnostics=json.dumps(dict(data,**change)))))
 
-    def test_operator_bound_to_enrolled_identity_and_origin(self):
-        acl = {"operators":{"app-user":{"tenant":"tenant","upn":"luc@example.com","id":"oid"}},"origin":"https://operator.test"}
-        claims={"userId":"app-user","identityProvider":"aad","userDetails":"luc@example.com","userRoles":["authenticated","migrationoperator"]}
-        with patch.dict(os.environ,DESTINATION_TENANT_ID="tenant"):
-            def request(p,origin):
-                headers={"X-MS-CLIENT-PRINCIPAL":base64.b64encode(json.dumps(p).encode()).decode(),"Origin":origin}
-                return SimpleNamespace(method="POST",headers=headers)
-            self.assertEqual(operator(request(claims,acl["origin"]),acl)["id"],"oid")
-            for p,origin in [(dict(claims,userId="other"),acl["origin"]),(claims,"https://other.example")]:
-                with self.assertRaises(PermissionError):
-                    operator(request(p,origin),acl)
+    def test_operator_bound_to_current_roles_identity_and_origin(self):
+        blobs = Store(configure(self))
+        principal = sign_in(blobs)
+        job_overview.reconcile(blobs, [])
+        self.assertEqual(request(blobs, principal)[0], 200)
+        for change in (dict(userId="stranger"), dict(userDetails="attacker@example.test"),
+                       dict(userRoles=["authenticated", "migrationoperator"])):
+            self.assertEqual(request(blobs, dict(principal, **change))[0], 403)
+        self.assertEqual(request(blobs, principal, "submit", {}, origin="https://other.invalid")[0], 403)
 
     def test_foreign_sites_and_libraries_rejected(self):
         site="https://test.sharepoint.com/sites/trial"
@@ -97,22 +89,20 @@ class CallbackBoundaryTests(unittest.TestCase):
         from unittest.mock import Mock
         from operator_api import session_callback
         import azure.functions as func
-        policy = {"origin":"https://operator.test", "operators":{
-            "sub":{"id":"operator-id", "upn":"user@example.test", "tenant":"tenant"}}}
-        blobs = Mock()
-        blobs.get_container_client.return_value.get_container_properties.return_value.metadata = {"policy":json.dumps(policy)}
+        policy = configure(self)
+        blobs = Store(policy)
+        identity = sign_in(blobs)
+
         @contextmanager
         def clients():
             yield blobs, Mock()
         headers = {"Content-Type":"application/json", "Origin":origin}
         if principal:
-            headers["X-MS-CLIENT-PRINCIPAL"] = base64.b64encode(json.dumps({
-                "identityProvider":"aad", "userId":"sub", "userDetails":"user@example.test",
-                "userRoles":["authenticated", "migrationoperator"]}).encode()).decode()
+            headers["X-MS-CLIENT-PRINCIPAL"] = base64.b64encode(json.dumps(identity).encode()).decode()
         request = func.HttpRequest("POST", "https://operator.test/api/operator/session/source/callback",
             headers=headers, route_params={"side":"source"}, params={"code":"ignored-query-code"},
             body=raw if raw is not None else json.dumps(payload).encode())
-        with patch.dict(os.environ, DESTINATION_TENANT_ID="tenant"), patch("operator_api.clients",clients), patch(
+        with patch("operator_api.clients",clients), patch(
                 "operator_api.finish_sign_in", side_effect=failure, return_value={
                     "source":"https://src.sharepoint.com/sites/new", "destination":"https://dst.sharepoint.com/sites/new"}) as finish:
             response = session_callback.build().get_user_function()(request)
@@ -170,11 +160,11 @@ class SubmissionTests(unittest.TestCase):
         web="https://target.sharepoint.com/sites/trial"
         source="https://src.sharepoint.com/sites/trial"
         upn="luc@example.com"
-        principal={"userId":"sub","identityProvider":"aad","userDetails":upn,"userRoles":["authenticated"]}
-        policy={"source":source,"destination":web,"origin":"https://operator.test",
-                "operators":{"sub":{"upn":upn,"id":str(uuid.uuid4()),"tenant":"tenant"}}}
-        blobs=Mock()
-        blobs.get_container_client.return_value.get_container_properties.return_value.metadata={"policy":json.dumps(policy)}
+        policy = dict(configure(self), source=source, destination=web)
+        blobs = Store(policy)
+        blobs.create_container = Mock(wraps=blobs.create_container)
+        principal = sign_in(blobs, label=upn)
+
         @contextmanager
         def clients():
             yield blobs, Mock()
@@ -187,7 +177,7 @@ class SubmissionTests(unittest.TestCase):
                     "destination-versioning":{"EffectiveBasePermissions":{"Low":(1<<30) if permission else 0},
                                              "EnableVersioning":True,"EnableMinorVersions":True,"MajorVersionLimit":100},
                     "resolve-submitter":{"LoginName":login}}[op]
-        with patch.dict(os.environ,DESTINATION_TENANT_ID="tenant",SOURCE_SITE_ID="src",SOURCE_TENANT_ID="src",
+        with patch.dict(os.environ,DESTINATION_TENANT_ID=TENANT,SOURCE_SITE_ID="src",SOURCE_TENANT_ID="src",
                         SOURCE_CLIENT_ID="id",SOURCE_CLIENT_SECRET="fixture",AZURE_CLIENT_ID="worker"), patch("operator_api.clients",clients),patch(
                     "operator_api.Trial") as trial,patch("operator_api.SourceGraph",side_effect=runtime_source_error) as graph,patch(
                     "operator_api.verified_sites",side_effect=access_failure,return_value=(Mock(),Mock(),[
@@ -242,13 +232,12 @@ class LookupAccessTests(unittest.TestCase):
         import azure.functions as func
         import uuid
         source,destination = "https://src.sharepoint.com/sites/new", "https://dst.sharepoint.com/sites/new"
-        policy = {"source":source,"destination":destination,"origin":"https://operator.test",
-                  "operators":{"sub":{"upn":"user@example.test","id":str(uuid.uuid4()),"tenant":"tenant"}}}
-        principal={"userId":"sub","identityProvider":"aad","userDetails":"user@example.test","userRoles":["authenticated"]}
+        policy = dict(configure(self), source=source, destination=destination)
         for action in ("libraries","grants"):
             for failed_side in (0,1):
-                blobs=Mock()
-                blobs.get_container_client.return_value.get_container_properties.return_value.metadata={"policy":json.dumps(policy)}
+                blobs = Store(policy)
+                blobs.create_container = Mock(wraps=blobs.create_container)
+                principal = sign_in(blobs)
                 @contextmanager
                 def clients():
                     yield blobs,Mock()
@@ -261,7 +250,7 @@ class LookupAccessTests(unittest.TestCase):
                     headers={"X-MS-CLIENT-PRINCIPAL":base64.b64encode(json.dumps(principal).encode()).decode(),
                              "Origin":policy["origin"]},route_params={"action":action},
                     body=json.dumps({"source":source,"destination":destination}).encode())
-                with self.subTest(action=action,side=failed_side),patch.dict(os.environ,DESTINATION_TENANT_ID="tenant"),patch(
+                with self.subTest(action=action,side=failed_side),patch.dict(os.environ,DESTINATION_TENANT_ID=TENANT),patch(
                         "operator_api.clients",clients),patch("site_access.DelegatedSite",side_effect=delegated),patch(
                         "operator_api.libraries") as libs,patch("operator_api.establish_grants") as grants:
                     result=operator_route.build().get_user_function()(req)
@@ -271,3 +260,102 @@ class LookupAccessTests(unittest.TestCase):
                 libs.assert_not_called()
                 grants.assert_not_called()
                 blobs.create_container.assert_not_called()
+
+
+class SupervisionTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = configure(self)
+        self.store = Store(self.policy)
+        self.owner = sign_in(self.store)
+        self.stranger = sign_in(self.store, str(uuid4()), label="second@example.test")
+        self.admin_id = str(uuid4())
+        self.admin = sign_in(self.store, self.admin_id, "Administrator", label="admin@example.test")
+
+    def index(self):
+        job_overview.reconcile(self.store, self.store.list_containers())
+
+    def test_owner_actions_and_delegated_data_remain_private_for_both_roles(self):
+        job = self.store.add(phase="preview", versionmode="history")
+        self.index()
+        with patch("operator_api.verified_sites") as sites, patch("operator_api.transfer_limits.update") as limits, \
+                patch("operator_api.package_continuation.continue_remaining") as resume, \
+                patch("operator_api.pilot_issue") as issue:
+            for principal in (self.stranger, self.admin):
+                for action in ("limits", "continue", "pilot-issue", "confirm"):
+                    response = request(self.store, principal, action, dict(job=job.metadata["job"]))
+                    self.assertEqual(response[0], 403)
+                    self.assertNotIn(job.metadata["job"], str(response))
+            for call in (sites, limits, resume, issue):
+                call.assert_not_called()
+
+    def test_unknown_foreign_and_internal_targets_are_indistinguishable(self):
+        valid = self.store.add(phase="requested")
+        child = self.store.add(kind="library-document", phase="preparing", parent=valid.metadata["job"])
+        remote = self.store.add(desttenant=str(uuid4()))
+        child_without_type = self.store.add(parent=valid.metadata["job"])
+        self.index()
+        forbidden = []
+        for job in (valid, child, child_without_type, remote, None):
+            payload = dict(job=job.metadata["job"] if job else str(uuid4()), revision=0, key=str(uuid4()))
+            forbidden.append(request(self.store, self.stranger, "stop", payload))
+            if job is not valid:
+                forbidden.append(request(self.store, self.admin, "stop", payload))
+        self.assertEqual(forbidden[0][0], 403)
+        self.assertTrue(all(result == forbidden[0] for result in forbidden))
+
+    def test_administrator_cannot_override_their_own_site_check(self):
+        from site_access import AccessError
+        data = dict(source=self.policy["source"], destination=self.policy["destination"],
+                    sourcedrive="a", destdrive="b", sync="current")
+        with patch("operator_api.verified_sites", side_effect=AccessError(
+                "destination", "owner-check", "SiteOwnerRequired")) as check, \
+                patch("operator_api.libraries") as libraries:
+            status, body = request(self.store, self.admin, "sync", data)
+            self.assertEqual((status, body["operation"]), (403, "owner-check"))
+            self.assertEqual(check.call_args.args[1]["id"], self.admin_id)
+            libraries.assert_not_called()
+
+    def test_stop_first_actor_wins_and_replay_does_not_change_other_jobs(self):
+        import job_control
+        job = self.store.add(phase="preparing", created="50", selected="100")
+        second = self.store.add(phase="preparing")
+        self.index()
+        payload = dict(job=job.metadata["job"], revision=0, key=str(uuid4()))
+        self.assertEqual(request(self.store, self.owner, "stop", payload, origin="https://invalid.test")[0], 403)
+        with patch("operator_api.verified_sites") as sites:
+            for user in (self.admin, self.admin, self.owner):
+                status, result = request(self.store, user, "stop", dict(payload, key=payload["key"] if user is self.admin else str(uuid4())))
+                self.assertEqual((status, result["phase"], result["revision"]), (202, "stopping", 1))
+            sites.assert_not_called()
+        for principal, action in ((self.owner, "jobs"), (self.admin, "all-jobs")):
+            jobs = request(self.store, principal, action)[1]["jobs"]
+            reported = next(item for item in jobs if item["job"] == payload["job"])
+            self.assertEqual((reported["phase"], reported["remaining"]), ("stopping", "unknown"))
+            self.assertFalse(reported["canArchive"] or reported["canStop"])
+        state = job_control.control_state(job.metadata)
+        self.assertEqual(job_control.load(self.store, state)["stop"]["actor"], self.admin_id)
+        self.assertEqual(state["submitter"], OWNER)
+        self.assertIsNone(job_control.load(self.store, second.metadata)["stop"])
+
+    def test_close_preview_preempts_confirmation_and_does_not_reopen_when_restored(self):
+        job = self.store.add(phase="preview", versionmode="history")
+        self.index()
+        payload = dict(job=job.metadata["job"], revision=0, key=str(uuid4()))
+        closed = request(self.store, self.admin, "stop", payload)
+        self.assertEqual((closed[0], closed[1]["phase"]), (200, "cancelled"))
+        for revision, archived in [(1, True), (2, False)]:
+            action = dict(payload, revision=revision, key=str(uuid4()), archived=archived)
+            self.assertEqual(request(self.store, self.owner, "archive", action)[0], 200)
+        with patch("operator_api.claim_destination") as claim, patch("operator_api.verified_sites") as sites:
+            status, _ = request(self.store, self.owner, "confirm", dict(job=payload["job"]))
+            self.assertEqual(status, 409)
+            claim.assert_not_called()
+            sites.assert_not_called()
+
+    def test_late_stop_reports_already_completed_without_rewriting_history(self):
+        job = self.store.add(phase="completed", created="99")
+        before = job.metadata.copy()
+        self.index()
+        status, result = request(self.store, self.admin, "stop", dict(job=before["job"], revision=0, key=str(uuid4())))
+        self.assertEqual((status, result["phase"], result["revision"]), (200, "completed", 0))
+        self.assertEqual(before, job.metadata)

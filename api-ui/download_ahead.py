@@ -4,6 +4,7 @@ from time import time
 from uuid import UUID, uuid5
 
 from library_package import volume
+import job_gate
 from staging_names import notebook
 from trial_import import TrialError
 
@@ -71,6 +72,7 @@ def plan(job,progress,pending):
     """Reserve ordinary child identities. No folder, manifest or upload is allowed here."""
     if not eligible(job,progress,pending):
         return False
+    job_gate.check(job, force=True)
     groups=progress["pipeline"]
     ahead=[g for g in groups if g.get("downloadAhead")]
     ceiling=budget(ahead,pending)

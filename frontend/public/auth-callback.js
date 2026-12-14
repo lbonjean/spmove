@@ -1,6 +1,6 @@
 // This isolated page relays an authorization code, never an access/refresh token.
 // It loads without a SWA role so an external redirect can land without a cookie.
-// The same-origin POST still requires the enrolled migrationoperator session.
+// The same-origin POST still requires the operator's verified website session.
 (async () => {
   const fragment = location.hash.slice(1);
   // Remove the authorization response before any network call or error display.

@@ -1,4 +1,17 @@
 {
+  "auth": {
+    "rolesSource": "/api/roles",
+    "identityProviders": {
+      "azureActiveDirectory": {
+        "registration": {
+          "openIdIssuer": "https://login.microsoftonline.com/__DESTINATION_TENANT_ID__/v2.0",
+          "clientIdSettingName": "DESTINATION_DELEGATED_CLIENT_ID",
+          "clientSecretSettingName": "OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID"
+        },
+        "login": {"loginParameters": ["prompt=select_account"]}
+      }
+    }
+  },
   "routes": [
     {
       "route": "/auth/source/callback", "methods": ["GET"], "rewrite": "/auth-callback.html",
@@ -21,7 +34,10 @@
         "Content-Security-Policy": "default-src 'none'; script-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
       }
     },
-    {"route": "/api/*", "allowedRoles": ["migrationoperator"]},
+    {"route": "/api/operator/all-jobs", "methods": ["GET"], "allowedRoles": ["spmoveadministrator"]},
+    {"route": "/api/operator/all-jobs", "methods": ["POST"], "statusCode": 404},
+    {"route": "/api/operator/*", "methods": ["GET", "POST"], "allowedRoles": ["spmoveoperator"]},
+    {"route": "/api/*", "statusCode": 404},
     {"route": "/.auth/login/github", "statusCode": 404}
   ],
   "navigationFallback": {"rewrite": "/index.html", "exclude": ["/api/*", "/assets/*", "/.auth/*"]},

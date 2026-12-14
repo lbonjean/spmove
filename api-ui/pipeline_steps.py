@@ -9,6 +9,7 @@ from checkpoint import InventoryBlocks
 import buffered_content
 import download_check
 import transfer_pause
+import job_gate
 from copy_pressure import RECOVERY_SECONDS
 from copy_timing import add,timed
 from graph_metadata import readers
@@ -20,6 +21,8 @@ from trial_import import SMALL_BLOB, TrialError
 
 def download(package):
     source=package.job_owner.source()
+    if gate := job_gate.of(package):
+        source.read_boundary = gate.check
     mode=package.state["versionmode"]
     work=package.progress["package"]
     pressure=getattr(source,"pressure",None)
@@ -410,6 +413,7 @@ def single_lane_clear(job,pressure):
     import json
     import pipeline_store as store
     from job_worker import control_properties
+    import job_control
     pressure.check(force=True)
     if vars(pressure).get("publish_until",0)>time():
         return False
@@ -421,7 +425,7 @@ def single_lane_clear(job,pressure):
         # Never clear a pressure marker here. Require a later owner sample
         # with just one publisher and no pending restriction on either side.
         control=job.blobs.get_container_client("spmove-job-"+job.job)
-        latest=control_properties(job.blobs,control).metadata
+        latest=job_control.control_state(control_properties(job.blobs,control).metadata)
         if (not latest or latest.get("job")!=job.job or latest.get("phase")!="preparing"
                 or latest.get("kind")!="library" or latest.get("sync")!="current"
                 or latest.get("versionmode")!="current" or latest.get("limited") or latest.get("retryafter")
@@ -433,7 +437,7 @@ def single_lane_clear(job,pressure):
         details=json.loads(latest.get("diagnostics") or "{}")
         return (isinstance(details,dict) and not details.get("flowpause")
                 and sample>int(job.state["downloadsample"]) and 0<=time()-sample<=150)
-    except (AzureError,KeyError,TypeError,ValueError,OSError):
+    except (AzureError,KeyError,TypeError,ValueError,OSError,job_control.Unavailable):
         return False
 
 

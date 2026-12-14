@@ -4,6 +4,8 @@ from unittest.mock import patch, Mock
 from uuid import uuid4
 
 from job_worker import run_job, recheck_inventory
+from control_fixture import enroll
+from job_control import control_state
 from source_inventory import revision_author
 from test_library_copy import Graph, LibraryJob, Blobs, settings
 
@@ -33,6 +35,7 @@ class RecoveryTests(unittest.TestCase):
                      sourcetenant="source",desttenant="dest",sourcedrive="src",destdrive="dst",versionmode="history",
                      error="IncompleteRevisionInventory",operation="source-revisions")
         blobs = Blobs()
+        enroll(self,blobs,state)
         control = blobs.get_container_client("spmove-job-"+state["job"])
         control.metadata = state
         LibraryJob(state,blobs,Mock()).report("library-tree.json",dict(documents=[
@@ -44,7 +47,7 @@ class RecoveryTests(unittest.TestCase):
         with patch("job_worker.clients",clients),patch.object(LibraryJob,"source",return_value=graph),patch.object(
                 LibraryJob,"settings",return_value=settings()),patch.object(LibraryJob,"copy") as copy:
             run_job(state["job"])
-            self.assertEqual(control.metadata["phase"],"preview")
+            self.assertEqual(control_state(control.metadata)["phase"],"preview")
             self.assertFalse(any("/children" in url for url in graph.urls))
             copy.assert_not_called()
         for change in (dict(kind="file"),dict(phase="completed"),dict(revisionrecheck="list-version"),dict(operation="copy")):

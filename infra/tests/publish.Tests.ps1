@@ -1,50 +1,68 @@
 Describe 'Instance-bound publishing' {
     BeforeAll {
+        . "$PSScriptRoot/handoff-fixture.ps1"
         $root = Join-Path $TestDrive 'publish'
         $scriptPath = Join-Path $root 'infra/scripts/publish.ps1'
         foreach ($directory in 'infra/scripts','infra/instances/test','api-ui','frontend/dist') {
             $null = New-Item -ItemType Directory -Path (Join-Path $root $directory)
         }
         Copy-Item -LiteralPath "$PSScriptRoot/../scripts/publish.ps1" -Destination $scriptPath
-        foreach ($name in 'api-ui/test.py','api-ui/requirements.txt','api-ui/host.json','frontend/dist/staticwebapp.config.json') {
+        Copy-Item -LiteralPath "$PSScriptRoot/../scripts/deployment-handoff.ps1" -Destination (Join-Path $root 'infra/scripts')
+        foreach ($name in 'api-ui/test.py','api-ui/requirements.txt','api-ui/host.json') {
             $null = New-Item -ItemType File -Path (Join-Path $root $name)
         }
-        $instance = @{
-            instance='test'; resourceGroup='example-rg'; destinationTenantId=[guid]::NewGuid().ToString()
-            subscriptionId=[guid]::NewGuid().ToString(); siteHostname='example.invalid'
-        }
+        Copy-Item -Recurse -LiteralPath "$PSScriptRoot/../../frontend/public" -Destination (Join-Path $root 'frontend')
+        $instance = New-TestDeployment -ResourceGroup 'example-rg'
+        $registrationPath = Join-Path $root 'infra/instances/test/predeploy.json'
         $instance | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'infra/instances/test/deployment.json')
-        $params = @{FunctionName='func-example'; ResourceGroup='example-rg'; Instance='test'}
+        $params = @{FunctionName=$instance.functionName; ResourceGroup='example-rg'; Instance='test'}
 
         function az {
             $command = $args -join ' '
             if ($command -like 'account show --only-show-errors*') { return $fixture.active | ConvertTo-Json }
             if ($command -notlike "*--subscription $($instance.subscriptionId)*") { throw 'Unexpected subscription' }
             if ($command -like 'account show *') { return $fixture.target | ConvertTo-Json }
+            if ($command -like 'rest --method get */func-spmove-fixture/config/authsettingsV2?api-version=2025-03-01 *') {
+                $fixture.backendChecks++
+                return $fixture.backend | ConvertTo-Json -Depth 6
+            }
             $fixture.lookups++
             switch -Wildcard ($command) {
                 'functionapp show *' { return $fixture.worker }
-                'staticwebapp list *' { return '[{"name":"test","defaultHostname":"example.invalid"}]' }
+                'staticwebapp list *' { return '[{"name":"swa-spmove-fixture","defaultHostname":"fixture.azurestaticapps.net"}]' }
                 'staticwebapp secrets list *' { return [guid]::NewGuid().ToString() }
                 default { throw 'Unexpected Azure command' }
             }
         }
         function func { $fixture.published = $args -join ' ' }
         function uv { if ($args[0] -ne 'pip') { throw 'Unexpected dependency command' } }
-        function npm { if ($args[0] -notin 'ci','run') { throw 'Unexpected frontend command' } }
+        function npm {
+            if ($args[0] -notin 'ci','run') { throw 'Unexpected frontend command' }
+            if ($args[0] -eq 'run') {
+                Copy-Item -Path './public/*' -Destination './dist' -Force
+                if ($fixture.mutate) { & $fixture.mutate }
+            }
+        }
         function swa {
             if (!$env:SWA_CLI_DEPLOYMENT_TOKEN) { throw 'Missing publication credential' }
             $fixture.published = $args -join ' '
+            $fixture.config = Get-Content -Raw -LiteralPath './dist/staticwebapp.config.json' | ConvertFrom-Json -AsHashtable
         }
     }
 
     BeforeEach {
         $LASTEXITCODE = 0
+        $registration = @{
+            instance='test'; sourceTenantId=$instance.sourceTenantId; destinationTenantId=$instance.destinationTenantId
+            destinationDelegatedClientId=$instance.destinationDelegatedClientId
+            destinationDelegatedApplicationObjectId='00000000-0000-0000-0000-000000000022'
+        }
+        $registration | ConvertTo-Json | Set-Content -LiteralPath $registrationPath
         $fixture = @{
             active=@{id=[guid]::NewGuid().ToString(); tenantId=$instance.destinationTenantId; user=@{type='user';name='operator'}}
             target=@{id=$instance.subscriptionId; tenantId=$instance.destinationTenantId; user=@{type='user';name='operator'}}
-            worker="/subscriptions/$($instance.subscriptionId)/resourceGroups/example-rg/providers/Microsoft.Web/sites/func-example"
-            published=''; lookups=0
+            worker="/subscriptions/$($instance.subscriptionId)/resourceGroups/example-rg/providers/Microsoft.Web/sites/$($instance.functionName)"
+            published=''; lookups=0; backendChecks=0; backend=New-TestLinkedBackend
         }
     }
 
@@ -73,20 +91,121 @@ Describe 'Instance-bound publishing' {
 
     It 'pins the verified subscription in worker lookup and publication' {
         & $scriptPath @params -SubscriptionId $instance.subscriptionId
-        $fixture.published | Should -Be "azure functionapp publish func-example --subscription $($instance.subscriptionId) --python --no-build"
+        $fixture.published | Should -Be "azure functionapp publish $($instance.functionName) --subscription $($instance.subscriptionId) --python --no-build"
         $fixture.lookups | Should -Be 1
         $fixture.active.id=$instance.subscriptionId
         & $scriptPath @params
         $fixture.lookups | Should -Be 2
+        $fixture.backendChecks | Should -Be 2
+    }
+
+    It 'blocks both components before publication when linked backend authentication permits a bypass' {
+        $mutations = @(
+            { $fixture.backend.platform.enabled = $false }
+            { $fixture.backend.httpSettings.requireHttps = $false }
+            { $fixture.backend.globalValidation.requireAuthentication = $false }
+            { $fixture.backend.globalValidation.unauthenticatedClientAction = 'AllowAnonymous' }
+            { $fixture.backend.globalValidation.excludedPaths = @('/api/roles') }
+            { $fixture.backend.identityProviders.azureStaticWebApps.enabled = $false }
+            { $fixture.backend.identityProviders.azureStaticWebApps.registration.clientId = '' }
+            { $fixture.backend.identityProviders.azureActiveDirectory.enabled = $true }
+            { $fixture.backend.identityProviders.customOpenIdConnectProviders = @{another=@{enabled=$true}} }
+        )
+        foreach ($component in 'Frontend','Worker') {
+            foreach ($mutate in $mutations) {
+                $fixture.backend = New-TestLinkedBackend
+                & $mutate
+                { & $scriptPath @params -Component $component -SubscriptionId $instance.subscriptionId } | Should -Throw '*linked backend*'
+            }
+        }
+        $fixture.backendChecks | Should -Be (2 * $mutations.Count)
+        $fixture.lookups | Should -Be 0
+        $fixture.published | Should -Be ''
     }
 
     It 'pins both frontend lookups and clears the temporary credential' {
         $prior = $env:SWA_CLI_DEPLOYMENT_TOKEN
         try {
             & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId
-            $fixture.published | Should -Be 'deploy ./dist --env production --no-use-keychain'
+            $fixture.published | Should -Be 'deploy ./dist --swa-config-location ./dist --env production --no-use-keychain'
             $fixture.lookups | Should -Be 2
             $env:SWA_CLI_DEPLOYMENT_TOKEN | Should -BeNullOrEmpty
         } finally { $env:SWA_CLI_DEPLOYMENT_TOKEN = $prior }
+    }
+
+    It 'publishes a tenant-bound provider, only the reserved role callback and ordered API rules' {
+        & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId
+        $config = $fixture.config
+        $provider = $config.auth.identityProviders.azureActiveDirectory
+        $provider.registration.openIdIssuer | Should -BeExactly "https://login.microsoftonline.com/$($instance.destinationTenantId)/v2.0"
+        $provider.registration.clientIdSettingName | Should -BeExactly 'DESTINATION_DELEGATED_CLIENT_ID'
+        $provider.registration.clientSecretSettingName | Should -BeExactly 'OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID'
+        $provider.login.loginParameters[0] | Should -BeExactly 'prompt=select_account'
+        $config.auth.rolesSource | Should -BeExactly '/api/roles'
+        $rules = @($config.routes | Where-Object { $_.route.StartsWith('/api/') })
+        $rules.Count | Should -Be 4
+        $rules[0].route | Should -BeExactly '/api/operator/all-jobs'
+        $rules[0].methods -join ',' | Should -BeExactly 'GET'
+        $rules[0].allowedRoles -join ',' | Should -BeExactly 'spmoveadministrator'
+        $rules[1].route | Should -BeExactly '/api/operator/all-jobs'
+        $rules[1].statusCode | Should -Be 404
+        $rules[2].route | Should -BeExactly '/api/operator/*'
+        $rules[2].allowedRoles -join ',' | Should -BeExactly 'spmoveoperator'
+        $rules[2].methods -join ',' | Should -BeExactly 'GET,POST'
+        $rules[3].route | Should -BeExactly '/api/*'
+        $rules[3].statusCode | Should -Be 404
+        (Get-Content -Raw -LiteralPath (Join-Path $root 'frontend/public/staticwebapp.config.json')) | Should -Match '__DESTINATION_TENANT_ID__'
+    }
+
+    It 'keeps the two public static callbacks and direct relay page isolated in the published file' {
+        & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId
+        foreach ($path in '/auth/source/callback','/auth/destination/callback','/auth-callback.html') {
+            $rule = $fixture.config.routes | Where-Object { $_.route -ceq $path }
+            if ($path -ne '/auth-callback.html') {
+                $rule.rewrite | Should -BeExactly '/auth-callback.html'
+                $rule.methods -join ',' | Should -BeExactly 'GET'
+            }
+            $rule.allowedRoles | Should -BeNullOrEmpty
+            $rule.headers.'Cache-Control' | Should -BeExactly 'no-store'
+            $rule.headers.'Referrer-Policy' | Should -BeExactly 'no-referrer'
+            $rule.headers.'Content-Security-Policy' | Should -Match "default-src 'none'.*script-src 'self'.*connect-src 'self'.*frame-ancestors 'none'"
+        }
+    }
+
+    It 'rejects a conflicting handoff tenant before obtaining a frontend token' {
+        $registration.destinationTenantId = [guid]::NewGuid().ToString()
+        $registration | ConvertTo-Json | Set-Content -LiteralPath $registrationPath
+        { & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId } | Should -Throw '*handoffs disagree*'
+        $fixture.lookups | Should -Be 0
+        $fixture.published | Should -Be ''
+    }
+
+    It 'requires a distinct destination registration object before publishing the issuer' {
+        foreach ($id in $null, 'invalid', [guid]::Empty.ToString(), $instance.destinationDelegatedClientId) {
+            $registration.destinationDelegatedApplicationObjectId = $id
+            $registration | ConvertTo-Json | Set-Content -LiteralPath $registrationPath
+            { & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId } | Should -Throw '*ID*'
+        }
+        $fixture.lookups | Should -Be 0
+        $fixture.published | Should -Be ''
+    }
+
+    It 'rejects missing or unexpected tenant markers, wrong settings and incomplete relays before obtaining a token' {
+        foreach ($replacement in '', 'common', [guid]::NewGuid().ToString(), '__WRONG_TENANT__') {
+            $fixture.mutate = {
+                $configPath = 'dist/staticwebapp.config.json'
+                (Get-Content -Raw -LiteralPath $configPath).Replace('__DESTINATION_TENANT_ID__', $replacement) | Set-Content -LiteralPath $configPath
+            }
+            { & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId } | Should -Throw '*destination tenant*'
+        }
+        $fixture.mutate = {
+            $configPath = 'dist/staticwebapp.config.json'
+            (Get-Content -Raw -LiteralPath $configPath).Replace('OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID', 'other') | Set-Content -LiteralPath $configPath
+        }
+        { & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId } | Should -Throw '*authentication configuration*'
+        $fixture.mutate = { Remove-Item -LiteralPath 'dist/auth-callback.html' }
+        { & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId } | Should -Throw '*Incomplete frontend*'
+        $fixture.published | Should -Be ''
+        $fixture.lookups | Should -Be 6
     }
 }

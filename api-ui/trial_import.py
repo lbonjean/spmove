@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from checkpoint import stage_revision
+import job_gate
 from copy_timing import timed, add
 from copy_pressure import CoordinatorPressure, LocalBackoff, Pressure
 from copy_pressure import width
@@ -92,6 +93,8 @@ class Trial:
         if etag:
             request.add_header("If-Match", etag)
         create_url=self.site+"/_api/site/CreateMigrationJobEncrypted"
+        gate = job_gate.of(self)
+        reservation = nullcontext()
         if operation=="create-migration-job" or dispatch is not None or url==create_url:
             if (operation!="create-migration-job" or url!=create_url
                     or not callable(dispatch) or not data or request.get_method()!="POST" or etag):
@@ -100,9 +103,25 @@ class Trial:
             # without a POST. Save the intent only at the transport boundary.
             if pressure:
                 pressure.check()
-            dispatch("dispatching")
-            if getattr(self,"guard",None):
-                self.guard()
+            if gate is not None:
+                gate.dispatch(self.job, dispatch, self.guard)
+            else:
+                dispatch("dispatching")
+                if getattr(self,"guard",None):
+                    self.guard()
+        elif gate is not None and request.get_method() != "GET":
+            # These conditional moves and cleanup belong to an already admitted
+            # import. A fresh folder or an independent metadata write does not.
+            protected = etag and (
+                method == "PATCH" and operation in ("publish-new-file", "park-verified-copy", "restore-verified-copy")
+                or method == "DELETE" and operation in ("recycle-verified-backup", "remove-empty-staging-folder"))
+            retired = (operation in ("recycle-retired-file", "recycle-retired-folder") and method == "DELETE"
+                       and etag and gate.value["status"] == "final")
+            restore = operation == "parser-update" and body == {"ParserDisabled": False}
+            if operation == "resolve-mapped-user":
+                gate.check()
+            elif not protected and not restore and not retired:
+                reservation = gate.write(self.job, operation, url, data)
         try:
             reads = vars(pressure).get("destination_reads") if pressure else None
             if (reads is not None and category == "destination-info" and not etag
@@ -112,7 +131,7 @@ class Trial:
                 if operation=="plan-folder" and page_totals is not None:
                     return reads.get(url,token,pressure,page_totals=page_totals)
                 return reads.get(url, token, pressure)
-            with self.http.open(request, timeout=60) as response:
+            with reservation, self.http.open(request, timeout=60) as response:
                 if pressure:
                     pressure.observe(response.status,response.headers,category)
                 return {} if response.status == 204 else json.load(response)
@@ -195,6 +214,7 @@ class Trial:
         return folder
 
     def submit(self, save):
+        job_gate.check(self, force=True)
         stats = getattr(self,"timing",None)
         with timed(stats,"targetsetup"):
             api = self.site + "/_api"
@@ -212,6 +232,8 @@ class Trial:
                                  os.environ["SOURCE_CLIENT_SECRET"])
         mode = self.state.get("versionmode", "history")
         source.pressure = getattr(getattr(self,"guard",None),"pressure",None)
+        if gate := job_gate.of(self):
+            source.read_boundary = gate.check
         members = getattr(self, "members", [self])
         if self.state.get("kind") == "library-document":
             buffer = {"remaining":16*1024*1024, "payloads":{}}
@@ -232,6 +254,7 @@ class Trial:
             prepared = [child.prepare_source(source, api, settings, save if child is self else lambda *a, **k: None)
                         for child in members]
         with timed(stats,"provision"):
+            job_gate.check(self, force=True)
             provision = self.request("provision-import-containers", api + "/site/ProvisionMigrationContainers", {})
             if "ProvisionMigrationContainers" in provision:
                 provision = provision["ProvisionMigrationContainers"]
@@ -310,6 +333,7 @@ class Trial:
                             target["numberGap"]=gap
                     self.report("target.json", target)
             with timed(stats,"manifest"):
+                job_gate.check(self, force=True)
                 self.operation = "stage-manifests"
                 documents = []
                 from staging_names import assign
@@ -330,6 +354,7 @@ class Trial:
                         if target.get("numberGap"):
                             self.progress["package"]["numberGap"]=target["numberGap"]
                 for name, xml in package_manifests(documents, mode=mode).items():
+                    job_gate.check(self)
                     blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)
                     try:
                         blob.upload_blob(xml, overwrite=False)
@@ -341,6 +366,7 @@ class Trial:
                     if isinstance(cost,int):
                         add(stats,"crypto",cost)
             with timed(stats,"sourcetag"):
+                job_gate.check(self, force=True)
                 progress = None
                 if (getattr(self,"prepared_package",False) and mode=="current"
                         and self.job_owner.state.get("sync")=="current"):
@@ -474,6 +500,7 @@ class Trial:
         return source_rows, resolved
 
     def stage_private(self,blob,source,url,row,site_id,drive_id,item_id,destination,package_id):
+        job_gate.check(self)
         if (row.get("trustImport") is True) != (self.state.get("trustImport") is True):
             raise TrialError("StagedRevisionMismatch")
         stage_revision(blob, source, url, row, {
@@ -490,6 +517,7 @@ class Trial:
         staged = {}
         item = GRAPH + "/drives/" + segment(drive_id) + "/items/" + segment(item_id)
         for i, row in enumerate(rows):
+            job_gate.check(self)
             path = "/content" if i == 0 else "/versions/" + segment(row["label"]) + "/content"
             name = prefix + f"revision-{i}.dat"
             blob = self.blobs.get_blob_client("content", self.job + "/" + name)
@@ -509,7 +537,7 @@ class Trial:
                     download = data.download_blob()
                 if download.size != row["bytes"]:
                     raise TrialError("StagedRevisionMismatch")
-                stream = download.chunks()
+                stream = job_gate.guarded_chunks(self, download.chunks())
                 overlap = (digest is None and mode == "current" and self.state.get("sync") == "current"
                            and self.state.get("package") and download.size >= 96*1024*1024)
                 with (snapshot_stream(stream,download.size,stats) if overlap else nullcontext(stream)) as chunks:
@@ -577,6 +605,9 @@ class Trial:
         if isinstance(logs, dict):
             logs = logs["results"]
         events = [json.loads(e) if isinstance(e, str) else e for e in logs]
+        events = [event for event in events if "JobId" not in event or str(UUID(str(event["JobId"]))) == job_id]
+        if logs and not events:
+            raise TrialError("UnexpectedMigrationJob")
         if "service_clock" in vars(self):
             from import_clock import observe
             observe(self.service_clock,job_id,events,report=vars(self).get("service_report"))
@@ -799,6 +830,7 @@ def prepare_current(members, source, api, settings, stats=None):
         buffer = {"remaining":16*1024*1024//max(4,lanes), "payloads":{}}
         results = []
         for child in group:
+            job_gate.check(child)
             cached = vars(child).pop("prefetched",None)
             if cached:
                 _,rows,child.buffer = cached

@@ -11,6 +11,7 @@ from pipeline_buffer import download_limit
 from history_checks import skip_prefix, source_matches
 from staging_names import notebook
 import replacement
+import job_gate
 from trial_import import TrialError
 
 
@@ -31,6 +32,7 @@ def plan(job,progress,rows,settings):
     deadline=min(monotonic()+20,vars(job).get("read_deadline",float("inf")))
     trust=vars(job).get("transfer_limits",{}).get("trustImport") is True
     for position,row in enumerate(rows[:64]):
+        job_gate.check(job)
         key=row["id"]
         path=row["path"]
         leaf=path.rsplit("/",1)[-1].casefold()

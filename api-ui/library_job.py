@@ -22,6 +22,8 @@ from version_comparison import compare_selected
 import folder_metadata
 import library_batches
 import library_document
+import job_control
+import job_gate
 import replacement
 
 def matches_delta_file(row, item, drive):
@@ -77,16 +79,23 @@ def claim_destination(blobs, state):
         owner = json.loads(previous.readall())
         if owner["job"] != state["job"]:
             try:
-                old = blobs.get_container_client("spmove-job-" + str(UUID(owner["job"]))).get_container_properties().metadata
+                old = job_control.control_state(blobs.get_container_client(
+                    "spmove-job-" + str(UUID(owner["job"]))).get_container_properties().metadata)
             except ResourceNotFoundError:
                 old = {}
-            if old.get("parserrestore") == "pending" or old.get("phase") not in ("verified", "mismatch", "completed"):
+            if (job_control.unresolved(old) or old.get("phase") not in ("verified", "mismatch", "completed")
+                    or old.get("job") != owner["job"] or old.get("destdrive") != state["destdrive"]
+                    or old.get("desttenant") != state["desttenant"]):
                 raise ValueError("Er loopt al een opdracht voor deze doelbibliotheek, of de uitkomst vereist controle.") from None
+            if job_control.load(blobs, old)["status"] != "final":
+                raise ValueError("De doelbibliotheek is nog gereserveerd.") from None
             blob.upload_blob(json.dumps({"job":state["job"]}).encode(), overwrite=True,
                              etag=previous.properties.etag, match_condition=MatchConditions.IfNotModified)
 
 
 def release_destination(blobs, state):
+    if not state.get("desttenant") and state.get("controlformat"):
+        state = dict(state, desttenant=job_control.load(blobs,state)["tenant"])
     blob = blobs.get_blob_client("jobs", claim_key(state))
     try:
         found = blob.download_blob()
@@ -102,6 +111,16 @@ class DestinationReader:
 
     def metadata(self, url):
         return self.trial.request("library-read", url)
+
+
+def read_progress(blobs, job):
+    """Read the parent's single private checkpoint without opening a service client."""
+    try:
+        download = blobs.get_blob_client("jobs", str(UUID(job)) + "/library-progress.json").download_blob()
+        raw = download.readall()
+        return json.loads(gzip.decompress(raw) if raw.startswith(b"\x1f\x8b") else raw), download.properties.etag
+    except ResourceNotFoundError:
+        return {"documents":{}, "folders":{}, "warnings":{}}, None
 
 
 class LibraryJob(Trial):
@@ -125,14 +144,8 @@ class LibraryJob(Trial):
         return self._source
 
     def progress(self):
-        try:
-            download = self.blobs.get_blob_client("jobs", self.job + "/library-progress.json").download_blob()
-            self._progress_etag = download.properties.etag
-            raw = download.readall()
-            return json.loads(gzip.decompress(raw) if raw.startswith(b"\x1f\x8b") else raw)
-        except ResourceNotFoundError:
-            self._progress_etag = None
-            return {"documents":{}, "folders":{}, "warnings":{}}
+        progress, self._progress_etag = read_progress(self.blobs, self.job)
+        return progress
 
     def checkpoint(self, progress):
         if getattr(self, "guard", None):
@@ -213,6 +226,8 @@ class LibraryJob(Trial):
 
     def preview(self, save):
         source = self.source()
+        if job_gate.of(self):
+            source.read_boundary = self.check_cancel
         progress = self.progress()
         try:
             selection = self.saved("library-tree.json")
@@ -297,6 +312,7 @@ class LibraryJob(Trial):
             raise
 
     def copy(self, save):
+        job_gate.check(self, force=True)
         claim_destination(self.blobs, self.state)
         frozen = self.saved("library-inventory.json")
         progress = self.progress()
@@ -307,6 +323,7 @@ class LibraryJob(Trial):
         if frozen["folders"]:
             source = self.source()
             for folder in frozen["folders"]:
+                job_gate.check(self)
                 found = source.metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
                                         "/items/" + segment(folder["id"]) + "?$select=eTag")
                 if found["eTag"] != folder["etag"]:
@@ -319,6 +336,7 @@ class LibraryJob(Trial):
                 raise TrialError("DestinationRootUnavailable")
             progress["folders"][""] = {"id":root["id"], "created":False}
         for folder in frozen["folders"]:
+            job_gate.check(self)
             path = folder["path"]
             if path in progress["folders"]:
                 continue
@@ -332,6 +350,7 @@ class LibraryJob(Trial):
                 columns = {}
                 folder_metadata.warning(progress["warnings"], "", "*", "schema", "DestinationFolderSchemaUnavailable")
             for folder in frozen["folders"]:
+                job_gate.check(self)
                 target = progress["folders"][folder["path"]]
                 if not target.get("blocked"):
                     folder_metadata.apply(self, self.state["destdrive"], folder, target, columns, progress["warnings"])
@@ -341,6 +360,7 @@ class LibraryJob(Trial):
             progress["inline"] = True
         deadline = time.monotonic() + 100
         for row in library_batches.selected_rows(frozen["documents"], self.state["versionmode"]):
+            job_gate.check(self)
             if outcomes.get(row["id"], {}).get("outcome") == "indeterminate":
                 break
             if outcomes.get(row["id"], {}).get("outcome"):
@@ -471,7 +491,8 @@ class LibraryJob(Trial):
             if outcome.get("previous", {}).get("parked"):
                 replacement.restore(self, progress, row)
             if outcome.get("child"):
-                child = outcome.get("import") or self.blobs.get_container_client("spmove-job-" + outcome["child"]).get_container_properties().metadata
+                child = outcome.get("import") or job_control.control_state(self.blobs.get_container_client(
+                    "spmove-job-" + outcome["child"]).get_container_properties().metadata)
                 if child["phase"] in ("dispatching", "submitted") or ("import" not in outcome and child["phase"] in ("requested", "preparing")):
                     return
                 if child["phase"] == "indeterminate":
@@ -505,10 +526,11 @@ class LibraryJob(Trial):
         else:
             control = self.blobs.get_container_client("spmove-job-" + child_id)
             try:
-                child_state = control.get_container_properties().metadata
+                child_state = job_control.control_state(control.get_container_properties().metadata)
             except ResourceNotFoundError:
+                job_gate.check(self, force=True)
                 child_state = initial
-                self.blobs.create_container("spmove-job-" + child_id, metadata=child_state)
+                self.blobs.create_container("spmove-job-" + child_id, metadata=job_control.control_record(child_state))
         outcome["child"] = child_id
         if child_state["phase"] == "indeterminate":
             outcome.update(outcome="indeterminate", reason="ChildImportUncertain")
@@ -816,7 +838,8 @@ class LibraryJob(Trial):
         uncertain = any(row.get("outcome") == "indeterminate" for row in outcomes.values())
         for row in outcomes.values():
             if row.get("outcome") == "failed" and row.get("child"):
-                child = row.get("import") or self.blobs.get_container_client("spmove-job-" + row["child"]).get_container_properties().metadata
+                child = row.get("import") or job_control.control_state(self.blobs.get_container_client(
+                    "spmove-job-" + row["child"]).get_container_properties().metadata)
                 if child["phase"] in ("dispatching", "submitted") or ("import" not in row and child["phase"] in ("requested", "preparing")):
                     done = False
                 if child["phase"] == "indeterminate":
@@ -825,5 +848,5 @@ class LibraryJob(Trial):
         save(phase, stage="copy", retries="0", retryafter="", **{key:str(value) for key,value in counts.items()}, updated="0",
              writtenbytes=str(cursor.get("writtenbytes", 0) + sum(row.get("written", 0) for row in outcomes.values())),
              warnings=str(cursor.get("warnings", 0) + len(progress["warnings"])), error="ChildImportUncertain" if uncertain else "")
-        if done and not uncertain and self.state.get("parserrestore") != "pending":
+        if done and not uncertain and self.state.get("parserrestore") != "pending" and not job_gate.of(self):
             release_destination(self.blobs, self.state)

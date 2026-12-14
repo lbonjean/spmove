@@ -1,5 +1,8 @@
 <script setup lang="ts">
-import {ref,onMounted,onUnmounted,watch} from 'vue'
+import {ref, reactive, onMounted, onUnmounted, watch} from 'vue'
+import {Jobs, type JobRow, type View, type Filter} from './job-overview'
+import JobHeading from './JobHeading.vue'
+import JobToolbar from './JobToolbar.vue'
 import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
 import Select from 'primevue/select'
@@ -10,18 +13,19 @@ import {downloadDetail,failureDetail,reportedCauses,libraryOptions,volume,type P
 
 type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
-type Job=ProgressJob & {job:string,metadataonly?:string,sampled?:string,metadatabytes?:string,sampledstopped?:string,limits?:Limits,downloadactive?:number,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file:string,kind?:string,sourcename?:string,destname?:string,versionmode?:string,limit?:string,
+type Job=JobRow & {metadataonly?:string,sampled?:string,metadatabytes?:string,sampledstopped?:string,limits?:Limits,downloadactive?:number,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
  currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,fieldwarnings?:string,cleaned?:string,
  revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string,continueRemaining?:boolean,continueStatus?:boolean,unconfirmed?:string,withheldfiles?:string,withheldslots?:string}
 const user=ref(''), ready=ref(false), busy=ref(false), error=ref(''), notice=ref('')
-const statusError=ref(''), checked=ref(0)
-let refreshId=0, lastShown=0
+function preferences(){try{return window.localStorage}catch{return undefined}}
+const listing=reactive(new Jobs<Job>(preferences()))
+let identityVersion=0, useInitialLinks=true
 const signInSide=ref('')
 const grants=ref<Grant[]>([])
 const source=ref(''),destination=ref(''),file=ref('')
 const sources=ref<Library[]>([]),destinations=ref<Library[]>([])
-const sourceDrive=ref(''),destDrive=ref(''),jobs=ref<Job[]>([])
+const sourceDrive=ref(''),destDrive=ref('')
 const sourceCount=ref('')
 const hints=ref<Pick<ProgressJob,'itemhint'>>({})
 function displayProgress(job:Job){
@@ -53,27 +57,73 @@ const syncLabels: Record<string,string>={
 }
 const copyTypes=[...Object.entries(syncLabels).map(([value,label])=>({label,value})),{label:'Bibliotheek met preview',value:'library'},{label:'Eén bestand (PoC)',value:'file'}]
 const revisionModes=[{label:'Alle versies',value:'history'},{label:'Alleen de huidige versie',value:'current'}]
-const labels:Record<string,string>={cancelled:'Inventarisatie afgebroken',cancelling:'Inventarisatie wordt afgebroken','inventory-requested':'Inventarisatie aangevraagd',inventorying:'Bezig met inventariseren',preview:'Preview gereed',completed:'Afgerond',requested:'Aangevraagd',preparing:'In uitvoering',dispatching:'Import wordt gecontroleerd',submitted:'In verwerking',verified:'Gecontroleerd',mismatch:'Afwijkingen gevonden',failed:'Mislukt',indeterminate:'Handmatige controle nodig'}
+function identityChanged(){
+ identityVersion++
+ user.value=''
+ signInSide.value=''
+ reset()
+ source.value='';destination.value='';file.value=''
+ notice.value='';error.value='';choices.value={}
+ initialLimits.value={download:2,upload:10}
+ versionMode.value='history';documentLimit.value='';copyType.value='library'
+ busy.value=false
+ useInitialLinks=false
+}
 async function api(action:string, data?:object) {
- const r=await fetch('/api/operator/'+action,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{})
+ const version=identityVersion
+ const r=await fetch('/api/operator/'+action,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
  const result=await r.json().catch(()=>({}))
- if(!r.ok){signInSide.value=result.signInSide || '';throw Error(result.message || 'De aanvraag is mislukt.')}
+ if(data && version!==identityVersion)throw Error('Je account is gewijzigd.')
+ if(!r.ok){
+  if(data){
+   signInSide.value=result.signInSide || ''
+   if(r.status===401 || (r.status===403 && !result.operation && !action.startsWith('session/'))){
+    listing.reset()
+    identityChanged()
+    listing.message='De toegang is gewijzigd. Meld je opnieuw aan.'
+   }
+  }
+  throw Object.assign(Error(result.message || 'De aanvraag is mislukt.'),{status:r.status})
+ }
  return result
 }
-async function refresh(first=false){
- const id=++refreshId
- const r=await api('jobs').catch(e=>{if(id>lastShown)throw e})
- if(id<=lastShown)return
- lastShown=id
- const rank=(j:Job)=>['inventory-requested','inventorying','requested','preparing','submitted','dispatching'].includes(j.phase)?0:j.phase==='preview'?1:2
- jobs.value=r.jobs.sort((a:Job,b:Job)=>rank(a)-rank(b)||(b.lastchange||'').localeCompare(a.lastchange||''))
- checked.value=Date.now()
- statusError.value=''
- if(first && !source.value){const saved=new URLSearchParams(location.search);source.value=saved.get('source') || r.source; destination.value=saved.get('destination') || r.destination}
+async function refresh(){
+ const page=await listing.refresh(api,identityChanged)
+ if(!page)return
+ user.value=page.viewer.label
+ if(page.view==='jobs' && !source.value && page.source && page.destination){
+  const saved=new URLSearchParams(useInitialLinks?location.search:'')
+  source.value=saved.get('source') || page.source
+  destination.value=saved.get('destination') || page.destination
+  useInitialLinks=false
+ }
 }
 async function run(fn:()=>Promise<void>){
+ if(busy.value)return
+ const version=identityVersion
  busy.value=true;error.value='';notice.value=''
- try{await fn()}catch(e){error.value=(e as Error).message}finally{busy.value=false}
+ try{await fn()}catch(e){if(version===identityVersion)error.value=(e as Error).message}
+ finally{if(version===identityVersion)busy.value=false}
+}
+function switchView(view:View){
+ if(view===listing.view || !listing.switchView(view))return
+ error.value='';notice.value=''
+ void refresh()
+}
+function filter(key:Filter,value:string){listing.filter(key,value);void refresh()}
+function showArchive(enabled:boolean){listing.archiveFilter(enabled);void refresh()}
+function movePage(next:boolean){if(listing.page(next))void refresh()}
+async function decide(job:Job, action:'stop'|'archive'){
+ const version=identityVersion
+ try{
+  const result=await listing.decide(job,action,api,text=>window.confirm(text),()=>crypto.randomUUID())
+  if(!result || version!==identityVersion)return
+  notice.value=result
+ }catch(e){
+  if(version===identityVersion)await refresh()
+  throw e
+ }
+ await refresh()
 }
 function reset(){sources.value=[];destinations.value=[];sourceDrive.value='';destDrive.value='';grants.value=[]}
 async function signIn(){
@@ -95,9 +145,13 @@ const initialLimits=ref<Limits>({download:2,upload:10})
 async function changeLimits(job:string,values:Limits){
  try{
   const limits=await api('limits',{job,limits:transferLimits(values),revision:values.revision})
-  const current=jobs.value.find(row=>row.job===job)
+  const current=listing.rows.find(row=>row.job===job)
   if(current)current.limits=limits
- }finally{await refresh().catch(e=>{statusError.value=e.message})}
+ }finally{await refresh()}
+}
+async function showNewJob(){
+ if(listing.pages.length>1)listing.switchView('jobs')
+ await refresh()
 }
 async function submit(){
  if(syncLabels[copyType.value]){
@@ -105,17 +159,17 @@ async function submit(){
   if(!names.every(Boolean) || !window.confirm(syncLabels[copyType.value]+'\n'+names.join(' → ')+'\nStart nu zonder preview? Alleen ongewijzigde SPMove-kopieën mogen worden vervangen. Deellinks kunnen wijzigen.'))return
   const r=await api('sync',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,sync:copyType.value,limits:transferLimits({...initialLimits.value,sampling:copyType.value==="current"&&initialLimits.value.sampling})})
   notice.value='Synchronisatie '+r.job+' gestart.'
-  await refresh()
+  await showNewJob()
   return
  }
  if(copyType.value==='library'){
   const options=libraryOptions(versionMode.value,documentLimit.value)
   const r=await api('preview',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,...options})
   notice.value='Inventarisatie '+r.job+' gestart. Bekijk de preview hieronder voordat je de kopie bevestigt.'
-  await refresh().catch(e=>{statusError.value=e.message});return
+  await showNewJob();return
  }
  const r=await api('submit',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,file:file.value})
- notice.value='Opdracht '+r.job+' is ingediend.';file.value='';await refresh().catch(e=>{statusError.value=e.message})
+ notice.value='Opdracht '+r.job+' is ingediend.';file.value='';await showNewJob()
 }
 async function continueRemaining(job:string){
  if(!window.confirm('Alleen het resterende werk voortzetten? Bestanden zonder bevestigd eindresultaat tellen als mislukt. Afgesloten bestanden worden niet opnieuw aangeboden.'))return
@@ -129,12 +183,6 @@ async function continueStatus(job:string){
  notice.value='De Worker controleert de status bij SharePoint. Alleen een bevestigde import mag door naar de eindcontrole.'
  await refresh()
 }
-async function cancelInventory(job:string){
- if(!window.confirm('Inventarisatie afbreken? Je moet daarna opnieuw inventariseren. Er worden geen documenten gekopieerd.'))return
- await api('cancel',{job})
- notice.value='Stopverzoek ontvangen. De Worker rondt de lopende aanvraag af.'
- await refresh().catch(e=>{statusError.value=e.message})
-}
 const choices=ref<Record<string,string>>({})
 function confirmMode(j:Job){
  return choices.value[j.job] || j.versionmode || 'history'
@@ -144,27 +192,53 @@ function allowed(j:Job){
 }
 async function confirm(j:Job){
  await api('confirm',{job:j.job,mode:confirmMode(j)});notice.value='De bevestigde bibliotheekkopie is gestart.'
- await refresh().catch(e=>{statusError.value=e.message})
+ await refresh()
 }
 let timer:ReturnType<typeof setInterval>
-onMounted(async()=>{await run(async()=>{
- const r=await fetch('/.auth/me');user.value=(await r.json()).clientPrincipal?.userDetails || ''
- if(user.value){
-  timer=setInterval(()=>refresh(!checked.value).catch(e=>{statusError.value=e.message}),15000)
-  await refresh(true).catch(e=>{statusError.value=e.message})
- }
-});ready.value=true})
-onUnmounted(()=>clearInterval(timer))
+function poll(){
+ if(!document.hidden && !listing.loading && !listing.pending)void refresh()
+}
+function leave(){
+ listing.active=false
+ listing.reset()
+ identityChanged()
+}
+function restored(event:PageTransitionEvent){
+ if(event.persisted){listing.active=true;poll()}
+}
+onMounted(async()=>{
+ window.addEventListener('pagehide',leave)
+ window.addEventListener('pageshow',restored)
+ document.addEventListener('visibilitychange',poll)
+ timer=setInterval(poll,15000)
+ await refresh()
+ ready.value=true
+})
+onUnmounted(()=>{
+ clearInterval(timer)
+ window.removeEventListener('pagehide',leave)
+ window.removeEventListener('pageshow',restored)
+ document.removeEventListener('visibilitychange',poll)
+ leave()
+})
 </script>
 <template>
-<header><strong>SharePoint-kopie</strong><span v-if="user">{{user}} · <a href="/.auth/logout">Afmelden</a></span></header>
-<main><h1>SharePoint kopiëren</h1>
+<header><strong>SharePoint-kopie</strong><span v-if="user">{{user}} · <a href="/.auth/logout?post_logout_redirect_uri=/" @click="leave">Afmelden</a></span></header>
+<main>
+<h1>{{listing.view==='all-jobs'?'Alle opdrachten':'SharePoint kopiëren'}}</h1>
+<nav v-if="listing.viewer?.administrator" class="view-switch" aria-label="Opdrachtweergave">
+  <button type="button" :aria-pressed="listing.view==='jobs'" :disabled="busy" @click="switchView('jobs')">Mijn opdrachten</button>
+  <button type="button" :aria-pressed="listing.view==='all-jobs'" :disabled="busy" @click="switchView('all-jobs')">Alle opdrachten</button>
+</nav>
+<p v-if="!user && listing.message" role="alert">{{listing.message}}</p>
 <p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
-<Button v-if="signInSide" :label="signInSide==='source'?'Aanmelden bij brontenant':'Aanmelden bij doeltenant'" @click="run(signIn)" :disabled="busy"/>
-<a v-if="ready && !user" href="/.auth/login/aad?post_login_redirect_uri=/">Aanmelden met Microsoft</a>
+<Button v-if="signInSide && listing.view==='jobs'" :label="signInSide==='source'?'Aanmelden bij brontenant':'Aanmelden bij doeltenant'" @click="run(signIn)" :disabled="busy"/>
+<p v-if="ready && !user">
+  <a href="/.auth/login/aad?post_login_redirect_uri=/">Aanmelden met Microsoft</a>
+  · <a href="/.auth/logout?post_logout_redirect_uri=/" @click="leave">Afmelden of account wisselen</a>
+</p>
 <template v-if="user">
-<p v-if="!source && statusError" role="alert">{{statusError}}</p>
-<template v-if="source">
+<template v-if="source && listing.view==='jobs'">
 <form @submit.prevent="run(choose)"><label>Bronlink<InputText required type="url" v-model="source" @update:model-value="reset"/></label><label>Doellink<InputText required type="url" v-model="destination" @update:model-value="reset"/></label><Button type="submit" label="Bibliotheken ophalen" :disabled="busy"/></form>
 <section v-if="grants.some(g=>!g.ready)"><h2>Sitetoegang instellen</h2><p v-for="g in grants" :key="g.side">{{g.site}} · {{g.principal}} · {{g.role}} · {{g.ready?'Aanwezig':'Ontbreekt'}}</p><Button label="Ontbrekende sitegrants toestaan" @click="run(setupAccess)" :disabled="busy"/></section>
 <form v-if="sources.length && destinations.length" @submit.prevent="run(submit)">
@@ -188,17 +262,23 @@ onUnmounted(()=>clearInterval(timer))
  <label v-else>Bestandsnaam of pad binnen de bronbibliotheek<InputText required v-model="file"/></label>
  <Button type="submit" :label="syncLabels[copyType]?'Synchronisatie starten':copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
 </form>
-<section><h2>Mijn opdrachten</h2>
-<small v-if="checked">Gecontroleerd om {{new Date(checked).toLocaleTimeString('nl-BE')}} · automatische controle elke 15 seconden</small><p v-if="statusError" role="alert">Status ophalen mislukt. {{statusError}} De ingediende opdracht loopt verder.</p><p v-if="!jobs.length && !statusError">Je hebt nog geen kopieopdrachten ingediend.</p>
-<article v-for="j in jobs" :key="j.job">
- <strong>{{j.kind==='library'?j.sourcename+' → '+j.destname:j.file}}</strong> · {{labels[j.phase] || j.phase}}<small>{{j.job}}</small>
+</template>
+<section :aria-label="listing.view==='jobs'?'Mijn opdrachten':'Alle opdrachten'">
+<h2 v-if="listing.view==='jobs'">Mijn opdrachten</h2>
+<JobToolbar :administrative="listing.view==='all-jobs'" :archived="listing.archived" :busy="busy" :loading="listing.loading"
+ :total="listing.total" :page="listing.pages.length" :next="!!listing.nextPage" :checked="listing.checked" :message="listing.message"
+ :filters="listing.filters" :options="listing.options" @filter="filter" @archived="showArchive" @page="movePage" @refresh="refresh"/>
+<article v-for="j in listing.rows" :key="j.job">
+ <JobHeading :job="j" :administrative="listing.view==='all-jobs'" :busy="busy" :checked="listing.checked"
+   @decide="action=>run(()=>decide(j,action))"/>
+ <template v-if="listing.view==='jobs'">
  <template v-if="j.kind==='library'">
   <p v-if="j.sync">{{syncLabels[j.sync]}} · {{j.scannedfolders || 0}} mappen · {{j.deleted || 0}} verwijderingen aan de bron</p>
   <p v-if="j.checkpoint==='retained'" role="alert">Wijzigingspunt niet bijgewerkt. Controleer conflicten en fouten.</p>
   <p v-if="j.checkpoint==='saved'">Wijzigingspunt opgeslagen.</p>
   <p v-if="j.error==='FullSyncRequired'||j.error==='DeltaExpiredFullSyncRequired'">Start een volledige ronde voor een nieuw wijzigingspunt.</p>
   <p>{{j.versionmode==='current'?'Alleen de huidige versie':'Alle versies'}} · {{j.limit?'maximaal '+j.limit+' documenten':'alle documenten'}}</p>
-  <LibraryProgress :job="displayProgress(j)" :checked="checked" />
+  <LibraryProgress :job="displayProgress(j)" :checked="listing.checked" />
   <template v-if="j.continueStatus">
    <p role="alert">De statuscontrole van een import is onderbroken. De Worker controleert eerst de oorspronkelijke opdracht en doelbibliotheek.</p>
    <Button type="button" label="Importstatus controleren en doorgaan" :disabled="busy" @click="run(()=>continueStatus(j.job))"/>
@@ -209,8 +289,6 @@ onUnmounted(()=>clearInterval(timer))
   </template>
   <p v-if="Number(j.unconfirmed)">Zonder bevestigd eindresultaat in het afgesloten pakket · {{j.unconfirmed}}. Deze bestanden worden niet opnieuw aangeboden.</p>
   <p v-if="Number(j.withheldfiles)" role="status">SharePoint kon de importstatus van {{j.withheldfiles}} bestanden niet bevestigen. Ze blijven ongepubliceerd en tellen mee als mislukt. Gereserveerde importplaatsen · {{j.withheldslots}}.</p>
-  <Button v-if="['inventory-requested','inventorying'].includes(j.phase)" type="button" severity="danger" outlined
-    label="Inventarisatie afbreken" :disabled="busy" @click="run(()=>cancelInventory(j.job))"/>
   <p v-if="j.versioncount!=null && j.phase!=='preview'">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
 
   <p v-if="j.created!==undefined && j.created!==null">Aangemaakt {{j.created}} · Bijgewerkt {{j.updated}} · Overgeslagen {{j.skipped}} · Conflicten {{j.conflicted}} · Mislukt {{j.failed}} · Geschreven {{volume(j.writtenbytes)}}</p>
@@ -252,9 +330,15 @@ onUnmounted(()=>clearInterval(timer))
  </template>
  <template v-else><p v-if="j.revisions">{{j.revisions}} versies gecontroleerd · {{j.differences}} afwijkingen</p><p v-if="j.mapped">Gemapte auteur: {{j.mapped}}</p><p v-if="j.fallback">Indiener als auteur: {{j.fallback}}</p></template>
  <p v-if="j.error">{{j.error}}</p>
+ </template>
 </article></section>
-</template></template></main></template>
+</template></main></template>
 <style>
+.view-switch{display:flex;flex-wrap:wrap;gap:.45rem;margin-bottom:1.2rem;border-bottom:1px solid #ccdadd}
+.view-switch button{cursor:pointer;color:#395868;font:inherit;font-weight:600;background:transparent;border:0;border-bottom:3px solid transparent;padding:.65rem .8rem}
+.view-switch button[aria-pressed=true]{border-color:#047857;color:#046447}
+header{gap:1rem;flex-wrap:wrap}
+article,header,section{overflow-wrap:anywhere}
 fieldset{border:1px solid #d3dee0;border-radius:.5rem}.mode{display:flex;align-items:center;gap:.5rem;margin:.5rem 0}.mode input{accent-color:#047857}
 *{box-sizing:border-box}body{margin:0;background:#f4f6f7;color:#18323c;font:16px/1.5 'Segoe UI',sans-serif}header,main{padding:1.2rem max(5vw,1.2rem)}header{display:flex;justify-content:space-between;align-items:center;background:#173944;color:white}header a{color:white}main{max-width:980px;margin:2rem auto}h1{font-size:clamp(2rem,4vw,3rem);margin:.5rem 0 1.5rem}form,article{padding:1.25rem;background:white;border:1px solid #d3dee0;border-radius:.5rem;margin:1rem 0}label{display:grid;gap:.3rem;margin-bottom:.8rem}section{margin-top:2rem}small{display:block;color:#546a75;overflow-wrap:anywhere}[role=alert]{color:#8e322d}
 </style>

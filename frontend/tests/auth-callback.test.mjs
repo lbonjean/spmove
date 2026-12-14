@@ -26,7 +26,7 @@ async function callback({side = 'source', fragment = `state=${state}&code=privat
   return {events, status};
 }
 
-test('external return lands on static content while API POST keeps its migrationoperator boundary', () => {
+test('external return lands on static content while API POST requires a current operator session', () => {
   for (const side of ['source', 'destination']) {
     const route = config.routes.find(route => route.route === `/auth/${side}/callback`);
     assert.equal(route.rewrite, '/auth-callback.html');
@@ -36,8 +36,24 @@ test('external return lands on static content while API POST keeps its migration
     assert.match(route.headers['Content-Security-Policy'], /frame-ancestors 'none'/);
     assert.match(route.headers['Content-Security-Policy'], /connect-src 'self'/);
   }
-  assert.deepEqual(config.routes.find(route => route.route === '/api/*').allowedRoles, ['migrationoperator']);
+  const operator = config.routes.find(route => route.route === '/api/operator/*');
+  assert.deepEqual(operator.allowedRoles, ['spmoveoperator']);
+  assert.ok(operator.methods.includes('POST'));
   assert.equal(config.routes.some(route => route.route.startsWith('/api/operator/session/')), false);
+});
+
+test('administrative GET precedes operator routes and role assignment has no public API exception', () => {
+  assert.equal(config.auth.rolesSource, '/api/roles');
+  const admin = config.routes.find(route => route.route === '/api/operator/all-jobs' && route.methods.includes('GET'));
+  const operator = config.routes.find(route => route.route === '/api/operator/*');
+  const other = config.routes.find(route => route.route === '/api/*');
+  assert.deepEqual(admin.allowedRoles, ['spmoveadministrator']);
+  assert.deepEqual(admin.methods, ['GET']);
+  assert.ok(config.routes.indexOf(admin) < config.routes.indexOf(operator));
+  assert.ok(config.routes.indexOf(operator) < config.routes.indexOf(other));
+  assert.equal(other.statusCode, 404);
+  assert.equal(config.routes.some(route => route.route === config.auth.rolesSource), false);
+  assert.deepEqual(config.auth.identityProviders.azureActiveDirectory.login.loginParameters, ['prompt=select_account']);
 });
 
 test('both sides scrub the URL before relaying only a code and state to an authenticated same-origin POST', async () => {

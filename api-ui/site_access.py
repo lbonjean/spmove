@@ -9,7 +9,8 @@ from uuid import UUID, uuid4
 
 import msal
 from azure.core import MatchConditions
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import AzureError, ResourceNotFoundError
+from azure.identity import ManagedIdentityCredential
 
 from source_inventory import GRAPH, segment
 
@@ -43,14 +44,46 @@ def settings(side, policy):
         raise ValueError("Onbekende aanmeldzijde.")
     prefix = "SOURCE" if side == "source" else "DESTINATION_DELEGATED"
     tenant = str(UUID(os.environ["SOURCE_TENANT_ID" if side == "source" else "DESTINATION_TENANT_ID"]))
-    return {"tenant": tenant, "client": str(UUID(os.environ[prefix + "_CLIENT_ID"])),
-            "secret": os.environ[prefix + "_CLIENT_SECRET"],
-            "origin": "https://" + site_url(policy[side])[0]}
+    config = {"side": side, "tenant": tenant, "client": str(UUID(os.environ[prefix + "_CLIENT_ID"])),
+              "origin": "https://" + site_url(policy[side])[0]}
+    if side == "source":
+        config["secret"] = os.environ["SOURCE_CLIENT_SECRET"]
+    else:
+        config["identity"] = str(UUID(os.environ["AZURE_CLIENT_ID"]))
+    return config
+
+
+def _client_assertion(identity):
+    # This proves the Function's identity to the destination registration only.
+    # SharePoint and Graph still receive tokens for the selected delegated user.
+    try:
+        with ManagedIdentityCredential(client_id=identity) as credential:
+            assertion = credential.get_token("api://AzureADTokenExchange/.default").token
+            if not assertion:
+                raise ValueError
+            return assertion
+    except (AzureError, ValueError, OSError):
+        raise AccessError("destination", "sign-in", "ClientAssertionUnavailable", True) from None
 
 
 def msal_app(config, cache):
-    return msal.ConfidentialClientApplication(config["client"], client_credential=config["secret"],
+    # MSAL invokes the callable only for an actual token exchange or refresh.
+    proof = (config["secret"] if config["side"] == "source"
+             else {"client_assertion": lambda: _client_assertion(config["identity"])})
+    return msal.ConfidentialClientApplication(config["client"], client_credential=proof,
         authority="https://login.microsoftonline.com/" + config["tenant"], token_cache=cache)
+
+
+def _usable_token(result):
+    return (isinstance(result, dict) and "error" not in result
+            and isinstance(result.get("access_token"), str) and bool(result["access_token"].strip()))
+
+
+def _valid_object_id(value):
+    try:
+        return isinstance(value, str) and UUID(value).int != 0
+    except ValueError:
+        return False
 
 
 def session_blob(blobs, account, side):
@@ -67,6 +100,7 @@ def begin_sign_in(blobs, account, policy, side, selection):
     if "auth_uri" not in flow:
         raise AccessError(side, "sign-in", "AuthorizationUnavailable", True)
     record = {"owner": account["id"], "side": side, "tenant": config["tenant"], "client": config["client"],
+              "instance": account.get("instance"), "ownerTenant": account.get("tenant"),
               "expires": time.time() + 600, "flow": flow, "selection": selection}
     blobs.get_blob_client("jobs", "delegated-flows/" + flow["state"] + ".json").upload_blob(
         json.dumps(record).encode(), overwrite=False)
@@ -85,17 +119,24 @@ def finish_sign_in(blobs, account, policy, side, params):
     config = settings(side, policy)
     if (record["owner"] != account["id"] or record["side"] != side
             or record["tenant"] != config["tenant"] or record["client"] != config["client"]
-            or record["expires"] < time.time()):
+            or record.get("instance") != account.get("instance") or record.get("ownerTenant") != account.get("tenant")
+            or record["expires"] <= time.time()):
         raise AccessError(side, "sign-in", "SessionMismatch", True)
     # Claim the one-time flow before redemption. Concurrent or replayed callbacks fail closed.
     blob.delete_blob(etag=download.properties.etag, match_condition=MatchConditions.IfNotModified)
     cache = msal.SerializableTokenCache()
-    result = msal_app(config, cache).acquire_token_by_auth_code_flow(record["flow"], dict(params))
-    claims = result.get("id_token_claims", {})
-    if ("access_token" not in result or claims.get("tid") != config["tenant"]
-            or claims.get("aud") != config["client"] or not claims.get("oid")):
+    try:
+        result = msal_app(config, cache).acquire_token_by_auth_code_flow(record["flow"], dict(params))
+    except (OSError, RuntimeError, ValueError):
+        # MSAL may include provider details or nonce values in an exception.
+        raise AccessError(side, "sign-in", "AuthorizationUnavailable", True) from None
+    claims = result.get("id_token_claims") if _usable_token(result) else None
+    if (not isinstance(claims, dict) or claims.get("tid") != config["tenant"]
+            or claims.get("aud") != config["client"] or not _valid_object_id(claims.get("oid"))):
         raise AccessError(side, "sign-in", "ConsentOrIdentityRejected", True)
     session = {"tenant": config["tenant"], "client": config["client"], "oid": claims["oid"],
+               "owner": account["id"], "instance": account.get("instance"),
+               "ownerTenant": account.get("tenant"), "side": side,
                "expires": time.time() + 3600, "cache": cache.serialize()}
     session_blob(blobs, account, side).upload_blob(json.dumps(session).encode(), overwrite=True)
     return record["selection"]
@@ -110,8 +151,14 @@ class DelegatedSite:
             saved = json.loads(session_blob(blobs, account, side).download_blob().readall())
         except ResourceNotFoundError:
             raise AccessError(side, "sign-in", "MissingSession", True) from None
+        # Original private sessions were scoped by the owner/side blob path.
+        # New records also bind the installation and operator inside the record.
         if (saved["tenant"] != self.config["tenant"] or saved["client"] != self.config["client"]
-                or saved["expires"] < time.time()):
+                or not _valid_object_id(saved.get("oid"))
+                or saved.get("owner", account["id"]) != account["id"] or saved.get("side", side) != side
+                or saved.get("instance", account.get("instance")) != account.get("instance")
+                or saved.get("ownerTenant", account.get("tenant")) != account.get("tenant")
+                or saved["expires"] <= time.time()):
             raise AccessError(side, "sign-in", "SessionMismatch", True)
         cache = msal.SerializableTokenCache()
         cache.deserialize(saved["cache"])
@@ -124,9 +171,18 @@ class DelegatedSite:
         for resource, scopes in (("https://graph.microsoft.com", ["https://graph.microsoft.com/Sites.FullControl.All",
                                                                  "https://graph.microsoft.com/User.Read"]),
                                  (self.config["origin"], [self.config["origin"] + "/AllSites.FullControl"])):
-            result = app.acquire_token_silent(scopes, account=accounts[0])
-            if not result or "access_token" not in result:
+            try:
+                result = app.acquire_token_silent(scopes, account=accounts[0])
+            except (OSError, RuntimeError, ValueError):
+                raise AccessError(side, "sign-in", "AuthorizationUnavailable", True) from None
+            if not _usable_token(result):
                 raise AccessError(side, "sign-in", "DelegatedConsentRequired", True)
+            # A cache hit can omit the ID token. Verify any claims supplied by renewal.
+            claims = result.get("id_token_claims")
+            if "id_token_claims" in result and (
+                    not isinstance(claims, dict) or claims.get("oid") != saved["oid"]
+                    or claims.get("tid") != saved["tenant"] or claims.get("aud") != saved["client"]):
+                raise AccessError(side, "sign-in", "AccountMismatch", True)
             self.tokens[resource] = result["access_token"]
         # Refreshed credentials stay in memory; the next request can use the persisted refresh token.
 

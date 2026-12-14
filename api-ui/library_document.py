@@ -5,6 +5,7 @@ from uuid import UUID
 from azure.core.exceptions import ResourceModifiedError
 from trial_import import Trial, TrialError
 from copy_timing import timed
+import job_gate
 
 
 def import_context(state):
@@ -36,6 +37,9 @@ def advance(job, progress, outcome, initial, factory=None):
 
     phase = state["phase"]
     if phase in ("requested", "preparing"):
+        job_gate.check(job, force=True)
+        if gate := job_gate.of(job):
+            gate.abandon_unsent(state)
         save("preparing")
         try:
             trial().submit(save)
@@ -74,6 +78,8 @@ def advance(job, progress, outcome, initial, factory=None):
             try:
                 trial().verify(save)
             except TrialError as error:
+                if (gate := job_gate.of(job)) and gate.settling:
+                    raise
                 if error.code in ("HTTP429", "HTTP503"):
                     raise
                 checks = state.get("checks", 0) + 1
@@ -81,6 +87,8 @@ def advance(job, progress, outcome, initial, factory=None):
                 break
             if state["phase"] != "submitted":
                 break
+    if state["phase"] in ("verified", "mismatch", "failed"):
+        job_gate.release(job, state["job"])
     if state["phase"] == "verified" and not state.get("cleaned"):
         cleanup(job.blobs, state["job"])
         save("verified", cleaned="yes")
@@ -95,6 +103,10 @@ def retain(job, outcome):
 
 def cleanup_retained(job, progress):
     from job_worker import cleanup
+    if job.state.get("phase") == "stopped" and progress.get("pipeline"):
+        from job_stop import retained_packages
+        for outcome in retained_packages(job, progress):
+            retain(job, outcome)
     if progress.get("package"):
         retain(job, progress["package"])
     for outcome in progress.get("outcomes", {}).values():

@@ -21,19 +21,49 @@ if ($account.id -ne $subscription) {
         !$account.user.name -or !$account.user.type -or $target.user.name -ne $account.user.name -or
         $target.user.type -ne $account.user.type) { throw 'Unexpected publication account.' }
 }
+. (Join-Path $PSScriptRoot 'deployment-handoff.ps1')
+$registration = Get-Content -Raw -LiteralPath "$root/infra/instances/$Instance/predeploy.json" | ConvertFrom-Json
+Assert-DestinationDeployment -Instance $Instance -Registration $registration -Deployment $deployment
+if ($deployment.functionName -ne $FunctionName) { throw 'Unexpected instance Function name.' }
+Assert-LinkedBackendAuthentication -Deployment $deployment
 if ($Component -eq 'Frontend') {
     $sites = az staticwebapp list --subscription $subscription -g $ResourceGroup -o json --only-show-errors | ConvertFrom-Json
-    $site = @($sites | Where-Object { $_.defaultHostname -eq $deployment.siteHostname })
+    $site = @($sites | Where-Object { $_.defaultHostname -eq $deployment.siteHostname -and $_.name -eq $deployment.staticSite })
     if ($LASTEXITCODE -or $site.Count -ne 1) { throw 'Cannot identify instance frontend.' }
     Push-Location (Join-Path $root 'frontend')
     try {
         npm ci --no-audit --no-fund
         if ($LASTEXITCODE) { throw 'Frontend dependencies unavailable.' }
         npm run build
-        if ($LASTEXITCODE -or !(Test-Path 'dist/staticwebapp.config.json')) { throw 'Incomplete frontend build.' }
+        if ($LASTEXITCODE -or !(Test-Path -LiteralPath 'dist/staticwebapp.config.json') -or
+            !(Test-Path -LiteralPath 'dist/auth-callback.html') -or !(Test-Path -LiteralPath 'dist/auth-callback.js')) {
+            throw 'Incomplete frontend build.'
+        }
+
+        # Only the built copy receives the verified, single-tenant issuer.
+        $configPath = Join-Path $root 'frontend/dist/staticwebapp.config.json'
+        $config = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json -AsHashtable
+        $provider = $config.auth.identityProviders.azureActiveDirectory
+        $template = 'https://login.microsoftonline.com/__DESTINATION_TENANT_ID__/v2.0'
+        if ($provider.registration.openIdIssuer -cne $template) {
+            throw 'Unexpected or unresolved destination tenant in SWA configuration.'
+        }
+        $issuer = "https://login.microsoftonline.com/$([guid]$deployment.destinationTenantId)/v2.0"
+        $provider.registration.openIdIssuer = $issuer
+        [IO.File]::WriteAllText($configPath, ($config | ConvertTo-Json -Depth 20))
+        $published = Get-Content -Raw -LiteralPath $configPath
+        $effective = $published | ConvertFrom-Json -AsHashtable
+        $provider = $effective.auth.identityProviders.azureActiveDirectory
+        if ($published.Contains('__DESTINATION_TENANT_ID__') -or $provider.registration.openIdIssuer -cne $issuer -or
+            $effective.auth.identityProviders.Count -ne 1 -or $effective.auth.rolesSource -cne '/api/roles' -or
+            $provider.registration.clientIdSettingName -cne 'DESTINATION_DELEGATED_CLIENT_ID' -or
+            $provider.registration.clientSecretSettingName -cne 'OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID' -or
+            ($provider.login.loginParameters -join ',') -cne 'prompt=select_account') {
+            throw 'Invalid effective SWA authentication configuration.'
+        }
         $env:SWA_CLI_DEPLOYMENT_TOKEN = az staticwebapp secrets list --subscription $subscription -g $ResourceGroup -n $site[0].name --query properties.apiKey -o tsv --only-show-errors
         if ($LASTEXITCODE -or !$env:SWA_CLI_DEPLOYMENT_TOKEN) { throw 'Frontend publication credential unavailable.' }
-        swa deploy ./dist --env production --no-use-keychain
+        swa deploy ./dist --swa-config-location ./dist --env production --no-use-keychain
         if ($LASTEXITCODE) { throw 'Frontend publication failed.' }
     } finally {
         Remove-Item Env:SWA_CLI_DEPLOYMENT_TOKEN -ErrorAction SilentlyContinue

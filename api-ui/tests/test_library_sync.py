@@ -263,10 +263,11 @@ class SyncTests(TestCase):
         from contextlib import contextmanager
         import operator_api
         origin="https://operator.test"
-        operator={"tenant":"target","upn":"user@example.test","id":"operator"}
-        policy={"origin":origin,"operators":{"operator":operator}}
-        self.blobs.create_container("spmove-ui",{"policy":json.dumps(policy)})
-        principal=dict(identityProvider="aad",userId="operator",userDetails=operator["upn"],userRoles=["authenticated"])
+        from overview_fixture import configure, login, OWNER, Store
+        from job_control import control_state
+        policy = configure(self)
+        self.blobs = Store(policy)
+        principal = login(self.blobs)
         req=Mock(method="POST",route_params={"action":"sync"},headers={
             "Origin":"https://other.invalid","X-MS-CLIENT-PRINCIPAL":base64.b64encode(json.dumps(principal).encode()).decode()})
         data=dict(source="https://source.sharepoint.com/sites/test",destination=self.state["site"],
@@ -278,7 +279,7 @@ class SyncTests(TestCase):
         @contextmanager
         def clients():
             yield self.blobs,Mock()
-        with patch.dict(os.environ,DESTINATION_TENANT_ID="target",SOURCE_TENANT_ID="source",SOURCE_CLIENT_ID="reader",
+        with patch.dict(os.environ,SOURCE_TENANT_ID="source",SOURCE_CLIENT_ID="reader",
                         AZURE_CLIENT_ID="writer",SOURCE_CLIENT_SECRET="fixture"), patch("operator_api.clients",clients), \
                 patch("operator_api.verified_sites",return_value=(Mock(),Mock(),sites)) as verify, \
                 patch("operator_api.grant_plans",return_value=[{"ready":False}]) as grants, \
@@ -298,7 +299,7 @@ class SyncTests(TestCase):
             self.assertEqual(response.status_code,202)
             job=json.loads(response.get_body())["job"]
             state=self.blobs.controls["spmove-job-"+job].metadata
-            self.assertEqual((state["phase"],state["sync"],state["submitter"]),("requested","current","operator"))
+            self.assertEqual((control_state(state)["phase"],state["sync"],state["submitter"]),("requested","current",OWNER))
             grant.assert_not_called()
 
     def test_partial_folder_counts_are_reported_without_private_values(self):

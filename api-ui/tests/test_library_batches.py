@@ -4,6 +4,8 @@ from uuid import uuid4
 
 import library_batches
 import library_document
+from control_fixture import enroll
+from job_control import control_state
 from test_library_copy import Blobs, Graph, LibraryJob, settings
 from trial_import import Trial, TrialError
 
@@ -191,6 +193,7 @@ class BatchTests(unittest.TestCase):
         from datetime import datetime, timezone, timedelta
         from job_worker import run_job
         self.state["kind"] = "library"
+        enroll(self,self.blobs,self.state)
         self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
         @contextmanager
         def clients():
@@ -201,7 +204,7 @@ class BatchTests(unittest.TestCase):
             run_job(self.state["job"])
             copy.assert_called_once()
         state = self.blobs.get_container_client("spmove-job-"+self.state["job"]).metadata
-        self.assertEqual(state["phase"], "preparing")
+        self.assertEqual(control_state(state)["phase"], "preparing")
         self.assertGreaterEqual(datetime.fromisoformat(state["retryafter"]),before+timedelta(seconds=240))
 
     def test_read_only_item_hint_is_optional(self):

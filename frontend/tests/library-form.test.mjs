@@ -89,6 +89,9 @@ test('copy progress counts terminal outcomes, not attempts or written bytes', ()
   assert.equal(libraryProgress({...job,phase:'completed',created:'5'}).percent,100)
   assert.equal(libraryProgress({phase:'requested',selected:'10',scanned:'10'}).percent,0)
   assert.equal(libraryProgress({phase:'preparing',selected:'0'}).percent,null)
+  for(const selected of [undefined,'0','100']){
+    assert.equal(libraryProgress({phase:'preparing',created:'250',selected}).detail,'250 documenten verwerkt')
+  }
   for(const phase of ['failed','indeterminate']) assert.equal(libraryProgress({phase}),null)
 })
 
