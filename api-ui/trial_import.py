@@ -202,9 +202,11 @@ class Trial:
         submitters = {}
         for member in members:
             member.submitters = submitters
+        blob_lanes=4
         if getattr(self,"prepared_package",False):
+            blob_lanes=azure_width(self,source.pressure)
             with timed(stats,"evidence"):
-                prepared = prepared_evidence(members)
+                prepared = prepared_evidence(members,workers=blob_lanes)
         elif len(members) > 1 and mode == "current":
             prepared = prepare_current(members, source, api, settings,stats)
         else:
@@ -227,7 +229,10 @@ class Trial:
                         member.timing = {}
             with timed(stats,"stage"):
                 if len(members)>1 and mode=="current":
-                    payloads = stage_current(self, members, prepared, source, content, key, drive)
+                    if blob_lanes>4:
+                        blob_lanes=azure_width(self,source.pressure,prepared)
+                        self.progress["package"]["blobLanes"]=blob_lanes
+                    payloads = stage_current(self, members, prepared, source, content, key, drive, workers=blob_lanes)
                 else:
                     payloads = []
                     for child, (source_rows, resolved) in zip(members, prepared):
@@ -297,7 +302,8 @@ class Trial:
                     documents.append((destination, *payload))
                 queued_current=(getattr(self,"prepared_package",False) and mode=="current"
                                 and self.state.get("sync")=="current")
-                save_intents(members,documents,drive["id"],folder["id"],graph_site["id"],parallel=queued_current)
+                save_intents(members,documents,drive["id"],folder["id"],graph_site["id"],
+                             parallel=queued_current,workers=min(blob_lanes,azure_width(self,source.pressure)))
                 if queued_current:
                     self.progress["package"]["firstNumber"]=target["itemNumber"]
                     if target.get("highestFirst") is True:
@@ -458,7 +464,7 @@ class Trial:
                 "destinationlibrary": destination, "destinationfolder": "spmove-" + package_id},
                 payload=getattr(self,"buffer",{}).get("payloads",{}).pop(url,None))
 
-    def stage_content(self, source, source_rows, content, key, drive, package_id, prefix):
+    def stage_content(self, source, source_rows, content, key, drive, package_id, prefix, *, private_slots=None):
         site_id, drive_id, item_id = (source_rows[k] for k in ("siteId", "driveId", "itemId"))
         mode = self.state.get("versionmode", "history")
         rows = source_rows["revisions"]
@@ -471,7 +477,10 @@ class Trial:
             blob = self.blobs.get_blob_client("content", self.job + "/" + name)
             stats = getattr(self,"timing",None)
             started = time.perf_counter_ns()
-            self.stage_private(blob,source,item+path,row,site_id,drive_id,item_id,drive["id"],package_id)
+            # A missing private blob can still need a source read. Preserve
+            # its original concurrency cap even on the wider Azure path.
+            with (private_slots if private_slots is not None else nullcontext()):
+                self.stage_private(blob,source,item+path,row,site_id,drive_id,item_id,drive["id"],package_id)
             add(stats,"restage",time.perf_counter_ns()-started)
             with timed(stats,"privatesnapshot"):
                 snapshot = blob.create_snapshot()["snapshot"]
@@ -796,7 +805,25 @@ def prepare_current(members, source, api, settings, stats=None):
         return [child.prepare_source(source,api,settings,lambda *a,**k: None,groups[i%lanes][i//lanes])
                 for i,child in enumerate(members)]
 
-def save_intents(members,documents,drive,folder,site,*,parallel):
+SMALL_BLOB=512*1024
+
+
+def azure_width(package,pressure,prepared=None):
+    """Recheck the live pressure and the immutable revisions before widening Azure transfers."""
+    if (vars(package).get("blob_lanes")!=6 or not pressure or pressure.status or pressure.low
+            or package.state.get("versionmode")!="current" or package.state.get("sync")!="current"
+            or package.state.get("trustImport") is not True):
+        return 4
+    if prepared is not None:
+        for rows,_ in prepared:
+            versions=rows["revisions"]
+            if (len(versions)!=1 or versions[0].get("trustImport") is not True
+                    or not 0<=versions[0]["bytes"]<=SMALL_BLOB):
+                return 4
+    return 6
+
+
+def save_intents(members,documents,drive,folder,site,*,parallel,workers=4):
     """Keep ordered manifest inputs and join all immutable evidence writes before dispatch."""
     def save(pair):
         child,document=pair
@@ -808,24 +835,24 @@ def save_intents(members,documents,drive,folder,site,*,parallel):
     if parallel and len(members)>=8:
         if len(set(child.job for child in members))!=len(members):
             raise TrialError("InvalidPackageMembers")
-        with ThreadPoolExecutor(max_workers=4) as pool:
+        with ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(save,pairs))
     else:
         for pair in pairs:
             save(pair)
 
 
-def prepared_evidence(members):
+def prepared_evidence(members,*,workers=4):
     """Read immutable private evidence in member order before provisioning."""
     def read(child):
         return child.saved("inventory.json"),child.saved("resolutions.json")
     if len(members)==1:
         return [read(members[0])]
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(read,members))
 
 
-def stage_current(package,members,prepared,source,content,key,drive):
+def stage_current(package,members,prepared,source,content,key,drive,*,workers=4):
     """Stage independent encrypted blobs with the original per-child evidence."""
     def stage(index):
         child = members[index]
@@ -833,7 +860,7 @@ def stage_current(package,members,prepared,source,content,key,drive):
         if child.guard:
             child.guard()
         staged = child.stage_content(source.independent_reader(),rows,content,key,drive,
-                                     package.job,child.job+"-")
+                                     package.job,child.job+"-",**options)
         return rows,staged,resolved
 
     if len(set(child.job for child in members)) != len(members) or len(members) != len(prepared):
@@ -841,12 +868,13 @@ def stage_current(package,members,prepared,source,content,key,drive):
     # A single large file must not halve the throughput of every small file.
     from threading import BoundedSemaphore
     large_slots=BoundedSemaphore(2)
+    options={"private_slots":BoundedSemaphore(4)} if workers>4 else {}
     def bounded(index):
         if any(row["bytes"]>4*1024*1024 for row in prepared[index][0]["revisions"]):
             with large_slots:
                 return stage(index)
         return stage(index)
-    with ThreadPoolExecutor(max_workers=4) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         return list(pool.map(bounded,range(len(members))))
 
 

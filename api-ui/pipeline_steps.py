@@ -14,7 +14,7 @@ from graph_metadata import readers
 from import_clock import LONG_WAIT_SECONDS
 from library_package import CURRENT_ITEMS, Package, publish_ready
 from source_inventory import GRAPH,RevisionSizeMismatch,inventory,segment,validate_drive
-from trial_import import TrialError
+from trial_import import SMALL_BLOB, TrialError
 
 
 def download(package):
@@ -467,6 +467,25 @@ def review_due(job,data,state):
             and state.get("lastevent") in ("JobQueued","JobStart","JobProgress","JobWarning"))
 
 
+def blob_lanes(job,data,progress):
+    """Compare small Azure transfers in the same workload without widening Graph reads."""
+    from import_clock import mail_group
+    work=progress["package"]
+    if (job.state.get("sync")!="current" or job.state.get("limited")
+            or not data.get("protectNumbers") or not data.get("stagingOpened")
+            or data.get("attempts") or data.get("error") or data.get("limited")
+            or data.get("pressurestage") or data.get("downloadFault")
+            or type(data.get("admitted")) is not int or not 1<=data["admitted"]<=3
+            or work.get("singleRevisionBlobs") is not True
+            or work.get("pausedReads") or work.get("firstNumber") or not mail_group(progress)
+            or any(not row.get("etag") or not 0<=row["versions"][0]["bytes"]<=SMALL_BLOB
+                   for row in progress["batch"]["documents"])):
+        return 4
+    # The worker has already verified the UUID against its parent and assignment.
+    # Use one bit of it for a contemporaneous control with four lanes.
+    return 6 if work["child"][-1] in "13579bdf" else 4
+
+
 def advance(job,data,save):
     from job_worker import cleanup
     progress=selected(data["local"])
@@ -517,6 +536,8 @@ def advance(job,data,save):
     if step=="import":
         if state["phase"]=="preparing":
             data.setdefault("uploadStartedAt",time())
+            package.blob_lanes=blob_lanes(job,data,progress)
+            work.pop("blobLanes",None)
             package.submit(update)
         if state["phase"]=="dispatching":
             # Never repeat a POST with an unknown acknowledgement.
