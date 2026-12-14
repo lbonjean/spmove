@@ -171,7 +171,7 @@ def download(package):
             results=list(pool.map(remaining,package.members))
             if listing:
                 listing.clear()
-            download_check.finish(package,metadata,results,pool,projected,
+            download_check.finish(package,metadata,results,pool,projected,hints=hints,
                                   received_before_refusal=bind.received_before_refusal if bind else None)
     if None in results or interrupted:
         work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v and v!="paused"}
@@ -541,9 +541,11 @@ def first_status_delay(job,data,progress):
             and not data.get("limited") and not data.get("error")
             and state.get("phase")=="submitted" and state.get("importid")):
         # Preserve early checks for a sole import and the leader of a pair.
-        # Allow three mail files per second plus ten seconds for setup.
-        from import_clock import mail_group
-        if mail_group(progress, minimum=64):
+        # A first poll after 15 seconds usually precedes completion for
+        # other medium batches too. No change to subsequent polls.
+        from import_clock import current_group
+        from library_package import CURRENT_BYTES
+        if current_group(progress, minimum=64, max_bytes=CURRENT_BYTES):
             return max(50,min(68,10+(count+2)//3))
     if count<64:
         rows=progress["batch"]["documents"]
@@ -667,6 +669,12 @@ def advance(job,data,save):
             package.status_only=True
             package.service_clock=data.setdefault("serviceClock",{})
             package.service_report=data.setdefault("serviceReport",{})
+            rows=progress["batch"]["documents"]
+            package.section_status=(job.state.get("sync")=="current" and state.get("trustImport") is True
+                                    and state.get("versionmode")=="current" and len(rows)==1
+                                    and rows[0]["path"].casefold().endswith(".one")
+                                    and work["ids"]==[rows[0]["id"]] and not work.get("deferred")
+                                    and not work.get("historyStaging"))
             data["polls"]=data.get("polls",0)+1
             if review_due(job,data,state):
                 # Do not advance the real cursor or interpret this as an acknowledgement.

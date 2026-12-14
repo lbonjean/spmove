@@ -85,7 +85,7 @@ def fresh_publication(job,row):
                             row["versions"][0]["bytes"]))
 
 
-def grouped(reader,members,progress,*,after_download=False,observations=None,projected=None):
+def grouped(reader,members,progress,*,after_download=False,observations=None,projected=None,refresh=None):
     """Return only exact item observations. Missing, changed or ambiguous entries require a direct read."""
     rows={r["id"]:r for r in progress["batch"]["documents"]}
     groups=defaultdict(dict)
@@ -125,11 +125,15 @@ def grouped(reader,members,progress,*,after_download=False,observations=None,pro
             continue
         sizes={k:rows[k]["versions"][0]["bytes"] for k in expected} if after_download else None
         listing=reader
+        capture=None
         if trusted and pages>NORMAL_PAGES and all(large_mail(rows[k]) for k in expected):
             from mail_page import large_listing
             stage="postDownloadPages" if after_download else "preDispatchPages"
-            listing=large_listing(reader,progress["package"],stage)
-        checked.update(matches(listing,drive,parent,expected,limit,stats,sizes,observations))
+            if (after_download and observations is not None and refresh is not None
+                    and (drive,parent)==(refresh.drive,refresh.parent) and expected.keys()==refresh.requested):
+                capture=refresh
+            listing=large_listing(reader,progress["package"],stage,capture)
+        checked.update(matches(listing,drive,parent,expected,limit,stats,sizes,observations,capture is not None))
     stats["matched"]=len(checked)
     if after_download:
         totals=progress["package"].setdefault("downloadcheck",dict(requests=0,matched=0))
@@ -140,12 +144,14 @@ def grouped(reader,members,progress,*,after_download=False,observations=None,pro
     return checked
 
 
-def matches(reader,drive,parent,expected,limit,stats,sizes=None,observations=None):
+def matches(reader,drive,parent,expected,limit,stats,sizes=None,observations=None,capture=False):
     fields="id,eTag,file,size,remoteItem" if sizes is not None else "id,eTag"
     if observations is not None and sizes is not None and len(expected)>=32:
         # Compare the published item projection with the separately read
         # current versions. This observation never grants a publication.
         extra=",publication,lastModifiedBy,lastModifiedDateTime,name,parentReference"
+        if capture:
+            extra+=",folder,package"
         used=stats["requests"]
         found=folder_items(reader,drive,parent,expected,limit,stats,fields+extra)
         if found:

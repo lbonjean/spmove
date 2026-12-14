@@ -126,20 +126,108 @@ class MailObservationTests(TestCase):
         self.assertEqual(work["sourcecheck"]["matched"], size)
         self.assertEqual(self.blob.upload_blob.call_count, 1)
 
-    def test_minimum_mail_group_shares_only_the_first_observation(self):
+    def test_previous_minimum_mail_group_shares_only_the_first_observation(self):
         self.check_smaller_peer(180)
+
+    def test_minimum_mail_group_keeps_pilots_and_live_checks(self):
+        self.check_smaller_peer(128)
 
     def test_mail_group_just_below_clock_threshold_keeps_both_live_rechecks(self):
         self.check_smaller_peer(227)
 
-    def test_under_180_buffered_mail_messages_never_read_the_optional_blob(self):
-        package = self.package(size=179)
+    def test_under_128_buffered_mail_messages_never_read_the_optional_blob(self):
+        package = self.package(size=127)
         self.assertEqual(download(package), 0)
         work = package.progress["package"]
         self.assertEqual(work["mailcheck"]["requests"], 2)
         self.assertNotIn("shared", work["mailcheck"])
         self.blob.download_blob.assert_not_called()
         self.blob.upload_blob.assert_not_called()
+
+    def test_minimum_group_cannot_expand_the_source_page_budget(self):
+        from download_check import published_versions
+        package = self.package(size=128)
+        rows = {r["id"]:r for r in package.progress["batch"]["documents"]}
+        for row in rows.values():
+            row["parentcount"] = 16*999+1
+        self.assertFalse(published_versions(package,Reader(self.owner.source()),rows,set(rows),Mock()))
+        self.assertFalse(self.reads)
+        self.blob.download_blob.assert_not_called()
+        self.blob.upload_blob.assert_not_called()
+
+    def test_low_quota_skips_the_optional_replacement(self):
+        from copy_pressure import Pressure
+        package = self.warm()
+        self.clock += 210
+        pressure = self.owner.guard.pressure = Pressure()
+        pressure.low = True
+        self.assertEqual(download(package),0)
+        self.assertEqual(len(self.reads),2)
+        self.assertEqual(self.blob.upload_blob.call_count,1)
+        self.assertNotIn("refreshed",package.progress["package"]["mailcheck"])
+
+    def test_later_group_rebuilds_from_the_live_second_observation_only(self):
+        package = self.warm()
+        etag = self.blob.etag
+        self.clock += 150
+        # A change outside this assignment must appear in the new listing.
+        self.items[5]["eTag"] = "changed"
+        def delayed(*args, **kwargs):
+            self.clock = 1175
+            return self.receive(*args, **kwargs)
+        with patch.object(BufferedReader,"receive",side_effect=delayed):
+            self.assertEqual(download(package),0)
+        self.assertEqual(len(self.reads),2)
+        self.assertIn(",folder,package", self.reads[0])
+        self.assertEqual(sorted(self.versions),[228,342,455])
+        self.assertEqual(len(self.bodies),228)
+        self.assertEqual(package.progress["package"]["mailcheck"]["refreshed"],500)
+        self.assertEqual(self.blob.upload_blob.call_count,2)
+        options = self.blob.upload_blob.call_args.kwargs
+        self.assertEqual((options["etag"],options["match_condition"]),(etag,MatchConditions.IfNotModified))
+        self.assertEqual(int.from_bytes(self.blob.data[64:72],"big"),1175)
+        for word in (b"signed-location", b"private-", b"example-author", b"tag-", b"changed", b"operator"):
+            self.assertNotIn(word,self.blob.data)
+        rows = {r["id"]:r for r in self.package().progress["batch"]["documents"]}
+        self.clock = 1474
+        self.assertFalse(observations.Listing(package,"folder").load(rows))
+        rows["5"]["etag"] = "changed"
+        self.assertEqual(len(observations.Listing(package,"folder").load(rows)),228)
+        self.clock += 1
+        self.assertFalse(observations.Listing(package,"folder").load(rows))
+        verify_before_dispatch(self.owner._source, package.members, package.progress)
+        self.assertEqual(len(self.reads),4)
+        self.assertNotIn(",folder,package", self.reads[2])
+
+    def test_disagreeing_pilot_on_second_observation_cannot_refresh(self):
+        package = self.warm()
+        self.clock += 155
+        self.items[342]["lastModifiedDateTime"]="2026-01-03T03:04:05Z"
+        self.assertEqual(download(package),0)
+        self.assertEqual(self.blob.upload_blob.call_count,1)
+        self.assertEqual(len(self.versions),3)
+        self.assertEqual(len(self.reads),2)
+        self.assertNotIn("refreshed",package.progress["package"]["mailcheck"])
+
+    def test_duplicate_unrequested_post_observation_disables_refresh(self):
+        package = self.warm()
+        self.clock += 175
+        self.items.append(self.items[16])
+        self.assertEqual(download(package),0)
+        self.assertEqual(self.blob.upload_blob.call_count,1)
+        self.assertEqual(len(self.reads),2)
+
+    def test_conditional_refresh_loss_keeps_the_complete_ordinary_result(self):
+        package = self.warm()
+        self.clock += 250
+        before = self.blob.data
+        self.blob.upload_blob.side_effect=AzureError("lost conditional write")
+        self.assertEqual(download(package),0)
+        self.assertEqual(len(self.reads),2)
+        self.assertEqual(self.blob.upload_blob.call_count,2)
+        self.assertEqual(self.blob.data,before)
+        self.assertNotIn("refreshed",package.progress["package"]["mailcheck"])
+        self.assertEqual(package.progress["package"]["mailcheck"]["matched"],225)
 
     def test_share_only_first_observation_and_keep_three_controls_and_both_later_checks(self):
         package = self.warm()
@@ -166,6 +254,7 @@ class MailObservationTests(TestCase):
 
     def test_missing_or_changed_live_projection_does_not_authorize_a_stale_revision(self):
         package = self.warm()
+        self.clock += 190
         self.items[317]["eTag"] = "changed"
         self.items[319]["publication"] = dict(level="checkout", versionId="1.0")
         self.items[321]["lastModifiedDateTime"] = "2026-01-04T03:04:05Z"
@@ -173,6 +262,7 @@ class MailObservationTests(TestCase):
         self.assertEqual(download(package), 0)
         self.assertEqual(sorted(self.versions), [228, 317, 319, 321, 342, 455])
         self.assertEqual(sorted(self.singles), [317, 319, 321])
+        self.assertEqual(self.blob.upload_blob.call_count,1)
         self.assertEqual(package.progress["package"]["deferred"], {"317": "RevisionChanged"})
         child = package.members[317-228]
         self.assertIsNone(self.blobs.get_blob_client("jobs", child.job+"/inventory.json").data)
@@ -273,6 +363,7 @@ class MailObservationTests(TestCase):
     def test_aborted_post_read_never_commits(self):
         original = self.metadata
         package = self.warm()
+        self.clock += 170
         from copy_pressure import LocalBackoff
         def stop(url, **kwargs):
             if "/children?" in url:
@@ -281,6 +372,7 @@ class MailObservationTests(TestCase):
         with patch.object(Reader, "metadata", side_effect=stop), self.assertRaises(LocalBackoff):
             download(package)
         self.assertEqual(len(self.bodies), 228)
+        self.assertEqual(self.blob.upload_blob.call_count,1)
         for child in package.members:
             self.assertIsNone(self.blobs.get_blob_client("jobs", child.job+"/inventory.json").data)
             self.assertIsNone(self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat").data)

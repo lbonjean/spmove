@@ -210,14 +210,18 @@ def published_versions(package,reader,scanned,buffered,listing=None):
     return present if len(present)>=64 else {}
 
 
-def finish(package, reader, results, pool, projected=None, *, received_before_refusal=None):
+def finish(package, reader, results, pool, projected=None, *, hints=None, received_before_refusal=None):
     indices = [i for i,result in enumerate(results) if isinstance(result,dict)]
     if not indices:
         return
     members = [package.members[i] for i in indices]
     sample={} if (projected or len(members)>=64) and package.state.get("trustImport") is True else None
+    refresh=None
+    if isinstance(hints,mail_observations.Reusable) and len(indices)==len(results)==len(package.members):
+        refresh=hints.recheck(package,projected)
     try:
-        checked = grouped(reader,members,package.progress,after_download=True,observations=sample,projected=projected)
+        checked = grouped(reader,members,package.progress,after_download=True,observations=sample,
+                          projected=projected,refresh=refresh)
     except HTTPError as error:
         # All body reads have joined. No inventory or revision has been
         # committed yet. Never retain a rejected or incomplete content read.
@@ -227,6 +231,7 @@ def finish(package, reader, results, pool, projected=None, *, received_before_re
             received_before_refusal()
         raise
     confirmed=set()
+    rechecked=set()
     if sample:
         totals=package.progress["package"].setdefault("revisioncheck",{})
         for i in indices:
@@ -239,6 +244,8 @@ def finish(package, reader, results, pool, projected=None, *, received_before_re
                     field="match" if hint.confirm(observed,results[i]) else "different"
                 elif observed:
                     field=compare_version(observed,results[i])
+                if refresh and key in refresh.requested and field=="match":
+                    rechecked.add(key)
                 if projected and key in projected:
                     if field=="match":
                         confirmed.add(key)
@@ -292,3 +299,12 @@ def finish(package, reader, results, pool, projected=None, *, received_before_re
     for index,status in zip(indices,pool.map(commit,range(len(indices))),strict=True):
         results[index] = status
         package.members[index].buffer.clear()
+    # Store only a fresh, complete post-download observation, including the
+    # three independent controls. A conditional write race is an ordinary miss.
+    if (refresh and rechecked==refresh.requested and len(checked)==len(indices)
+            and all(status=="staged" for status in results)):
+        pressure=getattr(package.guard,"pressure",None)
+        if not pressure or (not pressure.status and not pressure.low):
+            saved=refresh.save()
+            if saved:
+                package.progress["package"]["mailcheck"]["refreshed"]=saved

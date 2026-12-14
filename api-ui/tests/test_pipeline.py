@@ -798,7 +798,7 @@ class PipelineTests(TestCase):
             if count==180:
                 self.assertEqual(steps.first_status_delay(self.job,data,local),68)
 
-    def test_medium_mail_delay_requires_a_clean_acknowledged_additional_import(self):
+    def test_medium_delay_requires_a_clean_acknowledged_additional_import(self):
         state=dict(trustImport=True,sync="current",versionmode="current",phase="submitted",importid="ok")
         for n,delay in ((63,15),(64,50),(120,50),(121,51),(148,60),(173,68),(179,68),(180,68)):
             rows=[dict(id=str(i),path=f"m/{i}.eml",versions=[dict(bytes=1024)]) for i in range(n)]
@@ -813,12 +813,32 @@ class PipelineTests(TestCase):
                     (data,dict(attempts=1)),(data,dict(limited="quota")),(data,dict(error="failure")),
                     (state,dict(phase="dispatching")),(state,dict(importid=None)),(state,dict(partial=True)),
                     (state,dict(trustImport=False)),(state,dict(sync="changes")),(state,dict(versionmode="history")),
-                    (work,dict(deferred={"x":"failed"})),(rows[0],dict(versions=[dict(bytes=60_000_000)]))):
+                    (work,dict(deferred={"x":"failed"})),(rows[0],dict(versions=[dict(bytes=250_000_000)]))):
                 with self.subTest(change=change),patch.dict(record,change):
                     self.assertEqual(steps.first_status_delay(self.job,data,local),15)
             for row in rows[:30]:
                 row["path"]="regular-file.pdf"
-            self.assertEqual(steps.first_status_delay(self.job,data,local),15)
+            self.assertEqual(steps.first_status_delay(self.job,data,local),60)
+
+    def test_other_medium_imports_wait_without_qualifying_for_mail_optimizations(self):
+        from import_clock import mail_group
+        from library_package import CURRENT_BYTES
+        data=dict(protectNumbers=True,admitted=3)
+        state=dict(trustImport=True,sync="current",versionmode="current",phase="submitted",importid="ok")
+        for n,delay in ((63,22),(64,50),(151,61),(179,68),(180,68)):
+            rows=[dict(id=str(i),path=f"m/{i}.png",versions=[dict(bytes=1024)]) for i in range(n)]
+            large=CURRENT_BYTES-1024*(n-1)
+            rows[0]["versions"][0]["bytes"]=large
+            work={"ids":[row["id"] for row in rows],"import":state}
+            local=dict(package=work,batch=dict(documents=rows))
+            self.assertEqual(steps.first_status_delay(self.job,data,local),delay)
+            self.assertFalse(mail_group(local,minimum=64,timing_only=True))
+            if n==151:
+                for change in (dict(id="different"),dict(versions=[]),dict(omission=True),
+                               dict(versions=[dict(bytes=1),dict(bytes=2)]),
+                               *(dict(versions=[dict(bytes=v)]) for v in (large+1,True,-1,None,"3"))):
+                    with self.subTest(change=change),patch.dict(rows[0],change):
+                        self.assertEqual(steps.first_status_delay(self.job,data,local),15)
 
     def test_large_import_waits_in_queue_without_changing_later_status_intervals(self):
         self.rows[:]=self.rows[:1]

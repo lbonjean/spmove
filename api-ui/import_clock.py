@@ -19,7 +19,7 @@ def _counter(value,maximum):
         return value
 
 
-def observe(clock, job_id, events, *, report=None):
+def observe(clock, job_id, events, *, report=None, section=False):
     # SharePoint's documented Time field has no offset. Compare clocks from
     # this service only, never infer UTC or subtract the worker's local time.
     for event in events:
@@ -40,6 +40,16 @@ def observe(clock, job_id, events, *, report=None):
             # operator runs from receipt at this worker, even after empty polls.
             report.update(stamp=point,received=time(),event=name)
             report.pop("created",None)
+            report.pop("sectionBytes",None)
+            report.pop("sectionFiles",None)
+            if section and name=="JobEnd":
+                # The service total is diagnostic only. It cannot certify
+                # the size of the section during the later staging check.
+                for source,field,limit in (("BytesProcessed","sectionBytes",9_999_999_999),
+                                           ("FilesCreated","sectionFiles",249)):
+                    value=_counter(event.get(source),limit)
+                    if value is not None:
+                        report[field]=value
             if name=="JobProgress":
                 created=_counter(event.get("FilesCreated"),249)
                 if created is not None:
@@ -153,8 +163,8 @@ def milliseconds(value):
     return (datetime.fromisoformat(value) - datetime(2000, 1, 1)) // timedelta(milliseconds=1)
 
 
-def mail_group(local, *, minimum=228, timing_only=False):
-    """Only compare large, intact mail groups on the direct current path."""
+def current_group(local, *, minimum, max_bytes):
+    """Validate a complete current assignment without inferring its content type."""
     work=local.get("package",{})
     ids=work.get("ids",[])
     state=work.get("import",{})
@@ -163,10 +173,20 @@ def mail_group(local, *, minimum=228, timing_only=False):
             or state.get("trustImport") is not True or state.get("partial") or state.get("error")):
         return False
     rows=local.get("batch",{}).get("documents",[])
-    return ([row.get("id") for row in rows]==ids
-            and all(len(row.get("versions",[]))==1 and not row.get("omission") for row in rows)
-            and 100*sum(row.get("path","").casefold().endswith(".eml") for row in rows)>=(75 if timing_only else 80)*len(ids)
-            and sum(row["versions"][0]["bytes"] for row in rows)<=60_000_000)
+    if ([row.get("id") for row in rows]!=ids or any(row.get("omission")
+            or len(row.get("versions",[]))!=1 for row in rows)):
+        return False
+    sizes=[row["versions"][0].get("bytes") for row in rows]
+    return all(type(size) is int and size>=0 for size in sizes) and sum(sizes)<=max_bytes
+
+
+def mail_group(local, *, minimum=228, timing_only=False):
+    """Only compare large, intact mail groups on the direct current path."""
+    if not current_group(local,minimum=minimum,max_bytes=60_000_000):
+        return False
+    rows=local["batch"]["documents"]
+    count=sum(row.get("path","").casefold().endswith(".eml") for row in rows)
+    return 100*count>=(75 if timing_only else 80)*len(rows)
 
 
 def remember_mail(cursor,data):
