@@ -445,6 +445,10 @@ def consume(stage,body):
                 until=max(until,store.deadline(job,"publication-pressure"))
             now=time()
             delay=publication_delay(state,data,hard_until,now) if pressure.publishing and until<=now else 0
+            if (pressure.publishing and hard_until and until<=now
+                    and (data.get("limited") or data.get("error")=="SharedBackoff")):
+                from pipeline_buffer import import_outcomes,published_count
+                data["publicationFloor"]=published_count(import_outcomes(data["local"]))
             if until>now:
                 data["due"]=until
             elif delay:

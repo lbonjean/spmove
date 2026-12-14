@@ -80,7 +80,7 @@ An incomplete staging read can defer verification once for 30 seconds. Keep the 
 
 In current-only queued downloads, isolate a member with incomplete revision bytes or a source ETag change before preparing the manifest. The original assignment remains reserved. The durable ordered subset determines the manifest, sample, status interpretation and publication. Retain private evidence and record an excluded row as failed at merge. All-unreadable groups, unknown errors and throttling retain normal failure handling. Never change selection after preparation. Recovery groups from earlier abandoned work can contain up to 64 members within the byte limit.
 
-A waiting verification may use a further slot after 24 durable creations in a fully checked, acknowledged active package at the current width. Retain the shared cooldown, concurrency ceilings and pressure reset.
+A waiting verification may use a further slot after 24 durable creations in a fully checked, acknowledged active package at the current width. Retain the shared cooldown, concurrency ceilings and pressure reset. When a verifier leaves shared backoff, record its count of durable creations in the normal checkpoint. Count only subsequent creations for a new verification slot. A still active legacy verifier with an unresolved retry and no known recovery count cannot prove spare capacity.
 
 When an active package reports download pressure or a low source quota, defer additional prefetch while at least three prepared packages and more than a full import window remain ready. Resume as that reserve drains. Existing stages retain the global backoff and operator ceilings. This preserves capacity for source ETag checks required before dispatch and publication.
 

@@ -51,6 +51,10 @@ def import_outcomes(local):
     return {key:local["outcomes"][key] for key in work["ids"]}
 
 
+def published_count(outcomes):
+    return sum(row.get("outcome")=="created" and "written" in row for row in outcomes.values())
+
+
 def verified_backlog(states,limit):
     """Probe from durable publications at the current width, never pending moves."""
     active=[d for d in states if d["step"]=="verify"]
@@ -66,9 +70,17 @@ def verified_backlog(states,limit):
                 or any(row.get("outcome") not in (None,"created") or row["import"]["phase"]!="verified"
                        for row in outcomes.values())):
             return False
+        # A long service pause can outlast the first capacity timer. Creations
+        # from before that pause provide no evidence of a successful restart.
+        floor=data.get("publicationFloor",0)
+        if (type(floor) is not int or floor<0
+                or (data.get("attempts") and data.get("pressurestage")=="verify" and "publicationFloor" not in data)):
+            return False
+        recent=published_count(outcomes)-floor
+        if recent<0 or ("publicationFloor" in data and recent<24):
+            return False
         if data.get("verifyadmitted")==limit:
-            proven |= sum(row.get("outcome")=="created" and "written" in row
-                          for row in outcomes.values())>=24
+            proven |= recent>=24
     return proven
 
 

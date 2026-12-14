@@ -3065,6 +3065,8 @@ class PipelineTests(TestCase):
 
     def test_delayed_publisher_preserves_attempts_and_obeys_extended_pause(self):
         data,state,_,_=self.recovery_group()
+        published=next(iter(data["local"]["outcomes"].values()))
+        published.update(outcome="created",written=1)
         self.blobs.get_container_client("spmove-job-"+self.uid).set_container_metadata(state)
         key=data["key"]
         blob=store.record(self.blobs,self.uid,key)
@@ -3086,6 +3088,7 @@ class PipelineTests(TestCase):
             self.assertEqual((waiting["limited"],waiting["due"]),("HTTP503",200))
             paused=consume(205,200)
             self.assertNotIn("limited",paused)
+            self.assertEqual(paused["publicationFloor"],1)
             self.assertEqual((paused["step"],paused["publicationRamp"],paused["attempts"],paused["due"]),
                              ("verify",60,4,260))
             send.assert_called_with(self.job.credential,self.uid,key,"verify",55)
@@ -3500,6 +3503,34 @@ class VerificationProgressTests(TestCase):
 
 
 class SelectedThroughputTests(TestCase):
+    def test_only_new_creations_after_shared_backoff_can_expand_the_publication_window(self):
+        import pipeline_buffer as buffer
+        job=SimpleNamespace(state=dict(sync="current"))
+        results={i:{"import":{"phase":"verified"}} for i in range(249)}
+        work={"import":dict(phase="verified",importid=str(uuid4())),"ids":list(results)}
+        active=dict(step="verify",verifyadmitted=1,attempts=2,pressurestage="verify",publicationRamp=60,
+                    local=dict(package=work,outcomes=results))
+        def width():
+            cursor=dict(importwindow=dict(limit=1,success=0),verifywindow=dict(limit=1,success=0),probeafter=1)
+            self.assertEqual(buffer.capacity(job,cursor,[active,dict(step="readback")]),1)
+            return cursor["verifywindow"]["limit"]
+        for i in range(181):
+            results[i].update(outcome="created",written=1)
+        self.assertEqual(width(),1)
+        for bad in (-1,"0",False,250):
+            with patch.dict(active,publicationFloor=bad):
+                self.assertEqual(width(),1)
+        active["publicationFloor"]=buffer.published_count(results)
+        self.assertEqual(width(),1)
+        for i in range(181,204):
+            results[i].update(outcome="created",written=1)
+        results[204].update(publishing=True)
+        self.assertEqual(width(),1)
+        results[204].update(outcome="created",written=1)
+        self.assertEqual(width(),2)
+        active.update(attempts=0,publicationFloor=buffer.published_count(results))
+        self.assertEqual(width(),1)
+
     def test_only_confirmed_deferred_rows_are_excluded_from_ramp(self):
         import pipeline_buffer as buffer
         job=Mock(state=dict(sync="current"))
