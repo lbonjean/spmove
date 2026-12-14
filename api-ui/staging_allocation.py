@@ -81,12 +81,45 @@ def next_parent(progress):
     return max(missing,key=missing.get,default=None)
 
 
+def dense_current(data):
+    """Keep the original current-only assignment intact through both admissions."""
+    local=data.get("local",{})
+    work=local.get("package",{})
+    state=work.get("import",{})
+    return (state.get("sync")=="current" and state.get("trustImport") is True
+            and state.get("versionmode")=="current" and not work.get("historyStaging")
+            and not work.get("pausedReads") and not work.get("deferred")
+            and 64<=len(work.get("ids",[]))<=249 and len(work["ids"])==len(local.get("outcomes",{}))
+            and all(not v.get("outcome") and not v.get("publishing") and not v.get("previous")
+                    and v["import"].get("phase")=="preparing" and v["import"].get("trustImport") is True
+                    for v in local["outcomes"].values()))
+
+
+def staged_peer(data):
+    """Only an already assigned group with private payloads can use a spare folder."""
+    if (data["step"] not in ("package","download") or data.get("stagingOpened")
+            or data.get("attempts") or data.get("error") or data.get("limited") or not dense_current(data)):
+        return False
+    work=data["local"]["package"]
+    state=work["import"]
+    if (state.get("phase")!="preparing" or state.get("importid") or state.get("error")
+            or state.get("partial") or work.get("firstNumber")
+            or work.get("folderReady") or data.get("reservedFor") or data.get("reservedPeer")):
+        return False
+    if data["step"]=="download":
+        saved=work.get("downloaded",{})
+        if not saved or any(k not in work["ids"] or v!="staged" for k,v in saved.items()):
+            return False
+    return True
+
+
 class Admission:
     """One leased coordinator pass. All new folder writes precede queue notifications."""
 
     def __init__(self,job,pending):
         self.job=job
         self.active=active_ranges(pending)
+        self.single=sum(d["step"] in ("import","status") for d in pending)==1
         self.batch=any(d.get("protectNumbers") and d["step"]=="prepared" for d in pending)
         self.older=any(d["step"]=="import" and not d.get("stagingOpened") for d in pending)
         self.checked=False
@@ -101,14 +134,12 @@ class Admission:
                 self.job.defer_folders=False
         return not self.blocked
 
-    def open(self,data,guard,progress=None):
-        if not self.batch:
-            return True
+    def owner(self,data):
         from pipeline_worker import bound
         job=self.job
         work=data["local"]["package"]
         state=work["import"]
-        if (data["step"]!="prepared" or job.state.get("sync")!="current"
+        if (job.state.get("sync")!="current"
                 or not job.state.get("destdrive") or not job.state.get("destsite")
                 or job.state["destdrive"]==job.state.get("sourcedrive")
                 or job.state["destsite"]==job.state.get("sourcesite")
@@ -117,13 +148,105 @@ class Admission:
                 or any(state.get(field)!=job.state.get(field) for field in ("site","destdrive","destsite","submitter"))
                 or not bound(job,data,data["key"])):
             raise TrialError("PackageIdentityMismatch")
+        owner=Trial(state,job.blobs,job.credential)
+        owner.guard=job.guard
+        return owner
+
+    def reserve_peer(self,leader,pending,guard):
+        """Create at most one peer's normal folder before releasing a lone dense group."""
+        import pipeline_store as store
+        job=self.job
+        if (not self.checked or self.blocked is not False or self.active or self.older
+                or not leader.get("protectNumbers") or not leader.get("stagingOpened") or not dense_current(leader)
+                or leader.get("limited") or leader.get("attempts") or leader.get("reservedFor")
+                or vars(job).get("transfer_limits",{}).get("trustImport") is not True
+                or vars(job).get("destination_paused") or job.state.get("limited")
+                or sum(d["step"]=="prepared" for d in pending)!=1
+                or any(d.get("reservedFor") for d in pending)):
+            return
+        for peer in sorted(pending,key=lambda d:d["step"]!="package"):
+            if not staged_peer(peer) or peer["key"]==leader["key"]:
+                continue
+            blob=store.record(job.blobs,job.job,peer["key"])
+            with store.locked(blob) as lock:
+                if not lock:
+                    continue
+                protect,save=lock
+                current=store.read(blob)
+                if current["key"]!=peer["key"]:
+                    raise TrialError("PackageIdentityMismatch")
+                if current["step"]!=peer["step"] or not staged_peer(current):
+                    continue
+                work=current["local"]["package"]
+                if (work["ids"]!=peer["local"]["package"]["ids"]
+                        or set(work["ids"]).intersection(leader["local"]["outcomes"])):
+                    raise TrialError("PackageIdentityMismatch")
+                owner=self.owner(current)
+                guard()
+                protect()
+                job.guard()
+                folder=owner.staging_folder(job.state["destdrive"])
+                # The destination list may lag the new Graph folder. Establish
+                # the lower bound in the normal CAS before *either* upload.
+                drive=segment(job.state["destdrive"])
+                url=GRAPH+"/drives/"+drive+"/items/"+segment(folder["id"])
+                item=owner.request("resolve-trial-folder",url+"?$select=id,sharepointIds")
+                value=(item.get("sharepointIds") or {}).get("listItemId")
+                if (not folder["id"] or item.get("id")!=folder["id"] or not str(value).isascii()
+                        or not str(value).isdigit() or len(str(value))>10 or not 0<int(value)<2147483647):
+                    raise TrialError("StagedIdentityMismatch")
+                guard()
+                protect()
+                job.guard()
+                store.reserve(job,int(value)+1,0)
+                work["folderReady"]=True
+                current.update(stagingOpened=True,reservedFor=leader["key"],reservedFolder=folder["id"],
+                               reservedNumber=int(value))
+                save(current)
+                peer.update(current)
+                leader["reservedPeer"]=peer["key"]
+                return
+
+    def can_use_reserved(self,data):
+        """Only the paired, numbered acknowledgement may still hold this folder."""
+        if (not self.single or len(self.active)!=1 or data["step"]!="prepared"
+                or vars(self.job).get("transfer_limits",{}).get("trustImport") is not True
+                or not data.get("protectNumbers") or not data.get("stagingOpened")
+                or not data.get("reservedFolder") or data.get("limited") or data.get("error") or data.get("attempts")
+                or type(data.get("reservedNumber")) is not int or not dense_current(data)):
+            return False
+        first=self.active[0]
+        work=first["local"]["package"]
+        state=work["import"]
+        clock=first.get("serviceClock",{})
+        peer=data["local"]["package"]
+        return (first["step"]=="status" and first.get("reservedPeer")==data["key"] and dense_current(first)
+                and data.get("reservedFor")==first["key"] and first["key"]!=data["key"]
+                and first.get("stagingOpened") and not first.get("error") and not first.get("limited")
+                and not first.get("pollFault") and not first.get("attempts")
+                and not any(clock.get(k) for k in ("JobEnd","ambiguous","issue"))
+                and not state.get("error") and not state.get("partial")
+                and state.get("phase")=="submitted" and bool(state.get("importid"))
+                and type(work.get("firstNumber")) is int and 0<data["reservedNumber"]<work["firstNumber"]
+                and peer.get("folderReady") is True and not peer.get("firstNumber"))
+
+    def open(self,data,guard,progress=None):
+        if data["step"]!="prepared":
+            raise TrialError("PackageIdentityMismatch")
+        if not self.batch and not data.get("reservedFor"):
+            return True
+        if self.blocked and not self.can_use_reserved(data):
+            return False
+        job=self.job
+        work=data["local"]["package"]
+        owner=self.owner(data)
         if not self.checked:
             job.destination_drive()
             if not job.settings()["EnableVersioning"]:
                 raise TrialError("VersioningDisabled")
             # Before any new range exists, reserve just one normal parent
             # to keep readers supplied while the next range fills.
-            if (progress is not None and not vars(job).get("defer_folders")
+            if (progress is not None and not self.blocked and not vars(job).get("defer_folders")
                     and not vars(job).get("destination_paused") and not vars(job).get("download_paused")):
                 from library_sync import ensure_folder
                 path=next_parent(progress)
@@ -136,9 +259,12 @@ class Admission:
             self.checked=True
         guard()
         job.guard()
-        owner=Trial(state,job.blobs,job.credential)
-        owner.guard=job.guard
-        owner.staging_folder(job.state["destdrive"])
+        if data.get("reservedFor"):
+            folder=owner.staging_folder(job.state["destdrive"],create=False)
+            if not folder.get("id") or folder["id"]!=data.get("reservedFolder"):
+                raise TrialError("StagedIdentityMismatch")
+        else:
+            owner.staging_folder(job.state["destdrive"])
         work["folderReady"]=True
         data["stagingOpened"]=True
         if data.get("protectNumbers"):

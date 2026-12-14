@@ -656,8 +656,9 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             ceiling=1+int(overlap) if keep_flow and waiting+verifying<MAX_PACKAGES-2 else 0
         if stage not in WAITING or (stage=="prepared" and used>=min(limit,ceiling)):
             continue
-        if stage=="prepared" and ((allocation.active or allocation.batch) and
-                (vars(job).get("destination_paused") or job.state.get("limited") or not allocation.allow())):
+        if stage=="prepared" and ((allocation.active or allocation.batch or data.get("reservedFor")) and
+                (vars(job).get("destination_paused") or job.state.get("limited")
+                 or (not allocation.allow() and not allocation.can_use_reserved(data)))):
             continue
         blob=store.record(job.blobs,job.job,data["key"])
         with store.locked(blob) as lock:
@@ -667,6 +668,8 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             current=store.read(blob)
             if current["step"]!=stage:
                 continue
+            if stage=="prepared" and current["key"]!=data["key"]:
+                raise TrialError("PackageIdentityMismatch")
             if stage=="readback":
                 current.pop("thirdLane",None)
                 if (keep_flow and limit>=2 and verify_limit==MAX_VERIFY and verifying==MAX_VERIFY-1
@@ -680,6 +683,8 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             else:
                 if not allocation.open(current,guard,progress):
                     continue
+                if keep_flow and not used and min(limit,ceiling)>=2:
+                    allocation.reserve_peer(current,pending,guard)
                 used+=1
                 current.update(step="import",admitted=used,admittedAt=time())
                 if (keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY

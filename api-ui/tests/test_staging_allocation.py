@@ -1,4 +1,5 @@
 import unittest
+from contextlib import nullcontext
 from unittest.mock import Mock, patch
 from uuid import uuid4,uuid5,UUID
 
@@ -7,7 +8,7 @@ from pipeline_buffer import release
 import pipeline_parent as parent
 import pipeline_store as store
 from pipeline_steps import advance
-from staging_allocation import Admission, next_parent, resume_parents, validate_folder, waiting_for_numbers
+from staging_allocation import Admission, next_parent, resume_parents, staged_peer, validate_folder, waiting_for_numbers
 from test_library_copy import Blobs
 from trial_import import Trial, TrialError
 
@@ -87,6 +88,186 @@ class AllocationTests(unittest.TestCase):
     def test_lower_list_read_never_reuses_an_observed_staging_number(self):
         self.assertEqual(store.reserve(self.job,31,64,folder_id="35"),36)
         self.assertEqual(store.reserve(self.job,36,64,folder_id="34"),100)
+
+    def persist(self,data):
+        blob=store.record(self.job.blobs,self.job.job,data["key"])
+        blob.upload_blob(store.encoded(data),overwrite=True)
+        return blob
+
+    def staged(self,stage="package"):
+        peer=self.assigned()
+        peer.pop("protectNumbers")
+        peer["step"]=stage
+        if stage=="download":
+            work=peer["local"]["package"]
+            work["downloaded"]={work["ids"][0]:"staged"}
+        self.persist(peer)
+        return peer
+
+    def open_pair(self,stage="package"):
+        leader,peer=self.assigned(),self.staged(stage)
+        folders=[]
+        def create(op,url,body=None):
+            if op=="resolve-trial-folder":
+                self.assertIsNone(body)
+                self.assertTrue(url.endswith("/drives/dst/items/f2?$select=id,sharepointIds"))
+                return dict(id="f2",sharepointIds=dict(listItemId="32"))
+            self.assertEqual(op,"create-trial-folder")
+            self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
+            folders.append(body["name"])
+            return dict(id="f"+str(len(folders)),webUrl=self.job.site+"/library/"+body["name"])
+        with patch.object(Trial,"request",side_effect=create),patch.object(store,"send") as send:
+            release(self.job,[leader,peer],2)
+            send.assert_not_called()
+        self.assertEqual(folders,["spmove-"+v["key"] for v in (leader,peer)])
+        self.assertEqual(leader["step"],"import")
+        self.assertEqual(peer["step"],stage)
+        for data in (leader,peer):
+            self.assertEqual(store.read(store.record(self.job.blobs,self.job.job,data["key"])),data)
+        self.assertEqual(leader["reservedPeer"],peer["key"])
+        self.assertEqual(peer["reservedFor"],leader["key"])
+        self.assertEqual(peer["reservedFolder"],"f2")
+        self.assertTrue(peer["local"]["package"]["folderReady"])
+        self.assertTrue(self.job.defer_folders)
+        self.job.observed_list_id=30
+        leader["step"]="status"
+        work=leader["local"]["package"]
+        work["firstNumber"]=store.reserve(self.job,31,64,folder_id="31")
+        self.assertEqual(work["firstNumber"],33)
+        work["import"].update(phase="submitted",importid=str(uuid4()))
+        self.persist(leader)
+        peer["local"]["package"].pop("downloaded",None)
+        peer.update(step="package")
+        with patch("pipeline_steps.prepare"):
+            self.assertEqual(advance(self.job,peer,Mock()),("prepared",0))
+        peer.update(step="prepared")
+        self.persist(peer)
+        return leader,peer
+
+    def test_only_the_sealed_peer_can_use_its_own_folder_while_the_leader_waits(self):
+        first,peer=self.open_pair("download")
+        waiting=self.assigned()
+        pending=[first,waiting,peer]
+        with patch.object(Trial,"request") as request:
+            release(self.job,pending,1)
+            self.assertEqual(peer["step"],"prepared")
+            self.job.destination_paused=True
+            release(self.job,pending,3)
+            self.assertEqual(peer["step"],"prepared")
+            self.job.destination_paused=False
+            release(self.job,pending,3)
+            self.assertEqual(peer["step"],"import")
+            self.assertEqual(peer["admitted"],2)
+            self.assertEqual(waiting["step"],"prepared")
+            self.assertTrue(self.job.defer_folders)
+            self.assertEqual(store.reserve(self.job,31,64,folder_id="32"),97)
+            release(self.job,pending,3)
+            self.assertEqual(waiting["step"],"prepared")
+            request.assert_not_called()
+
+    def test_peer_requires_the_numbered_acknowledgement_and_unchanged_folder_evidence(self):
+        first,peer=self.open_pair()
+        pending=[first,peer]
+        work=first["local"]["package"]
+        with patch.object(Trial,"request") as request:
+            for other in (dict(first,step="import"),dict(first,reservedPeer="other"),
+                          dict(first,pollFault="HTTP500"),dict(first,limited="quota"),
+                          dict(first,serviceClock={"ambiguous":True}),dict(first,serviceClock={"issue":True})):
+                release(self.job,[other,peer],3)
+                self.assertEqual(peer["step"],"prepared")
+            release(self.job,[first,dict(step="status",local={}),peer],3)
+            self.assertEqual(peer["step"],"prepared")
+            self.job.transfer_limits["trustImport"]=False
+            release(self.job,pending,3)
+            self.assertEqual(peer["step"],"prepared")
+            self.job.transfer_limits["trustImport"]=True
+            for number in (None,32,0):
+                work["firstNumber"]=number
+                release(self.job,pending,3)
+                self.assertEqual(peer["step"],"prepared")
+            work["firstNumber"]=33
+            state=work["import"]
+            state["partial"]=True
+            release(self.job,pending,3)
+            self.assertEqual(peer["step"],"prepared")
+            del state["partial"]
+            peer["reservedFolder"]="other"
+            self.persist(peer)
+            with self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+                release(self.job,pending,3)
+            with patch.object(Trial,"saved",side_effect=store.ResourceNotFoundError()):
+                with self.assertRaisesRegex(TrialError,"MissingStagingFolder"):
+                    release(self.job,pending,3)
+            request.assert_not_called()
+
+    def test_only_clean_assigned_current_groups_with_saved_payloads_can_pair(self):
+        peer=self.staged("download")
+        work=peer["local"]["package"]
+        self.assertTrue(staged_peer(peer))
+        original=dict(work)
+        for change in (dict(historyStaging=True),dict(deferred={"a":"error"}),dict(downloaded={}),
+                       dict(downloaded={"other":"staged"}),dict(downloaded={work["ids"][0]:"paused"}),
+                       dict(folderReady=True),dict(pausedReads={"a":{}}),dict(ids=work["ids"][:-1])):
+            work.update(change)
+            self.assertFalse(staged_peer(peer))
+            work.clear()
+            work.update(original)
+        for change in (dict(limited="quota"),dict(step="status"),dict(error="StageError"),dict(attempts=1)):
+            self.assertFalse(staged_peer(dict(peer,**change)))
+        self.assertFalse(staged_peer(dict(step="download",local={})))
+        work["import"]["trustImport"]=False
+        self.assertFalse(staged_peer(peer))
+
+    def test_no_reservation_when_peer_is_leased_or_changes_stage(self):
+        peer=self.staged()
+        leader=self.assigned()
+        lock=store.locked
+        record=store.record(self.job.blobs,self.job.job,peer["key"])
+        def busy(blob):
+            return nullcontext(None) if blob is record else lock(blob)
+        with patch.object(store,"locked",side_effect=busy),patch.object(Trial,"staging_folder") as create:
+            release(self.job,[leader,peer],3)
+            create.assert_called_once_with("dst")
+            self.assertNotIn("reservedPeer",leader)
+        leader=self.assigned()
+        self.persist(dict(peer,step="fallback"))
+        with patch.object(Trial,"staging_folder") as create:
+            release(self.job,[leader,peer],2)
+            create.assert_called_once_with("dst")
+            self.assertNotIn("reservedFor",peer)
+            self.assertEqual(store.read(record)["step"],"fallback")
+
+    def test_no_reservation_without_spare_capacity_or_with_two_prepared_imports(self):
+        peer=self.staged()
+        with patch.object(Trial,"staging_folder") as create:
+            release(self.job,[self.assigned(),peer],1)
+            self.assertEqual(create.call_count,1)
+            release(self.job,[self.assigned(),peer,self.assigned()],3)
+            self.assertEqual(create.call_count,3)
+            self.assertNotIn("reservedFor",peer)
+
+    def test_bad_number_or_wrong_identity_cannot_authorize_either_upload(self):
+        for item in (dict(id="f2",sharepointIds=dict(listItemId="0")),dict(id="f2"),
+                     dict(id="different",sharepointIds=dict(listItemId="35"))):
+            first,peer=self.assigned(),self.staged()
+            with patch.object(Trial,"staging_folder",return_value=dict(id="f2")), \
+                    patch.object(Trial,"request",return_value=item), \
+                    self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+                release(self.job,[first,peer],2)
+            self.assertEqual(first["step"],"prepared")
+            self.assertNotIn("reservedPeer",first)
+            self.assertNotIn("reservedFor",peer)
+
+    def test_wrong_owner_and_changed_peer_identity_stop_before_the_second_folder(self):
+        first,peer=self.assigned(),self.staged()
+        blob=self.persist(peer)
+        for changes in (dict(parent=str(uuid4())),dict(key=str(uuid4()))):
+            blob.upload_blob(store.encoded(dict(peer,**changes)),overwrite=True)
+            with patch.object(Trial,"staging_folder") as create,self.assertRaisesRegex(TrialError,"PackageIdentityMismatch"):
+                release(self.job,[first,peer],2)
+            create.assert_called_once_with("dst")
+            self.assertEqual(first["step"],"prepared")
+            self.assertNotIn("reservedPeer",first)
 
     def upcoming(self):
         names=["new/a","other/b","new/c","missing/deep/d","existing/e","existing/f","existing/g"]
