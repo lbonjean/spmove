@@ -188,6 +188,37 @@ def measure_candidate(reader,job,row,url,counts):
     return result
 
 
+def carried_pages(progress,rows,affected):
+    """Recognize original delta IDs still in the open batch after early reports."""
+    batch=progress.get("batch",{})
+    page=progress["sync"]["page"]
+    first=batch.get("firstPage",page-batch.get("seals",0))
+    if not 0<=first<page:
+        return {}
+    candidates={}
+    for row in rows:
+        if ("preflightPage" in row or "priorpage" in row
+                or row["path"].casefold().rsplit(".",1)[-1] not in affected):
+            continue
+        prefix,_,key=row.get("workid","").partition("/")
+        if (key==row["id"] and re.fullmatch(r"0|[1-9][0-9]{0,9}",prefix)
+                and first<=int(prefix)<page):
+            candidates[key]=(row,int(prefix))
+    if not candidates:
+        return {}
+    # Exclude stale copies and ambiguous membership even for a valid work ID.
+    found={}
+    for member in batch.get("documents",[]):
+        key=member["id"]
+        if key in candidates:
+            row,origin=candidates.pop(key)
+            if member is row:
+                found[key]=origin
+        elif key in found:
+            del found[key]
+    return found
+
+
 def refresh_candidates(job,progress,rows):
     """Recheck a bounded set of unassigned delta rows with observed size drift."""
     cursor=progress["sync"]
@@ -196,6 +227,7 @@ def refresh_candidates(job,progress,rows):
             or "package" in progress):
         return set()
     active={key for group in progress.get("pipeline",[]) for key in group["ids"]}
+    carried=carried_pages(progress,rows,affected)
     drive=job.state["sourcedrive"]
     prior=cursor.get("lengthChecks",{})
     # Keep a bounded pilot. Continue only on demonstrated benefit for this
@@ -208,12 +240,13 @@ def refresh_candidates(job,progress,rows):
     paused=bool(job.state.get("limited"))
     for row in rows:
         key=row["id"]
+        origin=row.get("preflightPage",carried.get(key,cursor["page"]))
         pending=row.get("lengthObservation")=="deferred" and bool(row.get("pendingLength"))
         if (key in active or key in progress["outcomes"] or key in cursor.get("closedIds",{})
-                or not row.get("deltaparent")
+                or "priorpage" in row or not row.get("deltaparent")
                 or not row.get("etag") or row.get("serial") or row.get("omission")
                 or (row.get("lengthObservation") and not pending) or len(row["versions"])!=1
-                or row.get("workid")!=str(row.get("preflightPage",cursor["page"]))+"/"+key
+                or row.get("workid")!=str(origin)+"/"+key
                 or row["path"].casefold().rsplit(".",1)[-1] not in affected):
             continue
         eligible=(0<row["versions"][0]["bytes"]<=4*1024*1024
@@ -271,7 +304,7 @@ def refresh_candidates(job,progress,rows):
         if row["id"] in waiting:
             # A rolling window can seal other work before this check runs.
             # Preserve the assignment identity without rebasing any work ID.
-            row.setdefault("preflightPage",cursor["page"])
+            row.setdefault("preflightPage",carried.get(row["id"],cursor["page"]))
         else:
             row.pop("preflightPage",None)
     return waiting

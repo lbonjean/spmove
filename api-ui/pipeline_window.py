@@ -61,10 +61,14 @@ def roll_window(job,progress,close_results):
     finished={row["path"] for row in batch["folders"]}
     folders={path:(dict(value,created=False) if path in finished else value)
              for path,value in progress["folders"].items() if path in keep}
+    # Early reports advance the result page without consuming the delta
+    # window. Carry its lower bound only while that same window survives.
+    first=batch.get("firstPage",max(0,cursor["page"]-batch.get("seals",0)))
     job.guard()
     close_results(job,cursor,dict(batch,documents=settled),outcomes,progress["warnings"])
     cursor["rollingWindows"]=cursor.get("rollingWindows",0)+1
-    progress.update(batch=dict(documents=remaining,folders=[],removed=[],next=batch["next"],seeded=True),
+    progress.update(batch=dict(documents=remaining,folders=[],removed=[],next=batch["next"],
+                               seeded=True,firstPage=first),
                     outcomes={},warnings={},folders=folders)
     progress.pop("refillblocked",None)
     job.checkpoint(progress)

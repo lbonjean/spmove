@@ -132,6 +132,52 @@ class PreassignmentLengthTests(TestCase):
             refresh_candidates(self.job,self.progress,[dict(self.row)])
         self.reader.open.assert_called_once()
 
+    def test_sealed_reports_do_not_hide_an_unassigned_delta_file(self):
+        counts=dict(checked=224,refreshed=11,same=213)
+        self.progress["sync"].update(page=5,lengthChecks=counts)
+        batch=self.progress["batch"]=dict(documents=[self.row],seals=3)
+        self.reader.pressure=Mock(low=True)
+        self.assertEqual(refresh_candidates(self.job,self.progress,[self.row]),{"file"})
+        self.assertEqual(self.row["preflightPage"],2)
+        self.reader.open.assert_not_called()
+        self.progress["sync"]["page"]+=1
+        batch.update(firstPage=2,seals=0)
+        self.reader.pressure=None
+        self.body(206,{"Content-Range":"bytes 0-0/5"})
+        self.reader.metadata.return_value=dict(self.item,eTag="fresh",size=5)
+        self.assertEqual(refresh_candidates(self.job,self.progress,[self.row]),set())
+        self.assertEqual(self.row["workid"],"2/file")
+        self.assertNotIn("preflightPage",self.row)
+        self.assertEqual((self.row["etag"],self.row["versions"]),("fresh",[dict(bytes=5)]))
+        self.assertEqual(counts,dict(checked=225,refreshed=12,same=213))
+
+    def test_window_roll_only_covers_exact_unique_members_in_its_original_page_range(self):
+        self.progress["sync"].update(page=7,lengthChecks=dict(checked=32,refreshed=4))
+        batch=self.progress["batch"]=dict(firstPage=2,documents=[self.row])
+        for work in ("1/file","02/file","2/other","8/file","2/file/split/1",
+                     "2/file/refresh","2/file/individual","2/file/regroup","2/file/parser-retry"):
+            self.row["workid"]=work
+            refresh_candidates(self.job,self.progress,[self.row])
+        self.row["workid"]="2/file"
+        refresh_candidates(self.job,self.progress,[dict(self.row)])
+        batch["documents"].append(dict(self.row))
+        refresh_candidates(self.job,self.progress,[self.row])
+        batch["documents"].pop()
+        for patch_row in (dict(priorpage=1),dict(serial=True),dict(omission="old"),dict(preflightPage=4)):
+            row=dict(self.row,**patch_row)
+            batch["documents"]=[row]
+            refresh_candidates(self.job,self.progress,[row])
+        batch["documents"]=[self.row]
+        for patch_state in (dict(pipeline=[dict(ids=["file"])]),dict(outcomes={"file":{}}),
+                            dict(sync=dict(self.progress["sync"],closedIds={"file":True}))):
+            refresh_candidates(self.job,dict(self.progress,**patch_state),[self.row])
+        self.reader.open.assert_not_called()
+        self.reader.metadata.assert_not_called()
+        self.body(206,{"Content-Range":"bytes 0-0/3"})
+        refresh_candidates(self.job,self.progress,[self.row])
+        self.reader.open.assert_called_once()
+        self.assertEqual(self.row["lengthObservation"],"same")
+
     def test_confirmed_pilot_checks_one_byte_first_and_limits_new_requests(self):
         counts=self.progress["sync"]["lengthChecks"]=dict(checked=32,refreshed=6,same=26)
         def part(*args,**kwargs):

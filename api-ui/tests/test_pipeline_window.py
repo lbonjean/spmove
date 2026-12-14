@@ -1,3 +1,4 @@
+from copy import deepcopy
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -57,6 +58,7 @@ class RollingWindowTests(TestCase):
         self.assertEqual(page["outcomes"]["13"]["import"]["phase"],"verified")
         self.assertEqual(saved["pipeline"],p["pipeline"])
         self.assertEqual(saved["batch"]["documents"],p["batch"]["documents"][4100:])
+        self.assertEqual(saved["batch"]["firstPage"],0)
         self.assertEqual(saved["batch"]["next"],p["batch"]["next"])
         self.assertEqual(saved["sync"]["link"],p["sync"]["link"])
         self.assertEqual(saved["sync"]["rollingWindows"],1)
@@ -81,6 +83,16 @@ class RollingWindowTests(TestCase):
             self.assertEqual(before[key],save.call_args.kwargs[key],key)
         with self.assertRaises(ResourceNotFoundError):
             sync.cursor_blob(job).download_blob()
+
+    def test_roll_keeps_the_open_window_lower_bound_across_seals(self):
+        for origin,expected in ((None,4),(1,1)):
+            p=deepcopy(self.progress)
+            p["sync"]["page"]=12
+            if origin is not None:
+                p["batch"]["firstPage"]=origin
+            with patch.object(self.job,"checkpoint"):
+                roll_window(self.job,p,Mock())
+            self.assertEqual(p["batch"]["firstPage"],expected)
 
     def test_unsettled_or_ambiguous_window_must_drain(self):
         p=self.progress
