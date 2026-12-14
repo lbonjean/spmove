@@ -238,6 +238,12 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **THEN** allow one import even if the usual verification backlog is full
 - **AND** keep verification bounded and count uncertain submissions against the ceiling
 
+#### Scenario: An acknowledged import has already filled its reserved list range
+- **WHEN** one acknowledged mail package remains before its first poll, the live list number has reached the end of its protected range and a second eligible mail package fills the last slot
+- **THEN** the coordinator may prepare one further ready mail package's ordinary staging folder before handing off the second package
+- **AND** keep the third package prepared until a slot opens and all normal admission checks pass
+- **AND** never use a list number as evidence of completion or create a folder through a held range
+
 #### Scenario: A file fails
 - **WHEN** a file has a terminal failure or conflict
 - **THEN** preserve that outcome and the evidence, continue eligible siblings and diagnose the cause without reopening the file

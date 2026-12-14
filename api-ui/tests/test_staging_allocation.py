@@ -297,6 +297,93 @@ class AllocationTests(unittest.TestCase):
             create.assert_called_once_with("dst")
             self.assertNotIn("reservedFor",waiting)
 
+    def mail_wave(self):
+        wave=[self.assigned(228) for _ in range(3)]
+        for i,data in enumerate(wave):
+            for j,row in enumerate(data["local"]["batch"]["documents"]):
+                row["path"]=f"folder/{i}-{j}.eml"
+            self.persist(data)
+        prior=wave[0]
+        prior.update(step="status",stagingOpened=True,admitted=1,submittedAt=time()-55)
+        work=prior["local"]["package"]
+        work.update(folderReady=True,firstNumber=100)
+        work["import"].update(phase="submitted",importid=str(uuid4()))
+        self.persist(prior)
+        self.job.observed_list_id=327
+        return wave
+
+    def test_fill_last_slot_after_prior_number_range_without_admitting_a_third_import(self):
+        prior,leader,peer=self.mail_wave()
+        original=store.encoded(prior)
+        with patch.object(Trial,"staging_folder",side_effect=[{"id":"one"},{"id":"two"}]) as create, \
+                patch.object(Trial,"request",return_value=dict(id="two",sharepointIds=dict(listItemId="329"))), \
+                patch.object(store,"send") as send:
+            self.job.observed_list_id=326
+            release(self.job,[prior,leader,peer],2)
+            create.assert_not_called()
+            self.job.observed_list_id=327
+            release(self.job,[prior,leader,peer],2)
+            self.assertEqual(create.call_count,2)
+            self.assertEqual([d["step"] for d in (prior,leader,peer)],["status","import","prepared"])
+            self.assertEqual(leader["admitted"],2)
+            self.assertTrue(leader["precedingRangeReady"])
+            self.assertEqual(leader["reservedPeer"],peer["key"])
+            self.assertEqual(peer["reservedFor"],leader["key"])
+            self.assertEqual(peer["reservedNumber"],329)
+            self.assertEqual(store.read(store.record(self.job.blobs,self.job.job,peer["key"])),peer)
+            self.assertEqual(store.encoded(prior),original)
+            send.assert_not_called()
+        leader.update(step="status")
+        work=leader["local"]["package"]
+        work["firstNumber"]=store.reserve(self.job,328,228,folder_id="328")
+        self.assertEqual(work["firstNumber"],330)
+        work["import"].update(phase="submitted",importid=str(uuid4()))
+        self.persist(leader)
+        with patch.object(Trial,"staging_folder",return_value={"id":"two"}) as folder:
+            release(self.job,[prior,leader,peer],2)
+            release(self.job,[leader,peer],1)
+            folder.assert_not_called()
+            release(self.job,[leader,peer],2)
+            folder.assert_called_once_with("dst",create=False)
+            self.assertEqual(peer["step"],"import")
+            self.assertEqual(store.reserve(self.job,328,228,folder_id="329"),558)
+
+    def test_rolling_folder_requires_one_clean_unpolled_numbered_mail_import(self):
+        prior,leader,peer=self.mail_wave()
+        wave=[prior,leader,peer]
+        check=Admission(self.job,wave).numbered_predecessor
+        self.assertTrue(check(leader,wave))
+        with patch.dict(prior,admitted=2):
+            self.assertTrue(check(leader,wave))
+        self.assertFalse(Admission(self.job,wave+[dict(prior)]).numbered_predecessor(leader,wave))
+        for change in (dict(polls=1),dict(attempts=1),dict(limited="HTTP503"),dict(error="SharedBackoff"),
+                       dict(admitted=11),dict(parent="other"),dict(stagingOpened=False),dict(reservedPeer="older"),
+                       dict(serviceClock={"ambiguous":True}),dict(submittedAt=None)):
+            with self.subTest(change=change),patch.dict(prior,change):
+                self.assertFalse(check(leader,wave))
+        for field in ("orderTrial","preferredOrder","spacedOrder","highestFirst"):
+            with patch.dict(prior["local"]["package"],{field:True}):
+                self.assertFalse(check(leader,wave))
+        for stage in ("uncertain","import","fallback"):
+            with self.subTest(stage=stage):
+                self.assertFalse(check(leader,wave+[dict(step=stage)]))
+        self.job.observed_list_id=326
+        self.assertFalse(check(leader,wave))
+
+    def test_rolling_folder_does_not_bind_an_earlier_folder_or_nonmail_peer(self):
+        for mail in (False,True):
+            prior,leader,peer=self.mail_wave()
+            if not mail:
+                peer=self.assigned(228)
+            with patch.object(Trial,"staging_folder",return_value={"id":"spare"}) as folder, \
+                    patch.object(Trial,"request",return_value=dict(id="spare",sharepointIds=dict(listItemId="327"))):
+                release(self.job,[prior,leader,peer],2)
+                self.assertEqual(folder.call_count,2 if mail else 1)
+                self.assertEqual(leader["step"],"import")
+                self.assertNotIn("reservedPeer",leader)
+                self.assertNotIn("reservedFor",peer)
+                self.assertEqual(peer["step"],"prepared")
+
     def test_generic_notice_requires_recent_repeated_evidence_before_a_reserved_admission(self):
         first,peer=self.open_pair()
         label="JobProgress+JobQueued+JobStart+JobWarning+present34of64"

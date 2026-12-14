@@ -188,6 +188,13 @@ def staged_peer(data,*,ready=False):
     return True
 
 
+def ordinary_mail(data):
+    from import_clock import mail_group
+    work=data["local"]["package"]
+    return (not any(work.get(k) for k in ("orderTrial","preferredOrder","highestFirst","spacedOrder"))
+            and mail_group(data["local"]))
+
+
 def allows_waiting_parent(data):
     """Only acknowledged, protected imports can coexist with an extra folder."""
     if data["step"]=="status":
@@ -251,21 +258,48 @@ class Admission:
         owner.guard=job.guard
         return owner
 
+    def numbered_predecessor(self,leader,pending):
+        """A normal admission already checked the live upper bound in this lease."""
+        if (not self.single or len(self.active)!=1 or not ordinary_mail(leader)
+                or not all(allows_waiting_parent(d) for d in pending)):
+            return False
+        prior=self.active[0]
+        work=prior["local"]["package"]
+        state=work["import"]
+        first=work.get("firstNumber")
+        observed=vars(self.job).get("observed_list_id")
+        from pipeline_worker import bound
+        # The original admission position can exceed one. The live window
+        # above must still have only this single outstanding acknowledgement.
+        return (prior["step"]=="status" and type(prior.get("admitted")) is int
+                and 1<=prior["admitted"]<=self.job.transfer_limits.get("upload",0)
+                and work.get("folderReady") is True
+                and not prior.get("polls") and not prior.get("serviceClock")
+                and prior.get("submittedAt") and state.get("phase")=="submitted" and state.get("importid")
+                and type(first) is int and first>0 and type(observed) is int
+                and first+len(work["ids"])-1<=observed and ordinary_mail(prior)
+                and not set(work["ids"]).intersection(leader["local"]["outcomes"])
+                and bound(self.job,prior,prior["key"]))
+
     def reserve_peer(self,leader,pending,guard,*,ready=False):
         """Create one peer's normal folder before any new uploads are notified."""
         import pipeline_store as store
         job=self.job
-        if (not self.checked or self.blocked is not False or self.active or self.older
+        if (not self.checked or self.blocked is not False or self.older
                 or not leader.get("protectNumbers") or not leader.get("stagingOpened") or not dense_current(leader)
                 or leader.get("limited") or leader.get("attempts") or leader.get("reservedFor")
                 or vars(job).get("transfer_limits",{}).get("trustImport") is not True
                 or vars(job).get("destination_paused") or job.state.get("limited")
-                or (ready and (not self.empty or vars(job).get("download_paused")))
+                or (ready and vars(job).get("download_paused"))
                 or (not ready and sum(d["step"]=="prepared" for d in pending)!=1)
-                or any(d.get("reservedFor") for d in pending)):
+                or any(d.get("reservedFor") for d in pending)
+                or (not ready and self.active)
+                or (ready and not self.empty and not self.numbered_predecessor(leader,pending))):
             return
         for peer in sorted(pending,key=lambda d:d["step"]!="package"):
             if not staged_peer(peer,ready=ready) or peer["key"]==leader["key"]:
+                continue
+            if self.active and not ordinary_mail(peer):
                 continue
             blob=store.record(job.blobs,job.job,peer["key"])
             with store.locked(blob) as lock:
@@ -278,6 +312,9 @@ class Admission:
                 if current["step"]!=peer["step"] or not staged_peer(current,ready=ready):
                     continue
                 work=current["local"]["package"]
+                if self.active and (not ordinary_mail(current) or
+                        set(work["ids"]).intersection(self.active[0]["local"]["outcomes"])):
+                    continue
                 if (work["ids"]!=peer["local"]["package"]["ids"]
                         or set(work["ids"]).intersection(leader["local"]["outcomes"])):
                     raise TrialError("PackageIdentityMismatch")
@@ -299,12 +336,18 @@ class Admission:
                 protect()
                 job.guard()
                 store.reserve(job,int(value)+1,0)
+                if self.active and int(value)<=job.observed_list_id:
+                    # A previously opened folder may have survived a lost
+                    # checkpoint. Leave it to ordinary admission after the hold.
+                    return
                 work["folderReady"]=True
                 current.update(stagingOpened=True,reservedFor=leader["key"],reservedFolder=folder["id"],
                                reservedNumber=int(value))
                 save(current)
                 peer.update(current)
                 leader["reservedPeer"]=peer["key"]
+                if self.active:
+                    leader["precedingRangeReady"]=True
                 return
 
     def can_use_reserved(self,data):
