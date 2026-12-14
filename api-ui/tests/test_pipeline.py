@@ -932,11 +932,45 @@ class PipelineTests(TestCase):
         package=Mock(site="https://target.sharepoint.com/sites/test",state=dict(importid=str(uuid4()),destdrive="dst"))
         package.members=[]
         package.saved.return_value={"id":"folder"}
-        package.request.side_effect=[{"Logs":[dict(Event="JobWarning",Message="user confidential@private.invalid https://example.com") ]},
+        package.request.side_effect=[{"Logs":[dict(Event="JobWarning",JobId=package.state["importid"],
+                                                  Message="user confidential@private.invalid https://example.com") ]},
                                      {"value":[]}]
         self.assertEqual(steps.diagnose_wait(package),"JobWarning+present0of0+user")
         for call in package.request.call_args_list:
             self.assertEqual(len(call.args),2)
+
+    def test_wait_observation_counts_only_complete_matching_pages_and_events(self):
+        from uuid import UUID,uuid5
+        job_id=str(uuid4())
+        package=Mock(site=self.job.state["site"],state=dict(importid=job_id,destdrive="dst"))
+        package.saved.return_value={"id":"folder"}
+        package.members=[Mock(job=str(uuid4()),state=dict(file="x")) for _ in range(249)]
+        items=[dict(id=str(n),parentReference=dict(id="folder",driveId="dst"),
+                    sharepointIds=dict(listItemUniqueId=str(uuid5(UUID(child.job),"x")).upper()))
+               for n,child in enumerate(package.members)]
+        root="https://graph.microsoft.com/v1.0/drives/dst/items/folder/children"
+        link=root+"?$skipToken=next"
+        event=dict(Logs=[dict(Event="JobProgress",JobId=job_id)])
+        head={"value":items[:200],"@odata.nextLink":link}
+        package.request.side_effect=[event,head,dict(value=items[200:])]
+        self.assertEqual(steps.diagnose_wait(package),"JobProgress+present249of249")
+        self.assertIn("$top=249",package.request.call_args_list[1].args[1])
+        self.assertEqual(package.request.call_args.args[1],link)
+        for value in (items[0],dict(items[200],parentReference={"driveId":"elsewhere","id":"folder"}),
+                      dict(items[200],sharepointIds=dict(listItemUniqueId=str(uuid4()))),{}):
+            package.request.side_effect=[event,head,dict(value=[value])]
+            self.assertEqual(steps.diagnose_wait(package),"JobProgress+unknown")
+        package.request.side_effect=[event,head,{"value":[],"@odata.nextLink":link}]
+        self.assertEqual(steps.diagnose_wait(package),"JobProgress+unknown")
+        package.request.reset_mock()
+        package.request.side_effect=[event,{"value":items[:1],"@odata.nextLink":"https://other.invalid/private"}]
+        self.assertEqual(steps.diagnose_wait(package),"JobProgress+unknown")
+        self.assertEqual(package.request.call_count,2)
+        for wrong in (None,str(uuid4())):
+            package.request.side_effect=[dict(Logs=[dict(Event="JobProgress",JobId=wrong)])]
+            self.assertEqual(steps.diagnose_wait(package),"unknown")
+        package.request.side_effect=[dict(Logs=[dict(Event="JobPostponed",JobId=job_id)]),dict(value=[])]
+        self.assertEqual(steps.diagnose_wait(package),"JobPostponed+present0of249")
 
     def test_long_wait_uses_one_poll_for_comparison_without_accepting_its_job_end(self):
         self.rows[:]=self.rows[:1]
@@ -983,7 +1017,8 @@ class PipelineTests(TestCase):
             package.request.side_effect=TrialError(code)
             with self.assertRaisesRegex(TrialError,code):
                 steps.diagnose_wait(package)
-        package.request.side_effect=[dict(Logs=[dict(Event="JobQueued")]),TrialError("HTTP500")]
+        package.request.side_effect=[dict(Logs=[dict(Event="JobQueued",JobId=package.state["importid"])]),TrialError("HTTP500")]
+        package.members=[]
         self.assertEqual(steps.diagnose_wait(package),"JobQueued+unavailable")
 
     def test_completed_slot_refills_without_advancing_or_reissuing_peer(self):

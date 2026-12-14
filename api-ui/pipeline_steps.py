@@ -590,10 +590,44 @@ def advance(job,data,save):
     return "done",0
 
 
+def observed_members(package):
+    """Bound the diagnostic to one package, rejecting incomplete or foreign pages."""
+    from uuid import UUID,uuid5
+    from source_inventory import children_page
+    drive=package.state["destdrive"]
+    folder=package.saved("folder.json")["id"]
+    root=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(folder)+"/children"
+    url=root+"?$select=id,parentReference,sharepointIds&$top=249"
+    expected={str(uuid5(UUID(child.job),child.state["file"])) for child in package.members}
+    if len(expected)!=len(package.members) or len(expected)>CURRENT_ITEMS:
+        raise ValueError("InvalidPackageMembers")
+    seen,found,items=set(),set(),set()
+    for _ in range(3):
+        if not children_page(root,url) or url in seen:
+            break
+        seen.add(url)
+        page=package.request("import-members",url)
+        if not isinstance(page.get("value"),list):
+            break
+        for item in page["value"]:
+            ref=item.get("parentReference") or {}
+            identity=str(UUID(item["sharepointIds"]["listItemUniqueId"]))
+            if (ref.get("driveId")!=drive or ref.get("id")!=folder
+                    or not item.get("id") or item["id"] in items or identity in found
+                    or identity not in expected):
+                raise ValueError("UnexpectedStagingMember")
+            found.add(identity)
+            items.add(item["id"])
+        if "@odata.nextLink" not in page:
+            return f"present{len(found)}of{len(expected)}"
+        url=page["@odata.nextLink"]
+    raise ValueError("IncompleteStagingObservation")
+
+
 def diagnose_wait(package):
     """Classify a long-running import. Never publish from observations alone."""
     import json
-    from uuid import UUID,uuid5
+    from uuid import UUID
     import re
     job_id=str(UUID(package.state["importid"]))
     flags=set()
@@ -609,7 +643,9 @@ def diagnose_wait(package):
         for raw in logs:
             event=json.loads(raw) if isinstance(raw,str) else raw
             kind=event.get("Event")
-            if kind in ("JobQueued","JobStart","JobProgress","JobEnd","JobWarning","JobError","JobFatalError"):
+            if str(UUID(str(event.get("JobId"))))!=job_id:
+                raise ValueError("UnexpectedMigrationJob")
+            if kind in ("JobQueued","JobStart","JobProgress","JobEnd","JobWarning","JobError","JobFatalError","JobPostponed"):
                 flags.add(kind)
             if kind in ("JobWarning","JobError","JobFatalError"):
                 message=str(event.get("Message") or event.get("ErrorMessage") or "").lower()
@@ -622,18 +658,13 @@ def diagnose_wait(package):
                 code=str(event.get("ErrorCode",""))
                 if re.fullmatch(r"-?\d{1,10}",code):
                     flags.add("code"+code)
-        folder=package.saved("folder.json")
-        url=GRAPH+"/drives/"+segment(package.state["destdrive"])+"/items/"+segment(folder["id"])+"/children?$select=id,sharepointIds"
-        children=package.request("import-members",url)
-        expected={str(uuid5(UUID(child.job),child.state["file"])) for child in package.members}
-        found={item.get("sharepointIds",{}).get("listItemUniqueId") for item in children["value"]}
-        flags.add(f"present{len(expected & found)}of{len(expected)}")
+        flags.add(observed_members(package))
     except (TrialError,HTTPError) as error:
         if error.code in (429,503,"HTTP429","HTTP503") or (reading_events and error.code in (500,"HTTP500")):
             raise
         if isinstance(error,HTTPError):
             error.close()
         flags.add("unavailable")
-    except (ValueError,TypeError,KeyError,OSError,ResourceNotFoundError):
+    except (ValueError,TypeError,KeyError,AttributeError,OSError,ResourceNotFoundError):
         flags.add("unknown")
     return "+".join(sorted(flags))[:240]
