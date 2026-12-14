@@ -456,6 +456,8 @@ def advance(job,data,save):
         save(data)
 
     step=data["step"]
+    if work.get("parentPending") and step not in ("download","package"):
+        raise TrialError("InvalidPackageStage")
     if step=="download":
         if state["phase"]!="preparing" or work.get("deferred") or state.get("importid"):
             raise TrialError("InvalidPackageStage")

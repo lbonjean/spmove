@@ -465,6 +465,12 @@ def initial(job,progress,group):
     by_id={row["id"]:row for row in progress["batch"]["documents"]}
     rows=[by_id[key] for key in group["ids"]]
     parents={row["path"].rpartition("/")[0] for row in rows}
+    if group.get("downloadAhead"):
+        from download_ahead import candidate
+        if (len(rows)!=1 or job.state.get("sync")!="current" or "upgrades" in group
+                or not candidate(rows[0],progress["sync"])):
+            raise TrialError("PackageIdentityMismatch")
+        parents=set()
     local=dict(inline=True,folders={p:progress["folders"][p] for p in parents},
                batch=dict(documents=rows),outcomes={},warnings={},
                sync=dict(mode=progress["sync"]["mode"],timing={}))
@@ -473,7 +479,9 @@ def initial(job,progress,group):
         local["outcomes"][rows[0]["id"]]["retrying"]="failed"
     if local["package"] != dict(ids=group["ids"],child=group["child"]):
         raise TrialError("PackageIdentityMismatch")
-    if "upgrades" in group:
+    if group.get("downloadAhead"):
+        local["package"]["parentPending"]=True
+    elif "upgrades" in group:
         local["package"]["historyStaging"]=True
     elif progress["sync"].get("orderTrial")==group["child"] and job.state.get("sync")=="current":
         local["package"]["orderTrial"]=True
@@ -561,6 +569,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 data=store.read(blob,leased=leased)
         if (data["parent"]!=job.job or data["key"]!=key
                 or bool(data["local"]["package"].get("historyStaging"))!=("upgrades" in group)
+                or (data["step"] in ("download","package","prepared")
+                    and bool(data["local"]["package"].get("parentPending"))!=bool(group.get("downloadAhead")))
                 or not selection_valid(data["local"],group["ids"])):
             raise TrialError("PackageIdentityMismatch")
         if data["step"]=="uncertain" and job.state.get("readbackseal"):
@@ -701,19 +711,24 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 inspect_closed(job,progress)
                 if not vars(job).get("transfer_limits",{}).get("trustImport"):
                     inspect_deferred(job,progress)
-        if (not download_paused and not vars(job).get("destination_paused")
+        if (not vars(job).get("download_paused") and not vars(job).get("destination_paused")
                 and len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
-                and not buffer.reserve_source_capacity(pending,limit)
                 and not cooling and not job.state.get("limited") and len(remaining)==len(pending)):
-            if monotonic()>=deadline:
+            from download_ahead import plan as download_ahead
+            if first_pass and monotonic()<deadline and download_ahead(job,progress,pending):
+                return reconcile(job,progress,save,pages_read=pages_read,deadline=deadline)
+            reserved=(buffer.reserve_source_capacity(pending,limit) or vars(job).get("destination_paused")
+                      or vars(job).get("download_paused"))
+            if not reserved and monotonic()>=deadline:
                 # A previous iteration added durable work. Publish a sample and
                 # yield the lease before resolving another page or package.
                 job.pipeline_continue=True
                 job.continue_ready=True
             # One page can supply an empty backlog, a second can fill the gap
             # between the Graph page size and the package limit.
-            elif (not progress.get("refillblocked") or merged) and refill(job,progress,look_ahead=pages_read<2,pending=pending):
+            elif (not reserved and (not progress.get("refillblocked") or merged)
+                  and refill(job,progress,look_ahead=pages_read<2,pending=pending)):
                 grew=len(progress["pipeline"])==len(remaining)
                 return reconcile(job,progress,save,pages_read=pages_read+int(grew),deadline=deadline)
             elif vars(job).get("destination_paused") or vars(job).get("download_paused") or vars(job).get("preflight_wait"):
@@ -721,9 +736,9 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 progress.pop("refillblocked",None)
                 if vars(job).get("preflight_wait"):
                     job.checkpoint(progress)
-            elif pages_read==0 and buffer.extend(job,progress,pending):
+            elif not reserved and pages_read==0 and buffer.extend(job,progress,pending):
                 return reconcile(job,progress,save,pages_read=1,deadline=deadline)
-            elif (not progress.get("refillblocked") and not vars(job).get("defer_folders")
+            elif (not reserved and not progress.get("refillblocked") and not vars(job).get("defer_folders")
                   and not vars(job).get("download_paused")):
                 progress["refillblocked"]=True
                 job.checkpoint(progress)

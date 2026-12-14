@@ -640,6 +640,7 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     from staging_allocation import Admission
     allocation=Admission(job,pending)
+    parent_progress=progress
     if len(pending)>=MAX_PACKAGES or any(d["step"] in ("download","package") for d in pending):
         progress=None
     used=occupied(pending)
@@ -652,7 +653,17 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
                and not any(active_limit(job,d,now) or d.get("error") for d in pending))
     overlap=(keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY and waiting in (MAX_VERIFY,MAX_VERIFY+1)
              and verifying==MAX_VERIFY and can_overlap(job,pending))
-    for data in admission_order(job,pending):
+    order=admission_order(job,pending)
+    if (keep_flow and not used and limit>=2 and waiting<verify_limit and not allocation.older
+            and not vars(job).get("destination_paused") and parent_progress is not None):
+        # On release of a long hold, use one lane for the largest private
+        # download. Preserve the oldest ordinary submission and all readbacks.
+        ahead=[d for d in order if d["step"]=="prepared" and d["local"]["package"].get("parentPending")]
+        if ahead:
+            from library_package import volume
+            first=max(ahead,key=lambda d:volume(d["local"]["batch"]["documents"][0]))
+            order.sort(key=lambda d:0 if d["step"]=="readback" else 1 if d is first else 2)
+    for data in order:
         stage=data["step"]
         if stage=="readback" and verifying>=verify_limit:
             continue
@@ -686,6 +697,20 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             elif stage=="ready":  # Upgrade a staged download from the previous worker.
                 current.update(step="package",held=False)
             else:
+                work=current["local"]["package"]
+                if bool(work.get("parentPending"))!=bool(data["local"]["package"].get("parentPending")):
+                    raise TrialError("PackageIdentityMismatch")
+                if work.get("parentPending"):
+                    if (parent_progress is None or allocation.older or vars(job).get("defer_folders")
+                            or vars(job).get("destination_paused") or job.state.get("limited")
+                            or not allocation.allow()):
+                        continue
+                    from download_ahead import bind
+                    if not bind(job,parent_progress,current,guard):
+                        if current["step"]=="done":
+                            save(current)
+                            data.update(current)
+                        continue
                 if not allocation.open(current,guard,progress):
                     continue
                 if keep_flow and not used and min(limit,ceiling)>=2:
