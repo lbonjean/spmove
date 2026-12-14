@@ -217,7 +217,8 @@ def finish(package, reader, results, pool, projected=None, *, hints=None, receiv
     members = [package.members[i] for i in indices]
     sample={} if (projected or len(members)>=64) and package.state.get("trustImport") is True else None
     refresh=None
-    if isinstance(hints,mail_observations.Reusable) and len(indices)==len(results)==len(package.members):
+    if (isinstance(hints,mail_observations.Reusable) and len(results)==len(package.members)
+            and len(indices)>=len(hints) and all(isinstance(r,dict) or r=="staged" for r in results)):
         refresh=hints.recheck(package,projected)
     try:
         checked = grouped(reader,members,package.progress,after_download=True,observations=sample,
@@ -304,7 +305,9 @@ def finish(package, reader, results, pool, projected=None, *, hints=None, receiv
     if (refresh and rechecked==refresh.requested and len(checked)==len(indices)
             and all(status=="staged" for status in results)):
         pressure=getattr(package.guard,"pressure",None)
-        if not pressure or (not pressure.status and not pressure.low):
+        # A low-headroom advisory still blocks new source work. This optional
+        # private write needs no Graph call and can avoid the next listing.
+        if not pressure or not pressure.status:
             saved=refresh.save()
             if saved:
                 package.progress["package"]["mailcheck"]["refreshed"]=saved

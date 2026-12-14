@@ -155,7 +155,7 @@ class MailObservationTests(TestCase):
         self.blob.download_blob.assert_not_called()
         self.blob.upload_blob.assert_not_called()
 
-    def test_low_quota_skips_the_optional_replacement(self):
+    def test_completed_observation_can_save_private_evidence_during_an_advisory(self):
         from copy_pressure import Pressure
         package = self.warm()
         self.clock += 210
@@ -163,6 +163,44 @@ class MailObservationTests(TestCase):
         pressure.low = True
         self.assertEqual(download(package),0)
         self.assertEqual(len(self.reads),2)
+        self.assertEqual(self.blob.upload_blob.call_count,2)
+        self.assertEqual(package.progress["package"]["mailcheck"]["refreshed"],500)
+        self.assertTrue(pressure.low)
+
+    def test_separate_already_staged_peer_cannot_extend_the_reused_scope(self):
+        package = self.warm()
+        self.clock += 172
+        row=package.progress["batch"]["documents"][0]
+        row.update(deltaparent="other",parentcount=1)
+        side=package.members[0]
+        inventory=dict(siteId=self.owner.state["sourcesite"],driveId="src",itemId=row["id"],
+                       revisions=[dict(label="1.0",bytes=3,trustImport=True)])
+        with patch("pipeline_steps.inventory",return_value=inventory) as ordinary, \
+                patch.object(side,"stage_private") as stage:
+            self.assertEqual(download(package),0)
+        stage.assert_called_once()
+        ordinary.assert_called_once()
+        self.assertEqual(len(self.reads),2)
+        self.assertEqual(sorted(self.versions),[229,342,455])
+        self.assertEqual(len(self.bodies),227)
+        self.assertEqual(self.blob.upload_blob.call_count,2)
+        self.assertEqual(package.progress["package"]["mailcheck"]["refreshed"],500)
+        self.assertEqual(package.progress["package"]["mailcheck"]["matched"],224)
+        self.assertFalse(observations.Listing(package,"other").load({row["id"]:row}))
+
+    def test_hard_backoff_after_staging_prevents_the_optional_write(self):
+        from copy_pressure import Pressure
+        package=self.warm()
+        self.clock+=172
+        pressure=self.owner.guard.pressure=Pressure()
+        child=package.members[-1]
+        stage=child.stage_private
+        def pressure_after_write(*args,**kwargs):
+            stage(*args,**kwargs)
+            pressure.observe(429,{"Retry-After":"120"},"source-info")
+        with patch.object(child,"stage_private",side_effect=pressure_after_write):
+            self.assertEqual(download(package),0)
+        self.assertEqual((pressure.status,pressure.delay),(429,120))
         self.assertEqual(self.blob.upload_blob.call_count,1)
         self.assertNotIn("refreshed",package.progress["package"]["mailcheck"])
 
