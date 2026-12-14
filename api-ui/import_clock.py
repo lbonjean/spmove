@@ -19,7 +19,7 @@ def _counter(value,maximum):
         return value
 
 
-def observe(clock, job_id, events, *, report=None):
+def observe(clock, job_id, events, *, report=None, section=False):
     # SharePoint's documented Time field has no offset. Compare clocks from
     # this service only, never infer UTC or subtract the worker's local time.
     for event in events:
@@ -40,6 +40,16 @@ def observe(clock, job_id, events, *, report=None):
             # operator runs from receipt at this worker, even after empty polls.
             report.update(stamp=point,received=time(),event=name)
             report.pop("created",None)
+            report.pop("sectionBytes",None)
+            report.pop("sectionFiles",None)
+            if section and name=="JobEnd":
+                # The service total is diagnostic only. It cannot certify
+                # the size of the section during the later staging check.
+                for source,field,limit in (("BytesProcessed","sectionBytes",9_999_999_999),
+                                           ("FilesCreated","sectionFiles",249)):
+                    value=_counter(event.get(source),limit)
+                    if value is not None:
+                        report[field]=value
             if name=="JobProgress":
                 created=_counter(event.get("FilesCreated"),249)
                 if created is not None:

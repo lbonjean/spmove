@@ -656,6 +656,12 @@ def advance(job,data,save):
             package.status_only=True
             package.service_clock=data.setdefault("serviceClock",{})
             package.service_report=data.setdefault("serviceReport",{})
+            rows=progress["batch"]["documents"]
+            package.section_status=(job.state.get("sync")=="current" and state.get("trustImport") is True
+                                    and state.get("versionmode")=="current" and len(rows)==1
+                                    and rows[0]["path"].casefold().endswith(".one")
+                                    and work["ids"]==[rows[0]["id"]] and not work.get("deferred")
+                                    and not work.get("historyStaging"))
             data["polls"]=data.get("polls",0)+1
             if review_due(job,data,state):
                 # Do not advance the real cursor or interpret this as an acknowledgement.

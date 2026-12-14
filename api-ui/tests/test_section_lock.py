@@ -80,6 +80,43 @@ class SectionTests(TestCase):
         self.local["package"]["import"].update(phase="imported",cleaned="")
         self.outcome["import"]=dict(self.outcome["import"],phase="preparing")
 
+    def test_terminal_section_counters_reuse_the_normal_status_poll(self):
+        self.imported()
+        uid=str(uuid4())
+        self.data["serviceClock"]={}
+        self.data.pop("terminalObservedAt")
+        self.local["package"]["import"].update(phase="submitted",importid=uid)
+        end=dict(Event="JobEnd",JobId=uid,Time="12/14/2026 10:11:12.123",
+                 BytesProcessed="200",FilesCreated="1",Message="private",FileName="secret")
+        with patch("library_package.Package.request",return_value=dict(Logs=[end])) as read, \
+                patch("pipeline_steps.time",return_value=40):
+            self.assertEqual(steps.advance(self.job,self.data,Mock()),("readback",330))
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[0],"migration-progress")
+        report=self.data["serviceReport"]
+        self.assertEqual(report["sectionBytes"],200)
+        self.assertEqual(report["sectionFiles"],1)
+        self.assertEqual(set(report),{"event","received","stamp","sectionBytes","sectionFiles"})
+        self.assertEqual(self.local["package"]["import"]["phase"],"imported")
+        self.assertNotIn("outcome",self.outcome)
+        self.assertFalse(self.moves)
+
+    def test_only_bounded_numeric_counters_from_this_terminal_event(self):
+        from import_clock import observe
+        uid=str(uuid4())
+        end=dict(Event="JobEnd",JobId=uid,Time="12/14/2026 10:11:12.123",BytesProcessed="20",FilesCreated="1")
+        for enabled,event in ((False,end),(True,dict(end,JobId=str(uuid4()))),(True,dict(end,Event="JobProgress")),
+                (True,dict(end,Time="bad")),(True,dict(end,BytesProcessed=True,FilesCreated=-1)),
+                (True,dict(end,BytesProcessed="private",FilesCreated="")),
+                (True,dict(end,BytesProcessed=10**10,FilesCreated="250"))):
+            report={}
+            observe({},uid,[event],report=report,section=enabled)
+            self.assertNotIn("sectionBytes",report)
+            self.assertNotIn("sectionFiles",report)
+        report={}
+        observe({},uid,[dict(end,BytesProcessed="0",FilesCreated=0),end],report=report,section=True)
+        self.assertEqual((report["sectionBytes"],report["sectionFiles"]),(0,0))
+
     def test_initial_wait_is_anchored_to_the_original_terminal_observation(self):
         self.imported()
         self.assertEqual(self.deliver(40),("readback",320))

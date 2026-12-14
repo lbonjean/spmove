@@ -579,7 +579,8 @@ class Trial:
         events = [json.loads(e) if isinstance(e, str) else e for e in logs]
         if "service_clock" in vars(self):
             from import_clock import observe
-            observe(self.service_clock,job_id,events,report=vars(self).get("service_report"))
+            observe(self.service_clock,job_id,events,report=vars(self).get("service_report"),
+                    section=vars(self).get("section_status") is True)
         issues = [e for e in events if e.get("Event") in ("JobFatalError", "JobError", "JobWarning")]
         end = next((e for e in events if e.get("Event") == "JobEnd"), None)
         if issues and "service_clock" in vars(self):
