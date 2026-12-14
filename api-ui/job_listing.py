@@ -8,6 +8,7 @@ from time import time
 import job_control
 import job_index
 import job_summary
+import selection_scope
 
 
 FILTERS = {"submitter": "submitter", "status": "phase", "source": "sourcename", "destination": "destname"}
@@ -93,5 +94,6 @@ def list_jobs(blobs, account, policy, action, query):
     result = dict(jobs=items, total=len(selected), filters=options, continuation=next_page,
                   viewer=identity, view=action, checked=checked)
     if not all_jobs:
-        result.update(source=policy["source"], destination=policy["destination"])
+        result.update(source=policy["source"], destination=policy["destination"],
+                      selection=selection_scope.capability(policy))
     return result

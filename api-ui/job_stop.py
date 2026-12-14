@@ -12,6 +12,7 @@ import library_batches
 import library_document
 import library_package
 import pipeline_store as store
+import selection_scope
 from trial_import import TrialError
 
 
@@ -37,6 +38,8 @@ def current_assignment(job, data: dict, progress: dict) -> bool:
     groups = [g for g in progress.get("pipeline", []) if g["child"] == data["key"]]
     if len(groups) != 1 or not selection_valid(data["local"], groups[0]["ids"]):
         return False
+    if selection_scope.selected(job.state):
+        selection_scope.assignment(job,data,progress)
     local = data["local"]
     work = local["package"]
     service = work.get("import")
@@ -220,9 +223,10 @@ def _rows(job, progress):
     if job.state.get("sync"):
         return progress["batch"]["documents"]
     frozen = job.saved("library-inventory.json")
+    selection_scope.inventory(job, frozen)
     if "pageSize" in frozen:
         offset = progress["copy"]["documents"]
-        rows = job.saved(f"inventory/documents/{offset}.json")["rows"]
+        rows = library_batches.inventory_rows(job, frozen, "documents", offset)
     else:
         rows = frozen["documents"]
     return library_batches.selected_rows(rows, job.state["versionmode"])
@@ -231,6 +235,8 @@ def _rows(job, progress):
 def retained_packages(job, progress):
     """Include the stopped window in the existing delayed private staging cleanup."""
     from pipeline_worker import bound
+    if selection_scope.selected(job.state):
+        selection_scope.load(job)
     for group in progress.get("pipeline", []):
         key = group["child"]
         try:
@@ -300,6 +306,9 @@ def _inline(job, progress, gate, result):
     job.pipeline_enabled = True  # One status poll, no prefetch during the wait.
     package = progress.get("package")
     if package:
+        reviewed = _rows(job, progress) if selection_scope.selected(job.state) else None
+        if reviewed is not None:
+            selection_scope.inline(job,progress,reviewed)
         service = package.get("import", {})
         phase = service.get("phase")
         if phase in (None, "requested", "preparing") and not service.get("importid"):
@@ -308,7 +317,7 @@ def _inline(job, progress, gate, result):
               or not _acknowledged(service) or phase not in ("submitted", "verified", "failed")):
             result.uncertain = True
             return
-        elif not library_package.advance(job, progress):
+        elif not library_package.advance(job, progress, reviewed=reviewed):
             if service.get("phase") == "submitted":
                 result.waiting.append("status")
             else:
@@ -324,6 +333,8 @@ def _inline(job, progress, gate, result):
         key = item.get("child")
         service = item.get("import")
         legacy = key and not service and not progress.get("inline")
+        if legacy and selection_scope.selected(job.state):
+            raise TrialError("InvalidSelection")
         if (outcome in COUNTS and not _restore_needed(item)
                 and (service or {}).get("phase") not in ("dispatching", "submitted", "indeterminate")
                 and not (legacy and outcome == "failed")):
@@ -346,6 +357,7 @@ def _inline(job, progress, gate, result):
         if rows is None:
             rows = {r["id"]: r for r in _rows(job, progress)}
         row = rows[identity]
+        selection_scope.child(job, service, row=row)
         if (key != str(uuid5(UUID(job.job), row.get("workid", identity)))
                 or service.get("sourceitem") != identity or service.get("sourceetag") != row["etag"]
                 or service.get("versionmode") != job.state.get("versionmode")):
@@ -410,10 +422,14 @@ def summary(state: dict, progress: dict, result: Settlement) -> dict:
 
 
 def _library(job, state, gate, save):
+    selection_scope.load(job)
     progress = job.progress()
     result = Settlement()
     cursor = progress.get("sync", {})
     if cursor:
+        if selection_scope.selected(job.state) and (cursor.get("mode") != job.state["versionmode"]
+                or cursor.get("scopedigest") != job.state["scopedigest"]):
+            raise TrialError("InvalidSelection")
         job.state["versionmode"] = cursor["mode"]
     claimed = job_control._claimed(job.blobs, state)
     if not claimed and (progress.get("pipeline") or progress.get("package") or gate.value["pending"]

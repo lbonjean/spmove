@@ -18,6 +18,10 @@ from job_summary import transfer_snapshot
 import inventory_cancel
 import package_continuation
 import transfer_limits
+import selection_browse
+import selection_scope
+import selection_profiles
+from selection_rules import Drive
 from source_inventory import GRAPH, SourceGraph, segment
 from trial_import import Trial, TrialError
 from library_inventory import options
@@ -37,6 +41,18 @@ def response(data, status=200):
 def libraries(graph, site):
     return [{k: d[k] for k in ("id", "name", "webUrl")} for d in
             graph.collection(GRAPH + "/sites/" + segment(site) + "/drives?$select=id,name,webUrl")]
+
+
+def profile_request(action, blobs, account, policy, data):
+    selection_profiles.validate_request(action,data)
+    source,destination,sites = verified_sites(blobs,account,policy,data)
+    for graph,site,side,drive in ((source,sites[0],"source","sourcedrive"),
+                                  (destination,sites[1],"destination","destdrive")):
+        selected(libraries(graph,site["id"]),site["webUrl"],data[side],data[drive])
+    state = dict(submitter=account["id"],sourcetenant=os.environ["SOURCE_TENANT_ID"],
+                 desttenant=os.environ["DESTINATION_TENANT_ID"],sourcesite=sites[0]["id"],destsite=sites[1]["id"],
+                 sourcedrive=data["sourcedrive"],destdrive=data["destdrive"])
+    return selection_profiles.handle(action,blobs,state,source,data)
 
 
 def selected(libs, site, url, drive_id=None):
@@ -79,7 +95,7 @@ class DestinationGraph:
 
 
 def confirm_library(blobs, credential, account, policy, data):
-    if not isinstance(data, dict) or set(data) not in ({"job"}, {"job", "mode"}):
+    if not isinstance(data, dict) or "job" not in data or set(data)-{"job","mode","scopeformat"}:
         raise ValueError("Ongeldige bevestiging.")
     job = str(UUID(data["job"]))
     control = blobs.get_container_client("spmove-job-" + job)
@@ -92,11 +108,23 @@ def confirm_library(blobs, credential, account, policy, data):
         decision = job_control.load(blobs, state)
         if decision["stop"] or decision["archived"]:
             raise job_control.Conflict
+        selective = selection_scope.selected(state)
+        if (("scopeformat" in data)!=selective or selective and
+                (data["scopeformat"]!="1" or not selection_scope.capability(policy))):
+            raise TrialError("UnsupportedSelection")
         trial = LibraryJob(state, blobs, credential)
         selection = trial.saved("selection.json")
         delegated_source, delegated_destination, sites = verified_sites(blobs, account, policy, selection)
         if [site["id"] for site in sites] != [state["sourcesite"], state["destsite"]]:
             raise PermissionError
+        if selective:
+            for side, index, delegated, runtime in (("source",0,delegated_source,trial.source()),
+                                                    ("destination",1,delegated_destination,DestinationGraph(trial))):
+                drive = state["sourcedrive" if side=="source" else "destdrive"]
+                for graph in (delegated,runtime):
+                    selected(libraries(graph,sites[index]["id"]),sites[index]["webUrl"],selection[side],drive)
+            rules = selection_scope.load(trial, verify=True)
+            rules.verify(Drive(rules.drive,lambda url:delegated_source.request("selection",url)))
         if not all(row["ready"] for row in grant_plans(delegated_source, delegated_destination, sites)):
             raise ValueError("Controleer eerst de sitetoegang.")
         mode = data.get("mode", state["versionmode"])
@@ -115,9 +143,12 @@ def confirm_library(blobs, credential, account, policy, data):
                 raise ValueError("Geen gecontroleerde selectie voor alleen huidige versies.")
             state = dict(state, versionmode=mode, versioncount=state["selected"],
                          selectedbytes=state["currentbytes"], compatible="yes")
+            if selective:
+                state["confirmedmode"] = mode
         if state.get("compatible") != "yes":
             raise ValueError("De doelbibliotheek kan de geselecteerde versies niet bewaren.")
         frozen = trial.saved("library-inventory.json")
+        selection_scope.inventory(trial,frozen)
         if mode == "current" and "currentbytes" in state:
             expected = (frozen["currentbytes"] if "pageSize" in frozen else
                         sum(row["versions"][0]["bytes"] for row in frozen["documents"]))
@@ -193,13 +224,30 @@ def operator_route(req: func.HttpRequest):
             policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
             account = verified_operator(blobs, req, policy)
             action = req.route_params["action"]
+            capability = selection_scope.capability(policy)
             if req.method == "GET" and action in ("jobs", "all-jobs"):
                 return response(job_overview.list_jobs(blobs, account, policy, action, req.params))
+            if req.method == "POST" and action == "children" and capability:
+                data = req.get_json()
+                selection_browse.validate_request(data)
+                source, destination, sites = verified_sites(blobs, account, policy, data)
+                selected(libraries(source, sites[0]["id"]), sites[0]["webUrl"], data["source"], data["sourcedrive"])
+                return response(selection_browse.children(blobs, account, source, destination, sites, data))
+            if req.method=="POST" and action in selection_profiles.ACTIONS and capability=="profiles":
+                return response(profile_request(action,blobs,account,policy,req.get_json()))
             if req.method != "POST" or action not in ("continue", "limits", "sync", "pilot-issue", "cancel", "stop", "archive", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
             if not isinstance(data, dict):
                 raise ValueError("Ongeldige invoer.")
+            scope = None
+            if "scope" in data:
+                if (action not in ("preview","sync") or not capability
+                        or action=="sync" and capability=="preview"):
+                    raise TrialError("UnsupportedSelection")
+                scope = data.pop("scope")
+                if not isinstance(scope,dict):
+                    raise TrialError("InvalidSelection")
             if action in ("stop", "archive", "cancel"):
                 return manage_job(blobs, account, policy, action, data)
             if action in ("continue", "limits", "pilot-issue", "confirm"):
@@ -251,6 +299,9 @@ def operator_route(req: func.HttpRequest):
                 options(data["mode"], data["limit"])
                 if data["sourcedrive"] == data["destdrive"]:
                     raise ValueError("Bron- en doelbibliotheek moeten verschillen.")
+            rules = selection_scope.parse(scope,data["sourcedrive"],profiles=capability=="profiles") if scope is not None else None
+            if rules and data.get("sync")=="changes" and "profile" not in scope:
+                raise TrialError("SelectionBaselineRequired")
             delegated_source, delegated_destination, sites = verified_sites(blobs, account, policy, data)
             source_site, destination_site = sites
             if action == "grants":
@@ -259,6 +310,8 @@ def operator_route(req: func.HttpRequest):
             if action == "counts":
                 return response(library_counts(delegated_source, source_site, data["sourcedrive"]))
             dest_libs = selected(libraries(delegated_destination, destination_site["id"]), destination_site["webUrl"], data["destination"], data.get("destdrive"))
+            if rules:
+                rules.verify(Drive(rules.drive,lambda url:delegated_source.request("selection",url)),scope["rules"])
             if action == "libraries":
                 return response({"source": source_libs, "destination": dest_libs,
                                  "grants":grant_plans(delegated_source, delegated_destination, sites)})
@@ -274,6 +327,8 @@ def operator_route(req: func.HttpRequest):
             try:
                 source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
                 selected(libraries(source, source_site["id"]), source_site["webUrl"], data["source"], data["sourcedrive"])
+                if rules:
+                    rules.verify(Drive(rules.drive,source.metadata),scope["rules"])
             except urllib.error.URLError as cause:
                 if isinstance(cause, urllib.error.HTTPError):
                     cause.close()
@@ -287,9 +342,9 @@ def operator_route(req: func.HttpRequest):
                 error.site, error.principal = destination_site["webUrl"], state["destclient"]
                 raise error from None
             if action in ("sync","preview"):
-                if action == "preview":
+                if action == "preview" and not rules:
                     state.update(library_counts(delegated_source, source_site, data["sourcedrive"]))
-                else:
+                elif action=="sync":
                     data = dict(data,mode="current",limit=None)
                 state.update(kind="library", phase="inventory-requested", versionmode=data["mode"],
                     limit="" if data["limit"] is None else str(data["limit"]), sourcedrive=data["sourcedrive"], destdrive=data["destdrive"],
@@ -297,15 +352,20 @@ def operator_route(req: func.HttpRequest):
                     destname=quote(next(row["name"] for row in dest_libs if row["id"] == data["destdrive"]), safe=""))
                 if policy.get("authorMapJob"):
                     state["authormapjob"] = str(UUID(policy["authorMapJob"]))
+                profile = None
                 if action == "sync":
                     from library_sync import start
                     state.update(ratestart=str(int(time())),sync=data["sync"],phase="requested",stage="sync")
-                    direct = LibraryJob(state,blobs,credential)
-                    state["versionmode"] = start(direct)["mode"]
+                    state["versionmode"] = state["sync"] if rules else start(LibraryJob(state,blobs,credential))["mode"]
+                if rules and "profile" in scope:
+                    profile,state["versionmode"] = selection_profiles.authorize(blobs,state,rules,scope["profile"])
+                if action=="sync":
                     from library_inventory import compatible
-                    settings = direct.settings()
+                    settings = LibraryJob(state,blobs,credential).settings()
                     if not compatible([],settings,state["versionmode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
                         raise ValueError("De doelbibliotheek moet versiebeheer en volledige toegang toestaan.")
+                if rules:
+                    state.update(selection_scope.freeze(LibraryJob(state,blobs,credential),rules,profile))
                 trial.report("selection.json", {key:data[key] for key in ("source", "destination")})
                 if action == "sync":
                     if limits is not None:
@@ -350,7 +410,15 @@ def operator_route(req: func.HttpRequest):
         return response({"message":"De opdracht of de lijst is intussen gewijzigd. Vernieuw het overzicht."}, 409)
     except (job_index.Unavailable, job_control.Unavailable):
         return response({"message":"Het overzicht of de bediening is tijdelijk niet beschikbaar."}, 503)
+    except selection_browse.PageExpired:
+        return response({"message":"De pagina is verlopen. Open de map opnieuw.", "expired":True}, 409)
     except AccessError as error:
+        if error.retry_after is not None:
+            return response({"message":"SharePoint is tijdelijk bezet. Probeer het later opnieuw.",
+                             "retryAfter":error.retry_after}, 429)
+        if (action in ("children",*selection_profiles.ACTIONS) and error.code.startswith("HTTP")
+                and error.code not in ("HTTP401","HTTP403") and not error.sign_in):
+            return response({"message":"De bron kon niet worden gecontroleerd. Probeer het opnieuw."},502)
         retry_sign_in = error.sign_in or (error.operation == "owner-check" and error.code == "SiteOwnerRequired")
         detail = " · ".join(str(v) for v in (str(error), error.site, error.principal) if v)
         return response({"message":detail, "side":error.side, "operation":error.operation,
@@ -365,6 +433,14 @@ def operator_route(req: func.HttpRequest):
     except AzureError:
         return response({"message":"De opslag is tijdelijk niet beschikbaar. Vernieuw het overzicht."}, 503)
     except TrialError as error:
+        if error.code=="ProfileUnavailable":
+            return response({"message":"Dit profiel is niet beschikbaar voor deze bibliotheken."},404)
+        if error.code=="ProfileChanged":
+            return response({"message":"Het profiel is intussen gewijzigd. Open het opnieuw en controleer je keuzes."},409)
+        if error.code=="SelectionBaselineRequired":
+            return response({"message":"Start eerst een directe kopie van dit profiel met dezelfde versiekeuze."},409)
+        if error.code in ("SelectionUnavailable","InvalidSelection","SelectionReviewRequired","UnsupportedSelection"):
+            return response({"message":"Controleer de versie en inhoud van je selectie. Open de bronbibliotheek opnieuw."},409)
         if error.code == "FullSyncRequired":
             return response({"message":"Voer voor deze bibliotheken eerst een volledige synchronisatie uit."}, 409)
         return response({"message":"SharePoint-controle mislukt: " + error.code}, 409)

@@ -11,6 +11,51 @@ from trial_import import Trial, TrialError
 
 
 class BatchTests(unittest.TestCase):
+    def test_resumed_inline_package_cannot_exceed_or_replace_the_reviewed_selection(self):
+        from selection_fixtures import selected_job
+        from trial_import import TrialError
+        import library_package
+        job = selected_job([("projects",True),("archive",False),("keep",True)])
+        job.step(Mock())
+        rows = job.saved("library-inventory.json")["documents"]
+        progress = job.progress()
+        progress.update(inline=True,outcomes={})
+        library_package.initialize(job,progress,rows)
+        job.checkpoint(progress)
+        with patch("library_document.advance",return_value=dict(phase="submitted")) as stage:
+            for invalid in (rows[1:],[dict(rows[0],etag="other"),*rows[1:]]):
+                with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+                    library_package.advance(job,job.progress(),reviewed=invalid)
+            stage.assert_not_called()
+            self.assertFalse(library_package.advance(job,job.progress(),reviewed=rows))
+            stage.assert_called_once()
+
+    def test_paged_scope_digest_freezes_the_exact_rows_and_version_order(self):
+        from selection_fixtures import selected_job
+        from selection_scope import inventory
+        job = selected_job([("projects",True),("archive",False),("keep",True),("empty",True)],limit="2")
+        save = Mock()
+        with patch.object(library_batches,"SIZE",1):
+            job.step(save)
+        frozen = job.saved("library-inventory.json")
+        job.state.update(save.call_args.kwargs,phase="requested")
+        inventory(job,frozen)
+        self.assertEqual(frozen["documents"],2)
+        self.assertEqual(frozen["folders"],2)
+        first = library_batches.inventory_rows(job,frozen,"documents",0)
+        self.assertEqual(first[0]["id"],"keep")
+        self.assertEqual(first[0]["ancestors"],["root","projects","archive"])
+        self.assertEqual([v["label"] for v in first[0]["versions"]],["2.0","1.0"])
+        self.assertEqual(len(library_batches.selected_rows(first,"current")[0]["versions"]),1)
+        self.assertEqual(library_batches.inventory_rows(job,frozen,"documents",1)[0]["id"],"doc")
+        self.assertEqual(library_batches.inventory_rows(job,frozen,"folders",1)[0]["shell"],True)
+        self.assertEqual(set(job.source().versioned),{"keep","doc"})
+        first[0]["versions"].reverse()
+        import json
+        job.blobs.get_blob_client("jobs",job.job+"/inventory/documents/0.json").data = json.dumps(dict(rows=first)).encode()
+        with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+            library_batches.inventory_rows(job,frozen,"documents",0)
+
     def setUp(self):
         self.blobs = Blobs()
         self.state = dict(job=str(uuid4()), phase="preparing", site="https://target.sharepoint.com/sites/test",

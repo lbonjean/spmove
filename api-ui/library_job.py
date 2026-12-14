@@ -24,6 +24,7 @@ import library_batches
 import library_document
 import job_control
 import job_gate
+import selection_scope
 import replacement
 
 def matches_delta_file(row, item, drive):
@@ -145,9 +146,14 @@ class LibraryJob(Trial):
 
     def progress(self):
         progress, self._progress_etag = read_progress(self.blobs, self.job)
+        fresh = self._progress_etag is None
+        if fresh and selection_scope.selected(self.state) and self.state.get("phase") not in ("inventory-requested","requested"):
+            raise TrialError("SelectionUnavailable")
+        selection_scope.progress_binding(self.state,progress,fresh=fresh)
         return progress
 
     def checkpoint(self, progress):
+        selection_scope.progress_binding(self.state,progress)
         if getattr(self, "guard", None):
             self.guard()
         blob = self.blobs.get_blob_client("jobs", self.job + "/library-progress.json")
@@ -169,6 +175,7 @@ class LibraryJob(Trial):
                             "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit,ForceCheckout,EffectiveBasePermissions")
 
     def step(self, save):
+        selection_scope.load(self,verify=True)
         if self.state["sourcetenant"] == self.state["desttenant"] or self.state["sourcedrive"] == self.state["destdrive"]:
             raise TrialError("SourceDestinationMustDiffer")
         if self.state["phase"] in ("inventory-requested", "inventorying"):
@@ -182,7 +189,14 @@ class LibraryJob(Trial):
 
     def scan_tree(self, source, progress, save):
         self.operation = "source-tree"
-        scan = progress.setdefault("scan", start_scan(self.state["sourcedrive"]))
+        rules = vars(self).get("scope")
+        if bool(rules)!=selection_scope.selected(self.state):
+            raise TrialError("InvalidSelection")
+        if "scan" not in progress:
+            progress["scan"] = start_scan(self.state["sourcedrive"],rules)
+        scan = progress["scan"]
+        if bool(rules)!=("scope" in scan):
+            raise TrialError("InvalidSelection")
         # Older scans have no folder counter. Recover it once from the committed parts.
         if "folders" not in scan:
             scan["folders"] = sum(len(self.saved(part)) for part in scan["parts"]) - scan["documents"]
@@ -194,7 +208,11 @@ class LibraryJob(Trial):
                     if not scan["pending"]:
                         break
                     self.check_cancel()
-                    rows.extend(scan_group(source, scan, readers))
+                    if rules:
+                        from library_inventory import selected_page
+                        rows.extend(selected_page(self.scope_source,scan,rules))
+                    else:
+                        rows.extend(scan_group(source, scan, readers))
                     if time.monotonic() >= deadline or len(rows) >= 10000:
                         break
             if rows or scan["pending"]:
@@ -220,7 +238,13 @@ class LibraryJob(Trial):
         selection = select_tree(all_rows(), limit)
         if selection["available"] != scan["documents"]:
             raise TrialError("IncompleteEnumeration")
+        if rules:
+            for kind in ("documents","folders"):
+                for row in selection[kind]:
+                    selection_scope.member(self,row,folder=kind=="folders",seal=True)
         selection = library_batches.partition(self, selection)
+        if rules:
+            selection["scopedigest"] = self.state["scopedigest"]
         self.report("library-tree.json", selection)
         return selection
 
@@ -236,6 +260,8 @@ class LibraryJob(Trial):
             if selection is None:
                 return
         progress.pop("scan", None)
+        if selection.get("scopedigest")!=self.state.get("scopedigest"):
+            raise TrialError("InvalidSelection")
         if "pageSize" in selection:
             return library_batches.preview(self, source, selection, progress, save)
         self.operation = "source-revisions"
@@ -243,6 +269,7 @@ class LibraryJob(Trial):
         pending = [row for row in selection["documents"] if row["id"] not in progress["documents"]]
         for row in pending[:5]:
             self.check_cancel()
+            selection_scope.member(self,row)
             progress["documents"][row["id"]] = dict(row, versions=revisions(
                 source, self.state["sourcedrive"], row, self.state["versionmode"]))
             self.checkpoint(progress)
@@ -265,10 +292,13 @@ class LibraryJob(Trial):
                 folder_metadata.warning(warnings, "", "*", "schema", "SourceFolderSchemaUnavailable")
         for folder in result["folders"]:
             self.check_cancel()
-            folder["attributes"] = folder_metadata.snapshot(source, self.state["sourcedrive"], folder, columns, warnings)
+            selection_scope.member(self,folder,folder=True)
+            if not folder.get("shell"):
+                folder["attributes"] = folder_metadata.snapshot(source, self.state["sourcedrive"], folder, columns, warnings)
         self.checkpoint(progress)
         self.report("library-inventory.json", result)
-        save("preview", stage="preview", scanned=str(len(documents)), selected=str(len(documents)), available=str(selection["available"]),
+        save("preview", stage="preview", **selection_scope.inventory_marker(self,result),
+             scanned=str(len(documents)), selected=str(len(documents)), available=str(selection["available"]),
              foldercount=str(len(selection["folders"])),
              selectedbytes=str(sum(v["bytes"] for row in documents for v in row["versions"])),
              versioncount=str(sum(len(row["versions"]) for row in documents)),
@@ -313,8 +343,9 @@ class LibraryJob(Trial):
 
     def copy(self, save):
         job_gate.check(self, force=True)
-        claim_destination(self.blobs, self.state)
         frozen = self.saved("library-inventory.json")
+        selection_scope.inventory(self,frozen)
+        claim_destination(self.blobs, self.state)
         progress = self.progress()
         if not library_batches.accepts(frozen, self.settings(), self.state["versionmode"]):
             raise TrialError("VersionSettingsChanged")
@@ -324,6 +355,7 @@ class LibraryJob(Trial):
             source = self.source()
             for folder in frozen["folders"]:
                 job_gate.check(self)
+                selection_scope.member(self,folder,folder=True,current=vars(self).get("scope_source"))
                 found = source.metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
                                         "/items/" + segment(folder["id"]) + "?$select=eTag")
                 if found["eTag"] != folder["etag"]:
@@ -352,7 +384,7 @@ class LibraryJob(Trial):
             for folder in frozen["folders"]:
                 job_gate.check(self)
                 target = progress["folders"][folder["path"]]
-                if not target.get("blocked"):
+                if not target.get("blocked") and not folder.get("shell"):
                     folder_metadata.apply(self, self.state["destdrive"], folder, target, columns, progress["warnings"])
             progress["folderfieldschecked"] = True
             self.checkpoint(progress)
@@ -365,6 +397,7 @@ class LibraryJob(Trial):
                 break
             if outcomes.get(row["id"], {}).get("outcome"):
                 continue
+            selection_scope.member(self,row,current=vars(self).get("scope_source"))
             self.process_document(row, progress)
             self.checkpoint(progress)
             if (not progress.get("inline") or outcomes[row["id"]].get("outcome") in (None, "indeterminate")
@@ -398,6 +431,9 @@ class LibraryJob(Trial):
         return True
 
     def process_document(self, row, progress):
+        selection_scope.member(self,row)
+        if selection_scope.selected(self.state) and not progress.get("inline"):
+            raise TrialError("InvalidSelection")
         # A filtered package shares each result with the durable checkpoint,
         # but has its own mapping. Preserve that shared result on errors too.
         result = progress["outcomes"].setdefault(row["id"], {})
@@ -466,6 +502,8 @@ class LibraryJob(Trial):
     def document(self, row, progress):
         outcomes = progress["outcomes"]
         outcome = outcomes.setdefault(row["id"], {})
+        if "import" in outcome:
+            selection_scope.child(self,outcome["import"],row=row)
         if "import" in outcome and outcome["import"]["phase"] in ("dispatching", "submitted"):
             child = library_document.advance(self, progress, outcome, outcome["import"])
             if child["phase"] in ("dispatching", "submitted"):
@@ -509,6 +547,7 @@ class LibraryJob(Trial):
         child_id = str(uuid5(UUID(self.job), row.get("workid", row["id"])))
         initial = dict(library_document.import_context(self.state), job=child_id, kind="library-document", parent=self.job, phase="requested",
             sourceitem=row["id"], sourceetag=row["etag"], file=quote(row["path"].rsplit("/", 1)[-1], safe=""), encodedfile="yes")
+        selection_scope.bind_child(self,row,initial)
         for key in ("ended", "selected", "selectedbytes", "compatible", "scanned", "cleaned"):
             initial.pop(key, None)
         initial.pop("ratewindow",None)
@@ -621,6 +660,7 @@ class LibraryJob(Trial):
         return True
 
     def publish(self, row, progress, child, existing):
+        selection_scope.publication(self,child.state,row)
         outcome = progress["outcomes"][row["id"]]
         intent = child.saved("intent.json")
         wanted = intent["target"]["fileId"]

@@ -42,6 +42,7 @@ type Page<T> = {
   continuation:string|null
   source?:string
   destination?:string
+  selection?:string
 }
 export type ReadPage<T> = (endpoint:string)=>Promise<Page<T>>
 type StorageChoice = Pick<Storage,'getItem'|'setItem'>

@@ -16,6 +16,136 @@ from library_package import Package
 from library_sync import start
 from test_library_copy import Blobs
 from trial_import import Trial, TrialError
+from selection_fixtures import direct_job
+
+
+class SelectionPipelineTests(TestCase):
+    def setUp(self):
+        from library_sync import resolve_page
+        self.job=job=direct_job([("projects",True),("archive",False)])
+        job.pipeline_enabled=True
+        self.graph=job.source()
+        self.first,self.second=self.graph.projects_pages()
+        self.progress=progress=job.progress()
+        progress.update(sync=start(job),inline=True,outcomes={},folders={"":{"id":"root"},"Projects":{"id":"dest"}})
+        resolve_page(job,progress["sync"],progress)
+        self.rows=progress["batch"]["documents"]
+
+    def group(self):
+        self.assertTrue(parent.plan(self.job,self.progress,self.rows))
+        return parent.initial(self.job,self.progress,self.progress["pipeline"][0])
+
+    def test_delivery_matches_the_active_parent_even_after_an_interrupted_save(self):
+        from selection_scope import control_record
+        job=self.job
+        job.state.update(phase="preparing")
+        data=self.group()
+        key=data["key"]
+        private=store.record(job.blobs,job.job,key)
+        private.upload_blob(store.encoded(data))
+        policy={"policy":json.dumps({"selection":"paused"})}
+        job.blobs.create_container("spmove-ui",metadata=policy)
+        enroll(self,job.blobs,job.state)
+        job.blobs.create_container("spmove-job-"+job.job,metadata=control_record(job.state))
+        claim_destination(job.blobs,job.state)
+        message=(job.job+"/"+key).encode()
+        @contextmanager
+        def clients(*,stage):
+            yield job.blobs,job.credential
+        @contextmanager
+        def lock(blob):
+            yield Mock(),lambda value: blob.upload_blob(store.encoded(value),overwrite=True)
+        with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send") as send, \
+                patch.object(steps,"advance",return_value=("package",0)) as advance:
+            worker.consume("download",message)
+            advance.assert_not_called()
+            policy["policy"]=json.dumps({"selection":"direct"})
+            job.blobs.get_container_client("spmove-ui").metadata=policy
+            for _ in range(2):
+                worker.consume("download",message)
+            advance.assert_called_once()
+            self.assertNotIn("Projects",str(send.call_args_list))
+            self.assertNotIn("scope",str(send.call_args_list))
+            fresh=job.progress()
+            fresh["pipeline"].clear()
+            job.checkpoint(fresh)
+            with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+                worker.consume("package",message)
+            advance.assert_called_once()
+
+    def test_foreign_members_or_changed_assignment_never_reach_a_stage_or_merge(self):
+        from copy import deepcopy
+        data=self.group()
+        self.assertTrue(worker.bound(self.job,data,data["key"]))
+        for field,value in (("scopeformat","2"),("scopedigest","0"*64),("sourceclient","other"),("file","Omit.pdf")):
+            changed=deepcopy(data)
+            changed["local"]["outcomes"]["doc"]["import"][field]=value
+            self.assertFalse(worker.bound(self.job,changed,data["key"]))
+        row=data["local"]["batch"]["documents"][0]
+        with patch.dict(row,path="Projects/Archive/Omit.pdf"),patch.object(steps,"download") as download:
+            self.assertFalse(worker.bound(self.job,data,data["key"]))
+            with self.assertRaises(TrialError):
+                steps.advance(self.job,data,Mock())
+            download.assert_not_called()
+        changed=deepcopy(data)
+        changed["local"]["batch"]["documents"][0]["versions"][0]["bytes"]=3000
+        store.record(self.job.blobs,self.job.job,data["key"]).upload_blob(store.encoded(changed))
+        with self.assertRaisesRegex(TrialError,"InvalidSelection"),patch.object(store,"send") as send:
+            parent.reconcile(self.job,self.progress,Mock())
+        send.assert_not_called()
+
+    def test_drift_blocks_download_import_and_publication_even_if_file_etag_is_the_same(self):
+        data=self.group()
+        child=Trial(data["local"]["outcomes"]["doc"]["import"],self.job.blobs,self.job.credential)
+        self.graph.items["doc"]["parentReference"]["id"]="archive"
+        with patch.object(steps,"download") as download,patch.object(Package,"submit") as submit, \
+                patch.object(child,"saved") as intent:
+            for stage in ("download","import"):
+                data["step"]=stage
+                with self.assertRaisesRegex(TrialError,"SelectionReviewRequired"):
+                    steps.advance(self.job,data,Mock())
+            with self.assertRaisesRegex(TrialError,"SelectionReviewRequired"):
+                self.job.publish(self.rows[0],self.progress,child,None)
+            download.assert_not_called()
+            submit.assert_not_called()
+            intent.assert_not_called()
+
+    def test_first_group_starts_before_enumeration_ends(self):
+        self.assertTrue(parent.plan(self.job,self.progress,self.rows))
+        self.assertNotIn(self.second,self.graph.reads)
+        data=parent.initial(self.job,self.progress,self.progress["pipeline"][0])
+        self.assertEqual(data["step"],"download")
+        self.assertEqual(data["local"]["package"]["ids"],["doc"])
+        self.assertEqual(set(data["local"]["outcomes"]),{"doc"})
+        transferred,imported=[],[]
+        def download(package):
+            transferred.extend(child.state["sourceitem"] for child in package.members)
+        def submit(package,save):
+            imported.extend(child.state["sourceitem"] for child in package.members)
+            save("submitted",importid=str(uuid4()))
+        with patch.object(steps,"download",download),patch.object(steps,"prepare"),patch.object(Package,"submit",submit):
+            data["step"],_=steps.advance(self.job,data,Mock())
+            self.assertEqual(steps.advance(self.job,data,Mock()),("prepared",0))
+            data["step"]="import"
+            self.assertEqual(steps.advance(self.job,data,Mock())[0],"status")
+        self.assertEqual(transferred,["doc"])
+        self.assertEqual(imported,["doc"])
+        self.assertNotIn(self.second,self.graph.reads)
+
+    def test_refill_and_lookahead_share_selected_cursor_only(self):
+        job,progress=self.job,self.progress
+        progress["pipeline"]=[]
+        self.assertTrue(parent.refill(job,progress,look_ahead=True))
+        saved=job.progress()
+        self.assertEqual(saved["pipeline"],[])
+        self.assertEqual(saved["batch"]["ahead"],1)
+        self.assertEqual(self.graph.reads.count(self.second),1)
+        self.assertTrue(parent.refill(job,saved,look_ahead=True))
+        data=parent.initial(job,saved,saved["pipeline"][0])
+        self.assertEqual(data["local"]["package"]["ids"],["doc","late"])
+        self.assertEqual(set(data["local"]["outcomes"]),{"doc","late"})
+        self.assertFalse(any("/delta" in url for url in self.graph.reads))
+        self.assertEqual(self.graph.versioned,[])
 
 
 class PipelineTests(TestCase):
@@ -3538,6 +3668,7 @@ class PipelineTests(TestCase):
 class LegacySplitTests(TestCase):
     def setUp(self):
         fixture=PipelineTests()
+        self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         self.job,self.progress=fixture.job,fixture.progress
         self.rows=fixture.rows

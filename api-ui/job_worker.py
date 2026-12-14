@@ -14,6 +14,7 @@ from azure.identity import ManagedIdentityCredential
 from azure.storage.blob import BlobServiceClient
 
 from trial_import import Trial, TrialError
+import selection_scope
 from inventory_cancel import INVENTORY, InventoryCancelled, cancellation_check
 import job_control
 import job_gate
@@ -115,6 +116,8 @@ def should_dispatch(blobs, metadata: dict, *, decision=None) -> bool:
                 return False
         gate = job_gate.Gate(blobs, state)
         status = gate.value["status"]
+        if status == "open" and selection_scope.paused(blobs, state):
+            return False
         if child:
             if status == "stopping":
                 from job_stop import submitted_child
@@ -165,6 +168,8 @@ def run_job(job_id):
             gate = job_gate.Gate(blobs, state)
             child = gate.kind == "child"
             status = gate.value["status"]
+            if status == "open" and selection_scope.paused(blobs, state):
+                return
             if child and state["phase"] in ACTIVE:
                 if status == "stopping":
                     from job_stop import submitted_child
@@ -253,6 +258,9 @@ def run_job(job_id):
                 cursor_rejected = (state.get("sync") and phase == "failed" and state.get("error") in
                                    ("FullSyncRequired", "DeltaExpiredFullSyncRequired", "InvalidDeltaLink",
                                     "IncompleteDelta", "DeltaCheckpointChanged"))
+                if selection_scope.selected(state) and phase == "failed" and state.get("sync"):
+                    cursor_rejected = (cursor_rejected or state.get("error") in (
+                        "SelectionReviewRequired", "SelectionBaselineRequired")) and selection_scope.retry_safe(trial)
                 service_ended = (gate.kind == "single" and phase == "failed" and state.get("importid")
                                  and state.get("operation") == "migration-service"
                                  and state.get("error") in ("FatalError", "ImportErrors"))

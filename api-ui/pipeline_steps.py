@@ -596,6 +596,7 @@ def blob_lanes(job,data,progress):
 
 def advance(job,data,save):
     from job_worker import cleanup
+    import selection_scope
     progress=selected(data["local"])
     work=progress["package"]
     outcomes=progress["outcomes"]
@@ -615,6 +616,12 @@ def advance(job,data,save):
         save(data)
 
     step=data["step"]
+    if selection_scope.selected(job.state):
+        selection_scope.assignment(job,data)
+        if step=="download" or step=="import" and state["phase"]=="preparing":
+            selection_scope.current_members(job,(outcomes[key]["import"] for key in work["ids"]))
+        elif step=="verify":
+            selection_scope.load(job,verify=True)
     if work.get("parentPending") and step not in ("download","package"):
         raise TrialError("InvalidPackageStage")
     if step=="download":

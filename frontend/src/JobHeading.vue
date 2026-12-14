@@ -15,7 +15,7 @@ const format=(value:string)=>new Date(value).toLocaleString('nl-BE', {dateStyle:
     <span class="phase" :class="{attention:['review','failed','indeterminate','mismatch'].includes(job.phase)}">{{phaseLabel(job)}}</span>
     <span v-if="job.archived" class="archived">Gearchiveerd</span>
   </div>
-  <p class="owner" v-if="administrative">Ingediend door {{job.submitterLabel}} · {{job.kind==='library'?'Bibliotheek':'Eén bestand'}}</p>
+  <p class="owner" v-if="administrative">Ingediend door {{job.submitterLabel}} · {{job.scopeformat?'Selectie':job.kind==='library'?'Bibliotheek':'Eén bestand'}}</p>
   <small>{{job.job}}<template v-if="job.lastchange"> · Bijgewerkt op {{format(job.lastchange)}}</template></small>
   <details v-if="administrative" class="tenant">
     <summary>Tenant- en gebruikersgegevens</summary>

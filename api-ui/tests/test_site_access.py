@@ -478,6 +478,26 @@ class SiteAccessTests(unittest.TestCase):
         with self.assertRaises(AccessError):
             list(site.collection("https://foreign.test/next"))
 
+    def test_children_are_get_only_and_redirects_never_forward_credentials(self):
+        from urllib.error import HTTPError
+        site = DelegatedSite.__new__(DelegatedSite)
+        site.side, site.config = "source", {"origin":"https://src.sharepoint.com"}
+        site.tokens = {"https://graph.microsoft.com":"private-token"}
+        url = "https://graph.microsoft.com/v1.0/drives/src/items/parent/children"
+        with self.assertRaises(AccessError):
+            site.request("children", url, {"body":"forbidden"})
+        for status in (302, 429, 503):
+            with patch("site_access.urllib.request.build_opener") as opener:
+                opener.return_value.open.side_effect = HTTPError(
+                    url, status, "private-response", {"Retry-After":"48","Location":"https://other.invalid"}, None)
+                with self.assertRaises(AccessError) as error, self.assertNoLogs(level="INFO"):
+                    site.request("children", url)
+                request = opener.return_value.open.call_args.args[0]
+                self.assertEqual(request.get_method(), "GET")
+                self.assertIsNone(opener.call_args.args[0].redirect_request(request, None, 302, "", {}, "https://other.invalid"))
+                self.assertNotIn("private-", str(error.exception))
+                self.assertEqual(error.exception.retry_after, 48 if status!=302 else None)
+
 
 if __name__ == "__main__":
     unittest.main()

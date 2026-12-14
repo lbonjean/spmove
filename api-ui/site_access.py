@@ -18,6 +18,7 @@ from source_inventory import GRAPH, segment
 class AccessError(Exception):
     def __init__(self, side, operation, code, sign_in=False):
         self.side, self.operation, self.code, self.sign_in = side, operation, code, sign_in
+        self.retry_after = None
         self.site = self.principal = None
         super().__init__(f"{side}: {operation} ({code})")
 
@@ -148,7 +149,8 @@ class DelegatedSite:
         self.side = side
         self.config = settings(side, policy)
         try:
-            saved = json.loads(session_blob(blobs, account, side).download_blob().readall())
+            session = session_blob(blobs, account, side).download_blob()
+            saved = json.loads(session.readall())
         except ResourceNotFoundError:
             raise AccessError(side, "sign-in", "MissingSession", True) from None
         # Original private sessions were scoped by the owner/side blob path.
@@ -167,6 +169,8 @@ class DelegatedSite:
                     and a.get("realm") == self.config["tenant"]]
         if len(accounts) != 1:
             raise AccessError(side, "sign-in", "AccountMismatch", True)
+        # A new delegated sign-in invalidates outstanding browsing handles.
+        self.session = (saved["tenant"], saved["client"], saved["oid"], saved["expires"],str(session.properties.etag))
         self.tokens = {}
         for resource, scopes in (("https://graph.microsoft.com", ["https://graph.microsoft.com/Sites.FullControl.All",
                                                                  "https://graph.microsoft.com/User.Read"]),
@@ -211,8 +215,12 @@ class DelegatedSite:
                 return json.load(result)
         except urllib.error.HTTPError as error:
             code = "HTTP" + str(error.code)
+            failure = AccessError(self.side, operation, code)
+            if error.code in (429, 503):
+                delay = (error.headers or {}).get("Retry-After", "")
+                failure.retry_after = int(delay) if delay.isascii() and delay.isdigit() and len(delay) <= 6 else 30
             error.close()
-            raise AccessError(self.side, operation, code) from None
+            raise failure from None
 
     def collection(self, url):
         while url:

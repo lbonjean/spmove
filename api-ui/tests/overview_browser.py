@@ -1,16 +1,33 @@
 """Exercise the API and Worker offline via the browser test's JSON line protocol."""
 import json
 import sys
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import job_overview
 import job_worker
 from overview_fixture import login, request
+from selection_fixtures import FixtureDrive
 from worker_stop_fixture import WorkerStopFixture
 
 
+def configure_selection(fixture):
+    fixture.policy["selection"] = "profiles"
+    fixture.blobs.get_container_client("spmove-ui").set_container_metadata(dict(policy=json.dumps(fixture.policy)))
+    source, target = Mock(session="source"), Mock(session="destination")
+    sites = []
+    for session, side, drive in ((source, "source", "src"), (target, "destination", "dst")):
+        site = fixture.policy[side]
+        sites.append(dict(id=side + "-site", webUrl=site))
+        session.collection.return_value = [dict(id=drive, name=drive, webUrl=site + "/Docs")]
+    graph = FixtureDrive()
+    source.request.side_effect = lambda operation, url: graph.metadata(url)
+    fixture.enterContext(patch("operator_api.verified_sites", return_value=(source, target, sites)))
+    fixture.enterContext(patch("operator_api.grant_plans", return_value=[dict(ready=True), dict(ready=True)]))
+
+
 def exercise(fixture):
+    configure_selection(fixture)
     fixture.create(sync="current", stage="sync", sourceclient="fixture", sourcename="Berichten",
                    destname="Archief", created="250", updated="0", writtenbytes="40568822",
                    failed="0", conflicted="0", skipped="0")

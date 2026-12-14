@@ -139,7 +139,7 @@ The private installation policy starts with selection hidden. An ordinary upgrad
 | `Direct` | Also allow one-time direct selections |
 | `Profiles` | Also allow private saved profiles and matching change feeds |
 | `Off` | Hide selection for new requests and let compatible consumers finish existing work |
-| `Paused` | Suspend selected work on subsequent deliveries and leave whole-library work unaffected |
+| `Paused` | Suspend open selected work and let accepted stop and completion decisions settle. Whole-library work continues |
 
 Verify `ConfigurationVerified` and the returned `Selection` value. Resume from a pause by explicitly choosing the previous mode. Preserve private selection evidence and profile checkpoints during rollback. Keep compatible consumers available for accepted decisions and outstanding imports. No user role or SharePoint grant changes with this setting.
 

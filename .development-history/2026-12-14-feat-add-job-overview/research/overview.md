@@ -20,6 +20,10 @@ The older timer, job and package consumers from `db9e88a` were exercised with lo
 
 A local fixture indexed 120 parent jobs split between two submitters. Forty repeated requests per view used 25 rows per response. Replacing one simulated internal child with 500,000 children in the dispatcher inventory did not change the reads or the response lengths. The personal view took one policy lookup, three private reads and one summary page. The all-jobs view used the same calls with two summary pages. Neither view issued writes, child reads or a container scan. The personal median was 1.91 to 1.93 ms and the administrative median was 3.67 to 4.16 ms with in-memory storage. This measures local processing only. The number of summary pages still grows with the number of submitted jobs.
 
+## Test isolation
+
+Running the legacy split tests immediately before the combined preview and archive test reproduced a stale summary. The nested pipeline fixture had left its mock of the publisher active. Registering the nested cleanups on the outer case restored the real publisher and environment. The eight tests in that order and the full combined Python suite passed. No change to production publication was required.
+
 ## Outstanding live checks
 
 Tasks 6.2 through 6.4 remain open. Verify the actual platform callback, role removal on fresh sign-in, direct access rejection and both delegated sign-ins including destination renewal without the old secret available to the test process. Keep that credential intact. Retire the dependency only after those checks pass. Use a separate controlled copy to verify stop, settlement and archive with concurrent viewers and compare equivalent workloads with and without the administrator view. Keep the active migration outside this test.

@@ -384,6 +384,7 @@ def close_unconfirmed(job,data):
 
 def continue_remaining(blobs,credential,account,payload):
     from job_worker import control_properties
+    import selection_scope
     if (not isinstance(payload,dict) or set(payload) not in ({"job"},{"job","statusOnly"})
             or ("statusOnly" in payload and payload["statusOnly"] is not True)
             or not isinstance(payload["job"],str)):
@@ -402,6 +403,9 @@ def continue_remaining(blobs,credential,account,payload):
         raise TrialError("IncompletePackage")
     with control.acquire_lease(lease_duration=60) as lease:
         job=LibraryJob(state,blobs,credential)
+        if selection_scope.paused(blobs,state):
+            raise TrialError("SelectionUnavailable")
+        selection_scope.load(job, verify=True)
         withhold=after_review(state)
         fingerprint,count=inspect(job,status_only=status_only or withhold,withhold=withhold)
         # A stale request or expired lease cannot overwrite a concurrent transition.

@@ -90,12 +90,39 @@ async function run(){
  await get(owner,'Vernieuwen').click()
  await owner.getByText('Gestopt',{exact:true}).waitFor()
  assert.deepEqual(actions,['stop','archive','archive'])
+ async function browse(){
+   await get(owner,'Bibliotheken ophalen').click()
+   await owner.getByRole('radio',{name:'Bestanden en mappen selecteren'}).check()
+   const folder=owner.getByRole('checkbox',{name:'Map Projects',exact:true})
+   await folder.waitFor()
+   await owner.getByText('Profielen verwerken…').waitFor({state:'hidden'})
+   return folder
+ }
+ await (await browse()).check()
+ await owner.getByLabel('Profielnaam').fill('Mijn proefselectie')
+ await get(owner,'Selectie opslaan').click()
+ await owner.getByText(/Actief profiel · Mijn proefselectie · revisie 1/).waitFor()
  await admin.setViewportSize({width:375,height:900})
  const width=async p=>p.evaluate(()=>[document.documentElement.clientWidth,document.documentElement.scrollWidth])
  for(const ui of [owner,admin]){
    const [w,content]=await width(ui)
    assert.ok(content<=w,'overflow '+w+' '+content)
  }
+ owner.currentUser.name='second'
+ await get(owner,'Vernieuwen').click()
+ await owner.getByText('individueel-prive.docx',{exact:true}).waitFor()
+ assert.equal(await owner.getByText(/Mijn proefselectie/).count(),0)
+ assert.equal(await owner.getByRole('checkbox',{name:'Map Projects'}).count(),0)
+ assert.equal(await (await browse()).isChecked(),false)
+ assert.equal(await get(owner,'Profiel openen').count(),0)
+ owner.currentUser.name='norole'
+ await owner.getByRole('checkbox',{name:'Map Projects',exact:true}).check()
+ await owner.getByLabel('Profielnaam').fill('Geen toegang')
+ await get(owner,'Selectie opslaan').click()
+ await owner.getByRole('link',{name:'Aanmelden met Microsoft'}).waitFor()
+ assert.equal(await owner.locator('article').count(),0)
+ assert.equal(await owner.getByLabel('Profielnaam').count(),0)
+ assert.equal(actions.filter(a=>a==='save-profile').length,2)
  admin.currentUser.name='second'
  await get(admin,'Vernieuwen').click()
  await admin.getByText('individueel-prive.docx',{exact:true}).waitFor()
@@ -107,7 +134,7 @@ async function run(){
  await admin.getByRole('link',{name:'Afmelden of account wisselen'}).waitFor()
  assert.equal(await admin.locator('article').count(),0)
  assert.deepEqual(errors,[])
- console.log('Verified personal, admin, blocked user, switch, three decisions, two browser contexts and 375px layout')
+ console.log('Verified personal, admin, blocked user, profile isolation, switch, three decisions, two browser contexts and 375px layout')
  }finally{await browser.close()}
 }
 

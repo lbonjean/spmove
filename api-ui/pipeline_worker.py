@@ -96,6 +96,11 @@ class SharedPressure(Pressure):
 
 
 def bound(job,data,key):
+    import selection_scope
+    try:
+        selection_scope.assignment(job,data)
+    except TrialError:
+        return False
     local=data["local"]
     work=local["package"]
     rows=local["batch"]["documents"]
@@ -411,6 +416,7 @@ def consume(stage,body):
 
 def _consume(stage,body):
     from job_worker import clients,control_properties
+    import selection_scope
     parent,key=(str(UUID(v)) for v in body.decode().split("/"))
     with clients(stage=stage) as (blobs,credential):
         blob=store.record(blobs,parent,key)
@@ -436,6 +442,10 @@ def _consume(stage,body):
                 gate.settling=True
             elif gate.value["status"]!="open":
                 return
+            elif selection_scope.paused(blobs,state):
+                return
+            if selection_scope.selected(state) and state["versionmode"]!=data["local"]["sync"]["mode"]:
+                raise TrialError("InvalidSelection")
             def guard():
                 lease_guard()
                 if stage in ("download","package"):
@@ -443,12 +453,15 @@ def _consume(stage,body):
             guard.job_gate=gate
             state=dict(state,versionmode=data["local"]["sync"]["mode"],parallel="6")
             job=LibraryJob(state,blobs,credential)
+            selection_scope.load(job)
             if not bound(job,data,key):
                 raise TrialError("PackageIdentityMismatch")
             if gate.settling:
                 from job_stop import current_assignment
                 if not current_assignment(job,data,job.progress()):
                     return
+            if selection_scope.selected(state):
+                selection_scope.assignment(job,data,job.progress())
             owner=json.loads(blobs.get_blob_client("jobs",claim_key(state)).download_blob().readall())
             if owner.get("job")!=parent:
                 return

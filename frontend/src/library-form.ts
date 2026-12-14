@@ -21,6 +21,7 @@ type Transfer = {stages:Record<typeof phases[number][0],PhaseTotals>,folderhold:
 
 export type ProgressJob = {
   phase: string
+  scopeformat?: string
   transfer?: Transfer
   stage?: string
   scanned?: string
@@ -117,7 +118,7 @@ export function libraryProgress(job: ProgressJob) {
   }
   if (inventory && job.stage !== 'versions') {
     const folders = job.scannedfolders == null ? '' : ' · ' + count(job.scannedfolders) + ' mappen'
-    const hint = Number(job.itemhint || 0)
+    const hint = job.scopeformat ? 0 : Number(job.itemhint || 0)
     const found = Number(job.scanned || 0) + Number(job.scannedfolders || 0)
     const usable = hint > 0 && found <= hint
     const suffix = usable ? ' · indicatie ' + number.format(hint) + ' items incl. mappen' : ''
@@ -135,9 +136,11 @@ export function libraryProgress(job: ProgressJob) {
       const processed = publishing ? finished : checked
       return {heading: step + ' van actieve pakketten',
         detail: number.format(processed) + ' van ' + number.format(total) + ' documenten · hele opdracht ' + number.format(done) + ' verwerkt',
-        percent: Math.floor(100 * processed / total), active}
+        percent: job.scopeformat ? null : Math.floor(100 * processed / total), active}
     }
-    return {heading: terminal ? 'Synchronisatie verwerkt' : 'Synchronisatie in uitvoering',
+    const heading = job.scopeformat ? terminal ? 'Selectie verwerkt' : 'Selectie synchroniseren' :
+      terminal ? 'Synchronisatie verwerkt' : 'Synchronisatie in uitvoering'
+    return {heading,
       detail: number.format(done) + ' documenten verwerkt', percent: terminal ? 100 : null, active}
   }
   const heading = inventory ? 'Versies inventariseren' : phase === 'preview' ? 'Inventarisatie voltooid' :

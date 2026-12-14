@@ -34,10 +34,14 @@ def enabled() -> bool:
 
 
 def control_state(metadata: dict) -> dict:
-    """Only compatible consumers may interpret a protected active phase."""
+    """Unwrap selection before lifecycle control. Neither old worker may admit a combined job."""
+    import selection_scope
+    if not isinstance(metadata.get("phase", ""), str):
+        raise Unavailable
+    metadata = selection_scope.control_state(metadata)
     phase = metadata.get("phase", "")
     version = metadata.get("controlformat")
-    if not isinstance(phase, str) or version not in (None, "1"):
+    if phase.startswith(("selected-", "selection-")) or version not in (None, "1"):
         raise Unavailable
     if phase.startswith(PHASE_PREFIX):
         decoded = phase.removeprefix(PHASE_PREFIX)
@@ -51,12 +55,15 @@ def control_state(metadata: dict) -> dict:
 
 def control_record(state: dict) -> dict:
     """Old queue, timer and confirmation code recognizes only unprefixed active jobs."""
+    import selection_scope
     phase = state["phase"]
-    if phase.startswith("control-") or state.get("controlformat") not in (None, "1"):
+    if (not isinstance(phase, str) or phase.startswith(("control-", "selected-", "selection-"))
+            or state.get("controlformat") not in (None, "1")
+            or selection_scope.selected(state) and not selection_scope.supported(state)):
         raise Unavailable
     if phase in (*ACTIVE, "preview"):
         phase = PHASE_PREFIX + phase
-    return dict(state, phase=phase, controlformat="1")
+    return selection_scope.control_record(dict(state, phase=phase, controlformat="1"))
 
 
 def _id(value: str) -> str:
@@ -66,6 +73,7 @@ def _id(value: str) -> str:
 
 
 def _binding(state: dict) -> dict:
+    import selection_scope
     if state.get("kind") == "library-document" or state.get("parent"):
         raise Unavailable
     instance = _id(os.environ.get("SPMOVE_INSTANCE"))
@@ -76,7 +84,12 @@ def _binding(state: dict) -> dict:
         job = str(UUID(state["job"]))
     except (ValueError, KeyError, TypeError, AttributeError):
         raise Unavailable from None
-    return dict(version=1, job=job, submitter=_id(state.get("submitter")), instance=instance, tenant=tenant)
+    binding = dict(version=1, job=job, submitter=_id(state.get("submitter")), instance=instance, tenant=tenant)
+    if selection_scope.selected(state):
+        if not selection_scope.supported(state):
+            raise Unavailable
+        binding["scope"] = {key: state[key] for key in selection_scope.MARKERS}
+    return binding
 
 
 def _record(blobs, job: str):
@@ -120,7 +133,8 @@ def _valid_result(value: dict) -> bool:
     result = value["result"]
     immutable = {"job", "parent", "kind", "instance", "phase", "controlformat", "submitter", "upn", "site",
                  "sourcetenant", "desttenant", "sourceclient", "destclient", "sourcesite", "destsite",
-                 "sourcedrive", "destdrive", "sync", "sourceitem", "importid"}
+                 "sourcedrive", "destdrive", "sync", "sourceitem", "importid",
+                 "scopeformat", "scopekey", "scopedigest", "scopeitem", "inventorydigest"}
     return (isinstance(result, dict) and set(result) == {"phase", "promote", "changes"}
             and result["phase"] in (*FINAL, *STOPPED, "indeterminate", "review")
             and (not value["stop"] or result["phase"] in (*STOPPED, "review"))
@@ -136,6 +150,7 @@ def _validate(binding: dict, value: dict) -> None:
         status = value["status"]
         stop, audit = value["stop"], value["audit"]
         if (type(value["version"]) is not int or any(value[k] != v for k, v in binding.items())
+                or ("scope" in value) != ("scope" in binding)
                 or status not in STATUSES or type(value["revision"]) is not int or value["revision"] < 0
                 or type(value["archived"]) is not bool or not isinstance(value["pending"], dict)
                 or (value["archived"] and status not in (*STOPPED, "final"))
@@ -353,7 +368,8 @@ def linked_child(parent: dict, child: dict) -> bool:
             and child.get("parent") == parent.get("job")
             and all(child.get(field) == parent.get(field) for field in
                     ("submitter", "site", "sourcetenant", "desttenant", "sourcedrive", "destdrive",
-                     "sourcesite", "destsite", "sourceclient", "destclient")))
+                     "sourcesite", "destsite", "sourceclient", "destclient",
+                     "scopeformat", "scopekey", "scopedigest")))
 
 
 def _protect_legacy_children(blobs, state: dict) -> None:

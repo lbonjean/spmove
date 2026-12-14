@@ -69,6 +69,9 @@ def _personal(blobs, m):
         "skipped","conflicted","failed","notebookfailed","warnings","fieldwarnings","cleaned","revisions","differences","mapped","fallback","operation","error",
         "metadataonly","metadatabytes","sampledstopped","sampled","importactive","importlimit","importwaiting","downloaddepth","downloadfiles","downloadready","downloadempty","downloadsample",
         "scannedfolders","stage","retryafter","itemhint","sourcedrive","previouslyclosed")}
+    if m.get("scopeformat")=="1":
+        item["scopeformat"]="1"
+        item.pop("itemhint",None)
     if (m.get("kind")=="library" and m.get("sync") in ("current","changes","history")
             and m.get("phase") in ("requested","preparing")):
         item["limits"]=transfer_limits.load(blobs,m["job"])[0]
@@ -166,6 +169,8 @@ def overview(item):
         "submitter", "submitterLabel", "sourcename", "destname", "sourceTenant", "destinationTenant",
     )}
     result["kind"] = "library" if item.get("kind") == "library" else "document"
+    if item.get("scopeformat") == "1":
+        result["scopeformat"] = "1"
     if item.get("sync") in ("current", "history", "changes"):
         result["sync"] = item["sync"]
     if item.get("versionmode") in ("current", "history"):

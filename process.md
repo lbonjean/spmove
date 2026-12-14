@@ -39,7 +39,7 @@ A selects **Uit archief halen** on the archived card. Both default views show th
 
 ## Whole-library operation
 
-The browser defaults to **Bibliotheek met preview**. Choose the source and destination libraries, **Alle versies** or **Alleen de huidige versie**, and an optional positive document limit (blank means unlimited). **Bibliotheek inventariseren** creates a private asynchronous preview job. It makes no SharePoint writes and may take multiple timer deliveries. Its card shows the original library names, revision mode, selected/available document counts, folders, revisions, decimal MB/GB and destination-setting compatibility. Only **Deze bibliotheekkopie starten** confirms that frozen selection; changing the form does not change a saved preview. Both ownership checks run again at confirmation.
+The browser defaults to **Hele bibliotheek**. For **Bibliotheek met preview**, choose the source and destination libraries, **Alle versies** or **Alleen de huidige versie**, and an optional positive document limit (blank means unlimited). **Bibliotheek inventariseren** creates a private asynchronous preview job. It makes no SharePoint writes and may take multiple timer deliveries. Its card shows the original library names, revision mode, selected/available document counts, folders, revisions, decimal MB/GB and destination-setting compatibility. Only **Deze bibliotheekkopie starten** confirms that frozen selection. Changing the form leaves a saved preview intact. Both ownership checks run again at confirmation.
 
 The operator approved a first release limited to new files. Verified unchanged copies can be skipped using a private baseline; all other existing files remain untouched and count as conflicts. Importing over an existing file is disabled because the Migration API replaces its history. New document imports are verified in unique temporary destination folders, then published to the original relative path with conflict=fail, a verified ETag and post-move content/audit verification. A fresh target collision is preserved. Current-only reads and stages only the current payload and allows a destination-native version number. A cap includes skipped/conflicted documents and only ancestors of selected documents; unlimited selection includes empty folders.
 
@@ -50,6 +50,67 @@ The destination reservation applies to new library and single-file jobs. An inde
 The operator must own both selected sites through their respective tenant accounts. The SWA principal is bound to the submitting operator. Each delegated session is verified separately. Both ownership checks run again for library lookup, grant setup and submission. Site administrators and members of the site's associated Owners group are accepted; group members must also have effective Full Control on the web, allowing only AddAndCustomizePages to be absent. The delegated check reads /_api/web/effectivebasepermissions after proving membership. A denied or incomplete response blocks setup. Read or edit access and existing application grants do not establish ownership. If group-based ownership cannot be established, setup fails closed.
 
 The configured source and destination URLs are initial values and tenant hostname boundaries, not a list of permitted site pairs. New sites on those hostnames are resolved with tenant-specific delegated sessions. Direct library URLs still preselect a library. The source tenant, client, site and drive and the destination tenant, runtime client, site and drive are persisted with each submitted document job. Changed worker identity configuration blocks runtime calls for that job.
+
+## Browse the source library
+
+After **Bibliotheken ophalen**, choose the libraries. **Hele bibliotheek** remains the default. Where enabled, **Bestanden en mappen selecteren** opens the root. Use a folder arrow to open only that folder and **Meer laden** for the next page. Arrow keys navigate the tree and Space toggles a choice. Each open or load-more action reads at most 100 direct children. Selecting a closed folder does not fetch any contents. The single-file trial and the whole-library choice never open the tree.
+
+The browser retains up to 300 rows per folder and 1,200 rows across the tree. Reopen a closed branch or use **Eerdere items opnieuw laden** to reach earlier rows. Choices survive these actions. **Lege map** means a successful empty read. For failed reads use **Opnieuw proberen** after the displayed delay. An expired page can be reloaded from the start. Changing the account or source clears the tree and its choices.
+
+The protected `POST /api/operator/children` action requires the two site links, `sourcedrive` and `parent` (null initially). Send the returned parent ID and opaque `page` handle for the next page. The server verifies both owners and the chosen source drive on every request. It uses delegated metadata GETs and rotates the private continuation after a successful page. Each handle is valid for ten minutes in one operator session, drive and folder. No file contents, revision history, destination writes or grants are involved.
+
+For timing, complete sign-in and library selection first. Time from switching scope until the first checkbox can receive focus. Measure a cold browser context, repeat after returning to whole-library mode in the same context and report sign-in and backend cold starts separately. Observe request counts without recording bodies, names or URLs. A local headless Chromium rehearsal with 205 synthetic rows measured 296 ms cold and 208, 204 and 218 ms warm. Three pages took three children requests and opening a subfolder added one. The local fixture mocked both authentication and the API. The two-second target still needs measurement with a deployed Worker and SharePoint.
+
+### Review the selection
+
+Start with all boxes clear. Tick **Projects**, clear **Projects/Archive**, then tick **Projects/Archive/Keep.pdf**. This creates three rules. Future files in Projects inherit inclusion. Inside Archive only Keep.pdf is included. Selecting every visible file on a page leaves its parent partially selected. Tick a mixed folder to include its entire contents, or use **Alles uitsluiten** to clear it and its exceptions. Tick the library root to include all pages before adding exceptions.
+
+Open **Keuzes controleren** and review the exact names, paths and exceptions before submitting. Include at least one item. The limit is 256 explicit choices and 512 KiB of serialized rules. A folder choice covers unloaded descendants without a per-file rule. The server checks identities, item types and every parent in the original path, including exclusions. If an item or ancestor moves, disappears or is replaced, reopen the selection and review its scope. A saved preview and a running copy retain their private, immutable rules.
+
+### Preview and direct copy
+
+For **Bibliotheek met preview**, choose a version policy and optionally limit the number of documents. The Worker filters the source first, sorts eligible paths and IDs, then applies the limit. A capped preview contains only the parent folders needed for those documents. Leave the cap empty to include selected empty folders. Review the counts and version policy on the **Geselecteerde bestanden en mappen** card. **Inventarisatie afbreken** stops an inventory before confirmation. Confirmation rechecks ownership, both libraries and the frozen choices. A changed reviewed file requires another preview.
+
+For a one-off direct copy, choose current versions or history and check the selection before accepting the start prompt. The Worker can transfer the first eligible group while it continues reading selected folders. Excluded files do not enter the revision, download or import stages. Paths use their original names. A required parent outside the selection is created only as a container, with no attribute updates. One-off traversal covers the items observed during the scan. Use a saved profile to track changes during copying.
+
+The progress card counts selected document outcomes and stays indeterminate while the selected total is unknown. A library-wide count includes folders and cannot estimate this total. Existing destination protections and the reservation for the entire target library still apply. A history pass carries forward closed failures and conflicts from the latest matching completed direct pass for this operator, library pair and selection. Check the results before reusing a target. Previews and one-off selections leave every change checkpoint intact.
+
+### Save and reuse a profile
+
+1. Choose both libraries and **Bestanden en mappen selecteren**. Make the choices above, enter a **Profielnaam** and choose **Selectie opslaan**. Profiles are private to the submitting operator and this source and destination tenant, site and library pair. Saving performs delegated metadata checks and private storage writes. It grants no permissions and writes no SharePoint content.
+2. Select a saved profile and choose **Profiel openen**. Review the paths under **Keuzes controleren**. Exceptions take effect even when their folders are closed. **Profiel bijwerken** preserves the revision on a rename and creates a new revision for changed rules. If another session saved first, reopen and review before retrying. **Profiel losmaken** keeps the checkboxes for a one-off copy. Changing the destination library also detaches the profile.
+3. Choose a direct current or history pass. An initial profile copy reads metadata across the entire source library with Graph delta. This may take time even for a small selection. Eligible transfers can start before enumeration ends. The Worker records a private change point immediately before the scan so the next run can consider edits made during copying. Only a successful uncapped direct pass can establish tracking.
+4. After the baseline finishes, reopen the profile to refresh its available policies. Choose **Wijzigingen sinds de vorige kopie** and the same version policy. Use **Directe profielkopie kiezen** if a matching successful baseline is missing. Folder choices include new children. A moved folder can require reading all its affected descendants. A known item leaving the selection is counted once and its target copy stays in place. A move can leave a copy at the previous path.
+
+The private profile catalog uses conditional edits. A separate checkpoint binds the operator and library pair to the profile ID, rule revision, canonical rules digest and version policy. The Worker publishes the validated link and immutable paged membership reference together with one conditional update. A one-off selection, a preview, a stopped or failed job, conflicts, unresolved imports and concurrent updates cannot overwrite a successful checkpoint. Jobs already submitted keep their original rules when the profile changes.
+
+For an expired change point or missing membership evidence, inspect the last results and run a new direct baseline for the same selection and policy. A moved or missing explicit choice requires a fresh review, including any exclusions. If the old profile cannot open, choose the current items again and save a new profile. Retain the target reservation for any unconfirmed import or move until reconciliation. Do not copy a checkpoint between profiles or switch to a whole-library baseline to repair a selection.
+
+### Controlled profile rehearsal
+
+With the API dependencies installed and `api-ui` on the Python module path, run `python -m unittest discover -s api-ui/tests -p "test_selection_feed.py"`. The operator and storage fixtures exercise the submission, enumeration and checkpoint paths. They simulate publication in memory. The independent-progress test uses the Projects example plus a selected empty folder, a second profile selecting **Other.pdf**, and a whole-library checkpoint. After both version policies have baselines for the first profile, add a file under Projects, remove a previously copied file there and report a change to Other.pdf. Only the added file enters the first profile's transfer. The prior destination file survives. The second profile, first profile's history policy and whole-library checkpoint keep their previous values. The fixture accepts source metadata GETs only.
+
+The rehearsal also covers shifted pages, a mid-copy edit, a missing membership page, an expired link, a folder moving in and out with unreported descendants, a stale exclusion and conditional-write races. These are local results. Deployed performance and tenant behavior still require a separately authorized pilot.
+
+### Staged activation and rollback
+
+Keep the optional `selection` property absent from the private `spmove-ui` policy until every API, timer and queue consumer supports the guard. Publish compatible consumers before exposing the UI. Use the [operator installer](infra/README.md#roll-out-library-selection) to set the mode. Its `-Selection` switch is independent of the job action setting.
+
+Each selected job carries `scopeformat=1` and private binding digests. The combined Worker stores active and preview phases as `selected-v1/control-v1/<phase>`. Terminal phases keep the outer selection marker. Queue messages still contain only job and package UUIDs. The Worker checks the immutable `scope.json` on resume, the active parent assignment for each package, and current item ancestry before publication. Missing or unsupported evidence blocks further copying.
+
+| Policy value | Behavior |
+|---|---|
+| Absent | Hide selection and reject new selective submissions. Existing selected work can drain. |
+| `preview` | Allow browsing, preview and confirmation. Rehearse a capped preview, exceptions, empty folders and a stale choice. |
+| `direct` | Also allow one-off direct copies after testing replay, interruption and protected target paths. |
+| `profiles` | Also allow profiles and their independent changes after verifying checkpoint isolation. |
+| `paused` | Suspend open selected jobs and reject new selections. Accepted stop and completion decisions can settle. Whole-library jobs continue. |
+
+For rollback, choose `-Selection Off` to drain existing jobs on a compatible Worker, or choose `-Selection Paused` to suspend open work. Allow active deliveries to settle. A submitted SharePoint import can still finish. Preserve its evidence, reservations, snapshots, private cursors and checkpoints. To resume, explicitly restore the previous mode on a compatible Worker and allow the timer to rediscover work. Restore older consumers only once no guarded job or continuation can reach them. Never remove phase prefixes manually.
+
+A local fixture rehearsal against the previous consumers at `db9e88a` confirmed rejection of new preview and sync payloads before persistence. Its timer, replayed job UUID and all five package stages left the prefixed controls untouched. The compatible Worker also skipped paused selections while the timer continued dispatching ordinary jobs. This exercise used synthetic storage and no tenant calls.
+
+Microsoft references checked on 14 December 2026 include [children paging](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children?view=graph-rest-1.0), [drive item IDs](https://learn.microsoft.com/en-us/graph/onedrive-addressing-driveitems), [initial and incremental delta](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0), [throttling](https://learn.microsoft.com/en-us/graph/throttling), [conditional blob writes](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage), [Functions best practices](https://learn.microsoft.com/en-us/azure/azure-functions/functions-best-practices), [queue delivery](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-queue-trigger) and [linked Functions](https://learn.microsoft.com/en-us/azure/static-web-apps/functions-bring-your-own).
 
 ## Delegated configuration
 
@@ -98,6 +159,8 @@ An eligible inventory can be stopped using the [job controls](#stop-a-job). Once
 A document cap applies after sorting the full tree. Revision inventory and copy show progress against selected documents. The copy counts all processed outcomes, including conflicts and failures. Check those counts and the written volume separately before treating a completed job as successful.
 
 ## Direct library synchronization
+
+This section describes the default **Hele bibliotheek** behavior. For selective change tracking, follow [Save and reuse a profile](#save-and-reuse-a-profile).
 
 In **Wat wil je kopiëren?**, select the source and destination and confirm the operation. The existing **Bibliotheek met preview** option still supports a document limit and read-only inventory. The following direct operations are unlimited.
 

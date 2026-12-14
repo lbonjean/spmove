@@ -20,7 +20,8 @@ def parent_state(blobs, state: dict) -> dict:
             blobs, blobs.get_container_client("spmove-job-" + key)).metadata)
     except (KeyError, ValueError, TypeError, AttributeError, ResourceNotFoundError):
         raise controls.Unavailable from None
-    if parent.get("job") != key or not controls.linked_child(parent, state):
+    # Selected children are inline records. No separate child timer may schedule one.
+    if parent.get("job") != key or parent.get("scopeformat") or not controls.linked_child(parent, state):
         raise controls.Unavailable
     return parent
 

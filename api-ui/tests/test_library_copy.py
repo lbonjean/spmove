@@ -109,6 +109,102 @@ class Graph:
 
 
 class InventoryTests(unittest.TestCase):
+    def test_scoped_traversal_starts_at_selected_roots_prunes_exclusions_and_resumes(self):
+        import selection_scope
+        from library_inventory import selected_page,start_scan,select_tree
+        from selection_fixtures import selected_job
+        job = selected_job([("projects",True),("archive",False),("keep",True),("doc",True),("empty",True)])
+        rules = selection_scope.load(job,verify=True)
+        scan = start_scan("src",rules)
+        rows = selected_page(job.scope_source,scan,rules)
+        # A new worker resumes solely from the private cursor and job snapshot.
+        scan = json.loads(json.dumps(scan))
+        rules = selection_scope.load(job,verify=True)
+        while scan["pending"]:
+            rows.extend(selected_page(job.scope_source,scan,rules))
+        result = select_tree(rows,None)
+        self.assertEqual([row["path"] for row in result["documents"]],["Projects/Archive/Keep.pdf","Projects/Read  me.md"])
+        self.assertEqual([row["path"] for row in result["folders"]],["Empty","Projects","Projects/Archive"])
+        self.assertTrue(result["folders"][-1]["shell"])
+        self.assertNotIn("shell",result["folders"][1])
+        self.assertEqual(job.source().listed,["empty","projects"])
+        self.assertEqual(scan["documents"],2)
+        self.assertEqual(job.source().versioned,[])
+
+    def test_scoped_pages_collapse_identical_repeats_and_reject_path_and_parent_drift(self):
+        import selection_scope
+        from library_inventory import selected_page,start_scan
+        from selection_fixtures import item, selected_job
+        job = selected_job([("projects",True),("archive",False)])
+        source = job.source()
+        original = source.items["doc"]
+        rules = selection_scope.load(job,verify=True)
+        route = source.base+"/items/projects/children"
+        link = route+"?page=2"
+        from selection_rules import FIELDS
+        source.pages[route+"?$select="+FIELDS+"&$top=100"]={"value":[original],"@odata.nextLink":link}
+        scan = start_scan("src",rules)
+        selected_page(job.scope_source,scan,rules)
+        before = json.dumps(scan)
+        for bad in (dict(original,eTag="different"),dict(original,id="replacement"),
+                    dict(original,name="else"),item("cross","wrong"),item("archive2","projects","Archive",True)):
+            source.pages[link] = {"value":[bad]}
+            with self.assertRaises(TrialError):
+                selected_page(job.scope_source,scan,rules)
+            self.assertEqual(json.dumps(scan),before)
+        source.pages[link] = {"value":[original],"@odata.nextLink":link}
+        with self.assertRaisesRegex(TrialError,"IncompleteEnumeration"):
+            selected_page(job.scope_source,scan,rules)
+        source.pages[link] = {"value":[original]}
+        self.assertEqual(selected_page(job.scope_source,scan,rules),[])
+        self.assertEqual(scan["documents"],1)
+
+    def test_selected_preview_caps_only_after_exclusions_and_keeps_only_required_ancestors(self):
+        from selection_fixtures import selected_job
+        for limit,documents,folders in (("1",["keep"],["projects","archive"]),
+                                        ("2",["keep","doc"],["projects","archive"]),
+                                        ("",["keep","doc"],["empty","projects","archive"])):
+            job = selected_job([("projects",True),("archive",False),("keep",True),("empty",True)],limit=limit)
+            save = Mock()
+            with patch("folder_metadata.snapshot",return_value={}) as fields:
+                job.step(save)
+            frozen = job.saved("library-inventory.json")
+            self.assertEqual(frozen["available"],2)
+            self.assertEqual([r["id"] for r in frozen["documents"]],documents)
+            self.assertEqual([r["id"] for r in frozen["folders"]],folders)
+            self.assertEqual(job.source().versioned,documents)
+            self.assertNotIn("archive",[c.args[2]["id"] for c in fields.call_args_list])
+            self.assertEqual(save.call_args.args,("preview",))
+            self.assertEqual(save.call_args.kwargs["versioncount"],str(2*len(documents)))
+            self.assertEqual(save.call_args.kwargs["selectedbytes"],str(5*len(documents)))
+            self.assertEqual(save.call_args.kwargs["currentbytes"],str(3*len(documents)))
+
+    def test_changed_reviewed_file_and_corrupt_inventory_cannot_be_substituted(self):
+        from selection_fixtures import selected_job
+        job = selected_job([("other",True)])
+        save = Mock()
+        job.step(save)
+        job.state.update(save.call_args.kwargs,phase="requested")
+        job.source().items["other"]["eTag"] = "new"
+        with patch.object(job,"process_document") as copy, self.assertRaisesRegex(TrialError,"SourceChanged"):
+            job.step(save)
+        copy.assert_not_called()
+        evidence = job.blobs.get_blob_client("jobs",job.job+"/library-inventory.json")
+        tampered = json.loads(evidence.data)
+        tampered["documents"][0]["id"] = "another"
+        evidence.data = json.dumps(tampered).encode()
+        with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+            job.step(save)
+
+    def test_cancelled_selection_does_not_read_children_or_versions(self):
+        from inventory_cancel import InventoryCancelled
+        from selection_fixtures import selected_job
+        job = selected_job([("projects",True)])
+        job.check_cancel = Mock(side_effect=InventoryCancelled())
+        with self.assertRaises(InventoryCancelled):
+            job.step(Mock())
+        self.assertFalse(job.source().listed or job.source().versioned)
+
     def test_limit_is_applied_after_deterministic_sort_and_counts_skips_in_the_selection(self):
         self.assertEqual([row["id"] for row in tree(Graph(12),"src",10)["documents"]], ["i"+str(i) for i in range(10)])
         self.assertEqual(tree(Graph(2),"src",10)["available"], 2)
