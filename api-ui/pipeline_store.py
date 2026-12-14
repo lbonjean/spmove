@@ -13,6 +13,7 @@ from azure.core.exceptions import HttpResponseError, ResourceExistsError, Resour
 from azure.storage.queue import QueueClient, TextBase64EncodePolicy
 
 STAGES = ("download","package","import","status","verify")
+DELIVERY_GRACE = 12
 
 
 def send(credential,parent,key=None,stage=None,delay=0):
@@ -37,15 +38,32 @@ def encoded(data):
     return gzip.compress(json.dumps(data,separators=(",",":")).encode(),compresslevel=1,mtime=0)
 
 
-def read(blob,*,leased=None):
+def expect_delivery(data):
+    """Piggyback on an existing child write. This is not a send acknowledgement."""
+    data.pop("delivery",None)
+    if data["step"] not in STAGES:
+        return
+    member=next(iter(data["local"].get("outcomes",{}).values()),{}).get("import",{})
+    if member.get("sync")=="current" and member.get("trustImport") is True:
+        data["delivery"]=[data["step"],data["due"],max(time(),data["due"])]
+
+
+def delivery_pending(data):
+    hint=data.get("delivery")
+    return (isinstance(hint,list) and len(hint)==3 and hint[0]==data["step"]
+            and hint[1]==data.get("due") and type(hint[2]) in (int,float)
+            and 0<=time()-hint[2]<DELIVERY_GRACE)
+
+
+def read(blob,*,busy=None):
     download=blob.download_blob()
     data=json.loads(gzip.decompress(download.readall()))
-    if leased is not None:
-        # Advisory only, from this GET. Losing the lease or advancing the
-        # stage must never suppress recovery on the next coordinator pass.
+    if busy is not None:
+        # Advisory only on previously saved records. New assignments and
+        # transitions in this pass still get their first notice immediately.
         lease=getattr(getattr(download,"properties",None),"lease",None)
-        if getattr(lease,"status",None)=="locked":
-            leased.add((data["key"],data["step"]))
+        if getattr(lease,"status",None)=="locked" or delivery_pending(data):
+            busy.add((data["key"],data["step"]))
     return data
 
 

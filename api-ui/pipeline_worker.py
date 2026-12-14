@@ -411,6 +411,7 @@ def consume(stage,body):
                     counts[label]=counts.get(label,0)+count
                 for category,sample in pressure.minimum.items():
                     remember_minimum(data.setdefault("quotaMinimum",{}),stage+"-"+category,sample)
+            store.expect_delivery(data)
             save(data)
         if data["step"] in store.STAGES:
             store.send(credential,parent,key,data["step"],data["due"]-time())

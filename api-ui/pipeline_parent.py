@@ -549,13 +549,13 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     if first_pass:
         deadline=started+20
     states=[]
-    leased=set()
+    busy=set()
     visible=dict(progress,outcomes=dict(progress["outcomes"]))
     for group in progress["pipeline"]:
         key=group["child"]
         blob=store.record(job.blobs,job.job,key)
         try:
-            data=store.read(blob,leased=leased)
+            data=store.read(blob,busy=busy)
         except ResourceNotFoundError:
             adopted=progress.get("adopted")
             if adopted and adopted["key"]==key:
@@ -563,10 +563,11 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             else:
                 data=initial(job,progress,group)
                 reserve_readers(job,data,states)
+            store.expect_delivery(data)
             try:
                 blob.upload_blob(store.encoded(data),overwrite=False)
             except ResourceExistsError:
-                data=store.read(blob,leased=leased)
+                data=store.read(blob,busy=busy)
         if (data["parent"]!=job.job or data["key"]!=key
                 or bool(data["local"]["package"].get("historyStaging"))!=("upgrades" in group)
                 or (data["step"] in ("download","package","prepared")
@@ -689,7 +690,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         notified=progress.setdefault("notified",{})
         for data in pending:
             stage,key=data["step"],data["key"]
-            if stage in store.STAGES and data["due"]<=time() and (key,stage) not in leased:
+            if stage in store.STAGES and data["due"]<=time() and (key,stage) not in busy:
                 previous=notified.get(key,{})
                 if previous.get("stage")!=stage or time()-previous["at"]>=60:
                     store.send(job.credential,job.job,key,stage)

@@ -159,6 +159,86 @@ class PipelineTests(TestCase):
         self.assertEqual(store.read(blob)["step"],"import")
         send.assert_any_call(self.job.credential,self.uid,key,"import")
 
+    @patch.object(store,"send")
+    def test_reload_waits_for_new_delivery_but_timer_recovers_a_lost_message(self,send):
+        self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
+        self.group()
+        with patch.object(store,"time",return_value=1000) as clock:
+            self.assertTrue(parent.reconcile(self.job,self.progress,self.save))
+            self.assertEqual(send.call_count,2)
+            send.reset_mock()
+            # No extra parent checkpoint just to persist the notification.
+            for moment in (1001,1005,1011.99):
+                clock.return_value=moment
+                self.assertTrue(parent.reconcile(self.job,self.job.progress(),self.save))
+                send.assert_not_called()
+            clock.return_value=1012
+            self.assertTrue(parent.reconcile(self.job,self.job.progress(),self.save))
+            self.assertEqual(send.call_count,2)
+            self.assertEqual({call.args[3] for call in send.call_args_list},{"download"})
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    @patch.object(store,"send")
+    def test_fresh_admission_sends_once_and_changed_stage_does_not_inherit_grace(self,send):
+        self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
+        data=self.group()
+        key=data["key"]
+        blob=store.record(self.blobs,self.uid,key)
+        store.expect_delivery(data)
+        data.update(step="prepared")
+        blob.upload_blob(store.encoded(data))
+        self.assertTrue(parent.reconcile(self.job,self.progress,self.save))
+        self.assertEqual(sum(call.args[2:]==(key,"import") for call in send.call_args_list),1)
+        send.reset_mock()
+        self.assertTrue(parent.reconcile(self.job,self.job.progress(),self.save))
+        send.assert_not_called()
+        saved=store.read(blob)
+        self.assertTrue(store.delivery_pending(saved))
+        saved.update(step="status")
+        self.assertFalse(store.delivery_pending(saved))
+
+    def test_worker_owned_notice_starts_grace_only_when_due(self):
+        self.job.transfer_limits=dict(download=2,upload=4,trustImport=True)
+        data=self.group()
+        key=data["key"]
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        @contextmanager
+        def clients(*,stage):
+            yield self.blobs,self.job.credential
+        with patch("job_worker.clients",clients),patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock()), \
+                patch.object(store,"send") as send,patch.object(steps,"advance",return_value=("package",0)):
+            worker.consume("download",(self.uid+"/"+key).encode())
+            self.assertEqual(send.call_args_list[0].args[2:4],(key,"package"))
+            record=store.read(blob)
+            self.assertTrue(store.delivery_pending(record))
+            send.reset_mock()
+            parent.reconcile(self.job,self.job.progress(),self.save)
+            self.assertEqual([call.args[3] for call in send.call_args_list],["download"])
+        record.update(step="status",due=2000)
+        with patch.object(store,"time",return_value=1940) as clock:
+            store.expect_delivery(record)
+            self.assertFalse(store.delivery_pending(record))
+            clock.return_value=2000
+            self.assertTrue(store.delivery_pending(record))
+            self.assertFalse(store.delivery_pending(dict(record,due=1999)))
+            clock.return_value=2012
+            self.assertFalse(store.delivery_pending(record))
+
+    def test_delivery_hint_is_advisory_for_trusted_current_assignments_only(self):
+        data=self.group()
+        member=next(iter(data["local"]["outcomes"].values()))["import"]
+        for mode,trust in (("current",False),("changes",True),("history",True)):
+            member.update(sync=mode,trustImport=trust)
+            data.update(delivery=["download",0,store.time()])
+            store.expect_delivery(data)
+            self.assertNotIn("delivery",data)
+        for damaged in (None,False,[],{},["download",0,"1"],["download",0,store.time()+30]):
+            self.assertFalse(store.delivery_pending(dict(data,delivery=damaged)))
+        data.update(step="done",delivery=["download",0,store.time()])
+        store.expect_delivery(data)
+        self.assertNotIn("delivery",data)
+
     def test_never_handoff_pending_or_existing_target(self):
         self.progress["package"]={}
         self.assertFalse(parent.plan(self.job,self.progress,self.rows))

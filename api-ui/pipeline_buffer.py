@@ -727,6 +727,7 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
                         and waiting in (MAX_VERIFY,MAX_VERIFY+1)
                         and any(d is not data and d["step"]=="prepared" for d in pending)):
                     current["overlapProbe"]=True
+            store.expect_delivery(current)
             save(current)
             data.update(current)
 
