@@ -3,7 +3,7 @@ from collections import Counter, defaultdict
 from urllib.error import HTTPError
 
 from checkpoint import BLOCK
-from dispatch_check import folder_items, grouped, large_mail, MAIL_PAGES, MIN_PER_PAGE, NORMAL_PAGES, PAGE_SIZE
+from dispatch_check import folder_items, grouped, large_mail, mail_pages, MIN_PER_PAGE, NORMAL_PAGES, PAGE_SIZE
 from source_inventory import GRAPH, read_revisions, revision_author, segment, utc_instant, validate_drive
 
 # Bounded independently of the Azure host and package byte target.
@@ -158,7 +158,7 @@ def published_versions(package,reader,scanned,buffered,listing=None):
     # Keep the original three independent reads and density requirement.
     # Larger mail folders use only metadata fields, never signed locations.
     large=kind=="mailcheck" and count>NORMAL_PAGES*PAGE_SIZE
-    pages=min(MAIL_PAGES if large else NORMAL_PAGES,len(rows)//MIN_PER_PAGE)
+    pages=min(mail_pages(count) if large else NORMAL_PAGES,len(rows)//MIN_PER_PAGE)
     if len(rows)<64 or not len(rows)<=count<=PAGE_SIZE*pages:
         return {}
     drive=package.state["sourcedrive"]

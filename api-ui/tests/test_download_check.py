@@ -65,12 +65,12 @@ class DownloadCheckTests(TestCase):
         self.work = self.progress["package"]
         self.package = Package(dict(job.state,job=self.work["child"],phase="preparing"),job,self.progress)
 
-    def mail_package(self,trust=True,extension="EML"):
-        for n in range(40,100):
+    def mail_package(self,trust=True,extension="EML",count=100):
+        for n in range(40,count):
             self.rows.append(dict(self.rows[0],id=str(n),workid=f"0/{n}"))
             self.source.items.append(dict(self.source.items[0],id=str(n)))
         for index,(row,item) in enumerate(zip(self.rows,self.source.items)):
-            row.update(parentcount=100,path=f"dir/mail-{index}.{extension}")
+            row.update(parentcount=count,path=f"dir/mail-{index}.{extension}")
             item.update(name=row["path"].split("/")[-1],parentReference=dict(id="folder",driveId="src"),
                         lastModifiedBy=dict(user=dict(id="author")),lastModifiedDateTime="2026-01-02T03:04:05Z",
                         publication=dict(level="published",versionId="1.0"))
@@ -245,10 +245,24 @@ class DownloadCheckTests(TestCase):
             self.assertEqual(child.saved("inventory.json")["revisions"],expected)
 
     def test_large_mail_parent_preserves_two_complete_listings_and_dispatch_observation(self):
-        from trial_import import verify_before_dispatch
-        self.mail_package()
+        self.check_mail_listings(100,11867,12)
+
+    def test_dense_mail_keeps_three_observations_past_the_sixteenth_page(self):
+        self.check_mail_listings(200,22837,23)
+
+    def test_full_mail_package_never_extends_beyond_31_pages(self):
+        self.check_mail_listings(249,31*999,31)
+        rows={r["id"]:r for r in self.rows}
+        self.assertFalse(download_check.candidates(rows,{"0":"staged","1":"staged"},expand=True))
         for row in self.rows:
-            row["parentcount"]=11867
+            row["parentcount"]+=1
+        self.assertFalse(download_check.candidates(rows,{},expand=True))
+
+    def check_mail_listings(self,count,children,pages):
+        from trial_import import verify_before_dispatch
+        self.mail_package(count=count)
+        for row in self.rows:
+            row["parentcount"]=children
         calls=[]
         def page(url):
             root,query=url.split("?")
@@ -256,19 +270,19 @@ class DownloadCheckTests(TestCase):
             self.assertNotIn("downloadUrl",query)
             n=int(query.split("=")[-1]) if query.startswith("page=") else 0
             calls.append(n)
-            data=dict(value=self.source.items[n::12])
-            if n<11:
+            data=dict(value=self.source.items[n::pages])
+            if n<pages-1:
                 data["@odata.nextLink"]=root+"?page="+str(n+1)
             return data
         self.source.metadata=page
         self.assertEqual(pipeline_steps.download(self.package),0)
         verify_before_dispatch(self.source,self.package.members,self.progress)
-        self.assertEqual(calls,list(range(12))*3)
-        self.assertEqual(self.work["mailcheck"],dict(requests=12,eligible=100,matched=97))
+        self.assertEqual(calls,list(range(pages))*3)
+        self.assertEqual(self.work["mailcheck"],dict(requests=pages,eligible=count,matched=count-3))
         for field in ("sourcecheck","downloadcheck"):
-            self.assertEqual(self.work[field],dict(requests=12,matched=100))
+            self.assertEqual(self.work[field],dict(requests=pages,matched=count))
         self.assertEqual(len(self.version_calls()),3)
-        self.assertEqual(len(set(self.source.opened)),100)
+        self.assertEqual(len(set(self.source.opened)),count)
 
     def test_large_mail_buffer_needs_the_same_density_and_bounds(self):
         self.mail_package()

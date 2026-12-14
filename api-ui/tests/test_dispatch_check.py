@@ -130,10 +130,13 @@ class DispatchCheckTests(TestCase):
         verify_before_dispatch(self.source,self.members,self.progress)
         self.assertEqual(self.work["sourcecheck"],dict(requests=16,matched=0))
         self.assertEqual(self.source.metadata.call_count,16+len(self.items))
-        for row in self.progress["batch"]["documents"]:
-            row["parentcount"]=15985
-        verify_before_dispatch(self.source,self.members,self.progress)
-        self.assertEqual(self.work["sourcecheck"],dict(requests=0,matched=0))
+        for count,limit in ((15985,17),(22837,23),(24*999+1,0),(31*999+1,0)):
+            with self.subTest(count=count):
+                pages.clear()
+                for row in self.progress["batch"]["documents"]:
+                    row["parentcount"]=count
+                verify_before_dispatch(self.source,self.members,self.progress)
+                self.assertEqual(self.work["sourcecheck"],dict(requests=limit,matched=0))
         for row in self.progress["batch"]["documents"]:
             row["parentcount"]=11867
         self.members[3].state["trustImport"]=False

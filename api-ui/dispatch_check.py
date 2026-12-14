@@ -7,9 +7,15 @@ from source_inventory import GRAPH, children_page, segment
 
 MIN_PER_PAGE = 8
 NORMAL_PAGES = 8
-MAIL_PAGES = 16
+# A 249-file import can justify at most 31 pages at eight messages per page.
+MAIL_PAGES = 31
 PAGE_SIZE = 999
 PUBLICATION_AGE = 1
+
+
+def mail_pages(count):
+    """Keep the original large-folder budget. Extend only to the estimated last page."""
+    return min(MAIL_PAGES,max(16,(count+PAGE_SIZE-1)//PAGE_SIZE))
 
 
 def large_mail(row):
@@ -106,7 +112,7 @@ def grouped(reader,members,progress,*,after_download=False,observations=None):
         if trusted and len(expected)>=MIN_PER_PAGE*(NORMAL_PAGES+1):
             large=sum(large_mail(rows[key]) for key in expected)
             if large and all(type(n) is int and n<=PAGE_SIZE*(large//MIN_PER_PAGE) for n in counts):
-                pages=MAIL_PAGES
+                pages=mail_pages(max(counts))
                 density=MIN_PER_PAGE
         limit=min(pages-stats["requests"],len(expected)//density)
         # A previous parent lookup supplies a cost hint only. Old checkpoints
