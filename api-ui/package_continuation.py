@@ -4,6 +4,7 @@ from urllib.parse import quote
 from uuid import UUID
 
 from azure.core import MatchConditions
+import job_control
 from library_job import LibraryJob, claim_key
 from pipeline_buffer import digest, MAX_PACKAGES
 from pipeline_store import read, record
@@ -390,11 +391,14 @@ def continue_remaining(blobs,credential,account,payload):
     key=str(UUID(payload["job"]))
     control=blobs.get_container_client("spmove-job-"+key)
     props=control_properties(blobs,control)
-    state=props.metadata
+    state=job_control.control_state(props.metadata)
     if state.get("job")!=key or state.get("submitter")!=account["id"]:
         raise PermissionError
     status_only=status_eligible(state)
     if bool(status_only)!=payload.get("statusOnly",False) or not (eligible(state) or status_only):
+        raise TrialError("IncompletePackage")
+    decision=job_control.load(blobs,state)
+    if decision["stop"] or decision["archived"] or decision["status"] not in ("open","review"):
         raise TrialError("IncompletePackage")
     with control.acquire_lease(lease_duration=60) as lease:
         job=LibraryJob(state,blobs,credential)
@@ -416,7 +420,9 @@ def continue_remaining(blobs,credential,account,payload):
                 updated["parsercontinuation"]=""
         else:
             updated.update(sealedpackage=fingerprint,unconfirmed=str(count))
-        control.set_container_metadata(updated,lease=lease,etag=props.etag,match_condition=MatchConditions.IfNotModified)
+        job_control.resume(blobs,state)
+        control.set_container_metadata(job_control.control_record(updated),lease=lease,etag=props.etag,
+                                       match_condition=MatchConditions.IfNotModified)
     if status_only:
         return dict(job=key,statusOnly=True)
     return dict(job=key,unconfirmed=count)

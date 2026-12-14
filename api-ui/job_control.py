@@ -1,0 +1,378 @@
+"""Lease-independent parent decisions in the private jobs container."""
+from datetime import datetime, timezone
+import json
+import os
+from uuid import UUID
+
+from azure.core import MatchConditions
+from azure.core.exceptions import HttpResponseError, ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
+
+
+CONTROL_PREFIX = "job-controls/v1/"
+PHASE_PREFIX = "control-v1/"
+INVENTORY = ("inventory-requested", "inventorying")
+ACTIVE = ("requested", "preparing", "dispatching", "submitted", *INVENTORY)
+FINAL = ("completed", "verified", "mismatch", "failed")
+STOPPED = ("stopped", "cancelled")
+STATUSES = ("open", "stopping", *STOPPED, "review", "completing", "final")
+
+
+class Unavailable(Exception):
+    """Control state or its installation binding cannot be trusted."""
+
+
+class Conflict(Exception):
+    """A competing decision won, or work still requires attention."""
+
+
+class Stopping(Exception):
+    """Yield to the parent settlement path without retrying a fresh operation."""
+
+
+def enabled() -> bool:
+    return os.environ.get("SPMOVE_JOB_ACTIONS") == "true"
+
+
+def control_state(metadata: dict) -> dict:
+    """Only compatible consumers may interpret a protected active phase."""
+    phase = metadata.get("phase", "")
+    version = metadata.get("controlformat")
+    if not isinstance(phase, str) or version not in (None, "1"):
+        raise Unavailable
+    if phase.startswith(PHASE_PREFIX):
+        decoded = phase.removeprefix(PHASE_PREFIX)
+        if version != "1" or decoded not in (*ACTIVE, "preview"):
+            raise Unavailable
+        return dict(metadata, phase=decoded)
+    if phase.startswith("control-") or (version and phase in (*ACTIVE, "preview")):
+        raise Unavailable
+    return metadata
+
+
+def control_record(state: dict) -> dict:
+    """Old queue, timer and confirmation code recognizes only unprefixed active jobs."""
+    phase = state["phase"]
+    if phase.startswith("control-") or state.get("controlformat") not in (None, "1"):
+        raise Unavailable
+    if phase in (*ACTIVE, "preview"):
+        phase = PHASE_PREFIX + phase
+    return dict(state, phase=phase, controlformat="1")
+
+
+def _id(value: str) -> str:
+    if not isinstance(value, str) or not value.strip() or value != value.strip() or len(value) > 128:
+        raise Unavailable
+    return value.casefold()
+
+
+def _binding(state: dict) -> dict:
+    if state.get("kind") == "library-document" or state.get("parent"):
+        raise Unavailable
+    instance = _id(os.environ.get("SPMOVE_INSTANCE"))
+    tenant = _id(os.environ.get("DESTINATION_TENANT_ID"))
+    if _id(state.get("desttenant", tenant)) != tenant or _id(state.get("instance", instance)) != instance:
+        raise Unavailable
+    try:
+        job = str(UUID(state["job"]))
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Unavailable from None
+    return dict(version=1, job=job, submitter=_id(state.get("submitter")), instance=instance, tenant=tenant)
+
+
+def _record(blobs, job: str):
+    return blobs.get_blob_client("jobs", CONTROL_PREFIX + job + ".json")
+
+
+def _encoded(value: dict) -> bytes:
+    return json.dumps(value, separators=(",", ":"), sort_keys=True).encode()
+
+
+def _write_once(blob, value: dict) -> None:
+    try:
+        blob.upload_blob(_encoded(value), overwrite=False)
+    except ResourceExistsError:
+        if _json(blob.download_blob()) != value:
+            raise Unavailable from None
+
+
+def _json(download) -> dict:
+    try:
+        value = json.loads(download.readall())
+    except (ValueError, TypeError, RecursionError):
+        raise Unavailable from None
+    if not isinstance(value, dict):
+        raise Unavailable
+    return value
+
+
+def _valid_event(value: dict, event: dict) -> bool:
+    return (isinstance(event, dict) and event.get("job") == value["job"]
+            and event.get("action") in ("stop", "cancel", "archive", "unarchive")
+            and event.get("actor") == _id(event["actor"])
+            and event.get("key") == str(UUID(event["key"]))
+            and datetime.fromisoformat(event["at"]).tzinfo is not None
+            and type(event.get("revision")) is int and 0 < event["revision"] <= value["revision"])
+
+
+def _validate(binding: dict, value: dict) -> None:
+    try:
+        status = value["status"]
+        stop, audit = value["stop"], value["audit"]
+        if (type(value["version"]) is not int or any(value[k] != v for k, v in binding.items())
+                or status not in STATUSES or type(value["revision"]) is not int or value["revision"] < 0
+                or type(value["archived"]) is not bool or not isinstance(value["pending"], dict)
+                or (value["archived"] and status not in (*STOPPED, "final"))
+                or (status in ("final", *STOPPED, "completing") and value["pending"])
+                or (status == "completing") != isinstance(value.get("result"), dict)
+                or (status == "stopping" and not stop)
+                or (stop is not None and (not _valid_event(value, stop) or stop["action"] not in ("stop", "cancel")
+                                          or status in ("open", "final")))
+                or (audit is not None and not _valid_event(value, audit))
+                or any(str(UUID(key)) != key or kind not in ("single", "child", "inline", "pipeline", "write")
+                       for key, kind in value["pending"].items())):
+            raise Unavailable
+    except (KeyError, AttributeError, TypeError, ValueError):
+        raise Unavailable from None
+
+
+def _read(blob, binding: dict) -> tuple[dict, str]:
+    downloaded = blob.download_blob()
+    value = _json(downloaded)
+    _validate(binding, value)
+    return value, downloaded.properties.etag
+
+
+def _save(blob, value: dict, etag=None) -> None:
+    metadata = dict(revision=str(value["revision"]), status=value["status"],
+                    archived="yes" if value["archived"] else "no",
+                    outstanding=str(len(value["pending"])), audit="pending" if value["audit"] else "done")
+    options = dict(overwrite=False) if etag is None else dict(
+        overwrite=True, etag=etag, match_condition=MatchConditions.IfNotModified)
+    blob.upload_blob(_encoded(value), metadata=metadata, **options)
+
+
+def load(blobs, state: dict) -> dict:
+    binding = _binding(state)
+    try:
+        return _read(_record(blobs, binding["job"]), binding)[0]
+    except ResourceNotFoundError:
+        raise Unavailable from None
+
+
+def _change(blobs, state: dict, update) -> dict:
+    """The ETag orders all admissions. The public revision counts lifecycle decisions only."""
+    binding = _binding(state)
+    blob = _record(blobs, binding["job"])
+    for _ in range(16):
+        try:
+            value, etag = _read(blob, binding)
+            if not update(value):
+                return value
+            _validate(binding, value)
+            _save(blob, value, etag)
+            return value
+        except ResourceModifiedError:
+            continue
+        except ResourceNotFoundError:
+            raise Unavailable from None
+    raise Conflict
+
+
+def _history(blobs, job: str, key: str):
+    return blobs.get_blob_client("jobs", f"job-control-history/v1/{job}/{key}.json")
+
+
+def _flush(blobs, value: dict) -> bool:
+    event = value["audit"]
+    if not event:
+        return False
+    _write_once(_history(blobs, value["job"], event["key"]), event)
+    value["audit"] = None
+    return True
+
+
+def flush(blobs, state: dict) -> dict:
+    """Replay an interrupted outbox write under its original idempotency key."""
+    return _change(blobs, state, lambda value: _flush(blobs, value))
+
+
+def _claimed(blobs, state: dict) -> bool:
+    if not state.get("destdrive") or not state.get("desttenant"):
+        return False
+    from library_job import claim_key
+    try:
+        owner = _json(blobs.get_blob_client("jobs", claim_key(state)).download_blob())
+    except ResourceNotFoundError:
+        return False
+    if not owner.get("job"):
+        raise Unavailable
+    return owner["job"] == state["job"]
+
+
+def unresolved(state: dict) -> bool:
+    return bool(state.get("parserrestore") == "pending" or state.get("phase") in ("indeterminate", "review")
+                or state.get("packagephase") in ("submitted", "dispatching", "imported", "indeterminate")
+                or set((state.get("pipelinestages") or "").split(",")).intersection(
+                    ("status", "import", "readback", "verify", "uncertain"))
+                or any(state.get(field) not in (None, "", "0", 0) for field in
+                       ("withheldslots", "unconfirmed", "importactive")))
+
+
+def _initial_status(blobs, state: dict) -> str:
+    from job_worker import recheck_inventory
+    from package_continuation import eligible, status_eligible
+    phase = state.get("phase")
+    if phase in (*ACTIVE, "preview") or recheck_inventory(state):
+        return "open"
+    if phase in (*FINAL, *STOPPED) and not (unresolved(state) or eligible(state) or status_eligible(state)
+                                             or _claimed(blobs, state)):
+        return phase if phase in STOPPED else "final"
+    return "review"
+
+
+def initialize(blobs, state: dict) -> dict:
+    """Enroll a verified local parent. Never recreate a lost installed decision."""
+    binding = _binding(state)
+    blob = _record(blobs, binding["job"])
+    marker = blobs.get_blob_client("jobs", f"job-control-enrolled/v1/{binding['job']}.json")
+    try:
+        value, _ = _read(blob, binding)
+    except ResourceNotFoundError:
+        try:
+            marker.download_blob()
+        except ResourceNotFoundError:
+            value = dict(binding, revision=0, status=_initial_status(blobs, state), archived=False,
+                         stop=None, pending={}, audit=None)
+            try:
+                _save(blob, value)
+            except ResourceExistsError:
+                value = load(blobs, state)
+        else:
+            # A concurrent initializer can have installed both records after our read.
+            value = load(blobs, state)
+    try:
+        if _json(marker.download_blob()) != binding:
+            raise Unavailable
+    except ResourceNotFoundError:
+        _write_once(marker, binding)
+    return flush(blobs, state) if value["audit"] else value
+
+
+def phase(state: dict, control: dict) -> str:
+    if control["status"] in ("stopping", *STOPPED, "review"):
+        return control["status"]
+    return state["phase"]
+
+
+def can_stop(state: dict, control: dict) -> bool:
+    return (control["status"] == "open" and not control["archived"]
+            and state.get("phase") in (*ACTIVE, "preview"))
+
+
+def can_archive(state: dict, control: dict) -> bool:
+    if control["pending"] or unresolved(state):
+        return False
+    if control["status"] == "cancelled" and state.get("phase") == "preview":
+        return True
+    return ((control["status"] == "final" and state.get("phase") in FINAL)
+            or (control["status"] in STOPPED and state.get("phase") == control["status"]))
+
+
+def _protect(blobs, state: dict) -> None:
+    """An old Worker holding the lease must yield before we can accept a first stop."""
+    if state.get("controlformat") == "1":
+        return
+    parent = blobs.get_container_client("spmove-job-" + state["job"])
+    try:
+        from job_worker import control_properties
+        current = control_properties(blobs, parent)
+        actual = control_state(current.metadata)
+        if _binding(actual) != _binding(state) or actual["phase"] != state["phase"]:
+            raise Conflict
+        if actual.get("controlformat") != "1":
+            parent.set_container_metadata(control_record(actual), etag=current.etag,
+                                          match_condition=MatchConditions.IfNotModified)
+    except HttpResponseError as error:
+        if error.status_code in (409, 412) or isinstance(error, ResourceModifiedError):
+            raise Conflict from None
+        raise
+
+
+def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: int) -> dict:
+    """The API supplies an authorized actor and the actual, freshly read parent."""
+    if not enabled():
+        raise Unavailable
+    if action not in ("stop", "cancel", "archive", "unarchive") or type(revision) is not int or revision < 0:
+        raise Conflict
+    actor = _id(actor)
+    try:
+        key = str(UUID(key))
+    except (TypeError, ValueError, AttributeError):
+        raise Conflict from None
+    stopping = action in ("stop", "cancel")
+    if action == "cancel" and (state.get("kind") != "library" or _id(state.get("submitter")) != actor):
+        raise PermissionError
+
+    def apply(value):
+        flushed = _flush(blobs, value)
+        try:
+            previous = _json(_history(blobs, value["job"], key).download_blob())
+        except ResourceNotFoundError:
+            previous = None
+        if previous is not None:
+            if (previous.get("action") != action or previous.get("actor") != actor
+                    or previous.get("job") != value["job"]
+                    or (not stopping and value["archived"] != (action == "archive"))):
+                raise Conflict
+            return flushed
+        if stopping:
+            if value["stop"] or value["status"] in ("completing", "final", *STOPPED):
+                return flushed
+            if not can_stop(state, value) or (action == "cancel" and state.get("phase") not in INVENTORY):
+                raise Conflict
+        else:
+            if not can_archive(state, value) or _claimed(blobs, state):
+                raise Conflict
+            if value["archived"] == (action == "archive"):
+                return flushed
+        if revision != value["revision"]:
+            raise Conflict
+        event = dict(job=value["job"], action=action, actor=actor, key=key,
+                     at=datetime.now(timezone.utc).isoformat(), revision=revision + 1)
+        value.update(revision=event["revision"], audit=event)
+        if stopping:
+            _protect(blobs, state)
+            closed = (state["phase"] == "preview" and not value.get("confirmed")
+                      and not value["pending"] and not _claimed(blobs, state))
+            value.update(stop=event, status="cancelled" if closed else "stopping")
+        else:
+            value["archived"] = action == "archive"
+        return True
+
+    value = _change(blobs, state, apply)
+    return flush(blobs, state) if value["audit"] else value
+
+
+def confirm(blobs, state: dict) -> dict:
+    def apply(value):
+        if state.get("phase") != "preview" or not can_stop(state, value):
+            raise Conflict
+        if value.get("confirmed"):
+            if value["confirmed"] != state.get("versionmode"):
+                raise Conflict
+            return False
+        value.update(confirmed=state["versionmode"], revision=value["revision"] + 1)
+        return True
+    return _change(blobs, state, apply)
+
+
+def resume(blobs, state: dict) -> dict:
+    """Called under the owner lease after checking the exact retained package evidence."""
+    def apply(value):
+        if value["stop"] or value["archived"] or value["status"] not in ("review", "open"):
+            raise Conflict
+        if value["status"] == "open":
+            return False
+        value.update(status="open", revision=value["revision"] + 1)
+        return True
+    return _change(blobs, state, apply)

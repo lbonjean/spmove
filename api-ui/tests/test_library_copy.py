@@ -5,10 +5,11 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError, ResourceModifiedError
+from control_fixture import enroll
+from job_control import control_state
 from library_inventory import tree, revisions, options, compatible
 from library_job import LibraryJob, claim_destination, release_destination
 from trial_import import TrialError
-from operator_api import confirm_library
 import folder_metadata
 
 
@@ -290,6 +291,7 @@ class JobTests(unittest.TestCase):
         release.assert_not_called()
 
     def test_choose_current_from_history_only_at_confirmation(self):
+        from operator_api import confirm_library
         self.state.update(phase="preview",compatible="no",currentcompatible="yes",versionmode="history",
                           selected="1",versioncount="2",currentbytes="7",selectedbytes="15")
         self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
@@ -310,6 +312,7 @@ class JobTests(unittest.TestCase):
                 confirm("history")
 
     def test_confirmation_is_bound_to_owner_and_frozen_selection_and_rechecks_owners(self):
+        from operator_api import confirm_library
         self.state.update(phase="preview",compatible="yes")
         self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
         self.job().report("selection.json",{"source":"https://src.sharepoint.com/sites/test","destination":self.state["site"]})
@@ -451,6 +454,7 @@ class JobTests(unittest.TestCase):
         from contextlib import contextmanager
         from urllib.error import HTTPError
         from job_worker import run_job
+        enroll(self,self.blobs,self.state)
         self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
         @contextmanager
         def clients():
@@ -461,14 +465,17 @@ class JobTests(unittest.TestCase):
             run_job(self.state["job"])
             read.assert_called_once()
         state = self.blobs.get_container_client("spmove-job-"+self.state["job"]).metadata
-        self.assertEqual(state["phase"],"inventory-requested")
+        self.assertEqual(control_state(state)["phase"],"inventory-requested")
         self.assertEqual(state["retries"],"1")
         self.assertTrue(state["retryafter"])
 
     def test_failed_progress_read_after_import_ack_remains_pending_then_indeterminate_without_resubmission(self):
         from contextlib import contextmanager
         from job_worker import run_job
-        state = dict(self.state,kind="library-document",phase="submitted",importid=str(uuid4()))
+        parent = dict(self.state,job=str(uuid4()),phase="preparing")
+        enroll(self,self.blobs,parent)
+        self.blobs.create_container("spmove-job-"+parent["job"],metadata=parent)
+        state = dict(self.state,kind="library-document",parent=parent["job"],phase="submitted",importid=str(uuid4()))
         self.blobs.create_container("spmove-job-"+state["job"],metadata=state)
         @contextmanager
         def clients():
@@ -477,7 +484,7 @@ class JobTests(unittest.TestCase):
                 "job_worker.Trial.submit") as submit:
             for attempt in range(10):
                 run_job(state["job"])
-                phase = self.blobs.get_container_client("spmove-job-"+state["job"]).metadata["phase"]
+                phase = control_state(self.blobs.get_container_client("spmove-job-"+state["job"]).metadata)["phase"]
                 self.assertEqual(phase,"indeterminate" if attempt==9 else "submitted")
             self.assertEqual(verify.call_count,10)
             submit.assert_not_called()
