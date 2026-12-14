@@ -7,6 +7,7 @@ from uuid import UUID, uuid5
 
 from trial_import import Trial, TrialError
 import library_document
+import selection_scope
 from copy_timing import timed
 from copy_pressure import width
 from staging_names import notebook
@@ -275,6 +276,10 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
 
 
 def initialize(job,progress,members):
+    if selection_scope.selected(job.state):
+        source = vars(job).get("scope_source") if not job.state.get("sync") else None
+        for row in members:
+            selection_scope.member(job,row,current=source)
     context=library_document.import_context(job.state)
     ids = [row["id"] for row in members]
     key = str(uuid5(UUID(job.job), "package/" + members[0].get("workid", ids[0])))
@@ -284,6 +289,7 @@ def initialize(job,progress,members):
         state = dict(context, job=child, parent=job.job, kind="library-document", phase="preparing",
                      sourceitem=identity, sourceetag=row["etag"], encodedfile="yes",
                      file=quote(row["path"].split("/")[-1],safe=""), package=key)
+        selection_scope.bind_child(job,row,state)
         state.pop("cleaned",None)
         state.pop("ratewindow",None)
         if vars(job).get("transfer_limits",{}).get("trustImport") is True:
@@ -292,7 +298,8 @@ def initialize(job,progress,members):
     progress["package"] = {"ids":ids, "child":key}
 
 
-def advance(job, progress):
+def advance(job, progress, *, reviewed=None):
+    selection_scope.inline(job,progress,reviewed)
     package = progress["package"]
     outcomes = progress["outcomes"]
     initial = dict(outcomes[package["ids"][0]]["import"], job=package["child"], phase="requested")
@@ -419,6 +426,8 @@ def publish_ready(job,progress,rows,*,source_window=None):
         state = result["import"]
         worker = LibraryJob(job.state,job.blobs,job.credential)
         worker.guard = job.guard
+        if selection_scope.selected(job.state):
+            worker.scope = job.scope
         worker.publication_times = metrics[identity]
         worker.publication_index = vars(job).get("publication_index")
         worker.version_probe = vars(job).get("version_probe")

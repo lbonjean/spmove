@@ -13,6 +13,7 @@ from azure.identity import ManagedIdentityCredential
 from azure.storage.blob import BlobServiceClient
 
 from trial_import import Trial, TrialError
+import selection_scope
 from inventory_cancel import INVENTORY, InventoryCancelled, cancellation_check
 
 
@@ -116,7 +117,11 @@ def run_job(job_id):
         thread.start()
         try:
             props = control_properties(blobs,control)
-            state = props.metadata
+            state = selection_scope.control_state(props.metadata)
+            if state.get("phase")=="selection-blocked" or selection_scope.paused(blobs,state):
+                return
+            if selection_scope.selected(state) and state.get("job")!=job_id:
+                raise TrialError("InvalidSelection")
             if state.get("kind") == "library":
                 from library_job import LibraryJob
                 trial = LibraryJob(state, blobs, credential)
@@ -161,13 +166,16 @@ def run_job(job_id):
                             pass
                     record(state,int(datetime.now(timezone.utc).timestamp()))
                 compact_metadata(state)
-                control.set_container_metadata(state, lease=lease, etag=props.etag,
+                control.set_container_metadata(selection_scope.control_record(state), lease=lease, etag=props.etag,
                                                match_condition=MatchConditions.IfNotModified)
                 props = control_properties(blobs,control)
                 # A rejected cursor has no in-flight import and must not prevent a new full pass.
                 cursor_rejected = (state.get("sync") and phase == "failed" and state.get("error") in
                                    ("FullSyncRequired", "DeltaExpiredFullSyncRequired", "InvalidDeltaLink",
                                     "IncompleteDelta", "DeltaCheckpointChanged"))
+                if selection_scope.selected(state) and phase=="failed" and state.get("sync"):
+                    cursor_rejected = (cursor_rejected or state.get("error") in (
+                        "SelectionReviewRequired","SelectionBaselineRequired")) and selection_scope.retry_safe(trial)
                 if (state.get("parserrestore") != "pending" and "audit" not in values
                         and (phase in ("verified", "mismatch", "completed") or cursor_rejected)
                         and state.get("destdrive") and state.get("kind") != "library-document"):

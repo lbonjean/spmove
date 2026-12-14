@@ -8,6 +8,8 @@ import folder_metadata
 import graph_metadata
 import library_document
 import library_package
+import selection_scope
+from selection_rules import digest
 from library_inventory import revisions, revision_metadata, compatible
 from source_inventory import GRAPH, segment
 from trial_import import TrialError
@@ -154,17 +156,20 @@ def read_page(job, source, index, kind, offset, columns, pool, progress):
                 previous = partial["rows"].get(row["id"])
                 if previous and previous["path"] == row["path"]:
                     rows[i] = previous
-        groups = dense_folders(rows) if kind == "documents" else {}
+        # A collection read for a dense set of isolated files could enumerate
+        # siblings beneath an explicit exclusion. Check those files by ID.
+        groups = dense_folders(rows) if kind=="documents" and not selection_scope.selected(job.state) else {}
         mode = job.state["versionmode"]
 
         def read(row):
             warnings = {}
+            selection_scope.member(job,row,folder=kind=="folders")
             if kind == "documents":
                 if row["path"].rpartition("/")[0] in groups:
                     row["versions"] = revision_metadata(source, drive, row, mode)
                 else:
                     row["versions"] = preview_versions(source, drive, row, mode)
-            else:
+            elif not row.get("shell"):
                 row["attributes"] = folder_metadata.snapshot(source, drive, row, columns, warnings)
             return warnings
 
@@ -244,6 +249,8 @@ def preview(job, source, index, progress, save):
                         columns = {}
                         folder_metadata.warning(progress["warnings"], "", "*", "schema", "SourceFolderSchemaUnavailable")
                 page = read_page(job, metadata, index, kind, totals[kind], columns, pool, progress)
+                if selection_scope.selected(job.state):
+                    totals.setdefault("inventorypages",{})[f"{kind}/{totals[kind]}"] = digest(page["rows"])
                 if kind == "documents":
                     for row in page["rows"]:
                         versions = row["versions"]
@@ -267,7 +274,8 @@ def preview(job, source, index, progress, save):
         raise TrialError("DestinationFullControlRequired")
     frozen = dict(index, **totals)
     job.report("library-inventory.json", frozen)
-    save("preview", stage="preview", scanned=str(index["documents"]), selected=str(index["documents"]),
+    save("preview", stage="preview", **selection_scope.inventory_marker(job,frozen),
+         scanned=str(index["documents"]), selected=str(index["documents"]),
          available=str(index["available"]), foldercount=str(index["folders"]),
          selectedbytes=str(totals["bytes"]), versioncount=str(totals["versions"]),
          warnings=str(totals["warnings"] + len(progress["warnings"])),
@@ -285,6 +293,18 @@ def parent_target(job, progress, path):
     if parent not in progress["folders"]:
         progress["folders"][parent] = job.saved(folder_key(parent))
     return progress["folders"][parent]
+
+
+def inventory_rows(job, frozen, kind, offset):
+    rows = job.saved(f"inventory/{kind}/{offset}.json")["rows"]
+    if len(rows) != min(frozen["pageSize"], frozen[kind] - offset):
+        raise TrialError("IncompleteEnumeration")
+    if selection_scope.selected(job.state):
+        if frozen.get("inventorypages",{}).get(f"{kind}/{offset}")!=digest(rows):
+            raise TrialError("InvalidSelection")
+        for row in rows:
+            selection_scope.member(job,row,folder=kind=="folders")
+    return rows
 
 
 def prepare_folders(job, frozen, progress, save, deadline, reader):
@@ -306,15 +326,14 @@ def prepare_folders(job, frozen, progress, save, deadline, reader):
         folder_metadata.warning(progress["warnings"], "", "*", "schema", "DestinationFolderSchemaUnavailable")
     while cursor["folders"] < frozen["folders"]:
         offset = cursor["folders"]
-        rows = job.saved(f"inventory/folders/{offset}.json")["rows"]
-        if len(rows) != min(frozen["pageSize"], frozen["folders"] - offset):
-            raise TrialError("IncompleteEnumeration")
+        rows = inventory_rows(job,frozen,"folders",offset)
         for i, folder in enumerate(rows):
             if i < cursor.get("within", 0):
                 continue
             if time.monotonic() >= deadline:
                 return False
             path = folder["path"]
+            selection_scope.member(job,folder,folder=True,current=vars(job).get("scope_source"))
             parent_target(job, progress, path)
             found = source.metadata(GRAPH + "/drives/" + segment(job.state["sourcedrive"]) +
                                     "/items/" + segment(folder["id"]) + "?$select=eTag")
@@ -325,7 +344,7 @@ def prepare_folders(job, frozen, progress, save, deadline, reader):
                     return False
                 job.checkpoint(progress)
             target = progress["folders"][path]
-            if not target.get("blocked"):
+            if not target.get("blocked") and not folder.get("shell"):
                 folder_metadata.apply(job, job.state["destdrive"], folder, target, columns, progress["warnings"])
             job.report(folder_key(path), target)
             cursor["within"] = i + 1
@@ -361,13 +380,11 @@ def copy(job, frozen, progress, save, reader):
     outcomes = progress.setdefault("outcomes", {})
     while cursor["documents"] < frozen["documents"]:
         offset = cursor["documents"]
-        rows = job.saved(f"inventory/documents/{offset}.json")["rows"]
-        if len(rows) != min(frozen["pageSize"], frozen["documents"] - offset):
-            raise TrialError("IncompleteEnumeration")
+        rows = inventory_rows(job,frozen,"documents",offset)
         rows = selected_rows(rows, job.state["versionmode"])
         for position, row in enumerate(rows):
             if "package" in progress:
-                if not library_package.advance(job, progress):
+                if not library_package.advance(job, progress, reviewed=rows):
                     job.summary(save, frozen, progress)
                     return
             if outcomes.get(row["id"], {}).get("outcome") == "indeterminate":
@@ -377,9 +394,10 @@ def copy(job, frozen, progress, save, reader):
                 continue
             if time.monotonic() >= deadline:
                 return
+            selection_scope.member(job,row,current=vars(job).get("scope_source"))
             parent_target(job, progress, row["path"])
             if row["id"] not in outcomes and library_package.start(job, progress, rows[position:]):
-                if not library_package.advance(job, progress):
+                if not library_package.advance(job, progress, reviewed=rows):
                     job.summary(save, frozen, progress)
                     return
                 if outcomes[row["id"]].get("outcome"):

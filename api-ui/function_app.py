@@ -69,11 +69,22 @@ def dispatch_jobs(timer: func.TimerRequest, work: func.Out[List[str]]):
     from pilot_check import due
     import retired_stage
     import sync_recovery
+    import selection_scope
     from job_worker import ACTIVE, cleanup_due, clients, recheck_inventory
     with clients() as (blobs, _):
-        pending = [row.metadata["job"] for row in blobs.list_containers(
-            name_starts_with="spmove-job-", include_metadata=True)
-                   if row.metadata.get("phase") in ACTIVE or row.metadata.get("parserrestore") == "pending" or sync_recovery.due(row.metadata) or retired_stage.due(row.metadata) or due(row.metadata) or recheck_inventory(row.metadata) or cleanup_due(row.metadata, datetime.now(timezone.utc))]
+        pending = []
+        paused = None
+        for row in blobs.list_containers(name_starts_with="spmove-job-", include_metadata=True):
+            state = selection_scope.control_state(row.metadata)
+            if (state.get("phase") in ACTIVE or state.get("parserrestore") == "pending"
+                    or sync_recovery.due(state) or retired_stage.due(state) or due(state)
+                    or recheck_inventory(state) or cleanup_due(state, datetime.now(timezone.utc))):
+                if selection_scope.selected(state):
+                    if paused is None:
+                        paused = selection_scope.paused(blobs,state)
+                    if paused or state["phase"]=="selection-blocked":
+                        continue
+                pending.append(state["job"])
         if pending:
             work.set(pending)
 

@@ -47,6 +47,12 @@ def read_ahead(job, progress, seconds):
             break
     if not chosen:
         return
+    import selection_scope
+    if selection_scope.selected(job.state):
+        # A speculative source read needs the same approval as a planned transfer.
+        selection_scope.load(job,verify=True)
+        for row in chosen:
+            selection_scope.member(job,row,current=job.scope_source)
     source = job.source()
     site,drive = job.state["sourcesite"],job.state["sourcedrive"]
     def read(row):

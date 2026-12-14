@@ -5,6 +5,7 @@ from uuid import UUID
 from azure.core.exceptions import ResourceModifiedError
 from trial_import import Trial, TrialError
 from copy_timing import timed
+import selection_scope
 
 
 def import_context(state):
@@ -13,7 +14,8 @@ def import_context(state):
         return state
     fields = ("site", "sourcetenant", "desttenant", "sourceclient", "destclient",
               "sourcesite", "destsite", "sourcedrive", "destdrive", "submitter", "upn",
-              "authormapjob", "mapalias", "mapobject", "maplogin", "sync", "versionmode", "parallel")
+              "authormapjob", "mapalias", "mapobject", "maplogin", "sync", "versionmode", "parallel",
+              "scopeformat","scopekey","scopedigest")
     return {key:state[key] for key in fields if key in state}
 
 
@@ -36,6 +38,12 @@ def advance(job, progress, outcome, initial, factory=None):
 
     phase = state["phase"]
     if phase in ("requested", "preparing"):
+        if selection_scope.selected(job.state):
+            states = [progress["outcomes"][key]["import"] for key in outcome["ids"]] if factory else [state]
+            selection_scope.current_members(job,states)
+            if factory and (state["job"]!=outcome["child"] or any(
+                    state.get(k)!=initial.get(k) for k in (*selection_scope.MARKERS,"scopeitem","parent","versionmode"))):
+                raise TrialError("InvalidSelection")
         save("preparing")
         try:
             trial().submit(save)

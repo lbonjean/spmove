@@ -383,6 +383,7 @@ def close_unconfirmed(job,data):
 
 def continue_remaining(blobs,credential,account,payload):
     from job_worker import control_properties
+    import selection_scope
     if (not isinstance(payload,dict) or set(payload) not in ({"job"},{"job","statusOnly"})
             or ("statusOnly" in payload and payload["statusOnly"] is not True)
             or not isinstance(payload["job"],str)):
@@ -390,7 +391,7 @@ def continue_remaining(blobs,credential,account,payload):
     key=str(UUID(payload["job"]))
     control=blobs.get_container_client("spmove-job-"+key)
     props=control_properties(blobs,control)
-    state=props.metadata
+    state=selection_scope.control_state(props.metadata)
     if state.get("job")!=key or state.get("submitter")!=account["id"]:
         raise PermissionError
     status_only=status_eligible(state)
@@ -398,6 +399,9 @@ def continue_remaining(blobs,credential,account,payload):
         raise TrialError("IncompletePackage")
     with control.acquire_lease(lease_duration=60) as lease:
         job=LibraryJob(state,blobs,credential)
+        if selection_scope.paused(blobs,state):
+            raise TrialError("SelectionUnavailable")
+        selection_scope.load(job, verify=True)
         withhold=after_review(state)
         fingerprint,count=inspect(job,status_only=status_only or withhold,withhold=withhold)
         # A stale request or expired lease cannot overwrite a concurrent transition.
@@ -416,7 +420,7 @@ def continue_remaining(blobs,credential,account,payload):
                 updated["parsercontinuation"]=""
         else:
             updated.update(sealedpackage=fingerprint,unconfirmed=str(count))
-        control.set_container_metadata(updated,lease=lease,etag=props.etag,match_condition=MatchConditions.IfNotModified)
+        control.set_container_metadata(selection_scope.control_record(updated),lease=lease,etag=props.etag,match_condition=MatchConditions.IfNotModified)
     if status_only:
         return dict(job=key,statusOnly=True)
     return dict(job=key,unconfirmed=count)

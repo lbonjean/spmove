@@ -24,6 +24,8 @@ import library_package
 import sync_recovery
 import pipeline_parent
 import pipeline_buffer
+import selection_scope
+import selection_pages
 from library_inventory import component, compatible, revision_metadata, revisions
 from library_job import DestinationReader, claim_destination
 from source_inventory import GRAPH, segment
@@ -34,6 +36,8 @@ COUNTS = ("created", "updated", "skipped", "conflicted", "failed")
 
 
 def cursor_blob(job):
+    if selection_scope.selected(job.state):
+        raise TrialError("InvalidSelection")
     pair = [job.state[k] for k in ("sourcetenant","sourcesite","sourcedrive","desttenant","destsite","destdrive")]
     key = sha256(json.dumps(pair).encode()).hexdigest()
     return job.blobs.get_blob_client("jobs", "library-delta/" + key + ".json")
@@ -54,6 +58,9 @@ def start(job):
     state = job.state
     if state["sync"] not in MODES:
         raise TrialError("InvalidSyncMode")
+    if selection_scope.selected(state):
+        return dict(link=selection_pages.start(job),mode=state["versionmode"],scopedigest=state["scopedigest"],
+                    page=0,deleted=0,folders=0,warnings=0,closedIds={},writtenbytes=0,**dict.fromkeys(COUNTS,0))
     drive = state["sourcedrive"]
     try:
         snapshot = cursor_blob(job).download_blob()
@@ -78,6 +85,9 @@ def start(job):
 def promote(job, cursor):
     if cursor["failed"] or cursor["conflicted"] or cursor.get("blockedfolders"):
         return False
+    if selection_scope.selected(job.state):
+        from selection_feed import promote as promote_profile
+        return promote_profile(job,cursor)
     job.guard()
     value = {"link":checked_link(job.state["sourcedrive"],cursor["end"]), "mode":cursor["mode"], "job":job.job}
     blob = cursor_blob(job)
@@ -132,6 +142,8 @@ def read_delta(source, drive, cursor, *, files=None):
 
 
 def resolve_page(job, cursor, progress):
+    if selection_scope.selected(job.state) or "scopedigest" in cursor:
+        return selection_pages.resolve(job,cursor,progress)
     source, drive = job.source(), job.state["sourcedrive"]
     history = cursor["mode"]=="history" and job.state.get("sync")=="history"
     current=cursor["mode"]=="current" and job.state.get("sync")=="current"
@@ -275,6 +287,8 @@ def apply_folders(job, progress, deadline, save):
     last_report = time.monotonic()
     def snapshot(folder):
         warnings = {}
+        if folder.get("shell"):
+            return {},warnings
         values = folder_metadata.snapshot(reader,job.state["sourcedrive"],folder,schemas[0],warnings)
         return values,warnings
 
@@ -285,11 +299,13 @@ def apply_folders(job, progress, deadline, save):
                 report(save,progress)
                 return False
             group = batch["folders"][index:index+4]
+            for folder in group:
+                selection_scope.member(job,folder,folder=True)
             for folder,(values,warnings) in zip(group,pool.map(snapshot,group)):
                 path = folder["path"]
                 ensure_folder(job,progress,path)
                 target = progress["folders"][path]
-                if not target.get("blocked"):
+                if not target.get("blocked") and not folder.get("shell"):
                     progress["warnings"].update(warnings)
                     folder["attributes"] = values
                     folder_metadata.apply(job,job.state["destdrive"],folder,target,schemas[1],progress["warnings"])
@@ -385,6 +401,8 @@ def close_results(job,cursor,batch,outcomes,warnings):
 
 
 def run(job, save):
+    if selection_scope.selected(job.state) and not vars(job).get("scope"):
+        selection_scope.load(job,verify=True)
     claim_destination(job.blobs,job.state)
     if job.state.get("sealedpackage"):
         from parser_trial import continue_parser
@@ -404,6 +422,14 @@ def run(job, save):
                 progress["sync"]["exclusions"]=index
         job.checkpoint(progress)
     cursor = progress["sync"]
+    if (cursor.get("scopedigest")!=job.state.get("scopedigest")
+            or selection_scope.selected(job.state) and cursor["mode"]!=job.state["versionmode"]):
+        raise TrialError("InvalidSelection")
+    if selection_scope.selected(job.state) and "batch" in progress:
+        for row in progress["batch"]["documents"]:
+            selection_scope.member(job,row)
+        for row in progress["batch"]["folders"]:
+            selection_scope.member(job,row,folder=True)
     job.state["versionmode"] = cursor["mode"]
     if not history_exclusions.load(job,progress):
         report(save,progress)
@@ -570,5 +596,8 @@ def run(job, save):
         progress.update(outcomes={}, warnings={}, folders={"":progress["folders"][""]})
         job.checkpoint(progress)
         report(save,progress)
+    if selection_scope.selected(job.state) and not job.scope_profile:
+        report(save,progress,"completed",checkpoint="")
+        return
     advanced = promote(job,cursor)
     report(save,progress,"completed",checkpoint="saved" if advanced else "retained")

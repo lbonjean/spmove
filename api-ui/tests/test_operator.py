@@ -7,6 +7,111 @@ from types import SimpleNamespace
 from operator_api import operator, selected
 from job_worker import cleanup_due
 from datetime import datetime, timezone, timedelta
+from selection_fixtures import OperatorFixture, item
+
+
+class ChildrenTests(OperatorFixture):
+    def test_authentication_ownership_drive_and_request_are_checked_first(self):
+        from site_access import AccessError
+        self.call(self.request, 403, authenticated=False)
+        self.call(self.request, 403, origin="https://other.invalid")
+        for change in (dict(parent="../content"), dict(page="invalid"), dict(token="private"),
+                       dict(parent={}), dict(sourcedrive=".."), dict(page="0"*64)):
+            self.call(dict(self.request, **change), 400)
+        self.verify.assert_not_called()
+        self.call(dict(self.request, sourcedrive="other"), 400)
+        self.verify.side_effect = AccessError("source", "owner-check", "SiteOwnerRequired")
+        self.call(self.request, 403)
+        self.source.request.assert_not_called()
+        self.dest.request.assert_not_called()
+        self.grant.assert_not_called()
+        self.runtime.assert_not_called()
+        self.assertEqual(set(self.blobs.controls), {"spmove-ui"})
+
+    def test_one_sanitized_page_per_click_no_recursive_or_destination_requests(self):
+        route = self.base + "/items/root/children"
+        link = route + "?$skiptoken=private-token"
+        child = item("sub", folder=True, **{"@microsoft.graph.downloadUrl":"private-content"})
+        child["folder"]["childCount"] = 48
+        self.source.request.side_effect = [
+            self.root, {"value":[child], "@odata.nextLink":link}, {"value":[item("doc")]}]
+        with self.assertNoLogs(level="INFO"):
+            result = self.call(self.request)
+            self.assertEqual(self.source.request.call_count, 2)
+            self.assertIn("$top=100", self.source.request.call_args.args[1])
+            self.assertEqual(result["items"], [dict(id="sub", name="sub", kind="folder", childCount=48)])
+            for value in ("private-", "tag-", "downloadUrl", "nextLink", "session"):
+                self.assertNotIn(value, json.dumps(result))
+            request = dict(self.request, parent="root", page=result["page"])
+            self.assertEqual(self.call(request), dict(parent="root", items=[dict(id="doc", name="doc", kind="file")]))
+            self.source.request.assert_called_with("children", link)
+            self.assertTrue(self.call(request, 409)["expired"])
+        self.assertTrue(all(len(c.args)==2 for c in self.source.request.call_args_list))
+        self.dest.request.assert_not_called()
+        self.dest.collection.assert_not_called()
+        self.runtime.assert_not_called()
+        self.grant.assert_not_called()
+        self.assertEqual(set(self.blobs.controls), {"spmove-ui"})
+
+    def test_foreign_parent_remote_cross_drive_and_unbounded_items_are_blocked(self):
+        for bad in (item("child", parent="other"), item("child", drive="other"),
+                    item("child", remoteItem={}), item("root"), item("child", deleted={})):
+            self.source.request.side_effect = [self.root, {"value":[bad]}]
+            self.call(self.request, 403 if bad["id"]!="root" else 400)
+        self.source.request.side_effect = [item("sub", folder=True, drive="foreign")]
+        self.call(dict(self.request, parent="sub"), 403)
+        self.source.request.side_effect = [self.root, {"value":[item(str(i)) for i in range(101)]}]
+        self.call(self.request, 400)
+
+    def test_cursor_bound_to_operator_both_sessions_drive_parent_and_short_lifetime(self):
+        link = self.base + "/items/root/children?page=2"
+        self.source.request.side_effect = [self.root, {"value":[], "@odata.nextLink":link}]
+        page = self.call(self.request)["page"]
+        request = dict(self.request, parent="root", page=page)
+        with patch.dict(self.account, id="other"):
+            self.call(request, 403)
+        for side in (self.source, self.dest):
+            with patch.object(side, "session", "new"):
+                self.call(request, 403)
+        with patch.object(self.source, "collection", return_value=[dict(id="other", name="Other",
+                                                                     webUrl=self.pair["source"]+"/Other")]):
+            self.call(dict(request, sourcedrive="other"), 403)
+        self.call(dict(request, parent="other"), 403)
+        with patch("selection_browse.time", return_value=2**40):
+            self.assertTrue(self.call(request, 409)["expired"])
+        self.assertEqual(self.source.request.call_count, 2)
+
+    def test_no_foreign_origin_wrong_action_or_continuation_cycle(self):
+        route = self.base + "/items/root/children"
+        for bad in ("http://graph.microsoft.com/", "https://graph.microsoft.com.example.test/private",
+                    route.replace("src", "other"), route.replace("root", "else"), route + "/../content",
+                    route.replace("children", "versions"), route + "#fragment"):
+            self.source.request.side_effect = [self.root, {"value":[], "@odata.nextLink":bad+"?next"}]
+            self.call(self.request, 409)
+        link = route + "?skip=2"
+        self.source.request.side_effect = [self.root, {"value":[], "@odata.nextLink":link},
+                                           {"value":[], "@odata.nextLink":link}]
+        request = dict(self.request, parent="root", page=self.call(self.request)["page"])
+        self.call(request, 409)
+
+    def test_throttled_page_can_be_retried_with_the_same_handle(self):
+        from site_access import AccessError
+        error = AccessError("source", "children", "HTTP429")
+        error.retry_after = 17
+        link = self.base + "/items/root/children?page=2"
+        self.source.request.side_effect = [self.root, {"value":[], "@odata.nextLink":link}, error, {"value":[]}]
+        request = dict(self.request, parent="root", page=self.call(self.request)["page"])
+        self.assertEqual(self.call(request, 429)["retryAfter"], 17)
+        self.assertEqual(self.call(request)["items"], [])
+
+    def test_temporary_page_failure_preserves_the_sign_in_and_retry_handle(self):
+        from site_access import AccessError
+        link = self.base + "/items/root/children?page=2"
+        self.source.request.side_effect = [self.root, {"value":[], "@odata.nextLink":link},
+                                           AccessError("source","children","HTTP500"), {"value":[item("after")]}]
+        request = dict(self.request, parent="root", page=self.call(self.request)["page"])
+        self.assertNotIn("signInSide",self.call(request,502))
+        self.assertEqual(self.call(request)["items"][0]["id"],"after")
 
 
 class BoundaryTests(unittest.TestCase):

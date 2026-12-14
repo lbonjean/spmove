@@ -421,7 +421,8 @@ def single_lane_clear(job,pressure):
         # Never clear a pressure marker here. Require a later owner sample
         # with just one publisher and no pending restriction on either side.
         control=job.blobs.get_container_client("spmove-job-"+job.job)
-        latest=control_properties(job.blobs,control).metadata
+        from selection_scope import control_state
+        latest=control_state(control_properties(job.blobs,control).metadata)
         if (not latest or latest.get("job")!=job.job or latest.get("phase")!="preparing"
                 or latest.get("kind")!="library" or latest.get("sync")!="current"
                 or latest.get("versionmode")!="current" or latest.get("limited") or latest.get("retryafter")
@@ -586,6 +587,7 @@ def blob_lanes(job,data,progress):
 
 def advance(job,data,save):
     from job_worker import cleanup
+    import selection_scope
     progress=selected(data["local"])
     work=progress["package"]
     outcomes=progress["outcomes"]
@@ -605,6 +607,12 @@ def advance(job,data,save):
         save(data)
 
     step=data["step"]
+    if selection_scope.selected(job.state):
+        selection_scope.assignment(job,data)
+        if step=="download" or step=="import" and state["phase"]=="preparing":
+            selection_scope.current_members(job,(outcomes[key]["import"] for key in work["ids"]))
+        elif step=="verify":
+            selection_scope.load(job,verify=True)
     if work.get("parentPending") and step not in ("download","package"):
         raise TrialError("InvalidPackageStage")
     if step=="download":

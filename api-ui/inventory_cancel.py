@@ -3,6 +3,7 @@ import time
 from uuid import UUID
 
 from azure.core.exceptions import ResourceExistsError, ResourceNotFoundError
+from selection_scope import control_state
 
 INVENTORY = ("inventory-requested", "inventorying")
 
@@ -29,7 +30,7 @@ def request_stop(blobs, account, data):
     job = str(UUID(data["job"]))
     control = blobs.get_container_client("spmove-job-" + job)
     try:
-        state = control.get_container_properties().metadata
+        state = control_state(control.get_container_properties().metadata)
     except ResourceNotFoundError:
         raise PermissionError from None
     if state.get("kind") != "library" or state.get("submitter") != account["id"]:
@@ -42,7 +43,7 @@ def request_stop(blobs, account, data):
         marker(blobs, job).upload_blob(b"stop", overwrite=False)
     except ResourceExistsError:
         pass
-    if control.get_container_properties().metadata["phase"] not in (*INVENTORY, "cancelled", "preview"):
+    if control_state(control.get_container_properties().metadata)["phase"] not in (*INVENTORY, "cancelled", "preview"):
         raise ValueError("Deze inventarisatie is niet meer actief.")
     return {"job":job}
 

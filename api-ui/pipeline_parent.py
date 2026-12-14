@@ -116,6 +116,8 @@ def check_selection(job,progress,scratch,rows):
             del scratch["outcomes"][key]
             continue
         scratch["outcomes"][key]["import"]["sourceetag"]=row["etag"]
+        if "scopeitem" in scratch["outcomes"][key]["import"]:
+            scratch["outcomes"][key]["import"]["scopeitem"]["etag"]=row["etag"]
         kept.append(key)
         size+=amount
     if not kept:
@@ -599,6 +601,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
     from library_document import retain
+    import selection_scope
     started=monotonic()
     first_pass=deadline is None
     if first_pass:
@@ -629,6 +632,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                     and bool(data["local"]["package"].get("parentPending"))!=bool(group.get("downloadAhead")))
                 or not selection_valid(data["local"],group["ids"])):
             raise TrialError("PackageIdentityMismatch")
+        selection_scope.assignment(job,data,progress)
         if data["step"]=="uncertain" and job.state.get("dispatchseal"):
             from package_continuation import withhold_index
             withhold_index(job,progress,data)

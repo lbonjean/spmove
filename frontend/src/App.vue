@@ -1,9 +1,10 @@
 <script setup lang="ts">
-import {ref,onMounted,onUnmounted,watch} from 'vue'
+import {computed,defineAsyncComponent,ref,onMounted,onUnmounted,watch} from 'vue'
 import Button from 'primevue/button'
 import InputText from 'primevue/inputtext'
 import Select from 'primevue/select'
 import LibraryProgress from './LibraryProgress.vue'
+import {ready as selectionReady,selectionRequest,type Mode,type Selection} from './selection-tree'
 import TransferLimits from './TransferLimits.vue'
 import TransferOverview from './TransferOverview.vue'
 import {downloadDetail,failureDetail,reportedCauses,libraryOptions,volume,type ProgressJob,transferLimits,type Limits} from './library-form'
@@ -15,6 +16,8 @@ type Job=ProgressJob & {job:string,metadataonly?:string,sampled?:string,metadata
  currentbytes?:string,currentcompatible?:string,compatible?:string,warnings?:string,fieldwarnings?:string,cleaned?:string,
  revisions?:string,differences?:string,mapped?:string,fallback?:string,error?:string,continueRemaining?:boolean,continueStatus?:boolean,unconfirmed?:string,withheldfiles?:string,withheldslots?:string}
 const user=ref(''), ready=ref(false), busy=ref(false), error=ref(''), notice=ref('')
+const LibrarySelection=defineAsyncComponent(()=>import('./LibrarySelection.vue'))
+const SelectionProfiles=defineAsyncComponent(()=>import('./SelectionProfiles.vue'))
 const statusError=ref(''), checked=ref(0)
 let refreshId=0, lastShown=0
 const signInSide=ref('')
@@ -25,7 +28,7 @@ const sourceDrive=ref(''),destDrive=ref(''),jobs=ref<Job[]>([])
 const sourceCount=ref('')
 const hints=ref<Pick<ProgressJob,'itemhint'>>({})
 function displayProgress(job:Job){
- if(job.sourcedrive!==sourceDrive.value || job.itemhint)return job
+ if(job.scopeformat || job.sourcedrive!==sourceDrive.value || job.itemhint)return job
  return {...job,...hints.value}
 }
 watch(sourceDrive, async (id, _, invalidate) => {
@@ -46,6 +49,23 @@ watch(sourceDrive, async (id, _, invalidate) => {
  }catch{if(valid)sourceCount.value='Geen snelle telling beschikbaar.'}
 })
 const copyType=ref('library'),versionMode=ref('history'),documentLimit=ref('')
+const capability=ref('')
+const selection=ref<Selection|null>(null)
+const changesMode=ref<Mode>('current'), profileBusy=ref(false)
+const profileBaseline=computed(()=>!!selection.value?.profile && ['current','history'].includes(copyType.value))
+const selectionSupported=computed(()=>!!capability.value && (copyType.value==='library'
+ || capability.value==='profiles' && copyType.value==='changes'
+ || ['direct','profiles'].includes(capability.value) && ['history','current'].includes(copyType.value)))
+const scopeReady=computed(()=>!selection.value || selectionSupported.value && !profileBusy.value
+ && (!selection.value.profile || capability.value==='profiles') && selectionReady(selection.value,copyType.value,changesMode.value))
+watch([sourceDrive,user],()=>{selection.value=null},{flush:'sync'})
+watch(destDrive,()=>{if(selection.value?.profile)selection.value={rules:selection.value.rules}},{flush:'sync'})
+watch(copyType,value=>{if(value==='file')selection.value=null},{flush:'sync'})
+function denied(message:string,side?:string){
+ reset()
+ error.value=message
+ signInSide.value=side || ''
+}
 const syncLabels: Record<string,string>={
  current:'Direct kopiëren · huidige versies',
  changes:'Wijzigingen sinds de vorige kopie',
@@ -54,6 +74,7 @@ const syncLabels: Record<string,string>={
 const copyTypes=[...Object.entries(syncLabels).map(([value,label])=>({label,value})),{label:'Bibliotheek met preview',value:'library'},{label:'Eén bestand (PoC)',value:'file'}]
 const revisionModes=[{label:'Alle versies',value:'history'},{label:'Alleen de huidige versie',value:'current'}]
 const labels:Record<string,string>={cancelled:'Inventarisatie afgebroken',cancelling:'Inventarisatie wordt afgebroken','inventory-requested':'Inventarisatie aangevraagd',inventorying:'Bezig met inventariseren',preview:'Preview gereed',completed:'Afgerond',requested:'Aangevraagd',preparing:'In uitvoering',dispatching:'Import wordt gecontroleerd',submitted:'In verwerking',verified:'Gecontroleerd',mismatch:'Afwijkingen gevonden',failed:'Mislukt',indeterminate:'Handmatige controle nodig'}
+labels['selection-blocked']='Selectie geblokkeerd'
 async function api(action:string, data?:object) {
  const r=await fetch('/api/operator/'+action,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{})
  const result=await r.json().catch(()=>({}))
@@ -65,6 +86,7 @@ async function refresh(first=false){
  const r=await api('jobs').catch(e=>{if(id>lastShown)throw e})
  if(id<=lastShown)return
  lastShown=id
+ capability.value=['preview','direct','profiles'].includes(r.selection)?r.selection:''
  const rank=(j:Job)=>['inventory-requested','inventorying','requested','preparing','submitted','dispatching'].includes(j.phase)?0:j.phase==='preview'?1:2
  jobs.value=r.jobs.sort((a:Job,b:Job)=>rank(a)-rank(b)||(b.lastchange||'').localeCompare(a.lastchange||''))
  checked.value=Date.now()
@@ -100,17 +122,23 @@ async function changeLimits(job:string,values:Limits){
  }finally{await refresh().catch(e=>{statusError.value=e.message})}
 }
 async function submit(){
+ if(!scopeReady.value || !sourceDrive.value || !destDrive.value)return
+ const scoped=selectionRequest(selection.value,copyType.value,changesMode.value)
  if(syncLabels[copyType.value]){
   const names=[sources.value.find(l=>l.id===sourceDrive.value)?.name,destinations.value.find(l=>l.id===destDrive.value)?.name]
-  if(!names.every(Boolean) || !window.confirm(syncLabels[copyType.value]+'\n'+names.join(' → ')+'\nStart nu zonder preview? Alleen ongewijzigde SPMove-kopieën mogen worden vervangen. Deellinks kunnen wijzigen.'))return
-  const r=await api('sync',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,sync:copyType.value,limits:transferLimits({...initialLimits.value,sampling:copyType.value==="current"&&initialLimits.value.sampling})})
+  const range=selection.value?'\nAlleen de selectie · '+(selection.value.rules.length===1?'1 expliciete keuze':selection.value.rules.length+' expliciete keuzes'):''
+  const active=selection.value?.profile
+  const profile=active?'\nProfiel '+active.name+' · revisie '+active.revision+(profileBaseline.value?
+    '\nDe eerste inventarisatie leest metadata van de hele bronbibliotheek.':changesMode.value==='history'?' · alle versies':' · huidige versies'):''
+  if(!names.every(Boolean) || !window.confirm(syncLabels[copyType.value]+'\n'+names.join(' → ')+range+profile+'\nStart nu zonder preview? Alleen ongewijzigde SPMove-kopieën mogen worden vervangen. Deellinks kunnen wijzigen.'))return
+  const r=await api('sync',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,...scoped,sync:copyType.value,limits:transferLimits({...initialLimits.value,sampling:copyType.value==="current"&&initialLimits.value.sampling})})
   notice.value='Synchronisatie '+r.job+' gestart.'
   await refresh()
   return
  }
  if(copyType.value==='library'){
   const options=libraryOptions(versionMode.value,documentLimit.value)
-  const r=await api('preview',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,...options})
+  const r=await api('preview',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,...scoped,...options})
   notice.value='Inventarisatie '+r.job+' gestart. Bekijk de preview hieronder voordat je de kopie bevestigt.'
   await refresh().catch(e=>{statusError.value=e.message});return
  }
@@ -140,10 +168,11 @@ function confirmMode(j:Job){
  return choices.value[j.job] || j.versionmode || 'history'
 }
 function allowed(j:Job){
+ if(j.scopeformat && (j.scopeformat!=='1' || !capability.value))return false
  return (confirmMode(j)===j.versionmode?j.compatible:j.currentcompatible)==='yes'
 }
 async function confirm(j:Job){
- await api('confirm',{job:j.job,mode:confirmMode(j)});notice.value='De bevestigde bibliotheekkopie is gestart.'
+ await api('confirm',{job:j.job,mode:confirmMode(j),scopeformat:j.scopeformat || undefined});notice.value='De bevestigde bibliotheekkopie is gestart.'
  await refresh().catch(e=>{statusError.value=e.message})
 }
 let timer:ReturnType<typeof setInterval>
@@ -170,34 +199,66 @@ onUnmounted(()=>clearInterval(timer))
 <form v-if="sources.length && destinations.length" @submit.prevent="run(submit)">
  <label>Wat wil je kopiëren?<Select v-model="copyType" :options="copyTypes" optionLabel="label" optionValue="value"/></label>
  <label>Bronbibliotheek<Select v-model="sourceDrive" :options="sources" optionLabel="name" optionValue="id"/></label>
- <small v-if="sourceCount" aria-live="polite">{{sourceCount}}</small>
+ <small v-if="sourceCount && !selection" aria-live="polite">{{sourceCount}}</small>
  <label>Doelbibliotheek<Select v-model="destDrive" :options="destinations" optionLabel="name" optionValue="id"/></label>
+ <fieldset v-if="sourceDrive && copyType!=='file' && (selectionSupported || selection)" :disabled="busy">
+  <legend>Bereik van de kopie</legend>
+  <label class="mode"><input type="radio" name="scope" :checked="!selection" @change="selection=null"/>Hele bibliotheek</label>
+  <label class="mode"><input type="radio" name="scope" :checked="!!selection" :disabled="!selectionSupported"
+    @change="selection={rules:[]}"/>Bestanden en mappen selecteren</label>
+  <SelectionProfiles v-if="selection && capability==='profiles' && destDrive"
+    :key="JSON.stringify([user,source,destination,sourceDrive,destDrive])"
+    v-model="selection" :source="source" :destination="destination" :sourcedrive="sourceDrive" :destdrive="destDrive"
+    :disabled="busy" @pending="profileBusy=$event" @denied="denied"/>
+  <small v-else-if="selection && capability==='profiles'">Kies een doelbibliotheek om profielen te gebruiken.</small>
+  <p v-else-if="selection?.profile" role="alert">Profielen zijn momenteel niet beschikbaar.</p>
+  <LibrarySelection v-if="selection && selectionSupported" :key="JSON.stringify([user,source,destination,sourceDrive])"
+    v-model="selection" :source="source" :destination="destination" :sourcedrive="sourceDrive"
+    :name="sources.find(l=>l.id===sourceDrive)?.name || 'Bronbibliotheek'" :disabled="busy || profileBusy" @denied="denied"/>
+  <p v-else-if="selection" role="alert">Deze kopie kan je selectie nu niet gebruiken. Kies een andere kopieermethode.</p>
+ </fieldset>
  <template v-if="copyType==='library'">
   <label>Te inventariseren versies<Select v-model="versionMode" :options="revisionModes" optionLabel="label" optionValue="value"/></label>
   <small v-if="versionMode==='history'">Bij de start kun je nog kiezen om alleen de huidige versies te kopiëren.</small>
-  <label>Maximum aantal documenten (leeg = alle documenten)<InputText type="number" min="1" step="1" v-model="documentLimit" placeholder="Alle documenten"/></label>
-  <p>De mapstructuur blijft behouden. Nieuwe bestanden worden gekopieerd. Bestaande bestanden worden alleen bij bewezen gelijkheid overgeslagen; andere bestaande bestanden blijven behouden en tellen als conflict.</p>
+  <label>Maximum aantal documenten<InputText type="number" min="1" step="1" v-model="documentLimit" :placeholder="selection?'Hele selectie':'Alle documenten'"/></label>
+  <small v-if="selection">De limiet geldt binnen je selectie. Laat het veld leeg om ook geselecteerde lege mappen te kopiëren.</small>
+  <p>De mapstructuur blijft behouden. Nieuwe bestanden worden gekopieerd. Bestaande bestanden worden alleen bij bewezen gelijkheid overgeslagen. Andere bestaande bestanden blijven behouden en tellen als conflict.</p>
  </template>
  <div v-else-if="syncLabels[copyType]">
-  <p v-if="copyType==='current'">Kopieer per groep de huidige bestanden, zonder voorafgaande volledige inventarisatie.</p>
+  <template v-if="copyType==='changes' && selection">
+   <label>Versies van de directe profielkopie<Select v-model="changesMode" aria-label="Versies van de directe profielkopie" :options="revisionModes" optionLabel="label" optionValue="value"/></label>
+   <p v-if="!selection.profile">Open een opgeslagen profiel of sla de selectie op om wijzigingen te volgen.</p>
+   <p v-else-if="!selection.profile.eligible.includes(changesMode)">
+    Voor deze versiekeuze ontbreekt een geslaagde directe profielkopie. Open het profiel opnieuw na een geslaagde kopie.
+    <Button label="Directe profielkopie kiezen" type="button" size="small" outlined @click="copyType=changesMode"/>
+   </p>
+   <p v-else>Gebruik het wijzigingspunt van dit profiel en deze versiekeuze. Verwijderde of verplaatste bronbestanden blijven op het doel staan.</p>
+  </template>
+  <p v-else-if="copyType==='current' && !profileBaseline">Kopieer per groep de huidige bestanden, zonder voorafgaande volledige inventarisatie.</p>
   <p v-else-if="copyType==='changes'">Gebruik het laatste geslaagde wijzigingspunt van dit bibliotheekpaar. Verwijderde bronbestanden blijven op het doel staan.</p>
-  <p v-else>Lees de volledige bron opnieuw en vervang waar nodig eerder geverifieerde kopieën door alle actuele bronversies in dezelfde doelbibliotheek. Fouten en conflicten uit je laatste afgeronde volledige kopie van dit bibliotheekpaar blijven uitgesloten.</p>
+  <p v-else-if="selection && copyType==='history'">Kopieer alle versies binnen je selectie. Fouten en conflicten uit je laatste afgeronde directe kopie met dezelfde selectie en bibliotheken blijven uitgesloten.</p>
+  <p v-else-if="!selection">Lees de volledige bron opnieuw en vervang waar nodig eerder geverifieerde kopieën door alle actuele bronversies in dezelfde doelbibliotheek. Fouten en conflicten uit je laatste afgeronde volledige kopie van dit bibliotheekpaar blijven uitgesloten.</p>
+  <p v-if="profileBaseline">Voor een nieuw wijzigingspunt leest deze kopie metadata van de hele bronbibliotheek. Dat kan tijd kosten. Alleen bestanden en mappen binnen je selectie worden gekopieerd.</p>
+  <p v-else-if="selection && copyType!=='changes'">Een eenmalige selectie bewaart geen wijzigingspunt.</p>
   <TransferLimits :allowSampling="copyType==='current'" :value="initialLimits"  @change="initialLimits=$event"/>
   <p>Onafhankelijk gewijzigde en onbekende doelbestanden blijven behouden. Vervanging kan deellinks wijzigen.</p>
  </div>
  <label v-else>Bestandsnaam of pad binnen de bronbibliotheek<InputText required v-model="file"/></label>
- <Button type="submit" :label="syncLabels[copyType]?'Synchronisatie starten':copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
+ <Button type="submit" :label="syncLabels[copyType]?'Synchronisatie starten':copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || !scopeReady || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
 </form>
 <section><h2>Mijn opdrachten</h2>
 <small v-if="checked">Gecontroleerd om {{new Date(checked).toLocaleTimeString('nl-BE')}} · automatische controle elke 15 seconden</small><p v-if="statusError" role="alert">Status ophalen mislukt. {{statusError}} De ingediende opdracht loopt verder.</p><p v-if="!jobs.length && !statusError">Je hebt nog geen kopieopdrachten ingediend.</p>
 <article v-for="j in jobs" :key="j.job">
  <strong>{{j.kind==='library'?j.sourcename+' → '+j.destname:j.file}}</strong> · {{labels[j.phase] || j.phase}}<small>{{j.job}}</small>
  <template v-if="j.kind==='library'">
-  <p v-if="j.sync">{{syncLabels[j.sync]}} · {{j.scannedfolders || 0}} mappen · {{j.deleted || 0}} verwijderingen aan de bron</p>
-  <p v-if="j.checkpoint==='retained'" role="alert">Wijzigingspunt niet bijgewerkt. Controleer conflicten en fouten.</p>
+  <strong v-if="j.scopeformat">Geselecteerde bestanden en mappen</strong>
+  <p v-if="j.sync">{{syncLabels[j.sync]}} · {{j.scannedfolders || 0}} mappen · {{j.deleted || 0}} {{j.scopeformat?'verwijderd of buiten de selectie geplaatst':'verwijderingen aan de bron'}}</p>
+  <p v-if="j.checkpoint==='retained'" role="alert">Wijzigingspunt niet bijgewerkt. Controleer conflicten en fouten.<span v-if="j.scopeformat"> Controleer ook de profielrevisie.</span></p>
   <p v-if="j.checkpoint==='saved'">Wijzigingspunt opgeslagen.</p>
-  <p v-if="j.error==='FullSyncRequired'||j.error==='DeltaExpiredFullSyncRequired'">Start een volledige ronde voor een nieuw wijzigingspunt.</p>
-  <p>{{j.versionmode==='current'?'Alleen de huidige versie':'Alle versies'}} · {{j.limit?'maximaal '+j.limit+' documenten':'alle documenten'}}</p>
+  <p v-if="j.error==='FullSyncRequired'||j.error==='DeltaExpiredFullSyncRequired'||j.error==='SelectionBaselineRequired'">{{j.scopeformat?'Start een nieuwe directe kopie van dit selectieprofiel met dezelfde versiekeuze.':'Start een volledige ronde voor een nieuw wijzigingspunt.'}}</p>
+  <p v-if="j.error==='SelectionReviewRequired'">Controleer de bronpaden en je keuzes opnieuw. Een bestand of map is gewijzigd, verplaatst of ontoegankelijk.</p>
+  <p v-if="['UnsupportedSelection','InvalidSelection','SelectionUnavailable'].includes(j.error || '')">De vastgelegde selectie kan niet veilig worden gelezen. Laat de opdracht controleren voordat je verdergaat.</p>
+  <p>{{j.versionmode==='current'?'Alleen de huidige versie':'Alle versies'}} · {{j.limit?'maximaal '+j.limit+' documenten':j.scopeformat?'binnen de selectie':'alle documenten'}}</p>
   <LibraryProgress :job="displayProgress(j)" :checked="checked" />
   <template v-if="j.continueStatus">
    <p role="alert">De statuscontrole van een import is onderbroken. De Worker controleert eerst de oorspronkelijke opdracht en doelbibliotheek.</p>
@@ -244,7 +305,8 @@ onUnmounted(()=>clearInterval(timer))
     <small v-if="confirmMode(j)==='current'">Oudere versies kunnen later niet veilig aan deze kopieën worden toegevoegd.</small>
    </fieldset>
    <p v-else>{{j.versioncount}} versies · {{volume(j.selectedbytes)}}</p>
-   <p v-if="!allowed(j)" role="alert">De versie-instellingen van de doelbibliotheek zijn niet geschikt. Deze kopie kan niet worden gestart.</p>
+   <p v-if="j.scopeformat && (!capability || j.scopeformat!=='1')" role="alert">Kopiëren met deze selectie is momenteel niet beschikbaar.</p>
+   <p v-else-if="!allowed(j)" role="alert">De versie-instellingen van de doelbibliotheek zijn niet geschikt. Deze kopie kan niet worden gestart.</p>
    <p v-else>Deze preview wijzigt niets in SharePoint. Controleer de bibliotheken en selectie voordat je start.</p>
    <Button label="Deze bibliotheekkopie starten" :disabled="busy || !allowed(j)" @click="run(()=>confirm(j))"/>
   </template>

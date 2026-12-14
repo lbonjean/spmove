@@ -11,6 +11,42 @@ from trial_import import TrialError
 
 
 class HistoryExclusionTests(TestCase):
+    def test_selected_prior_runs_are_isolated_by_owner_pair_profile_and_normalized_rules(self):
+        from selection_fixtures import direct_job
+        from selection_scope import control_record
+        prior=direct_job([("doc",True)],blobs=self.blobs)
+        progress=prior.progress()
+        progress.update(sync=sync.start(prior))
+        sync.resolve_page(prior,progress["sync"],progress)
+        documents=progress["batch"]["documents"]
+        prior.state.update(phase="completed",ended="2026-12-13T05:00:00+00:00",failed="1",conflicted="0")
+        prior.checkpoint(dict(sync=dict(page=1,mode="current",end="private",failed=1,conflicted=0,scopedigest=prior.state["scopedigest"]),
+                              scopedigest=prior.state["scopedigest"]))
+        prior.report("sync/results/0.json",dict(documents=documents,
+                     outcomes=dict(doc=dict(outcome="failed"))))
+        self.listing([control_record(prior.state)])
+        history=direct_job([("doc",True)],sync="history",blobs=self.blobs)
+        whole=LibraryJob({key:value for key,value in history.state.items() if not key.startswith("scope")},self.blobs,Mock())
+        self.assertIsNone(exclusions.latest(whole))
+        from selection_rules import digest
+        different_profile=dict(id=str(uuid4()),revision=1,digest=digest(prior.scope.rules))
+        for options in (dict(choices=[("projects",True)]),dict(choices=[("doc",True)],profile=different_profile)):
+            self.assertIsNone(exclusions.latest(direct_job(sync="history",blobs=self.blobs,**options)))
+        self.listing([control_record(prior.state),dict(whole.state,phase="completed",ended="2026-12-14T05:00:00+00:00",
+                                                      failed="0",conflicted="0")])
+        self.assertEqual(exclusions.latest(history)["job"],prior.job)
+        index=exclusions.latest(history)
+        index["scopedigest"]="0"*64
+        with self.assertRaisesRegex(TrialError,"InvalidPriorCopy"):
+            exclusions.load(history,dict(sync=dict(page=0,mode="history",exclusions=index)))
+        history.process_document=Mock()
+        with patch("folder_metadata.schema",return_value={}):
+            history.step(Mock())
+        history.process_document.assert_not_called()
+        self.assertEqual(history.source().versioned,[])
+        self.assertEqual(history.progress()["sync"]["failed"],1)
+        self.assertEqual(history.saved("sync/results/0.json")["outcomes"]["doc"]["reason"],"PreviouslyClosed")
+
     def setUp(self):
         self.blobs=Blobs()
         self.state=dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",phase="requested",

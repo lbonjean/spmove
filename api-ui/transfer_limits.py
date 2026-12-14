@@ -43,11 +43,12 @@ def save(blobs, job, limits, etag=None):
 
 def update(blobs, account, data):
     from job_worker import control_properties
+    from selection_scope import control_state
     if (not isinstance(data, dict) or set(data) != {"job","limits","revision"}
             or not isinstance(data["job"],str) or not isinstance(data["revision"],str)):
         raise ValueError("Ongeldige opdrachtinstellingen.")
     key = str(UUID(data["job"]))
-    state = control_properties(blobs, blobs.get_container_client("spmove-job-" + key)).metadata
+    state = control_state(control_properties(blobs, blobs.get_container_client("spmove-job-" + key)).metadata)
     if (state.get("job") != key or state.get("submitter") != account["id"]
             or state.get("kind") != "library" or state.get("sync") not in ("current","changes","history")):
         raise PermissionError

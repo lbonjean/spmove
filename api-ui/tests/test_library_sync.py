@@ -9,6 +9,80 @@ import replacement
 from library_job import LibraryJob
 from test_library_copy import Blobs, settings
 from trial_import import TrialError
+from selection_fixtures import direct_job
+
+
+class SelectedSyncTests(TestCase):
+    def test_selected_destination_protection_preserves_unrelated_and_changed_files(self):
+        for destination,expected in ((dict(id="external",eTag="own"),"conflicted"),
+                                     (dict(id="mine",eTag="modified"),"conflicted"),
+                                     (dict(id="mine",eTag="same"),"skipped")):
+            with self.subTest(destination=destination):
+                job=direct_job([("doc",True)])
+                job.optional_item=Mock(side_effect=lambda path:destination if path.endswith(".md") else {"id":"root","folder":{}})
+                row=dict(id="doc",path="Projects/Read  me.md")
+                job.baseline_blob(row).upload_blob(json.dumps(dict(sourceetag="tag-doc",destinationid="mine",
+                                                                     destinationetag="same")).encode())
+                with patch("folder_metadata.schema",return_value={}),patch("library_document.advance") as submit, \
+                        patch.object(job,"publish") as publish:
+                    job.step(Mock())
+                self.assertEqual(job.progress()["sync"][expected],1)
+                submit.assert_not_called()
+                publish.assert_not_called()
+
+    def test_selected_stream_starts_on_first_page_and_prunes_before_versions(self):
+        for mode in ("current","history"):
+            with self.subTest(mode=mode):
+                job=direct_job([("projects",True),("archive",False),("keep",True)],sync=mode)
+                graph=job.source()
+                first,second=graph.projects_pages()
+                rows=[]
+                def process(row,progress):
+                    if row["id"]=="doc":
+                        self.assertIn(first,graph.reads)
+                        self.assertNotIn(second,graph.reads)
+                    rows.append(row)
+                    progress["outcomes"][row["id"]]=dict(outcome="created",written=3)
+                job.process_document=process
+                save=Mock()
+                with patch("folder_metadata.schema",return_value={}),patch("folder_metadata.snapshot",return_value={}) as snapshot:
+                    job.step(save)
+                self.assertEqual({r["id"] for r in rows},{"doc","late","keep"})
+                self.assertEqual(len(rows),3)
+                self.assertEqual([len(r["versions"]) for r in rows],[2 if mode=="history" else 1]*3)
+                self.assertCountEqual(graph.versioned,["doc","late","keep"] if mode=="history" else [])
+                self.assertNotIn("archive",graph.listed)
+                self.assertEqual([c.args[2]["id"] for c in snapshot.call_args_list],["projects"])
+                self.assertEqual(save.call_args.args,("completed",))
+                summary=save.call_args.kwargs
+                self.assertEqual([summary[k] for k in ("created","failed","skipped","checkpoint")],["3","0","0",""])
+                self.assertNotIn("graph.microsoft",str(job.progress()))
+                self.assertFalse(any("/delta" in url for url in graph.reads))
+                with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+                    sync.cursor_blob(job)
+
+    def test_selected_cursor_restarts_and_rejects_missing_or_foreign_evidence(self):
+        from selection_scope import load
+        first=direct_job([("projects",True),("archive",False)])
+        graph=first.source()
+        graph.projects_pages()
+        progress=first.progress()
+        progress.update(sync=sync.start(first))
+        with patch("selection_pages.CHUNK",1):
+            sync.resolve_page(first,progress["sync"],progress)
+        link=progress["batch"]["next"]
+        cursor=dict(progress["sync"],link=link,page=1)
+        second=LibraryJob(first.state,first.blobs,first.credential)
+        second.guard=Mock()
+        second.source=first.source
+        load(second,verify=True)
+        saved=second.progress()
+        sync.resolve_page(second,cursor,saved)
+        self.assertEqual([r["id"] for r in saved["batch"]["documents"]],["late"])
+        self.assertIn("end",saved["batch"])
+        for change in (dict(link="0"*64),dict(link="https://invalid"),dict(mode="history"),dict(scopedigest="1"*64)):
+            with self.assertRaises(TrialError):
+                sync.resolve_page(second,dict(cursor,**change),saved)
 
 
 class SyncTests(TestCase):

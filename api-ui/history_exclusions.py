@@ -1,10 +1,11 @@
-"""Carry closed outcomes into the same operator's next full history pass."""
+"""Carry closed outcomes into the same operator's next matching history pass."""
 from collections import Counter
 from datetime import datetime
 from time import monotonic
 from uuid import UUID
 
 from trial_import import TrialError
+import selection_scope
 
 
 BINDING=("submitter","sourcetenant","sourcesite","sourcedrive","desttenant","destsite","destdrive")
@@ -16,8 +17,9 @@ def latest(job):
     latest_end=None
     previous=None
     for container in job.blobs.list_containers(name_starts_with="spmove-job-",include_metadata=True):
-        state=container.metadata or {}
+        state=selection_scope.control_state(container.metadata or {})
         if (state.get("kind")!="library" or state.get("phase")!="completed"
+                or state.get("scopekey")!=job.state.get("scopekey")
                 or state.get("sync") not in ("current","history")
                 or not all(state.get(key) and state[key]==job.state.get(key) for key in BINDING)):
             continue
@@ -29,7 +31,9 @@ def latest(job):
     if previous is None or not any(int(previous[key]) for key in CLOSED):
         return None
     from library_job import LibraryJob
-    prior=LibraryJob(previous,job.blobs,job.credential).progress()
+    prior_job=LibraryJob(previous,job.blobs,job.credential)
+    selection_scope.load(prior_job)
+    prior=prior_job.progress()
     cursor=prior["sync"]
     if ("end" not in cursor or "batch" in prior or "pipeline" in prior
             or cursor["mode"]!=previous["sync"] or type(cursor["page"]) is not int
@@ -37,6 +41,10 @@ def latest(job):
         raise TrialError("InvalidPriorCopy")
     index=dict(job=previous["job"],pages=cursor["page"],next=0,items={},
                expected={key:cursor[key] for key in CLOSED})
+    if selection_scope.selected(previous):
+        if cursor.get("scopedigest")!=previous["scopedigest"]:
+            raise TrialError("InvalidPriorCopy")
+        index["scopedigest"]=previous["scopedigest"]
     # Only the immediate successor of the dedicated parser trial can use
     # that session. Never infer permission from a library name or a failure.
     if (previous["sync"]=="current" and previous.get("sealedpackage")
@@ -71,10 +79,21 @@ def load(job,progress):
         raise TrialError("InvalidPriorCopy")
     from library_job import LibraryJob
     previous=LibraryJob(dict(job.state,job=str(UUID(index["job"]))),job.blobs,job.credential)
+    if selection_scope.selected(job.state) or "scopedigest" in index:
+        original=previous.saved("scope.json")
+        if (not selection_scope.selected(job.state) or selection_scope.digest(original)!=index.get("scopedigest")
+                or original["binding"]["job"]!=previous.job or selection_scope.scope_key(original)!=job.state["scopekey"]):
+            raise TrialError("InvalidPriorCopy")
+        previous.state.update(original["binding"],scopedigest=index["scopedigest"],versionmode=original["mode"])
+        selection_scope.load(previous)
     deadline=monotonic()+40
     while index["next"]<index["pages"]:
         job.guard()
-        collect(index,previous.saved(f"sync/results/{index['next']}.json"))
+        page=previous.saved(f"sync/results/{index['next']}.json")
+        if selection_scope.selected(job.state):
+            for row in page["documents"]:
+                selection_scope.member(previous,row)
+        collect(index,page)
         if monotonic()>=deadline:
             job.checkpoint(progress)
             job.exclusion_continue=True
