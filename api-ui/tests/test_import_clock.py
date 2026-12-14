@@ -1,8 +1,10 @@
 import json
 from datetime import datetime, timedelta
 from unittest import TestCase
+from unittest.mock import patch
+from uuid import uuid4
 
-from import_clock import hour, idle_sample, oldest, public_hour, public_idle, public_wait, record
+from import_clock import hour, idle_sample, observe, oldest, public_hour, public_idle, public_wait, record
 from job_worker import compact_metadata
 
 
@@ -13,6 +15,52 @@ def event(start,end,**extra):
 
 
 class ImportClockTests(TestCase):
+    def test_receipt_time_is_per_import_and_does_not_refresh_on_replay_or_empty_poll(self):
+        uid=str(uuid4())
+        report,clock={},{}
+        progress=dict(JobId=uid,Event="JobProgress",Time="12/14/2026 10:00:02.103",FilesCreated="7",
+                      WaitTimeOnSqlThrottlingMilliseconds="150",TotalRetryCount="1",Message="private")
+        with patch("import_clock.time",return_value=120):
+            observe(clock,uid,[progress],report=report)
+        with patch("import_clock.time",return_value=220):
+            for events in ([],[progress],[dict(progress,Time="12/14/2026 09:59:50.101")],
+                           [dict(progress,JobId=str(uuid4()),Time="12/14/2026 10:05:00.101")],
+                           [dict(progress,Time="yesterday")]):
+                observe(clock,uid,events,report=report)
+        self.assertEqual(clock,{})
+        self.assertEqual(report,dict(received=120,event="JobProgress",stamp="2026-12-14T10:00:02.103",
+                                     created=7,retries=1,sqlWaitMs=150))
+        state=dict(phase="submitted",importid=uid,versionmode="current",lastevent="JobProgress")
+        item=dict(step="status",submittedAt=100,serviceReport=report,
+                  local=dict(package={"ids":list(range(91)),"import":state}))
+        def result():
+            return public_wait(dict(pipelinestages="status,download",
+                                    diagnostics=json.dumps(dict(importwait=oldest([item],800)))))
+        self.assertEqual(result(),dict(seconds=700,event="JobProgress",sinceEvent=680,reportedFiles=7,packageFiles=91))
+        state["versionmode"]="history"
+        self.assertEqual(result(),dict(seconds=700,event="JobProgress",sinceEvent=680))
+        with patch("import_clock.time",return_value=799):
+            observe(clock,uid,[dict(progress,Event="JobPostponed",Time="12/14/2026 10:30:55.101")],report=report)
+        self.assertNotIn("created",report)
+        self.assertEqual(result(),dict(seconds=700,event="JobProgress"))
+        state["lastevent"]="JobPostponed"
+        self.assertEqual(result(),dict(seconds=700,event="JobPostponed",sinceEvent=1))
+        self.assertNotIn("private",json.dumps(result()))
+        item["pollFault"]="HTTP500"
+        self.assertEqual(result(),dict(seconds=700,event="JobPostponed"))
+
+    def test_age_and_partial_counts_are_bounded_and_do_not_disclose_other_fields(self):
+        def result(*values,stages="status"):
+            return public_wait(dict(pipelinestages=stages,
+                           diagnostics=json.dumps(dict(importwait=[1200,"JobProgress",1,*values]))))
+        for value in (True,"private",None,1.5,-1,1201):
+            self.assertEqual(result(value,1,1),dict(seconds=1200,event="JobProgress"))
+        self.assertEqual(result(2,1,1,stages="verify"),dict(seconds=1200,event="JobProgress"))
+        for values in ((1,0),(0,0),(3,2),(True,1),(-1,1),(1,250),(1,"private")):
+            self.assertEqual(result(1,*values),dict(seconds=1200,event="JobProgress",sinceEvent=1))
+        self.assertEqual(result(0,0,249),dict(seconds=1200,event="JobProgress",sinceEvent=0,
+                                             reportedFiles=0,packageFiles=249))
+
     def test_idle_only_joins_dense_samples_with_prepared_work_and_no_import(self):
         state=dict(kind="library",sync="current",importidle=0,downloadsample="900",
                    pipelinestages="prepared,verify",importactive="0",importwaiting="1")

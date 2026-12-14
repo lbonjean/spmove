@@ -1,16 +1,30 @@
-"""Keep only service clock boundaries from the existing migration progress poll."""
+"""Service intervals and bounded receipt details from the existing progress poll."""
 from datetime import datetime, timedelta
 import json
+from time import time
 from uuid import UUID
 from transfer_limits import MAXIMUM
 
 
-def observe(clock, job_id, events):
+HOUR = 3_600_000
+EVENTS = ("pending","JobQueued","JobStart","JobProgress","JobWarning","JobError","JobPostponed")
+OBSERVED = (*EVENTS[1:],"JobEnd")
+LONG_WAIT_SECONDS = 15*60
+
+
+def _counter(value,maximum):
+    if isinstance(value,str) and 0<len(value)<=10 and value.isascii() and value.isdigit():
+        value=int(value)
+    if type(value) is int and 0<=value<=maximum:
+        return value
+
+
+def observe(clock, job_id, events, *, report=None):
     # SharePoint's documented Time field has no offset. Compare clocks from
     # this service only, never infer UTC or subtract the worker's local time.
     for event in events:
         name = event.get("Event")
-        if name not in ("JobQueued", "JobStart", "JobEnd"):
+        if name not in OBSERVED:
             continue
         stamp = event.get("Time")
         if not isinstance(stamp, str) or len(stamp) > 32:
@@ -21,6 +35,22 @@ def observe(clock, job_id, events):
             point = datetime.strptime(stamp, "%m/%d/%Y %H:%M:%S.%f").isoformat(timespec="milliseconds")
         except ValueError:
             continue
+        if report is not None and point>report.get("stamp",""):
+            # Use service time only to reject replay. The age shown to the
+            # operator runs from receipt at this worker, even after empty polls.
+            report.update(stamp=point,received=time(),event=name)
+            report.pop("created",None)
+            if name=="JobProgress":
+                created=_counter(event.get("FilesCreated"),249)
+                if created is not None:
+                    report["created"]=created
+            for source,field,limit in (("TotalRetryCount","retries",10000),
+                    ("WaitTimeOnSqlThrottlingMilliseconds","sqlWaitMs",31*86400000)):
+                value=_counter(event.get(source),limit)
+                if value:
+                    report[field]=max(report.get(field,0),value)
+        if name not in ("JobQueued","JobStart","JobEnd"):
+            continue
         # A replay of the same event is harmless. Avoid measuring a retry
         # or two distinct starts as one long period of continuous work.
         if clock.setdefault(name, point) != point or str(event.get("TotalRetryCount", "0")) != "0":
@@ -28,11 +58,6 @@ def observe(clock, job_id, events):
     points = [clock[key] for key in ("JobQueued", "JobStart", "JobEnd") if key in clock]
     if points != sorted(points):
         clock["ambiguous"] = True
-
-
-HOUR = 3_600_000
-EVENTS = ("pending","JobQueued","JobStart","JobProgress","JobWarning","JobError")
-LONG_WAIT_SECONDS = 15*60
 
 
 def oldest(pending,now):
@@ -48,12 +73,24 @@ def oldest(pending,now):
                 or type(submitted) not in (int,float) or not 0<submitted<=now):
             return None
         if first is None or submitted<first[0]:
-            first=(submitted,state.get("lastevent") or "pending")
+            first=(submitted,state.get("lastevent") or "pending",data)
         if now-submitted>=LONG_WAIT_SECONDS:
             delayed+=1
     if first and first[1] in EVENTS:
         result=[int(now-first[0]),first[1]]
-        if delayed>1:
+        data=first[2]
+        report=data.get("serviceReport",{})
+        received=report.get("received")
+        if (report.get("event")==first[1] and type(received) in (float,int)
+                and first[0]<=received<=now and not data.get("pollFault")):
+            result.extend([delayed,int(now-received)])
+            work=data["local"]["package"]
+            total=len(work.get("ids",[]))
+            seen=report.get("created")
+            if (first[1]=="JobProgress" and work["import"].get("versionmode")=="current"
+                    and type(seen) is int and 0<=seen<=total<=249 and total>0):
+                result.extend([seen,total])
+        elif delayed>1:
             result.append(delayed)
         return result
     return None
@@ -62,17 +99,23 @@ def oldest(pending,now):
 def public_wait(metadata):
     try:
         record=json.loads(metadata.get("diagnostics","{}"))["importwait"]
-        if not isinstance(record,list) or len(record) not in (2,3):
+        if not isinstance(record,list) or len(record) not in (2,3,4,6):
             return None
         seconds,event=record[:2]
         if type(seconds) is int and 0<=seconds<=31*86400 and event in EVENTS:
             result=dict(seconds=seconds,event=event)
-            if len(record)==3:
+            if len(record)>=3:
                 count=record[2]
                 stages=metadata.get("pipelinestages")
                 submitted=stages.split(",").count("status") if isinstance(stages,str) else 0
                 if type(count) is int and 2<=count<=submitted<=MAXIMUM["upload"] and seconds>=LONG_WAIT_SECONDS:
                     result["delayed"]=count
+                if (len(record)>=4 and type(record[3]) is int and 0<=record[3]<=seconds
+                        and 1<=submitted<=MAXIMUM["upload"] and event!="pending"):
+                    result["sinceEvent"]=record[3]
+                    if (len(record)==6 and event=="JobProgress" and all(type(v) is int for v in record[4:])
+                            and 0<=record[4]<=record[5]<=249 and record[5]>0):
+                        result.update(reportedFiles=record[4],packageFiles=record[5])
             return result
     except (ValueError,TypeError,KeyError):
         pass

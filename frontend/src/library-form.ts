@@ -41,7 +41,10 @@ export type ProgressJob = {
   flowpause?: 'shared'|'source'|'destination'
   submitted?: number
   importidle?: number
-  importwait?: {seconds:number,event:'pending'|'JobQueued'|'JobStart'|'JobProgress'|'JobWarning'|'JobError',delayed?:number}
+  importwait?: {
+    seconds:number,event:'pending'|'JobQueued'|'JobStart'|'JobProgress'|'JobWarning'|'JobError'|'JobPostponed'
+    delayed?:number,sinceEvent?:number,reportedFiles?:number,packageFiles?:number
+  }
   awaitingverification?: number
   importactive?: string
   importlimit?: string
@@ -176,10 +179,17 @@ export function downloadDetail(job: ProgressJob) {
   const delayed = job.submitted && wait?.delayed && Number.isInteger(wait.delayed) &&
     wait.delayed>1 && wait.delayed<=job.submitted && wait.seconds>=900
     ? ` Van de ${job.submitted} ingediende pakketten wachten er ${wait.delayed} al minstens 15 minuten op de eindstatus.` : ''
-  const event = wait && {pending:'nog geen melding',JobQueued:'in de wachtrij',JobStart:'gestart',
+  const event = wait && {pending:'nog geen melding',JobQueued:'in de wachtrij',JobStart:'gestart',JobPostponed:'uitgesteld',
     JobProgress:'voortgang gemeld',JobWarning:'waarschuwing',JobError:'fout gemeld'}[wait.event]
+  const age = wait?.sinceEvent
+  const since = wait && wait.event!=='pending' && age!==undefined && Number.isSafeInteger(age) && age>=0 && age<=wait.seconds
+    ? ' · ontvangen '+(age<60 ? 'minder dan 1 min' : Math.floor(age/60)+' min')+' geleden' : ''
+  const seen=wait?.reportedFiles, total=wait?.packageFiles
+  const progress = since && wait?.event==='JobProgress' && seen!==undefined && total!==undefined &&
+    Number.isSafeInteger(seen) && Number.isSafeInteger(total) && seen>=0 && seen<=total && total>0 && total<=249
+    ? ` (${seen} van ${total} bestanden volgens SharePoint)` : ''
   const delay = job.submitted && wait && wait.seconds>=120 && event
-    ? ` Oudste ingediende pakket wacht ${Math.floor(wait.seconds/60)} min op de eindstatus. Laatste SharePoint-melding · ${event}.` : ''
+    ? ` Oudste ingediende pakket wacht ${Math.floor(wait.seconds/60)} min op de eindstatus. Laatste SharePoint-melding · ${event}${progress}${since}.` : ''
   const idle = job.importactive==='0' && Number(job.importwaiting)>0 && !job.submitted && !job.uploading &&
     job.importidle && job.importidle>=60
     ? ` Er staan pakketten klaar. Sinds ${Math.floor(job.importidle/60)} min is bij de metingen geen actieve import gemeld.` : ''

@@ -137,6 +137,23 @@ test('queue distinguishes zero, unavailable and staged work for this job', () =>
   }
 })
 
+test('oldest service event includes its age and only a bounded provisional file count',()=>{
+  const job={phase:'preparing',downloadsample:'1800000000',submitted:1}
+  const sample={seconds:2000,event:'JobProgress',sinceEvent:1450,reportedFiles:72,packageFiles:249}
+  const detail=extra=>downloadDetail({...job,importwait:{...sample,...extra}})
+  assert.match(detail({}),/wacht 33 min.*72 van 249 bestanden volgens SharePoint.*ontvangen 24 min geleden/)
+  assert.match(detail({reportedFiles:0,sinceEvent:20}),/0 van 249.*minder dan 1 min/)
+  assert.match(detail({event:'JobPostponed'}),/uitgesteld · ontvangen 24 min/)
+  for(const extra of [{sinceEvent:2001},{sinceEvent:-1},{sinceEvent:2.5},{sinceEvent:undefined}]){
+    assert.doesNotMatch(detail(extra),/ontvangen|van 249/)
+  }
+  for(const extra of [{event:'JobPostponed'},{event:'JobQueued'},{reportedFiles:250},{reportedFiles:'10'},
+                       {packageFiles:250},{packageFiles:0},{packageFiles:0.5}]){
+    assert.doesNotMatch(detail(extra),/bestanden volgens/)
+  }
+  assert.doesNotMatch(downloadDetail({...job,submitted:0,importwait:sample}),/eindstatus|ontvangen|van 249/)
+})
+
 test('transfer settings have separate integer ceilings and no extra fields',()=>{
   assert.deepEqual(transferLimits({download:8,upload:10,revision:'old'}),{download:8,upload:10})
   assert.deepEqual(transferLimits({download:1,upload:1}),{download:1,upload:1})

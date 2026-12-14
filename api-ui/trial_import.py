@@ -542,7 +542,7 @@ class Trial:
         events = [json.loads(e) if isinstance(e, str) else e for e in logs]
         if "service_clock" in vars(self):
             from import_clock import observe
-            observe(self.service_clock,job_id,events)
+            observe(self.service_clock,job_id,events,report=vars(self).get("service_report"))
         issues = [e for e in events if e.get("Event") in ("JobFatalError", "JobError", "JobWarning")]
         end = next((e for e in events if e.get("Event") == "JobEnd"), None)
         if issues and "service_clock" in vars(self):
@@ -560,8 +560,10 @@ class Trial:
             if any(e.get("Event") == "JobFatalError" for e in issues):
                 save("failed", operation="migration-service", error="FatalError", detail=notes)
                 return
-            names = [e.get("Event") for e in events if e.get("Event") in
-                     ("JobQueued","JobStart","JobProgress","JobWarning","JobError")]
+            recognized=("JobQueued","JobStart","JobProgress","JobWarning","JobError")
+            if vars(self).get("service_report",{}).get("event")=="JobPostponed":
+                recognized+=("JobPostponed",)
+            names=[e.get("Event") for e in events if e.get("Event") in recognized]
             save("submitted", cursor=str(int(payload["NextToken"])), detail=notes,
                  eventreplay=self.state.get("eventreplay") or ("yes" if not cursor else ""),
                  lastevent=names[-1] if names else self.state.get("lastevent","pending"))

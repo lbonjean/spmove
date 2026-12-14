@@ -484,6 +484,7 @@ def advance(job,data,save):
         if state["phase"]=="submitted":
             package.status_only=True
             package.service_clock=data.setdefault("serviceClock",{})
+            package.service_report=data.setdefault("serviceReport",{})
             data["polls"]=data.get("polls",0)+1
             if review_due(job,data,state):
                 # Do not advance the real cursor or interpret this as an acknowledgement.

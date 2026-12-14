@@ -321,6 +321,33 @@ class PipelineTests(TestCase):
             observe(clock,uid,[start,extra])
             self.assertTrue(clock["ambiguous"])
 
+    def test_progress_and_postponement_use_existing_polls_without_changing_stage_or_assignments(self):
+        data=self.group()
+        data.update(step="status")
+        uid=str(uuid4())
+        state=dict(data["local"]["outcomes"]["0"]["import"],phase="submitted",importid=uid)
+        work=data["local"]["package"]
+        work["import"]=state
+        progress=dict(JobId=uid,Time="12/14/2026 10:11:12.513",Event="JobProgress",FilesCreated="1",Url="private")
+        postponed=dict(progress,Time="12/14/2026 10:12:18.040",Event="JobPostponed")
+        with patch.object(Package,"request",side_effect=[
+                dict(Logs=[progress],NextToken=7),dict(Logs=[],NextToken=8),
+                dict(Logs=[json.dumps(postponed)],NextToken=9)]) as poll:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            seen=dict(data["serviceReport"])
+            self.assertEqual(seen["created"],1)
+            self.assertNotIn("private",json.dumps(seen))
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            self.assertEqual(data["serviceReport"],seen)
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            self.assertEqual(state["lastevent"],"JobPostponed")
+            self.assertEqual(state["phase"],"submitted")
+            self.assertNotIn("created",data["serviceReport"])
+            self.assertEqual(poll.call_count,3)
+            self.assertEqual(state["cursor"],"9")
+            for call in poll.call_args_list:
+                self.assertEqual(call.args[0],"migration-progress")
+
     def test_nonoverlapping_allocation_and_shared_backoff(self):
         self.assertEqual(store.reserve(self.job,45,20),45)
         self.assertEqual(store.reserve(self.job,46,3),65)
