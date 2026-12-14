@@ -85,7 +85,7 @@ def fresh_publication(job,row):
                             row["versions"][0]["bytes"]))
 
 
-def grouped(reader,members,progress,*,after_download=False,observations=None):
+def grouped(reader,members,progress,*,after_download=False,observations=None,projected=None):
     """Return only exact item observations. Missing, changed or ambiguous entries require a direct read."""
     rows={r["id"]:r for r in progress["batch"]["documents"]}
     groups=defaultdict(dict)
@@ -108,13 +108,17 @@ def grouped(reader,members,progress,*,after_download=False,observations=None):
         # request budget only for enough trusted mail in this exact parent.
         counts=[rows[key].get("parentcount") for key in expected]
         pages=NORMAL_PAGES
-        density=4 if after_download else MIN_PER_PAGE
-        if trusted and len(expected)>=MIN_PER_PAGE*(NORMAL_PAGES+1):
-            large=sum(large_mail(rows[key]) for key in expected)
-            if large and all(type(n) is int and n<=PAGE_SIZE*(large//MIN_PER_PAGE) for n in counts):
+        budget=len(expected)//(4 if after_download else MIN_PER_PAGE)
+        if trusted and len(expected)*2>=MIN_PER_PAGE*(NORMAL_PAGES+1):
+            # Only a buffered, projected revision saves two individual calls
+            # here (versions, then item). A quota pause can leave fewer than
+            # eight buffered siblings per page. Never count undownloaded rows.
+            revisions=projected if after_download and observations is not None and projected else ()
+            calls=sum(1+int(key in revisions) for key in expected if large_mail(rows[key]))
+            if calls and all(type(n) is int and n<=PAGE_SIZE*(calls//MIN_PER_PAGE) for n in counts):
                 pages=mail_pages(max(counts))
-                density=MIN_PER_PAGE
-        limit=min(pages-stats["requests"],len(expected)//density)
+                budget=calls//MIN_PER_PAGE
+        limit=min(pages-stats["requests"],budget)
         # A previous parent lookup supplies a cost hint only. Old checkpoints
         # and large folders stay on direct checks without a discovery request.
         if limit<=0 or not all(type(count) is int and len(expected)<=count<=PAGE_SIZE*limit for count in counts):

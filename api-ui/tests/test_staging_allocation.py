@@ -467,6 +467,73 @@ class AllocationTests(unittest.TestCase):
         self.assertEqual(progress["pipeline"],[dict(ids=["4"])])
         self.assertNotIn("video",progress["outcomes"])
 
+    def waiting_chain(self):
+        progress=self.waiting_video()
+        progress["batch"]["folders"]=[
+            dict(path="media",id="first",etag="original"),
+            dict(path="media/day",id="second",etag="day"),
+            dict(path="media/day/take",id="source",etag="take")]
+        progress["batch"]["documents"][-1].update(path="media/day/take/file.mp4",
+                                                 versions=[dict(bytes=396_400_000)])
+        return progress
+
+    def test_prepare_only_one_proven_step_towards_an_older_ranged_file(self):
+        progress=self.waiting_chain()
+        self.assertIsNone(large_parent(progress,"other"))
+        first=self.assigned()
+        self.job.checkpoint=Mock()
+        self.job.optional_item=Mock(return_value=None)
+        with patch.object(Trial,"staging_folder"),patch.object(Trial,"request",return_value={
+                "id":"new","name":"media"}) as create:
+            release(self.job,[first,dict(step="download",local={})],2,progress=progress)
+        create.assert_called_once()
+        self.assertEqual(create.call_args.args[2],{"name":"media","folder":{},
+                                                  "@microsoft.graph.conflictBehavior":"fail"})
+        self.assertTrue(first["waitingParentReady"])
+        self.assertEqual(progress["folders"]["media"]["id"],"new")
+        self.assertNotIn("media/day",progress["folders"])
+        self.job.checkpoint.assert_called_once_with(progress)
+        self.assertEqual(large_parent(progress,None,waiting=True),"media/day")
+        progress["folders"]["media/day"]={"id":"existing"}
+        self.assertEqual(large_parent(progress,None,waiting=True),"media/day/take")
+        progress["folders"]["media/day/take"]={"id":"last"}
+        self.assertIsNone(large_parent(progress,None,waiting=True))
+
+    def test_waiting_ranged_file_needs_complete_unique_source_path_and_unchanged_parent(self):
+        for condition in ("small","case","duplicate","unseen","wrong-parent","unconfirmed","blocked",
+                          "renamed","recent","active","closed","prior","notebook"):
+            progress=self.waiting_chain()
+            folders=progress["batch"]["folders"]
+            row=progress["batch"]["documents"][-1]
+            if condition=="small":
+                row["versions"][0]["bytes"]=96*1024*1024-1
+            if condition=="case":
+                progress["folders"]["MEDIA"]={"id":"different"}
+            if condition=="duplicate":
+                folders.append(dict(folders[1],path="media/DAY"))
+            if condition=="unseen":
+                del folders[1]
+            if condition=="wrong-parent":
+                row["deltaparent"]="different"
+            if condition=="unconfirmed":
+                del folders[1]["etag"]
+            if condition=="blocked":
+                progress["folders"]["media"]={"id":"new","blocked":True}
+            if condition=="renamed":
+                progress["folders"]["media"]={"id":"new","nameverified":False}
+            if condition=="recent":
+                progress["sync"]["page"]=2
+            if condition=="active":
+                progress["pipeline"].append(dict(ids=["video"]))
+            if condition=="closed":
+                progress["sync"]["closedIds"]={"video":"failed"}
+            if condition=="prior":
+                progress["outcomes"]["video"]={"outcome":"failed"}
+            if condition=="notebook":
+                row["path"]="media/day/take/section.one"
+            with self.subTest(condition=condition):
+                self.assertIsNone(large_parent(progress,None,waiting=True))
+
     def test_one_reader_may_be_busy_only_after_the_previous_range_is_filled(self):
         first=self.assigned()
         prior=self.assigned()

@@ -196,7 +196,7 @@ def finish(package, reader, results, pool, projected=None):
         return
     members = [package.members[i] for i in indices]
     sample={} if (projected or len(members)>=64) and package.state.get("trustImport") is True else None
-    checked = grouped(reader,members,package.progress,after_download=True,observations=sample)
+    checked = grouped(reader,members,package.progress,after_download=True,observations=sample,projected=projected)
     confirmed=set()
     if sample:
         totals=package.progress["package"].setdefault("revisioncheck",{})

@@ -82,21 +82,50 @@ def next_parent(progress):
     return max(missing,key=missing.get,default=None)
 
 
+def waiting_child(progress,rows,choices):
+    """Resolve just the first missing folder on a known, unambiguous source path."""
+    from collections import Counter
+    sources=progress["batch"].get("folders",[])
+    known=progress["folders"]
+    paths=Counter(r["path"].casefold() for r in sources)
+    paths.update(r["path"].casefold() for r in rows)
+    existing={path.casefold() for path in known}
+    by_name={r["path"]:r["id"] for r in sources if r.get("id") and r.get("etag")}
+    for _,name,parent_id in sorted(choices,key=lambda item:item[0],reverse=True):
+        path=name.rpartition("/")[0]
+        if paths[name.casefold()]!=1 or by_name.get(path)!=parent_id:
+            continue
+        while path and path not in known:
+            if path not in by_name or path.casefold() in existing or paths[path.casefold()]!=1:
+                break
+            ancestor=path.rpartition("/")[0]
+            if ancestor in known:
+                parent=known[ancestor]
+                if parent.get("id") and not parent.get("blocked") and parent.get("nameverified",True):
+                    return path
+                break
+            path=ancestor
+    return None
+
+
 def large_parent(progress,ordinary,*,waiting=False):
     """Find one direct child for an idle reader, excluding ambiguous and closed work."""
     from collections import Counter
     from staging_names import notebook
     from download_ahead import MIN_BYTES
+    from source_ranges import MIN_SIZE
     rows=progress["batch"]["documents"]
     cursor=progress["sync"]
     latest=cursor.get("page",-1)-(2 if waiting else 0)
     active={key for group in progress["pipeline"] for key in group["ids"]}
     folders=progress["folders"]
     candidates=[]
+    waiting_paths=[]
+    minimum=MIN_SIZE if waiting else MIN_BYTES
     for row in rows:
         versions=row.get("versions",[])
         if (len(versions)!=1 or type(versions[0].get("bytes")) is not int
-                or versions[0]["bytes"]<MIN_BYTES):
+                or versions[0]["bytes"]<minimum):
             continue
         path=row["path"].rpartition("/")[0]
         if (row["id"] in active or (path==ordinary and row["id"] not in progress["outcomes"])):
@@ -108,13 +137,19 @@ def large_parent(progress,ordinary,*,waiting=False):
                 and int(page)<=latest
                 and not row.get("pendingLength") and not row.get("serial") and not row.get("omission")
                 and row.get("etag") and row.get("deltaparent") and not notebook(row["path"])
-                and path and path not in folders and parent and parent.get("id") and not parent.get("blocked")):
-            candidates.append((versions[0]["bytes"],row["path"]))
+                and path and path not in folders):
+            size=versions[0]["bytes"]
+            if size>=MIN_BYTES and parent and parent.get("id") and not parent.get("blocked"):
+                candidates.append((size,row["path"]))
+            elif waiting:
+                waiting_paths.append((size,row["path"],row["deltaparent"]))
     if candidates:
         counts=Counter(r["path"].casefold() for r in rows)
         for _,name in sorted(candidates,reverse=True):
             if counts[name.casefold()]==1:
                 return name.rpartition("/")[0]
+    if waiting_paths:
+        return waiting_child(progress,rows,waiting_paths)
     return None
 
 

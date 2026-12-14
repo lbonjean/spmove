@@ -250,6 +250,59 @@ class DownloadCheckTests(TestCase):
     def test_dense_mail_keeps_three_observations_past_the_sixteenth_page(self):
         self.check_mail_listings(200,22837,23)
 
+    def test_interrupted_projection_counts_only_the_reads_needed_for_buffered_members(self):
+        # 94 buffered messages with three independent pilots would require
+        # 185 direct checks. They still justify 23 complete pages.
+        self.check_interrupted_projection(94,23)
+
+    def test_interrupted_projection_below_the_break_even_point_uses_individual_checks(self):
+        self.check_interrupted_projection(93,0)
+
+    def test_interrupted_projection_rejects_an_incomplete_second_listing(self):
+        self.check_interrupted_projection(94,23,incomplete=True)
+
+    def check_interrupted_projection(self,received,expected_pages,*,incomplete=False):
+        self.mail_package(count=206)
+        for row in self.rows:
+            row["parentcount"]=22837
+        calls=[]
+        direct=self.source.metadata
+        def page(url):
+            if "/children?" not in url:
+                return direct(url)
+            root,query=url.split("?")
+            n=int(query.split("=")[-1]) if query.startswith("page=") else 0
+            calls.append(n)
+            data=dict(value=self.source.items[n::23])
+            if n<22 or (incomplete and len(calls)>23):
+                data["@odata.nextLink"]=root+"?page="+str(n+1)
+            return data
+        self.source.metadata=page
+        self.package.lanes=1
+        self.package.job_owner.guard.pressure=SimpleNamespace(advisory_until=0)
+        read=self.source.open
+        def pause(url):
+            payload=read(url)
+            if len(self.source.opened)==received:
+                self.source.pressure.advisory_until=10**11
+            return payload
+        self.source.open=pause
+        self.assertGreater(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.work["downloaded"]),received)
+        self.assertEqual(len(self.source.opened),received)
+        self.assertEqual(calls,list(range(23))+list(range(expected_pages)))
+        grouped=expected_pages and not incomplete
+        self.assertEqual(len(self.version_calls()),3 if grouped else received)
+        self.assertEqual(len(self.source.after),0 if grouped else received)
+        self.assertEqual(self.work["mailcheck"]["matched"],received-3 if grouped else 0)
+        # The remaining members need fresh checks. Never carry projection
+        # data or offer the unbuffered members for submission.
+        self.source.pressure.advisory_until=0
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(set(self.source.opened)),206)
+        self.assertEqual(len(self.source.opened),206)
+        self.assertEqual(len(self.source.after),206-received if grouped else 206)
+
     def test_full_mail_package_never_extends_beyond_31_pages(self):
         self.check_mail_listings(249,31*999,31)
         rows={r["id"]:r for r in self.rows}
