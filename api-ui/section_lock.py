@@ -10,6 +10,30 @@ class LockedMove(Exception):
     """Return control to the queue without a terminal result or another import."""
 
 
+def initial_revision_sizes(item):
+    """Keep only numeric evidence of revisions visible on a rejected section."""
+    versions=item.get("versions")
+    if (not isinstance(versions,list) or not 1<=len(versions)<=16
+            or any(not isinstance(k,str) or "nextlink" in k.lower() for k in item)
+            or type(item.get("versions@odata.count",len(versions))) is not int
+            or item.get("versions@odata.count",len(versions))!=len(versions)):
+        return {}
+    sizes={}
+    for version in versions:
+        if not isinstance(version,dict):
+            return {}
+        label=version.get("id")
+        size=version.get("size")
+        if (not isinstance(label,str) or not label or label in sizes
+                or type(size) is not int or not 0<=size<2**63):
+            return {}
+        sizes[label]=size
+    result=dict(sectionversions=str(len(sizes)))
+    if "1.0" in sizes:
+        result["sectioninitialbytes"]=str(sizes["1.0"])
+    return result
+
+
 def initial_delay(job,data,local,now):
     """Let a newly imported section settle before its first staging read and move."""
     work=local["package"]

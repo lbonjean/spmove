@@ -251,6 +251,71 @@ class TrustTests(TestCase):
                 self.child.request.assert_called_once()
                 self.assertEqual(self.child.request.call_args.args[0],"destination-item")
 
+    def section_observation(self):
+        self.child.saved("intent.json")["name"]="private.ONE"
+        self.child.confirmed_current_import=True
+        self.child.section_versions=True
+        return dict(self.item,size=7,versions=[
+            dict(self.version,id="2.0",size=7,**{"@microsoft.graph.downloadUrl":"signed"}),
+            dict(self.version,private="secret")])
+
+    def test_isolated_section_observes_numeric_version_evidence_without_approving_a_mismatch(self):
+        item=self.section_observation()
+        self.child.request=Mock(return_value=item)
+        save=Mock()
+        self.child.read_back(save)
+        self.child.request.assert_called_once()
+        self.assertIn("$expand=versions",self.child.request.call_args.args[1])
+        save.assert_called_once_with("mismatch",fields="bytes",differences="1",stagedbytes="7",
+                                     sectionversions="2",sectioninitialbytes="5")
+        # A foreign file identity can never supply diagnostic evidence.
+        save.reset_mock()
+        self.child.request.return_value=dict(item,sharepointIds=dict(listItemUniqueId=str(uuid4())))
+        with self.assertRaisesRegex(TrialError,"DestinationIdentityMismatch"):
+            self.child.read_back(save)
+        save.assert_not_called()
+
+    def test_untrusted_or_incomplete_section_versions_supply_no_evidence(self):
+        from section_lock import initial_revision_sizes
+        item=self.section_observation()
+        for change in ({"versions@odata.nextLink":"private"},{"versions@odata.count":3},
+                       dict(versions=[]),dict(versions="secret"),dict(versions=[self.version]*2),
+                       dict(versions=[dict(self.version,size=True)]),dict(versions=[dict(self.version,size=-1)]),
+                       dict(versions=[dict(self.version,size=2**63)]),dict(versions=[None]),
+                       dict(versions=[dict(id=str(n),size=n) for n in range(17)])):
+            self.assertEqual(initial_revision_sizes(dict(item,**change)),{})
+        self.assertEqual(initial_revision_sizes(dict(versions=[dict(id="other",size=1)])),dict(sectionversions="1"))
+
+    def test_unsupported_section_expansion_uses_the_same_unexpanded_check_and_keeps_backoff(self):
+        item=self.section_observation()
+        self.child.request=Mock(side_effect=[TrialError("HTTP400"),item])
+        save=Mock()
+        self.child.read_back(save)
+        urls=[call.args[1] for call in self.child.request.call_args_list]
+        self.assertEqual(urls[0],urls[1]+"&$expand=versions")
+        self.assertNotIn("/content",urls[0])
+        save.assert_called_once_with("mismatch",fields="bytes",differences="1",stagedbytes="7")
+        for code in ("HTTP429","HTTP503","HTTP404"):
+            self.child.request=Mock(side_effect=TrialError(code))
+            save=Mock()
+            with self.assertRaises(TrialError):
+                self.child.read_back(save)
+            self.child.request.assert_called_once()
+            save.assert_not_called()
+
+    def test_unrelated_or_successful_readback_never_keeps_expanded_section_records(self):
+        item=self.section_observation()
+        self.child.request=Mock(return_value=dict(item,size=5))
+        for scope,change in ((self.child.state,dict(sync="history")),(vars(self.child),dict(section_versions=False)),
+                             (vars(self.child),dict(confirmed_current_import=False)),
+                             (self.child.saved("intent.json"),dict(name="book.onetoc2")),({},{})):
+            with patch.dict(scope,change):
+                save=Mock()
+                self.child.read_back(save)
+                self.assertEqual("$expand=versions" in self.child.request.call_args.args[1],not change)
+                save.assert_called_once_with("verified",assurance="metadata",stagedid="id",
+                                             destinationetag="etag",differences="0")
+
     def test_author_fallback_is_bound_to_the_same_revision_and_time(self):
         job=LibraryJob(self.state,Mock(),Mock())
         missing=dict(self.version,lastModifiedBy={})

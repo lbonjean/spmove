@@ -715,6 +715,11 @@ def advance(job,data,save):
                     and o["import"].get("trustImport") is True for o in outcomes.values())):
         for member in package.members:
             member.confirmed_current_import=True
+        if (len(package.members)==1 and data.get("sectionReadyAt")
+                and data.get("serviceReport",{}).get("sectionFiles")==1
+                and not data.get("sectionLock") and not data.get("attempts")
+                and progress["batch"]["documents"][0]["path"].casefold().endswith(".one")):
+            package.members[0].section_versions=True
     if state["phase"] in ("imported","dispatching"):
         with timed(package.timing,"verifyread"):
             package.read_back(update,recovering=state["phase"]=="dispatching")
