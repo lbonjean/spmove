@@ -1,3 +1,77 @@
+function Get-DestinationAppRolePlan {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Application, [switch]$AddMissing)
+
+    if ($null -eq $Application.appRoles) { throw 'Missing app role declarations. Review the destination registration.' }
+    $roles = @($Application.appRoles)
+    $ids = @{}
+    # Keep any existing compatible IDs, including roles that already have assignments.
+    $defaults = [ordered]@{
+        Operator='1ae63d45-b4fa-5450-b709-799fae6adfac'
+        Administrator='82ab49f9-9eaa-5233-a8f4-e0a3f9032d3d'
+    }
+    foreach ($value in $defaults.Keys) {
+        $matching = @($roles | Where-Object { $_.value -eq $value })
+        if ($matching.Count -gt 1 -or ($roles | Where-Object { $_.id -eq $defaults[$value] -and $_.value -cne $value }) -or
+            $value -in $Application.api.oauth2PermissionScopes.value) {
+            throw "Conflicting destination app role $value. Review the registration."
+        }
+        if ($matching.Count -eq 1) {
+            $role = $matching[0]
+            if ($role.value -cne $value -or $role.isEnabled -isnot [bool] -or !$role.isEnabled -or
+                @($role.allowedMemberTypes).Count -ne 1 -or 'User' -cnotin $role.allowedMemberTypes -or
+                !$role.id -or [guid]$role.id -eq [guid]::Empty -or @($roles | Where-Object { $_.id -eq $role.id }).Count -ne 1) {
+                throw "Conflicting destination app role $value. Expected one enabled user role."
+            }
+            $ids[$value] = $role.id
+        } else {
+            if (!$AddMissing) { throw "Missing destination app role $value. Run destination PreDeploy." }
+            $ids[$value] = $defaults[$value]
+            $description = if ($value -eq 'Operator') { 'Submit and manage personal migration jobs.' }
+                           else { 'Manage personal jobs and supervise, stop and archive jobs for this installation.' }
+            $roles += @{id=$ids[$value];value=$value;displayName=$value;description=$description
+                        isEnabled=$true;allowedMemberTypes=@('User')}
+        }
+    }
+    # Graph replaces this entire collection. Include every existing writable field and omit read-only origin.
+    $writable = foreach ($role in $roles) {
+        @{id=$role.id;value=$role.value;displayName=$role.displayName;description=$role.description
+          isEnabled=$role.isEnabled;allowedMemberTypes=@($role.allowedMemberTypes)}
+    }
+    return @{Ids=$ids;Roles=@($writable);Changed=($roles.Count -ne @($Application.appRoles).Count)}
+}
+
+function Get-MissingDestinationTrust {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$Uri, [Parameter(Mandatory)][array]$Expected)
+
+    $next = $Uri
+    $existing = @()
+    do {
+        $page = Invoke-MgGraphRequest -Method GET -Uri $next
+        if ($null -eq $page.value) { throw 'Cannot read federated identity credentials.' }
+        $existing += @($page.value)
+        $next = $page.'@odata.nextLink'
+        if ($next -and (!$next.StartsWith("$($Uri)?", [StringComparison]::OrdinalIgnoreCase) -or !$page.value.Count)) {
+            throw 'Unexpected federated credential continuation.'
+        }
+    } while ($next -and $existing.Count -le 20)
+    $missing = @()
+    foreach ($trust in $Expected) {
+        # A compatible credential can already exist under an administrator-selected name.
+        $related = @($existing | Where-Object { $_.name -eq $trust.name -or $_.subject -eq $trust.subject })
+        if (!$related.Count) {
+            $missing += $trust
+        } elseif ($related.Count -ne 1 -or $related[0].issuer -cne $trust.issuer -or
+            $related[0].subject -cne $trust.subject -or @($related[0].audiences).Count -ne 1 -or
+            $related[0].audiences[0] -cne $trust.audiences[0]) {
+            throw "Conflicting federated identity credential for $($trust.name). Review the registration."
+        }
+    }
+    if ($existing.Count + $missing.Count -gt 20) { throw 'Insufficient space for the two federated identity credentials.' }
+    return $missing
+}
+
 function Set-DelegatedApplication {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='Internal step of explicitly selected Entra setup phase.')]
     [CmdletBinding()]
@@ -19,10 +93,14 @@ function Set-DelegatedApplication {
     $objectField = if ($source) { 'sourceApplicationObjectId' } else { 'destinationDelegatedApplicationObjectId' }
     $appUri = "$graph/applications(appId='$clientId')"
     $select = '?$select=id,appId,displayName,web,requiredResourceAccess,passwordCredentials'
+    if (!$source) { $select += ',appRoles,api' }
     $app = Invoke-MgGraphRequest -Method GET -Uri ($appUri + $select)
-    if ($app.appId -ne "$clientId" -or !$app.id -or
+    if ($app.appId -ne "$clientId" -or !$app.id -or [guid]$app.id -eq [guid]::Empty -or
         $handoff[$objectField] -and $handoff[$objectField] -ne $app.id) { throw 'Unexpected application registration.' }
     if ($Phase -eq 'PostDeploy' -and !$handoff[$objectField]) { throw 'Run PreDeploy for this side before PostDeploy.' }
+    if (!$source) {
+        $rolePlan = Get-DestinationAppRolePlan -Application $app -AddMissing:($Phase -eq 'PreDeploy')
+    }
     if ($CreateClientSecret) {
         if ($Phase -ne 'PreDeploy') { throw 'Explicit credential creation belongs to PreDeploy.' }
         if ([Environment]::GetEnvironmentVariable($secretInputVariable)) { throw "$secretInputVariable already contains an input. Use deploy.ps1 -DeploySecrets." }
@@ -60,8 +138,15 @@ function Set-DelegatedApplication {
         }
     }
     $callback = $null
+    $websiteCallback = $null
+    $missingTrusts = @()
     if ($Phase -eq 'PreDeploy') {
-        $body = @{requiredResourceAccess=$required}
+        $body = @{}
+        if ($changed) { $body.requiredResourceAccess = $required }
+        if (!$source -and $rolePlan.Changed) {
+            $body.appRoles = $rolePlan.Roles
+            $changed = $true
+        }
     } else {
         $deployment = Get-Content -Raw -LiteralPath (Join-Path $InstancePath 'deployment.json') | ConvertFrom-Json
         if ($deployment.instance -ne $handoff.instance -or $deployment.sourceTenantId -ne $handoff.sourceTenantId -or
@@ -69,21 +154,65 @@ function Set-DelegatedApplication {
         $hostname = $deployment.siteHostname
         if (!$hostname -or $hostname -notmatch '^[a-zA-Z0-9][a-zA-Z0-9.-]+$') { throw 'Invalid deployed site hostname.' }
         $callback = "https://$hostname/auth/$($Side.ToLowerInvariant())/callback"
-        $changed = $callback -cnotin @($app.web.redirectUris)
-        $body = @{web=@{redirectUris=@(@($app.web.redirectUris) + $callback | Where-Object { $_ } | Select-Object -Unique)}}
+        $callbacks = @($callback)
+        if (!$source) {
+            . (Join-Path $PSScriptRoot 'deployment-handoff.ps1')
+            Assert-DestinationDeployment -Instance (Split-Path -Leaf $InstancePath) -Registration $handoff -Deployment $deployment
+            $websiteCallback = "https://$hostname/.auth/login/aad/callback"
+            $callbacks += $websiteCallback
+
+            # Confirm the client, principal and ARM resource binding before trusting either workload.
+            $issuer = "https://login.microsoftonline.com/$([guid]$handoff.destinationTenantId)/v2.0"
+            $trusts = foreach ($workload in 'swa','worker') {
+                $subject = ([guid]$deployment.($workload + 'PrincipalId')).ToString()
+                $principalUri = "$graph/servicePrincipals/$subject" + '?$select=id,appId,servicePrincipalType,alternativeNames'
+                $principal = Invoke-MgGraphRequest -Method GET -Uri $principalUri
+                if ($principal.id -ne $subject -or $principal.servicePrincipalType -cne 'ManagedIdentity' -or
+                    $principal.appId -ne $deployment.($workload + 'ClientId') -or
+                    $deployment.($workload + 'IdentityResourceId') -notin $principal.alternativeNames) {
+                    throw "Unexpected deployed identity for $workload. Verify deployment.json and the Graph principal."
+                }
+                @{name="spmove-$($handoff.instance)-$workload";issuer=$issuer;subject=$subject
+                  audiences=@('api://AzureADTokenExchange')}
+            }
+            $trustUri = "$graph/applications/$($app.id)/federatedIdentityCredentials"
+            $missingTrusts = @(Get-MissingDestinationTrust -Uri $trustUri -Expected $trusts)
+        }
+        $redirects = @($app.web.redirectUris | Where-Object { $_ })
+        foreach ($uri in $callbacks) {
+            if ($uri -cnotin $redirects) { $redirects += $uri; $changed = $true }
+        }
+        $body = @{web=@{redirectUris=$redirects}}
     }
     if ($changed) {
         $null = Invoke-MgGraphRequest -Method PATCH -Uri $appUri -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 20)
     }
+    foreach ($trust in $missingTrusts) {
+        $null = Invoke-MgGraphRequest -Method POST -Uri $trustUri -ContentType 'application/json' -Body ($trust | ConvertTo-Json)
+        $changed = $true
+    }
     $verified = Invoke-MgGraphRequest -Method GET -Uri ($appUri + $select)
     if ($verified.appId -ne "$clientId" -or $verified.id -ne $app.id) { throw 'Application readback mismatch.' }
+    if (!$source) {
+        $confirmed = Get-DestinationAppRolePlan -Application $verified
+        foreach ($value in $rolePlan.Ids.Keys) {
+            if ($confirmed.Ids[$value] -ne $rolePlan.Ids[$value]) { throw "Destination role ID readback mismatch for $value." }
+        }
+    }
     foreach ($need in $wanted) {
         $row = $verified.requiredResourceAccess | Where-Object { $_.resourceAppId -eq $need.resource }
         if (!($row.resourceAccess | Where-Object { $_.id -eq $need.id -and $_.type -eq $need.type })) {
             throw "Permission verification failed: $($need.name)."
         }
     }
-    if ($Phase -eq 'PostDeploy' -and $callback -cnotin @($verified.web.redirectUris)) { throw 'Web callback verification failed.' }
+    if ($Phase -eq 'PostDeploy') {
+        foreach ($uri in $redirects) {
+            if ($uri -cnotin @($verified.web.redirectUris)) { throw 'Web callback verification failed.' }
+        }
+        if (!$source -and @(Get-MissingDestinationTrust -Uri $trustUri -Expected $trusts).Count) {
+            throw 'Federated credential readback incomplete. Check Graph propagation before rerunning PostDeploy.'
+        }
+    }
     if ($Phase -eq 'PreDeploy') {
         # Preserve the existing source-runtime handoff and add only verified non-secret registration IDs.
         $handoff[$objectField] = $verified.id
@@ -115,6 +244,9 @@ function Set-DelegatedApplication {
         TenantId=$(if ($source) { $handoff.sourceTenantId } else { $handoff.destinationTenantId })
         ClientId=$verified.appId; ApplicationObjectId=$verified.id; Application=$verified.displayName
         ConfigurationVerified=$true; ApplicationUpdated=$changed; WebCallback=$callback
+        WebsiteCallback=$websiteCallback
+        FederatedSubjects=$(if ($websiteCallback) { $trusts.subject })
+        UserRoleIds=$(if (!$source) { $rolePlan.Ids })
         Permissions=($wanted | ForEach-Object { "$($_.type):$($_.name)" }) -join '; '
         HasUnexpiredClientSecret=[bool]@($verified.passwordCredentials | Where-Object { [datetimeoffset]$_.endDateTime -gt [datetimeoffset]::UtcNow }).Count
         Consent='Managed separately by the tenant administrator'

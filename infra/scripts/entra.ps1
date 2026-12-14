@@ -23,11 +23,17 @@ $previous = if (Test-Path -LiteralPath $handoffPath) {
     Get-Content -Raw -LiteralPath $handoffPath | ConvertFrom-Json
 }
 if ($Side) {
-    if (!$previous -or $previous.instance -ne $Instance) { throw 'The selected instance requires a valid predeploy.json.' }
+    if (!$previous -or $previous.instance -cne $Instance) { throw 'The selected instance requires a valid predeploy.json.' }
     if ($PSBoundParameters.ContainsKey('SourceTenantId') -and "$SourceTenantId" -ne $previous.sourceTenantId -or
         $PSBoundParameters.ContainsKey('DestinationTenantId') -and "$DestinationTenantId" -ne $previous.destinationTenantId) { throw 'Explicit tenant IDs disagree with the instance handoff.' }
     $SourceTenantId = [guid]$previous.sourceTenantId
     $DestinationTenantId = [guid]$previous.destinationTenantId
+    # Destination role declarations and trusts must target the existing delegated registration.
+    if ($Side -eq 'Destination' -and (!$previous.destinationDelegatedClientId -or
+        [guid]$previous.destinationDelegatedClientId -eq [guid]::Empty -or
+        $previous.destinationDelegatedClientId -eq $previous.sourceClientId)) {
+        throw 'A distinct destination app client ID is required in predeploy.json.'
+    }
 }
 if ([guid]::Empty -in @($SourceTenantId, $DestinationTenantId) -or $SourceTenantId -eq $DestinationTenantId) {
     throw 'Supply distinct, nonempty source and destination tenant IDs, or use -Side with the instance handoff.'

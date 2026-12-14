@@ -8,20 +8,36 @@ param(
     [switch]$DeployRbac,
     [switch]$DeploySecrets,
     [switch]$WarmTransfer,
+    [switch]$EnableJobActions,
     [switch]$NoGhContext
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'deployment-handoff.ps1')
 if (!$NoGhContext -and $env:GITHUB_ACTIONS -ne 'true') { throw 'For an operator session specify -NoGhContext.' }
 $accountJson = az account show --only-show-errors --output json
 if ($LASTEXITCODE) { throw 'An active destination Azure CLI session is required.' }
 $account = $accountJson | ConvertFrom-Json
 $instancePath = Join-Path $PSScriptRoot "../instances/$Instance"
 $source = Get-Content -Raw -LiteralPath (Join-Path $instancePath 'predeploy.json') | ConvertFrom-Json
-if (!$account.id -or !$account.tenantId -or $source.destinationTenantId -ne $account.tenantId -or $source.instance -ne $Instance -or
+if (!$account.id -or !$account.tenantId -or [guid]$account.id -eq [guid]::Empty -or [guid]$account.tenantId -eq [guid]::Empty -or
+    $source.destinationTenantId -ne $account.tenantId -or $source.instance -cne $Instance -or
     ($SubscriptionId -and "$SubscriptionId" -ne $account.id)) { throw 'Azure subscription, destination tenant or instance mismatch.' }
-if ([guid]$source.sourceTenantId -eq [guid]::Empty -or [guid]$source.sourceClientId -eq [guid]::Empty -or
+$deploymentPath = Join-Path $instancePath 'deployment.json'
+$previous = if (Test-Path -LiteralPath $deploymentPath) {
+    Get-Content -Raw -LiteralPath $deploymentPath | ConvertFrom-Json
+}
+if ($previous -and ($previous.subscriptionId -ne $account.id -or $previous.resourceGroup -ne $ResourceGroup -or
+    $previous.destinationTenantId -ne $account.tenantId -or $previous.sourceTenantId -ne $source.sourceTenantId -or
+    $previous.instance -cne $Instance -or
+    ($previous.destinationDelegatedClientId -and $previous.destinationDelegatedClientId -ne $source.destinationDelegatedClientId))) {
+    throw 'Existing deployment belongs to a different subscription, resource group, instance, registration or tenant pair.'
+}
+if (!$source.sourceTenantId -or !$source.sourceClientId -or
+    [guid]$source.sourceTenantId -eq [guid]::Empty -or [guid]$source.sourceClientId -eq [guid]::Empty -or
     $source.sourceTenantId -eq $source.destinationTenantId -or !$source.sourceSiteId) { throw 'Invalid source handoff.' }
-if ([guid]$source.destinationDelegatedClientId -eq [guid]::Empty -or
+if (!$source.destinationDelegatedClientId -or !$source.destinationDelegatedApplicationObjectId -or
+    $source.destinationDelegatedClientId -eq $source.sourceClientId -or
+    [guid]$source.destinationDelegatedClientId -eq [guid]::Empty -or
     [guid]$source.destinationDelegatedApplicationObjectId -eq [guid]::Empty) { throw 'Run destination Entra PreDeploy before deploying the delegated app settings.' }
 Write-Information -InformationAction Continue "Deploying $Instance in tenant $($account.tenantId), subscription $($account.id), group $ResourceGroup."
 $name = "spmove-$([datetime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
@@ -57,22 +73,53 @@ try {
     $rbac = $DeployRbac.IsPresent.ToString().ToLowerInvariant()
     $secrets = $DeploySecrets.IsPresent.ToString().ToLowerInvariant()
     $warm = $WarmTransfer.IsPresent.ToString().ToLowerInvariant()
+    $actions = $EnableJobActions.IsPresent.ToString().ToLowerInvariant()
     if ($WarmTransfer) {
         Write-Information -InformationAction Continue 'Four billed Flex instances will remain ready until the next deployment without -WarmTransfer.'
     }
-    $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" --query properties.outputs --only-show-errors --output json
+    $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "instance=$Instance" "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" "enableJobActions=$actions" --query properties.outputs --only-show-errors --output json
     if ($LASTEXITCODE) { throw 'Azure deployment failed.' }
     $outputs = $result | ConvertFrom-Json
-    if ($outputs.destinationTenantId.value -ne $account.tenantId -or !$outputs.workerPrincipalId.value -or !$outputs.workerClientId.value) { throw 'Deployment returned incomplete or unexpected identity information.' }
+    if ($outputs.destinationTenantId.value -ne $account.tenantId -or $outputs.subscriptionId.value -ne $account.id) {
+        throw 'Deployment returned an unexpected subscription or destination tenant.'
+    }
     $handoff = [ordered]@{
-        instance=$Instance; sourceTenantId=$source.sourceTenantId; destinationTenantId=$account.tenantId
+        instance=$outputs.deployedInstance.value; sourceTenantId=$source.sourceTenantId; destinationTenantId=$account.tenantId
+        destinationDelegatedClientId=$outputs.delegatedClientId.value
         subscriptionId=$account.id; resourceGroup=$ResourceGroup; workerPrincipalId=$outputs.workerPrincipalId.value
         workerClientId=$outputs.workerClientId.value; siteHostname=$outputs.siteHostname.value; vaultUri=$outputs.vaultUri.value
+        workerIdentityResourceId=$outputs.workerIdentityResourceId.value
+        swaPrincipalId=$outputs.swaPrincipalId.value; swaClientId=$outputs.swaClientId.value
+        swaIdentityResourceId=$outputs.swaIdentityResourceId.value
+        staticSite=$outputs.staticSite.value; functionName=$outputs.functionName.value; storageAccount=$outputs.storageAccount.value
     }
+    Assert-DestinationDeployment -Instance $Instance -Registration $source -Deployment $handoff
+    foreach ($key in 'workerClientId','workerPrincipalId','swaClientId','swaPrincipalId','siteHostname') {
+        if ($previous.$key -and $previous.$key -ne $handoff[$key]) {
+            throw "The deployed $key changed. Review the existing installation before replacing the handoff."
+        }
+    }
+
+    # Check the real identity attachment on each host before handing IDs to the Graph administrator.
+    foreach ($workload in 'worker','swa') {
+        $type = if ($workload -eq 'worker') { 'Microsoft.Web/sites' } else { 'Microsoft.Web/staticSites' }
+        $hostName = if ($workload -eq 'worker') { $handoff.functionName } else { $handoff.staticSite }
+        $attached = az resource show --subscription $account.id --resource-group $ResourceGroup --resource-type $type --name $hostName --api-version 2024-04-01 --query identity --only-show-errors --output json | ConvertFrom-Json -AsHashtable
+        if ($LASTEXITCODE -or $attached.type -ne 'UserAssigned' -or $attached.userAssignedIdentities.Count -ne 1) {
+            throw "Expected one user-assigned managed identity on $workload."
+        }
+        $resourceId = @($attached.userAssignedIdentities.Keys)[0]
+        $actual = $attached.userAssignedIdentities[$resourceId]
+        if ($resourceId -ne $handoff[$workload + 'IdentityResourceId'] -or
+            $actual.clientId -ne $handoff[$workload + 'ClientId'] -or $actual.principalId -ne $handoff[$workload + 'PrincipalId']) {
+            throw "Managed identity readback mismatch for $workload."
+        }
+    }
+    Assert-LinkedBackendAuthentication -Deployment $handoff
     $tempPath = Join-Path $instancePath ([IO.Path]::GetRandomFileName())
     try {
         [IO.File]::WriteAllText($tempPath, ($handoff | ConvertTo-Json))
-        [IO.File]::Move($tempPath, (Join-Path $instancePath 'deployment.json'), $true)
+        [IO.File]::Move($tempPath, $deploymentPath, $true)
     } finally { [IO.File]::Delete($tempPath) }
     Write-Information -InformationAction Continue "Deployment $name completed."
     if ($DeploySecrets) {
