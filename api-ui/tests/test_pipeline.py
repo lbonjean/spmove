@@ -624,10 +624,15 @@ class PipelineTests(TestCase):
             parent.buffer.release(self.job,[data],1,progress=self.progress)
         self.assertEqual(data["step"],"import")
         self.assertTrue(store.read(blob)["laterMailPoll"])
+        self.assertEqual(store.read(blob)["mailPollDelay"],82)
         local=data["local"]
         self.assertEqual(steps.first_status_delay(self.job,data,local),68)
         local["package"]["import"].update(phase="submitted",importid="ok")
-        self.assertEqual(steps.first_status_delay(self.job,data,local),95)
+        self.assertEqual(steps.first_status_delay(self.job,data,local),82)
+        legacy=dict(data)
+        del legacy["mailPollDelay"]
+        self.assertEqual(steps.first_status_delay(self.job,legacy,local),95)
+        self.assertEqual(steps.first_status_delay(self.job,dict(data,mailPollDelay=3),local),95)
         for change,delay in ((dict(overlapProbe=True),15),(dict(polls=1),15),(dict(attempts=1),15),
                              (dict(laterMailPoll=False),68),(dict(protectNumbers=False),68),(dict(limited="quota"),68)):
             self.assertEqual(steps.first_status_delay(self.job,dict(data,**change),local),delay)

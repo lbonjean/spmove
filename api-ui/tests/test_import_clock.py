@@ -5,7 +5,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from import_clock import (hour, idle_sample, observe, oldest, public_hour, public_idle, public_wait, record,
-                          later_mail_poll, mail_group, remember_mail)
+                          mail_poll_delay, mail_group, remember_mail)
 from job_worker import compact_metadata
 
 
@@ -32,19 +32,19 @@ class ImportClockTests(TestCase):
         for i in range(8):
             data.update(key=str(i),terminalObservedAt=9500+i)
             data["serviceClock"]["JobEnd"]=event(2,90 if i<5 else 60)["serviceClock"]["JobEnd"]
-            self.assertFalse(later_mail_poll(cursor,10000))
+            self.assertEqual(mail_poll_delay(cursor,10000),68)
             remember_mail(cursor,data)
             remember_mail(cursor,data)
-        self.assertTrue(later_mail_poll(cursor,10000))
+        self.assertEqual(mail_poll_delay(cursor,10000),95)
         self.assertNotIn("private",json.dumps(cursor))
-        self.assertFalse(later_mail_poll(cursor,13100))
-        self.assertFalse(later_mail_poll(cursor,9490))
+        self.assertEqual(mail_poll_delay(cursor,13100),68)
+        self.assertEqual(mail_poll_delay(cursor,9490),68)
         remember_mail(cursor,dict(data,key="extra",terminalObservedAt=9600))
         self.assertEqual(len(cursor["mailDurations"]),8)
         self.assertNotIn("0",cursor["mailDurations"])
-        self.assertFalse(later_mail_poll(cursor,10000))
+        self.assertEqual(mail_poll_delay(cursor,10000),68)
         cursor["mailDurations"]["extra"]=None
-        self.assertFalse(later_mail_poll(cursor,10000))
+        self.assertEqual(mail_poll_delay(cursor,10000),68)
         remember_mail(cursor,data)
         self.assertEqual(len(cursor["mailDurations"]),1)
 
@@ -53,8 +53,20 @@ class ImportClockTests(TestCase):
         for duration in (67_999,68_000,74_999,100_000,100_001):
             with self.subTest(duration=duration):
                 samples["4"][1]=duration
-                self.assertEqual(later_mail_poll(dict(mailDurations=samples),10000),
-                                 68_000<=duration<=100_000)
+                self.assertEqual(mail_poll_delay(dict(mailDurations=samples),10000),
+                                 95 if 68_000<=duration<=100_000 else 68)
+
+    def test_intermediate_delay_requires_seven_fast_intervals_and_no_long_outlier(self):
+        samples={str(i):[9900,82_000] for i in range(8)}
+        cursor=dict(mailDurations=samples)
+        self.assertEqual(mail_poll_delay(cursor,10000),82)
+        for slow,other,delay in ((95_000,82_000,82),(95_001,82_000,95),(93_000,82_001,95),
+                                 (120_000,80_000,95),(68_000,67_999,82)):
+            samples["6"][1],samples["7"][1]=slow,other
+            self.assertEqual(mail_poll_delay(cursor,10000),delay)
+        for pair in samples.values():
+            pair[1]=65_000
+        self.assertEqual(mail_poll_delay(cursor,10000),68)
 
     @patch("import_clock.time",return_value=10000)
     def test_mixed_history_failed_and_ambiguous_evidence_is_excluded(self,now):

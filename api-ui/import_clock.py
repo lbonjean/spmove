@@ -207,19 +207,23 @@ def remember_mail(cursor,data):
         del recent[min(recent,key=lambda k:recent[k][0])]
 
 
-def later_mail_poll(cursor,now):
+def mail_poll_delay(cursor,now):
+    """Choose the first delivery from recent completed service intervals."""
     samples=cursor.get("mailDurations",{})
     if not isinstance(samples,dict) or len(samples)!=8:
-        return False
-    hits=0
+        return 68
+    durations=[]
     for pair in samples.values():
         if (not isinstance(pair,list) or len(pair)!=2 or type(pair[0]) not in (int,float)
                 or not now-3600<pair[0]<=now or type(pair[1]) is not int or pair[1]<=0):
-            return False
-        # A service interval at or beyond the default 68-second delivery
-        # can cost a full extra polling interval, even below 75 seconds.
-        hits+=68_000<=pair[1]<=100_000
-    return hits>=5
+            return 68
+        durations.append(pair[1])
+    if sum(68_000<=value<=100_000 for value in durations)<5:
+        return 68
+    # Leave the longer delay in place when completion times vary widely.
+    if max(durations)<=95_000 and sum(value<=82_000 for value in durations)>=7:
+        return 82
+    return 95
 
 
 def record(cursor, states):

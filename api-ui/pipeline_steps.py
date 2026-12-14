@@ -528,7 +528,7 @@ def first_status_delay(job,data,progress):
                 and not data.get("limited") and not data.get("error")):
             from import_clock import mail_group
             if mail_group(progress):
-                return 95
+                return 82 if data.get("mailPollDelay")==82 else 95
         return 68
     if (64<=count<180 and type(data.get("admitted")) is int and data["admitted"]>=2
             and data.get("protectNumbers") and not data.get("reservedPeer")
