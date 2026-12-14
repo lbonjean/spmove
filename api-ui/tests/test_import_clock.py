@@ -56,17 +56,31 @@ class ImportClockTests(TestCase):
                 self.assertEqual(mail_poll_delay(dict(mailDurations=samples),10000),
                                  95 if 68_000<=duration<=100_000 else 68)
 
-    def test_intermediate_delay_requires_seven_fast_intervals_and_no_long_outlier(self):
+    def test_intermediate_delay_needs_bounded_intervals_near_the_first_delivery(self):
         samples={str(i):[9900,82_000] for i in range(8)}
         cursor=dict(mailDurations=samples)
         self.assertEqual(mail_poll_delay(cursor,10000),82)
-        for slow,other,delay in ((95_000,82_000,82),(95_001,82_000,95),(93_000,82_001,95),
-                                 (120_000,80_000,95),(68_000,67_999,82)):
+        for slow,other,delay in ((95_000,82_000,82),(100_000,88_000,82),(93_000,88_001,95),
+                                 (100_001,80_000,95),(68_000,67_999,82)):
             samples["6"][1],samples["7"][1]=slow,other
             self.assertEqual(mail_poll_delay(cursor,10000),delay)
         for pair in samples.values():
             pair[1]=65_000
         self.assertEqual(mail_poll_delay(cursor,10000),68)
+
+    def test_only_the_first_observation_of_a_mixed_group_can_use_the_mail_schedule(self):
+        samples={str(i):[9900,duration] for i,duration in enumerate(
+            (60_000,62_000,63_999,64_000,66_000,66_500,68_000,98_000))}
+        cursor=dict(mailDurations=samples)
+        self.assertEqual(mail_poll_delay(cursor,10000,mixed=True),82)
+        for key,duration in (("3",63_999),("6",67_999),("6",88_001),("7",100_001)):
+            with patch.dict(samples,{key:[9900,duration]}):
+                self.assertEqual(mail_poll_delay(cursor,10000,mixed=True),68)
+        self.assertEqual(mail_poll_delay(cursor,13500,mixed=True),68)
+        for pair in samples.values():
+            pair[1]=90_000
+        self.assertEqual(mail_poll_delay(cursor,10000,mixed=True),68)
+        self.assertEqual(mail_poll_delay(cursor,10000),95)
 
     @patch("import_clock.time",return_value=10000)
     def test_mixed_history_failed_and_ambiguous_evidence_is_excluded(self,now):

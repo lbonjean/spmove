@@ -761,8 +761,9 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
                         and not vars(job).get("destination_paused") and not current.get("attempts")
                         and vars(job).get("transfer_limits",{}).get("trustImport") is True):
                     from import_clock import mail_poll_delay,mail_group
-                    delay=mail_poll_delay(parent_progress.get("sync",{}),now)
-                    if delay>68 and mail_group(current["local"]):
+                    mixed=not mail_group(current["local"])
+                    delay=mail_poll_delay(parent_progress.get("sync",{}),now,mixed=mixed)
+                    if delay>68 and (not mixed or mail_group(current["local"],timing_only=True)):
                         # Older workers can still apply the longer 95s delay.
                         current["laterMailPoll"]=True
                         if delay==82:

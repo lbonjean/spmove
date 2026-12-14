@@ -639,6 +639,33 @@ class PipelineTests(TestCase):
         local["batch"]["documents"][0]["versions"][0]["bytes"]=70_000_000
         self.assertEqual(steps.first_status_delay(self.job,data,local),68)
 
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    def test_mixed_mail_admission_only_changes_first_status_time(self):
+        from import_clock import mail_group
+        self.job.transfer_limits=dict(download=2,upload=6,trustImport=True)
+        state=dict(phase="preparing",versionmode="current",trustImport=True,sync="current")
+        for count,delay in ((179,68),(180,82),(191,82),(192,82)):
+            key=str(uuid4())
+            rows=[dict(path=str(n)+(".eml" if n<count else ".pdf"),id=str(n),versions=[dict(bytes=200)])
+                  for n in range(240)]
+            work={"ids":[r["id"] for r in rows],"import":state}
+            local=dict(package=work,batch=dict(documents=rows),outcomes={k:{"import":state} for k in work["ids"]})
+            data=dict(step="prepared",key=key,local=local,due=0,protectNumbers=True)
+            self.progress["sync"]["mailDurations"]={str(i):[9900,81000] for i in range(8)}
+            blob=store.record(self.blobs,self.uid,key)
+            blob.upload_blob(store.encoded(data))
+            with patch("pipeline_buffer.time",return_value=10000),patch("staging_allocation.Admission.open",return_value=True):
+                parent.buffer.release(self.job,[data],1,progress=self.progress)
+            local=data["local"]
+            self.assertEqual(mail_group(local),count>=192)
+            local["package"]["import"].update(phase="submitted",importid="ok")
+            self.assertEqual(steps.first_status_delay(self.job,data,local),delay)
+            self.assertEqual(steps.first_status_delay(self.job,dict(data,overlapProbe=True),local),15)
+            self.assertEqual(steps.first_status_delay(self.job,dict(data,mailPollDelay=95),local),95 if count>=192 else 68)
+            local["batch"]["documents"][0]["path"]="other.txt"
+            if count==180:
+                self.assertEqual(steps.first_status_delay(self.job,data,local),68)
+
     def test_medium_mail_delay_requires_a_clean_acknowledged_additional_import(self):
         state=dict(trustImport=True,sync="current",versionmode="current",phase="submitted",importid="ok")
         for n,delay in ((63,15),(64,50),(120,50),(121,51),(148,60),(173,68),(179,68),(180,68)):

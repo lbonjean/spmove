@@ -153,7 +153,7 @@ def milliseconds(value):
     return (datetime.fromisoformat(value) - datetime(2000, 1, 1)) // timedelta(milliseconds=1)
 
 
-def mail_group(local, *, minimum=228):
+def mail_group(local, *, minimum=228, timing_only=False):
     """Only compare large, intact mail groups on the direct current path."""
     work=local.get("package",{})
     ids=work.get("ids",[])
@@ -165,7 +165,7 @@ def mail_group(local, *, minimum=228):
     rows=local.get("batch",{}).get("documents",[])
     return ([row.get("id") for row in rows]==ids
             and all(len(row.get("versions",[]))==1 and not row.get("omission") for row in rows)
-            and 5*sum(row.get("path","").casefold().endswith(".eml") for row in rows)>=4*len(ids)
+            and 100*sum(row.get("path","").casefold().endswith(".eml") for row in rows)>=(75 if timing_only else 80)*len(ids)
             and sum(row["versions"][0]["bytes"] for row in rows)<=60_000_000)
 
 
@@ -207,7 +207,7 @@ def remember_mail(cursor,data):
         del recent[min(recent,key=lambda k:recent[k][0])]
 
 
-def mail_poll_delay(cursor,now):
+def mail_poll_delay(cursor,now,*,mixed=False):
     """Choose the first delivery from recent completed service intervals."""
     samples=cursor.get("mailDurations",{})
     if not isinstance(samples,dict) or len(samples)!=8:
@@ -218,7 +218,12 @@ def mail_poll_delay(cursor,now):
                 or not now-3600<pair[0]<=now or type(pair[1]) is not int or pair[1]<=0):
             return 68
         durations.append(pair[1])
-    if sum(68_000<=value<=100_000 for value in durations)<5:
+    # A group near the first delivery can otherwise wait for another full
+    # minute. Preserve the regular schedule for consistently short imports.
+    ordered=sorted(durations)
+    if (ordered[3]>=64_000 and 68_000<=ordered[6]<=88_000 and ordered[7]<=100_000):
+        return 82
+    if mixed or sum(68_000<=value<=100_000 for value in durations)<5:
         return 68
     # Leave the longer delay in place when completion times vary widely.
     if max(durations)<=95_000 and sum(value<=82_000 for value in durations)>=7:
