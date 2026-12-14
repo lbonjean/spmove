@@ -8,7 +8,8 @@ import history_exclusions
 import library_sync as sync
 import pipeline_buffer
 from library_job import LibraryJob
-from pipeline_window import roll_window, transferable
+import pipeline_parent as parent
+from pipeline_window import roll_window, settling_sections, transferable
 from test_library_copy import Blobs
 
 
@@ -37,6 +38,83 @@ class RollingWindowTests(TestCase):
              pipeline=[dict(ids=["4100","4101"],child=str(uuid4())),dict(ids=["6470"],child=str(uuid4()))],
              batch=dict(documents=rows,folders=[dict(path="books/team"),dict(path="closed")],processed=2,
                         removed=[],next=cursor["link"]+"?page=2",seals=8,ahead=29))
+
+    def idle_sections(self):
+        self.job.transfer_limits=dict(trustImport=True)
+        self.progress["batch"]["processed"]=0
+        self.progress["pipeline"][0]["ids"]=["4100"]
+        pending=[]
+        for group in self.progress["pipeline"]:
+            key=group["ids"][0]
+            row=self.progress["batch"]["documents"][int(key)]
+            row.update(path=f"books/team/{key}.one",versions=[dict(bytes=200)])
+            work=dict(ids=[key])
+            work["import"]=dict(phase="imported",trustImport=True,versionmode="current",importid=str(uuid4()))
+            local=dict(package=work,batch=dict(documents=[row]),inline=True,
+                       outcomes={key:{"import":dict(phase="preparing",trustImport=True)}})
+            pending.append(dict(key=group["child"],step="readback",local=local,serviceClock=dict(JobEnd=69),
+                                sectionReadyAt=400,due=400,submittedAt=50,terminalObservedAt=70))
+        return pending
+
+    @patch("pipeline_parent.time",return_value=100)
+    @patch("pipeline_parent.monotonic",return_value=10)
+    def test_section_wait_can_finish_folders_without_advancing_a_single_assignment(self,*_):
+        pending=self.idle_sections()
+        p=self.progress
+        saved=deepcopy(pending)
+        before=deepcopy(p["sync"])
+        def finish_one(job,progress,deadline,save):
+            self.assertIs(job,self.job)
+            self.assertLessEqual(deadline,16)
+            progress["batch"]["processed"]+=1
+            job.checkpoint(progress)
+        with patch("library_sync.apply_folders",side_effect=finish_one) as apply:
+            for i in range(2):
+                self.job.pipeline_continue=self.job.continue_ready=False
+                self.assertFalse(transferable(p))
+                parent.folder_slice(self.job,p,pending,20)
+                self.assertTrue(self.job.pipeline_continue and self.job.continue_ready)
+            self.assertEqual(apply.call_count,2)
+        self.assertEqual(self.job.progress()["sync"],before)
+        self.assertTrue(transferable(self.job.progress()))
+        self.assertEqual(pending,saved)
+        roll_window(self.job,self.job.progress(),sync.close_results)
+        self.assertEqual(self.job.progress()["pipeline"],p["pipeline"])
+        self.assertEqual(self.job.progress()["sync"]["page"],1)
+
+    def test_idle_folder_pass_requires_the_exact_initial_delay_and_an_eligible_window(self):
+        pending=self.idle_sections()
+        data=pending[-1]
+        p=self.progress
+        self.assertTrue(settling_sections(self.job,p,pending,370))
+        self.assertFalse(settling_sections(self.job,p,pending,371))
+        self.assertFalse(settling_sections(self.job,p,pending[:-1],100))
+        for changes in (dict(step="prepared"),dict(key="other"),dict(sectionLock=dict(count=1)),
+                        dict(due=100),dict(due=470),dict(sectionReadyAt=390),dict(sectionReadyAt=0),dict(attempts=1),
+                        dict(error="unknown"),dict(limited="HTTP429"),dict(serviceClock={"ambiguous":True})):
+            with patch.dict(data,changes):
+                self.assertFalse(settling_sections(self.job,p,pending,100),changes)
+        for record,change in ((self.job.transfer_limits,dict(trustImport=False)),
+                              (p["batch"],dict(seals=2)),(p["batch"],dict(removed=["old"])),
+                              (p["batch"],dict(aheadreason="overlap")),
+                              (p["outcomes"]["8"],dict(retrying=True)),
+                              (data["local"]["package"]["import"],dict(phase="submitted")),
+                              (data["local"]["batch"]["documents"][0],dict(path="alias.onetoc2"))):
+            with patch.dict(record,change):
+                self.assertFalse(settling_sections(self.job,p,pending,100),change)
+
+    @patch("pipeline_parent.time",return_value=100)
+    def test_only_durable_unpaused_folder_progress_requests_another_pass(self,*_):
+        pending=self.idle_sections()
+        def pause(job,progress,*args):
+            progress["batch"]["processed"]+=1
+            job.destination_paused=True
+        with patch("library_sync.apply_folders",return_value=False):
+            parent.folder_slice(self.job,self.progress,pending,20)
+        with patch("library_sync.apply_folders",side_effect=pause):
+            parent.folder_slice(self.job,self.progress,pending,20)
+        self.assertNotIn("pipeline_continue",vars(self.job))
+        self.assertNotIn("continue_ready",vars(self.job))
 
     def test_roll_preserves_totals_links_assignments_and_history_exclusions_after_crash(self):
         job,p=self.job,self.progress

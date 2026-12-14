@@ -2,14 +2,14 @@
 from pipeline_buffer import MAX_SEALS
 
 
-def transferable(progress):
-    """Keep ambiguous selections and unfinished folder writes on the normal path."""
+def _can_keep_assignments(progress):
+    """Prove that a future window can retain its unfinished assignments."""
     cursor=progress["sync"]
     batch=progress.get("batch",{})
     if (cursor.get("mode")!="current" or "end" in cursor or not progress.get("pipeline")
             or "package" in progress or "adopted" in progress or "review" not in cursor
             or not batch.get("next") or "end" in batch or batch.get("aheadreason")
-            or batch.get("removed") or batch.get("processed",0)!=len(batch["folders"])
+            or batch.get("removed")
             or len(batch["documents"])<6500):
         return False
     seals=batch.get("seals",0)
@@ -36,6 +36,36 @@ def transferable(progress):
                 or ("evidence" not in result and (child.get("phase")!="verified" or child.get("cleaned")!="yes"))):
             return False
     return True
+
+
+def transferable(progress):
+    """Never close a result window before all its folder writes have finished."""
+    batch=progress.get("batch",{})
+    return batch.get("processed",0)==len(batch.get("folders",())) and _can_keep_assignments(progress)
+
+
+def settling_sections(job,progress,pending,now):
+    """Use only the original, proven, idle interval before first section readback."""
+    from section_lock import initial_delay
+    if (not pending or len(progress.get("pipeline",()))!=len(pending)
+            or vars(job).get("transfer_limits",{}).get("trustImport") is not True):
+        return False
+    for data,group in zip(pending,progress["pipeline"],strict=True):
+        ready=data.get("sectionReadyAt")
+        due=data.get("due")
+        if (data["step"]!="readback" or data.get("key")!=group["child"]
+                or data.get("error") or data.get("limited")
+                or data.get("attempts") or data.get("pollFault")
+                or type(ready) not in (int,float) or type(due) not in (int,float)
+                or not now+30<=ready or not now+30<=due or not abs(ready-due)<=1):
+            return False
+        # Reconstruct the original delay on a scratch record. Never extend a
+        # hold, reuse a later lock retry or treat a receipt as a publication.
+        check=dict(data)
+        if (data["local"]["package"]["ids"]!=group["ids"]
+                or not initial_delay(job,check,data["local"],now) or check["sectionReadyAt"]!=ready):
+            return False
+    return _can_keep_assignments(progress)
 
 
 def roll_window(job,progress,close_results):
