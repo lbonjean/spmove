@@ -19,7 +19,7 @@ class Reader:
         from source_inventory import version_pages
         yield from version_pages(self,url)
 
-    def metadata(self, url, *, page_sample=None):
+    def metadata(self, url, *, page_totals=None):
         if not url.startswith(GRAPH + "/"):
             raise ValueError("Unexpected Graph URL")
         if not hasattr(self.thread, "connection"):
@@ -36,9 +36,8 @@ class Reader:
             pressure.check()
         try:
             headers={"Authorization":"Bearer "+self.source.token, "User-Agent":TRANSFER_AGENT}
-            if page_sample is not None:
-                from mail_page import request_headers
-                headers.update(request_headers(page_sample))
+            if page_totals is not None:
+                headers["Accept-Encoding"]="gzip"
                 started=perf_counter_ns()
             connection.request("GET", url.removeprefix("https://graph.microsoft.com"),
                                headers=headers)
@@ -49,11 +48,11 @@ class Reader:
                     connection.close()
                     # Never follow redirects or expose response bodies in telemetry.
                     raise HTTPError(GRAPH, response.status, "Metadata read failed", response.headers, None)
-                if page_sample is None:
+                if page_totals is None:
                     result=json.loads(response.read())
                 else:
                     from mail_page import read_page
-                    result=read_page(response,page_sample,started)
+                    result=read_page(response,page_totals,started)
                 self.thread.last_read=monotonic()
                 return result
         except HTTPError:

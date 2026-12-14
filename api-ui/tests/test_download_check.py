@@ -404,7 +404,7 @@ class DownloadCheckTests(TestCase):
     def test_large_mail_parent_preserves_two_complete_listings_and_dispatch_observation(self):
         self.check_mail_listings(100,11867,12)
 
-    def test_page_encoding_measurement_only_applies_to_the_large_mail_projection(self):
+    def test_compression_only_applies_to_the_eligible_large_mail_projection(self):
         from graph_metadata import Reader
         from mail_page import PageReader
         self.mail_package()

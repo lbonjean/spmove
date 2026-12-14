@@ -124,7 +124,12 @@ def grouped(reader,members,progress,*,after_download=False,observations=None,pro
         if limit<=0 or not all(type(count) is int and len(expected)<=count<=PAGE_SIZE*limit for count in counts):
             continue
         sizes={k:rows[k]["versions"][0]["bytes"] for k in expected} if after_download else None
-        checked.update(matches(reader,drive,parent,expected,limit,stats,sizes,observations))
+        listing=reader
+        if trusted and pages>NORMAL_PAGES and all(large_mail(rows[k]) for k in expected):
+            from mail_page import large_listing
+            stage="postDownloadPages" if after_download else "preDispatchPages"
+            listing=large_listing(reader,progress["package"],stage)
+        checked.update(matches(listing,drive,parent,expected,limit,stats,sizes,observations))
     stats["matched"]=len(checked)
     if after_download:
         totals=progress["package"].setdefault("downloadcheck",dict(requests=0,matched=0))
