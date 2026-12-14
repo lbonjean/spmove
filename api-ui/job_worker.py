@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
+import logging
 import os
 import urllib.error
 from threading import Event, Thread
@@ -14,6 +15,8 @@ from azure.storage.blob import BlobServiceClient
 
 from trial_import import Trial, TrialError
 from inventory_cancel import INVENTORY, InventoryCancelled, cancellation_check
+import job_control
+import job_gate
 
 
 @contextmanager
@@ -27,8 +30,8 @@ def clients(*, stage=None):
             yield blobs, credential
 
 
-ACTIVE = ("requested", "preparing", "dispatching", "submitted", "inventory-requested", "inventorying")
-TERMINAL = ("verified", "mismatch", "failed", "indeterminate", "completed")
+ACTIVE = job_control.ACTIVE
+TERMINAL = (*job_control.FINAL, "indeterminate", "stopped")
 
 
 def recheck_inventory(state):
@@ -93,6 +96,46 @@ def history_progress(state):
     return sum(int(state.get(key) or 0) for key in ("created","updated","skipped","scannedfolders"))
 
 
+def should_dispatch(blobs, metadata: dict, *, decision=None) -> bool:
+    """Keep repair and admitted imports schedulable across a restart or UI rollback."""
+    import pilot_check
+    import retired_stage
+    import sync_recovery
+    try:
+        state = job_control.control_state(metadata)
+        phase = state.get("phase")
+        child = state.get("kind") == "library-document"
+        maintenance = (state.get("parserrestore") == "pending" or sync_recovery.due(state)
+                       or retired_stage.due(state) or pilot_check.due(state) or recheck_inventory(state)
+                       or cleanup_due(state, datetime.now(timezone.utc)))
+        if not maintenance and phase not in ACTIVE:
+            if child or (decision is not None and decision.get("status") not in ("stopping", "completing")):
+                return False
+            if phase not in (*TERMINAL, "preview", "review", "cancelled"):
+                return False
+        gate = job_gate.Gate(blobs, state)
+        status = gate.value["status"]
+        if child:
+            if status == "stopping":
+                from job_stop import submitted_child
+                return submitted_child(blobs, state, gate.state)
+            return (phase in ACTIVE and status == "open" and gate.state["phase"] in ("requested", "preparing")
+                    or maintenance and phase in TERMINAL and status != "review")
+        if status in ("stopping", "completing"):
+            return True
+        if gate.value["stop"]:
+            return status == "stopped" and cleanup_due(state, datetime.now(timezone.utc))
+        if status == "review":
+            return bool(not gate.value["pending"] and (
+                state.get("parserrestore") == "pending" or sync_recovery.due(state) or pilot_check.due(state)))
+        if phase in ACTIVE:
+            return status == "open"
+        return bool(maintenance and not gate.value["pending"])
+    except (job_control.Unavailable, KeyError, ValueError, TypeError):
+        logging.warning("A job is blocked until its parent decision is verified.")
+        return False
+
+
 def run_job(job_id):
     with clients() as (blobs, credential):
         control = blobs.get_container_client("spmove-job-" + str(UUID(job_id)))
@@ -116,7 +159,28 @@ def run_job(job_id):
         thread.start()
         try:
             props = control_properties(blobs,control)
-            state = props.metadata
+            state = job_control.control_state(props.metadata)
+            if state.get("job") != str(UUID(job_id)):
+                raise job_control.Unavailable
+            gate = job_gate.Gate(blobs, state)
+            child = gate.kind == "child"
+            status = gate.value["status"]
+            if child and state["phase"] in ACTIVE:
+                if status == "stopping":
+                    from job_stop import submitted_child
+                    if not submitted_child(blobs, state, gate.state):
+                        return
+                elif status != "open" or gate.state["phase"] not in ("requested", "preparing"):
+                    return
+            elif state["phase"] in ACTIVE and status not in ("open", "stopping", "completing"):
+                return
+            if state["phase"] in ACTIVE and state.get("controlformat") != "1":
+                # The first compatible lease fences earlier consumers before
+                # reading a source page or touching a destination.
+                control.set_container_metadata(job_control.control_record(state), lease=lease, etag=props.etag,
+                                               match_condition=MatchConditions.IfNotModified)
+                props = control_properties(blobs, control)
+                state = job_control.control_state(props.metadata)
             if state.get("kind") == "library":
                 from library_job import LibraryJob
                 trial = LibraryJob(state, blobs, credential)
@@ -128,6 +192,7 @@ def run_job(job_id):
                     raise ResourceModifiedError("Job lease lost")
 
             trial.guard = guard
+            guard.job_gate = gate
             from copy_pressure import CoordinatorPressure, Pressure, choose, width
             from copy_timing import Delivery
             delivery = None
@@ -140,7 +205,7 @@ def run_job(job_id):
                 guard()
                 if phase == "preview":
                     trial.check_cancel(force=True)
-                if phase in TERMINAL and not state.get("ended"):
+                if phase in (*TERMINAL, "review", "cancelled") and not state.get("ended"):
                     values["ended"] = datetime.now(timezone.utc).isoformat()
                 if isinstance(pressure,CoordinatorPressure) and pressure.signals:
                     values["parentpressure"]=dict(pressure.signals)
@@ -150,6 +215,26 @@ def run_job(job_id):
                     values.update(limited="quota",parallel=str(max(1,width(state)//2)))
                 if delivery is not None:
                     values.update(delivery.snapshot())
+                if phase == "completed" and not values.get("pipelinestages"):
+                    values.update(importactive="0", importwaiting="0")
+                    if gate.value["pending"] and gate.refresh()["pending"]:
+                        phase = "review"
+                        values.update(error="ImportConfirmationRequired", remaining="unknown")
+                if gate.kind in ("single", "child") and phase in ("verified", "mismatch", "failed"):
+                    gate.release(state["job"])
+                closing = (not child and phase in (*TERMINAL, "review", "cancelled")
+                           and (gate.value["status"] in ("open", "stopping", "completing")
+                                or gate.value["status"] == "review" and state.get("parserrestore") == "pending"
+                                and values.get("parserrestore") == "done" and phase in job_control.FINAL))
+                if closing:
+                    try:
+                        gate.completing(phase, changes=values)
+                    except job_control.Stopping:
+                        if gate.kind != "single" or phase not in ("verified", "mismatch", "failed", "indeterminate"):
+                            raise
+                        from job_stop import single_result
+                        phase, values = single_result(phase, values)
+                        gate.completing(phase, changes=values)
                 state = dict(state, phase=phase, **values)
                 if state.get("kind")=="library" and state.get("sync") and phase in ("preparing","completed"):
                     from publication_rate import record
@@ -161,21 +246,57 @@ def run_job(job_id):
                             pass
                     record(state,int(datetime.now(timezone.utc).timestamp()))
                 compact_metadata(state)
-                control.set_container_metadata(state, lease=lease, etag=props.etag,
+                control.set_container_metadata(job_control.control_record(state), lease=lease, etag=props.etag,
                                                match_condition=MatchConditions.IfNotModified)
                 props = control_properties(blobs,control)
                 # A rejected cursor has no in-flight import and must not prevent a new full pass.
                 cursor_rejected = (state.get("sync") and phase == "failed" and state.get("error") in
                                    ("FullSyncRequired", "DeltaExpiredFullSyncRequired", "InvalidDeltaLink",
                                     "IncompleteDelta", "DeltaCheckpointChanged"))
-                if (state.get("parserrestore") != "pending" and "audit" not in values
-                        and (phase in ("verified", "mismatch", "completed") or cursor_rejected)
+                service_ended = (gate.kind == "single" and phase == "failed" and state.get("importid")
+                                 and state.get("operation") == "migration-service"
+                                 and state.get("error") in ("FatalError", "ImportErrors"))
+                if (not gate.value["pending"] and not job_control.unresolved(state) and "audit" not in values
+                        and (phase in ("verified", "mismatch", "completed", "stopped", "cancelled")
+                             or cursor_rejected or service_ended)
                         and state.get("destdrive") and state.get("kind") != "library-document"):
                     from library_job import release_destination
                     release_destination(blobs, state)
+                if closing:
+                    gate.completed(state)
+                if not child:
+                    from job_overview import publish_progress
+                    publish_progress(blobs, props)
+
+            def settle():
+                from job_stop import settle_parent
+                gate.settling = True
+                # Trial already decoded the stored file name at construction.
+                trial.state.update({k: v for k, v in state.items() if k != "file"})
+                settle_parent(trial, state, gate, save)
+
+            if not child and status == "completing":
+                # Completion already won. Only replay its final obligations.
+                result = gate.value["result"]
+                if result["promote"]:
+                    from library_sync import finish
+                    finish(trial, trial.progress(), save)
+                else:
+                    save(result["phase"], **result["changes"])
+                return
+            if not child and status == "stopping":
+                settle()
+                return
+            if gate.value["stop"] and not (child and state["phase"] == "submitted"):
+                if status != "stopped" or not cleanup_due(state, datetime.now(timezone.utc)):
+                    return
+            if status == "review" and (child or gate.value["stop"] or gate.value["pending"]):
+                return
 
             if state.get("parserrestore") == "pending" and state["phase"] in TERMINAL:
                 from parser_trial import parser
+                if not job_control._claimed(blobs, state):
+                    return
                 parser(trial, False)
                 save(state["phase"],parserrestore="done")
                 return
@@ -190,7 +311,7 @@ def run_job(job_id):
                 save(state["phase"], **details)
                 return
             import retired_stage
-            if retired_stage.due(state):
+            if status == "final" and retired_stage.due(state):
                 try:
                     result = retired_stage.recycle(trial)
                 except (TrialError, ValueError, KeyError, OSError):
@@ -209,7 +330,10 @@ def run_job(job_id):
                                    auditerror=error.code if isinstance(error, TrialError) else type(error).__name__)
                 save(state["phase"], **details)
                 return
-            if recheck_inventory(state):
+            if status == "review":
+                # Retain all private evidence until a verified recovery decision.
+                return
+            if status == "open" and recheck_inventory(state):
                 selection = trial.saved("library-tree.json")
                 save("inventorying", revisionrecheck="list-version", stage="versions", error="", retries="0",
                      ended="", retryafter="", available=str(selection["available"]),
@@ -220,7 +344,14 @@ def run_job(job_id):
             if phase == "cancelled":
                 return
             if state.get("kind") == "library" and phase in INVENTORY:
-                trial.check_cancel = cancellation_check(blobs, job_id)
+                legacy_check = cancellation_check(blobs, job_id)
+                def check_cancel(force=False):
+                    legacy_check(force)
+                    try:
+                        gate.check(force)
+                    except job_control.Stopping:
+                        raise InventoryCancelled from None
+                trial.check_cancel = check_cancel
                 try:
                     trial.check_cancel()
                 except InventoryCancelled:
@@ -247,6 +378,8 @@ def run_job(job_id):
                 save(phase, cleaned="yes")
                 return
             try:
+                if phase in ACTIVE and not child and phase not in ("submitted", "dispatching"):
+                    gate.check(force=True)
                 if state.get("kind") == "library":
                     initial_count = int(state.get("created") or 0)
                     history = phase in ACTIVE and state.get("sync") == "history"
@@ -289,8 +422,10 @@ def run_job(job_id):
                             and state["phase"] == "preparing" and not state.get("packagephase")
                             and not state.get("retryafter") and not state.get("limited")
                             and not pressure.status and (not pressure.low or ready_notice) and not lost.is_set()):
+                        gate.check(force=True)
                         return True
                 elif phase in ("requested", "preparing"):
+                    gate.abandon_unsent(state)
                     save("preparing")
                     trial.submit(save)
                 elif phase == "submitted":
@@ -299,9 +434,18 @@ def run_job(job_id):
                     trial.read_back(save, recovering=True)
             except InventoryCancelled:
                 save("cancelled", retryafter="", ended=datetime.now(timezone.utc).isoformat())
+            except job_control.Stopping:
+                if not child and gate.refresh()["status"] == "stopping":
+                    settle()
+            except (job_control.Conflict, job_control.Unavailable):
+                raise
             except ResourceModifiedError:
                 raise
             except Exception as error:
+                if gate.value["status"] == "completing":
+                    # A lost acknowledgement must not overwrite the winning
+                    # result with an unrelated error or repeat its transfer.
+                    raise
                 code = error.code if isinstance(error, TrialError) else type(error).__name__
                 if isinstance(error, ValueError) and str(error) in {
                     "IncompleteEnumeration", "InvalidLibraryPath", "AmbiguousLibraryContents",
@@ -349,6 +493,8 @@ def run_job(job_id):
                         save(state["phase"], retries=str(attempts), operation=trial.operation, lastretry=code)
                     else:
                         save("failed", operation=trial.operation, error=str(code))
+        except (job_control.Unavailable, job_control.Conflict):
+            logging.warning("Job processing deferred until its parent decision can be verified.")
         finally:
             done.set()
             thread.join()

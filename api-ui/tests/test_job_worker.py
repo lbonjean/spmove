@@ -6,6 +6,8 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from azure.core.exceptions import HttpResponseError
+from control_fixture import enroll
+from test_library_copy import Blobs
 from job_worker import run_job
 
 
@@ -40,9 +42,12 @@ class DeliveryTests(unittest.TestCase):
             def set_container_metadata(self, values, **kwargs):
                 self.state = values.copy()
         control = Control()
+        blobs = Blobs()
+        enroll(self,blobs,control.state)
+        blobs.controls["spmove-job-"+job] = control
         @contextmanager
         def clients():
-            yield SimpleNamespace(get_container_client=lambda name: control), object()
+            yield blobs, object()
         calls = []
         def submit(trial, save):
             calls.append(trial.job)

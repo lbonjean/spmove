@@ -80,9 +80,12 @@ class SourceGraph:
         reader.token = self.token
         reader._validated_drive = getattr(self,"_validated_drive",None)
         reader.pressure = getattr(self,"pressure",None)
+        reader.read_boundary = getattr(self, "read_boundary", None)
         return reader
 
     def open(self, url, offset=0, *, length_probe=False, interval=None):
+        if boundary := getattr(self, "read_boundary", None):
+            boundary()
         if not url.startswith(GRAPH + "/"):
             raise ValueError("Unexpected Graph URL")
         request = urllib.request.Request(url)
@@ -336,8 +339,11 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
         versions = list(islice(stream, 1)) if mode == "current" else list(stream)
     if not versions or len({v["id"] for v in versions}) != len(versions):
         raise ValueError("Missing or duplicate source revisions")
+    boundary = getattr(graph, "read_boundary", None)
     rows = []
     for index, version in enumerate(versions):
+        if boundary:
+            boundary()
         label = version["id"]
         if index == 0 and version["size"] != before["size"]:
             raise RevisionSizeMismatch(before_content=True)
@@ -373,6 +379,8 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
         small=trusted_source and version["size"]<=4*source_ranges.MIB
         with (source_ranges.open_small(graph,url,version["size"]) if small else graph.open(url)) as content:
             while chunk := content.read(1024 * 1024):
+                if boundary and current_blocks is None:
+                    boundary()
                 if digest is not None:
                     digest.update(chunk)
                 size += len(chunk)

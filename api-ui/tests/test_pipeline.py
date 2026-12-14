@@ -10,6 +10,7 @@ import pipeline_steps as steps
 import pipeline_store as store
 import pipeline_worker as worker
 from copy_pressure import Pressure
+from control_fixture import enroll
 from library_job import LibraryJob,claim_destination
 from library_package import Package
 from library_sync import start
@@ -34,6 +35,7 @@ class PipelineTests(TestCase):
         self.progress=dict(sync=start(self.job),outcomes={},folders={"":{"id":"root"}},warnings={},
                            batch=dict(documents=self.rows,folders=[],removed=[]))
         self.blobs.create_container("spmove-job-"+self.uid,metadata=state)
+        enroll(self,self.blobs,state)
         claim_destination(self.blobs,state)
         self.save=Mock()
 
@@ -3551,7 +3553,7 @@ class VerificationProgressTests(TestCase):
     def test_only_selected_verification_members_contribute_and_diagnostics_stay_private(self):
         import pipeline_buffer
         from job_worker import compact_metadata
-        from operator_api import verification_counts,flow_pause
+        from job_summary import verification_counts,flow_pause
         local=dict(package=dict(ids=[1,2,3]),outcomes={
             1:{"import":{"phase":"verified"},"outcome":"created"},
             2:{"import":{"phase":"mismatch"}},

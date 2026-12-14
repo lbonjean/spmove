@@ -513,6 +513,7 @@ def outstanding(progress,imported):
 
 def extend(job,progress,pending=()):
     from library_sync import resolve_page
+    from job_gate import check
     batch=progress["batch"]
     if (job.state.get("sync")!="current" or vars(job).get("download_paused")
             or "next" not in batch or batch.get("aheadreason")
@@ -520,6 +521,7 @@ def extend(job,progress,pending=()):
         return False
     if len(batch["documents"])>=2000 and outstanding(progress,completed_imports(pending))>=2000:
         return False
+    check(job, force=True)
     reader=copy(job)
     reader.checkpoint=lambda _: None
     reader.lookahead=True
@@ -671,6 +673,8 @@ def readback_ready(data,now):
 def release(job,pending,limit,verify_limit=2,*,progress=None):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     from staging_allocation import Admission
+    from job_gate import check
+    check(job, force=True)
     allocation=Admission(job,pending,backlog=progress)
     parent_progress=progress
     if len(pending)>=MAX_PACKAGES or any(d["step"] in ("download","package") for d in pending):
@@ -716,6 +720,8 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             current=store.read(blob)
             if current["step"]!=stage:
                 continue
+            if stage != "readback":
+                check(job, force=True)
             if stage=="prepared" and current["key"]!=data["key"]:
                 raise TrialError("PackageIdentityMismatch")
             if stage=="readback":

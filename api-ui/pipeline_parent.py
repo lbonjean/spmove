@@ -6,6 +6,7 @@ from uuid import UUID
 from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
 
 import library_package
+import job_gate
 from copy_timing import timed
 import history_packages
 import import_clock
@@ -196,6 +197,7 @@ def plan(job,progress,rows):
     if (not getattr(job,"pipeline_enabled",False) or "package" in progress or "pipeline" in progress
             or not rows or job.state.get("limited")):
         return False
+    job_gate.check(job)
     if rows[0].get("serial"):
         if not can_split(job,rows[0]) or rows[0]["id"] in progress["outcomes"]:
             return False
@@ -300,6 +302,7 @@ def reserve_ordinary(pending):
 def refill(job,progress,*,look_ahead=False,pending=()):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
     from library_sync import ensure_folder
+    job_gate.check(job, force=True)
     if any("upgrades" in group for group in progress["pipeline"]):
         return False
     prepared=duplicates=unprepared=oversize=0
@@ -599,6 +602,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
     from library_document import retain
+    job_gate.check(job, force=True)
     started=monotonic()
     first_pass=deadline is None
     if first_pass:
@@ -651,6 +655,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         from package_continuation import withhold_failed_status
         withhold_failed_status(job,progress,states)
     stages=",".join(d["step"] for d in states)
+    job_gate.release(job, *(d["key"] for d in states if d["step"] in ("done", "staged")))
     import_clock.record(progress["sync"],states)
     signals=[d["limited"] for d in states if d.get("limited")]
     until=store.deadline(job)
@@ -748,6 +753,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             buffer.release(job,pending,limit,verify_limit,progress=progress)
         # Notify new work before spending time resolving another page.
         notified=progress.setdefault("notified",{})
+        job_gate.check(job, force=True)
         for data in pending:
             stage,key=data["step"],data["key"]
             if stage in store.STAGES and data["due"]<=time() and (key,stage) not in busy:

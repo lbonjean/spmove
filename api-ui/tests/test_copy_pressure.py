@@ -7,6 +7,7 @@ from urllib.error import HTTPError
 from uuid import uuid4
 
 from copy_pressure import choose, width, CoordinatorPressure, Pressure
+from control_fixture import enroll
 from job_worker import run_job
 from library_job import LibraryJob
 from test_library_copy import Blobs
@@ -56,6 +57,7 @@ class PressureTests(TestCase):
             state=dict(sync="current",phase="preparing",kind="library",job=str(uuid4()),
                        site="https://target.sharepoint.com/sites/test",parallel="8",created="7")
             blobs=Blobs()
+            enroll(self,blobs,state)
             blobs.create_container("spmove-job-"+state["job"],metadata=state)
             @contextmanager
             def clients():
@@ -88,6 +90,7 @@ class PressureTests(TestCase):
             state=dict(sync="current",phase="preparing",kind="library",job=str(uuid4()),
                        site="https://target.sharepoint.com/sites/test",parallel="8",created="7")
             blobs=Blobs()
+            enroll(self,blobs,state)
             blobs.create_container("spmove-job-"+state["job"],metadata=state)
             @contextmanager
             def clients():
@@ -183,6 +186,7 @@ class PressureTests(TestCase):
                 state=dict(sync="current",phase="preparing",kind="library",job=str(uuid4()),
                            site="https://target.sharepoint.com/sites/test",parallel="8",created="7")
                 blobs=Blobs()
+                enroll(self,blobs,state)
                 blobs.create_container("spmove-job-"+state["job"],metadata=state)
                 @contextmanager
                 def clients():

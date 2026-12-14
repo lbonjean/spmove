@@ -5,6 +5,7 @@ from urllib.error import HTTPError, URLError
 
 from source_inventory import inventory
 from copy_timing import timed
+import job_gate
 
 MAX_BYTES = 16 * 1024 * 1024
 MAX_FILE = 1024 * 1024
@@ -47,9 +48,11 @@ def read_ahead(job, progress, seconds):
             break
     if not chosen:
         return
+    job_gate.check(job, force=True)
     source = job.source()
     site,drive = job.state["sourcesite"],job.state["sourcedrive"]
     def read(row):
+        job_gate.check(job)
         buffer = {"remaining":row["versions"][0]["bytes"],"payloads":{}}
         try:
             result = inventory(source.independent_reader(),site,drive,row["id"],mode="current",

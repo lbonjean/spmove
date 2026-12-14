@@ -114,6 +114,23 @@ def _valid_event(value: dict, event: dict) -> bool:
             and type(event.get("revision")) is int and 0 < event["revision"] <= value["revision"])
 
 
+def _valid_result(value: dict) -> bool:
+    if value["status"] != "completing":
+        return "result" not in value
+    result = value["result"]
+    immutable = {"job", "parent", "kind", "instance", "phase", "controlformat", "submitter", "upn", "site",
+                 "sourcetenant", "desttenant", "sourceclient", "destclient", "sourcesite", "destsite",
+                 "sourcedrive", "destdrive", "sync", "sourceitem", "importid"}
+    return (isinstance(result, dict) and set(result) == {"phase", "promote", "changes"}
+            and result["phase"] in (*FINAL, *STOPPED, "indeterminate", "review")
+            and (not value["stop"] or result["phase"] in (*STOPPED, "review"))
+            and (not value["pending"] or result["phase"] in ("failed", "review", "indeterminate"))
+            and type(result["promote"]) is bool
+            and (not result["promote"] or result["phase"] == "completed" and not result["changes"])
+            and isinstance(result["changes"], dict)
+            and not immutable.intersection(k.casefold() for k in result["changes"]))
+
+
 def _validate(binding: dict, value: dict) -> None:
     try:
         status = value["status"]
@@ -122,12 +139,16 @@ def _validate(binding: dict, value: dict) -> None:
                 or status not in STATUSES or type(value["revision"]) is not int or value["revision"] < 0
                 or type(value["archived"]) is not bool or not isinstance(value["pending"], dict)
                 or (value["archived"] and status not in (*STOPPED, "final"))
-                or (status in ("final", *STOPPED, "completing") and value["pending"])
-                or (status == "completing") != isinstance(value.get("result"), dict)
+                or (status in ("final", *STOPPED) and value["pending"])
+                or not _valid_result(value)
+                or ("confirmed" in value and value["confirmed"] not in ("history", "current"))
                 or (status == "stopping" and not stop)
                 or (stop is not None and (not _valid_event(value, stop) or stop["action"] not in ("stop", "cancel")
                                           or status in ("open", "final")))
-                or (audit is not None and not _valid_event(value, audit))
+                or (audit is not None and (not _valid_event(value, audit)
+                                           or audit["action"] in ("stop", "cancel") and audit != stop
+                                           or audit["action"] == "archive" and not value["archived"]
+                                           or audit["action"] == "unarchive" and value["archived"]))
                 or any(str(UUID(key)) != key or kind not in ("single", "child", "inline", "pipeline", "write")
                        for key, kind in value["pending"].items())):
             raise Unavailable
@@ -197,20 +218,28 @@ def flush(blobs, state: dict) -> dict:
 
 
 def _claimed(blobs, state: dict) -> bool:
-    if not state.get("destdrive") or not state.get("desttenant"):
+    if not state.get("destdrive"):
         return False
+    if not state.get("desttenant"):
+        state = dict(state, desttenant=_binding(state)["tenant"])
     from library_job import claim_key
     try:
         owner = _json(blobs.get_blob_client("jobs", claim_key(state)).download_blob())
     except ResourceNotFoundError:
         return False
-    if not owner.get("job"):
-        raise Unavailable
+    try:
+        if str(UUID(owner["job"])) != owner["job"]:
+            raise Unavailable
+    except (ValueError, KeyError, TypeError, AttributeError):
+        raise Unavailable from None
     return owner["job"] == state["job"]
 
 
 def unresolved(state: dict) -> bool:
     return bool(state.get("parserrestore") == "pending" or state.get("phase") in ("indeterminate", "review")
+                or (state.get("phase") == "failed" and (
+                    (state.get("importid") and state.get("operation") != "migration-service")
+                    or state.get("pipelinestages") or state.get("packagephase")))
                 or state.get("packagephase") in ("submitted", "dispatching", "imported", "indeterminate")
                 or set((state.get("pipelinestages") or "").split(",")).intersection(
                     ("status", "import", "readback", "verify", "uncertain"))
@@ -222,6 +251,10 @@ def _initial_status(blobs, state: dict) -> str:
     from job_worker import recheck_inventory
     from package_continuation import eligible, status_eligible
     phase = state.get("phase")
+    if phase == "preview":
+        from inventory_cancel import requested
+        if requested(blobs, state["job"]):
+            return "cancelled"
     if phase in (*ACTIVE, "preview") or recheck_inventory(state):
         return "open"
     if phase in (*FINAL, *STOPPED) and not (unresolved(state) or eligible(state) or status_eligible(state)
@@ -238,6 +271,8 @@ def initialize(blobs, state: dict) -> dict:
     try:
         value, _ = _read(blob, binding)
     except ResourceNotFoundError:
+        if state.get("controlformat"):
+            raise Unavailable from None
         try:
             marker.download_blob()
         except ResourceNotFoundError:
@@ -255,10 +290,25 @@ def initialize(blobs, state: dict) -> dict:
             raise Unavailable
     except ResourceNotFoundError:
         _write_once(marker, binding)
+    if (value["status"] == "open" and not value["revision"] and not state.get("controlformat")
+            and state.get("phase") in (*FINAL, *STOPPED, "indeterminate")):
+        # A previous release could finish between inventory and cutover.
+        # Only reconcile the untouched enrollment of an unprotected parent.
+        def finish_legacy(current):
+            if current["status"] != "open" or current["revision"] or current["pending"]:
+                return False
+            status = _initial_status(blobs, state)
+            if status == "open":
+                return False
+            current.update(status=status, revision=1)
+            return True
+        value = _change(blobs, state, finish_legacy)
     return flush(blobs, state) if value["audit"] else value
 
 
 def phase(state: dict, control: dict) -> str:
+    if control["status"] == "completing" and control["stop"]:
+        return "stopping"
     if control["status"] in ("stopping", *STOPPED, "review"):
         return control["status"]
     return state["phase"]
@@ -298,6 +348,47 @@ def _protect(blobs, state: dict) -> None:
         raise
 
 
+def linked_child(parent: dict, child: dict) -> bool:
+    return (parent.get("kind") == "library" and child.get("kind") == "library-document"
+            and child.get("parent") == parent.get("job")
+            and all(child.get(field) == parent.get(field) for field in
+                    ("submitter", "site", "sourcetenant", "desttenant", "sourcedrive", "destdrive",
+                     "sourcesite", "destsite", "sourceclient", "destclient")))
+
+
+def _protect_legacy_children(blobs, state: dict) -> None:
+    """An old non-inline copy may have a separate, independently leased document."""
+    if state.get("kind") != "library" or state.get("sync") or state["phase"] not in ("requested", "preparing"):
+        return
+    from job_worker import control_properties
+    from library_job import read_progress
+    try:
+        progress, _ = read_progress(blobs, state["job"])
+        if progress.get("inline"):
+            return
+        for item in progress.get("outcomes", {}).values():
+            if not item.get("child") or item.get("import") or item.get("outcome") not in (None, "failed"):
+                continue
+            key = str(UUID(item["child"]))
+            container = blobs.get_container_client("spmove-job-" + key)
+            try:
+                props = control_properties(blobs, container)
+            except ResourceNotFoundError:
+                continue
+            child = control_state(props.metadata)
+            if not linked_child(state, child) or child.get("job") != key:
+                raise Unavailable
+            if child["phase"] in ACTIVE and child.get("controlformat") != "1":
+                container.set_container_metadata(control_record(child), etag=props.etag,
+                                                 match_condition=MatchConditions.IfNotModified)
+    except HttpResponseError as error:
+        if error.status_code in (409, 412) or isinstance(error, ResourceModifiedError):
+            raise Conflict from None
+        raise
+    except (ValueError, KeyError, TypeError, AttributeError, OSError):
+        raise Unavailable from None
+
+
 def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: int) -> dict:
     """The API supplies an authorized actor and the actual, freshly read parent."""
     if not enabled():
@@ -320,6 +411,14 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
         except ResourceNotFoundError:
             previous = None
         if previous is not None:
+            if type(previous.get("revision")) is int and previous["revision"] > value["revision"]:
+                # The matching decision and outbox overtook this read.
+                raise ResourceModifiedError("Concurrent job decision")
+            try:
+                if not _valid_event(value, previous) or previous["key"] != key:
+                    raise Unavailable
+            except (KeyError, AttributeError, TypeError, ValueError):
+                raise Unavailable from None
             if (previous.get("action") != action or previous.get("actor") != actor
                     or previous.get("job") != value["job"]
                     or (not stopping and value["archived"] != (action == "archive"))):
@@ -342,6 +441,7 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
         value.update(revision=event["revision"], audit=event)
         if stopping:
             _protect(blobs, state)
+            _protect_legacy_children(blobs, state)
             closed = (state["phase"] == "preview" and not value.get("confirmed")
                       and not value["pending"] and not _claimed(blobs, state))
             value.update(stop=event, status="cancelled" if closed else "stopping")
@@ -369,7 +469,8 @@ def confirm(blobs, state: dict) -> dict:
 def resume(blobs, state: dict) -> dict:
     """Called under the owner lease after checking the exact retained package evidence."""
     def apply(value):
-        if value["stop"] or value["archived"] or value["status"] not in ("review", "open"):
+        if (value["stop"] or value["archived"] or value["status"] not in ("review", "open")
+                or any(kind != "pipeline" for kind in value["pending"].values())):
             raise Conflict
         if value["status"] == "open":
             return False

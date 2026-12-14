@@ -11,5 +11,9 @@ def enroll(test, blobs, state, *, actions=True):
                           SPMOVE_JOB_ACTIONS="true" if actions else "false")
     settings.start()
     test.addCleanup(settings.stop)
+    if not hasattr(blobs, "list_containers"):
+        # Minimal unit fixtures have no summary index. The integrated Worker
+        # and upgrade tests use the full Store and exercise the real hook.
+        test.enterContext(patch("job_overview.publish_progress"))
     state.setdefault("submitter", str(uuid4()))
     return job_control.initialize(blobs, state)

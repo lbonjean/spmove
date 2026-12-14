@@ -1,6 +1,7 @@
 from unittest import TestCase
 from unittest.mock import patch
 from copy_timing import Delivery
+from control_fixture import enroll
 
 
 class DeliveryTests(TestCase):
@@ -81,6 +82,7 @@ class DeliveryTests(TestCase):
         blobs.create_container("spmove-job-"+uid,metadata=dict(job=uid,kind="library",sync=mode,
             phase="preparing",site="https://target.sharepoint.com/sites/test",created="5",parallel="10"))
         control=blobs.get_container_client("spmove-job-"+uid)
+        enroll(self,blobs,control.metadata)
         control.release=Mock()
         @contextmanager
         def clients():

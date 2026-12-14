@@ -47,7 +47,12 @@ class ControlTests(TestCase):
             with self.subTest(change=change), self.assertRaises(controls.Unavailable):
                 controls.load(self.blobs, dict(self.parent, **change))
         for change in (dict(version=True), dict(version=2), dict(archived=1), dict(pending=[]),
-                       dict(status="stopping"), dict(stop={}), dict(audit={}), dict(revision=False)):
+                       dict(status="stopping"), dict(stop={}), dict(audit={}), dict(revision=False),
+                       dict(confirmed=True), dict(result=None), dict(status="completing", result={}),
+                       dict(status="completing", result=dict(phase="completed", promote=False,
+                                                              changes={"Submitter": self.admin})),
+                       dict(status="completing", result=dict(phase="preparing", promote=False, changes={})),
+                       dict(status="completing", result=dict(phase="failed", promote=True, changes={}))):
             self.record.data = json.dumps(dict(first, **change)).encode()
             with self.subTest(change=change), self.assertRaises(controls.Unavailable):
                 controls.initialize(self.blobs, self.parent)
@@ -82,6 +87,39 @@ class ControlTests(TestCase):
         self.assertTrue(first["stop"]["at"])
         self.assertEqual(controls.phase(self.parent, first), "stopping")
         self.assertFalse(controls.can_archive(self.parent, first))
+
+    def test_decision_replay_that_overtakes_the_current_read_returns_the_winning_record(self):
+        self.create()
+        history = controls._history(self.blobs, self.job, self.key)
+        read = history.download_blob
+        competing = []
+
+        def race():
+            if not competing:
+                competing.append(True)
+                self.decide()
+            return read()
+
+        with patch.object(history, "download_blob", side_effect=race):
+            response = self.decide()
+        self.assertEqual(response["status"], "stopping")
+        self.assertEqual(response["revision"], 1)
+        self.assertEqual(self.events(), [response["stop"]])
+        history.data = json.dumps(dict(response["stop"], key=str(uuid4()))).encode()
+        with self.assertRaises(controls.Unavailable):
+            self.decide()
+
+    def test_legacy_completion_between_initialization_and_cutover_wins_once(self):
+        self.create()
+        self.parent["phase"] = "completed"
+        self.container.metadata = self.parent.copy()
+        final = controls.initialize(self.blobs, self.parent)
+        self.assertEqual(final["status"], "final")
+        self.assertEqual(self.decide(), final)
+        self.assertEqual(controls.initialize(self.blobs, self.parent), final)
+        self.assertEqual(self.container.metadata, self.parent)
+        self.assertEqual(self.record.etag, 2)
+        self.assertFalse(self.events())
 
     def test_lost_decision_response_and_lost_audit_response_remain_one_event(self):
         self.create(phase="completed")
@@ -134,6 +172,8 @@ class ControlTests(TestCase):
     def test_partial_or_uncertain_work_is_never_archivable(self):
         for changes in (dict(phase="preparing"), dict(phase="preview"), dict(phase="indeterminate"),
                         dict(phase="failed", parserrestore="pending"), dict(phase="failed", importactive="1"),
+                        dict(phase="failed", importid=str(uuid4())), dict(phase="failed", pipelinestages="prepared"),
+                        dict(phase="failed", packagephase="preparing"),
                         dict(phase="failed", pipelinestages="uncertain,prepared"),
                         dict(phase="completed", withheldslots="1"), dict(phase="failed", unconfirmed="1"),
                         dict(phase="failed", operation="source-revisions", error="IncompleteRevisionInventory")):

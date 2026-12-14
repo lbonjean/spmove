@@ -12,6 +12,8 @@ from copy_timing import timed
 from library_job import LibraryJob,claim_key
 import pipeline_store as store
 import pipeline_steps
+import job_control
+import job_gate
 from transfer_limits import MAXIMUM
 from trial_import import TrialError
 
@@ -399,6 +401,15 @@ def plan_range_review(parent,data):
 
 
 def consume(stage,body):
+    try:
+        _consume(stage, body)
+    except (job_control.Stopping, job_control.Unavailable, job_control.Conflict):
+        # A stale queue delivery must not become a fresh admission. The
+        # dispatcher and durable stage own recovery after a blocked decision.
+        return
+
+
+def _consume(stage,body):
     from job_worker import clients,control_properties
     parent,key=(str(UUID(v)) for v in body.decode().split("/"))
     with clients(stage=stage) as (blobs,credential):
@@ -406,23 +417,43 @@ def consume(stage,body):
         with store.locked(blob) as lock:
             if not lock:
                 return
-            guard,save=lock
+            lease_guard,save=lock
             data=store.read(blob)
             if data["step"]!=stage or data["due"]>time():
                 return
             polls=data.get("polls",0)
             first_poll=stage=="status" and not polls
-            state=control_properties(blobs,blobs.get_container_client("spmove-job-"+parent)).metadata
+            state=job_control.control_state(control_properties(blobs,blobs.get_container_client("spmove-job-"+parent)).metadata)
             if (state.get("job")!=parent or state.get("phase")!="preparing" or state.get("kind")!="library"
                     or state.get("sync") not in ("current","changes","history")):
                 return
+            gate=job_gate.Gate(blobs,state,pipeline=True)
+            service=data["local"]["package"].get("import",{})
+            if gate.value["status"]=="stopping":
+                from job_stop import admitted_stage
+                if not admitted_stage(stage,service,parent,key):
+                    return
+                gate.settling=True
+            elif gate.value["status"]!="open":
+                return
+            def guard():
+                lease_guard()
+                if stage in ("download","package"):
+                    gate.check()
+            guard.job_gate=gate
             state=dict(state,versionmode=data["local"]["sync"]["mode"],parallel="6")
             job=LibraryJob(state,blobs,credential)
             if not bound(job,data,key):
                 raise TrialError("PackageIdentityMismatch")
+            if gate.settling:
+                from job_stop import current_assignment
+                if not current_assignment(job,data,job.progress()):
+                    return
             owner=json.loads(blobs.get_blob_client("jobs",claim_key(state)).download_blob().readall())
             if owner.get("job")!=parent:
                 return
+            if stage == "import" and service and not data.get("submittedAt") and service.get("job") == key:
+                gate.abandon_unsent(service)
             pressure=SharedPressure(job)
             pressure.downloading=stage=="download"
             pressure.preparing=stage=="package" and state.get("sync")=="current"
@@ -473,6 +504,8 @@ def consume(stage,body):
                 if stage=="download" and "downloadPausedAt" in data:
                     record_resume(data,time())
                 try:
+                    if stage in ("download", "package", "import"):
+                        gate.check(force=True)
                     if stage=="verify" and state.get("sync")=="current":
                         from graph_metadata import DestinationReads, SourceReads
                         pressure.destination_reads=DestinationReads()
@@ -507,7 +540,7 @@ def consume(stage,body):
                                 step=="status" and bool(data["local"]["package"].get("import",{}).get("importid")))):
                         data["limited"]="quota"
                         data["due"]=max(data["due"],store.throttle(job,max(60,pressure.delay)))
-                except ResourceModifiedError:
+                except (ResourceModifiedError, job_control.Stopping, job_control.Unavailable, job_control.Conflict):
                     raise
                 except Exception as error:
                     retry(job,data,error,pressure)
@@ -524,6 +557,11 @@ def consume(stage,body):
                 review=plan_range_review(state,data)
             store.expect_delivery(data)
             save(data)
+            if data["step"] in ("done","staged"):
+                gate.release(key)
+            if not gate.settling and gate.refresh()["status"]!="open":
+                store.send(credential,parent)
+                return
         if data["step"] in store.STAGES:
             store.send(credential,parent,key,data["step"],data["due"]-time())
         # A marked first service observation can make a bounded overlap
@@ -531,7 +569,7 @@ def consume(stage,body):
         if (data["step"] not in store.STAGES or (stage,data["step"]) in (("download","package"),("import","status"))
                 or (first_poll and data["step"]=="status" and overlap_notice(data))):
             store.send(credential,parent)
-        elif review:
+        elif review and not gate.settling:
             # Only the parent ID. Never shorten the polling delay or use
             # this stale view to grant capacity, allocate a folder or post an import.
             store.send(credential,parent,delay=review)
