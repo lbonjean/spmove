@@ -137,4 +137,35 @@ Describe 'Private installation defaults' {
         $fixture.badReadback = $true
         { & $entry @fresh -AuthorMapJob $author } | Should -Throw '*readback*'
     }
+
+    It 'keeps selection hidden on a new installation and preserves the exact rollout state across upgrades' {
+        (& $entry @fresh).Selection | Should -BeExactly 'off'
+        ($fixture.metadata.policy | ConvertFrom-Json -AsHashtable).Contains('selection') | Should -BeFalse
+        foreach ($mode in 'Preview','Direct','Profiles','Paused') {
+            $result = & $entry -Instance test -Selection $mode
+            $result.Selection | Should -BeExactly $mode.ToLowerInvariant()
+            $result.PolicyUpdated | Should -BeTrue
+            $fixture.condition | Should -BeExactly 'If-Match=original'
+            ($fixture.metadata.policy | ConvertFrom-Json).selection | Should -BeExactly $result.Selection
+            (& $entry -Instance test).PolicyUpdated | Should -BeFalse
+        }
+        (& $entry -Instance test -Selection Off).Selection | Should -BeExactly 'off'
+        ($fixture.metadata.policy | ConvertFrom-Json -AsHashtable).Contains('selection') | Should -BeFalse
+        $fixture.writes | Should -Be 6
+    }
+
+    It 'keeps a pause across owner migration and refuses unknown settings before any write' {
+        $old.selection = 'paused'
+        $fixture.metadata = @{policy=($old | ConvertTo-Json -Compress -Depth 6)}
+        $result = & $entry -Instance test
+        $result.Selection | Should -BeExactly 'paused'
+        $result.HistoricalOwnerCount | Should -Be 1
+        $result.HasAuthorMap | Should -BeTrue
+        foreach ($invalid in 'unknown', 'Profiles', $null, @('direct')) {
+            $old.selection = $invalid
+            $fixture.metadata.policy = $old | ConvertTo-Json -Compress -Depth 6
+            { & $entry -Instance test } | Should -Throw '*selection policy*'
+        }
+        $fixture.writes | Should -Be 1
+    }
 }

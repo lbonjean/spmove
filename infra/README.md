@@ -125,6 +125,24 @@ $d = Get-Content -Raw -LiteralPath ./infra/instances/devtestspmove/deployment.js
 
 The public SWA configuration contains an unresolved issuer marker. Publication binds the built copy to the verified destination tenant and directs SWA CLI to that exact output. Use the script for publication. The reserved `/api/roles` callback converts Entra user roles to `spmoveoperator` and `spmoveadministrator`. API requests require both the linked SWA principal and the private current assignment. The administrative GET rule precedes the remaining operator routes. Both static delegated return pages accept a code-only fragment, clear it and relay it by same-origin POST under the operator session. They use no-store, no-referrer and a restrictive content security policy.
 
+### Roll out library selection
+
+The private installation policy starts with selection hidden. An ordinary upgrade preserves the current setting, including an explicit pause. After the compatible API, Worker and frontend have passed acceptance and older consumers have drained, use the same installer to select an approved setting.
+
+```powershell
+./infra/scripts/register-operator.ps1 -Instance devtestspmove -Selection Preview
+```
+
+| Selection | Effect |
+| --- | --- |
+| `Preview` | Allow browsing and scoped inventory with confirmation |
+| `Direct` | Also allow one-time direct selections |
+| `Profiles` | Also allow private saved profiles and matching change feeds |
+| `Off` | Hide selection for new requests and let compatible consumers finish existing work |
+| `Paused` | Suspend selected work on subsequent deliveries and leave whole-library work unaffected |
+
+Verify `ConfigurationVerified` and the returned `Selection` value. Resume from a pause by explicitly choosing the previous mode. Preserve private selection evidence and profile checkpoints during rollback. Keep compatible consumers available for accepted decisions and outstanding imports. No user role or SharePoint grant changes with this setting.
+
 ### Verify the approved test installation
 
 The [SWA Functions hosting table](https://learn.microsoft.com/en-us/azure/static-web-apps/apis-functions) does not explicitly list the existing Flex Consumption plan. Verify the link, the internal callback and direct access restrictions on that plan before allowing users to sign in. A failed check blocks cutover.

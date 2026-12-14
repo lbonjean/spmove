@@ -7,7 +7,8 @@ param(
     [string]$StaticSite,
     [uri]$SourceSiteUrl,
     [uri]$DestinationSiteUrl,
-    [guid]$AuthorMapJob
+    [guid]$AuthorMapJob,
+    [ValidateSet('Off','Preview','Direct','Profiles','Paused')][string]$Selection
 )
 
 $ErrorActionPreference = 'Stop'
@@ -82,6 +83,12 @@ if ($AuthorMapJob) {
     if ($AuthorMapJob -eq [guid]::Empty) { throw 'Invalid reviewed author mapping ID.' }
     $policy.authorMapJob = "$AuthorMapJob"
 }
+if ($previous.Contains('selection') -and ($previous.selection -isnot [string] -or
+    $previous.selection -cnotin '', 'preview', 'direct', 'profiles', 'paused')) {
+    throw 'Unknown library selection policy. Review its format before updating.'
+}
+$mode = if ($PSBoundParameters.ContainsKey('Selection')) { $Selection.ToLowerInvariant() } else { $previous.selection }
+if ($mode -and $mode -ne 'off') { $policy.selection = $mode }
 
 # Preserve only verified historical ownership evidence. Neither website invitations nor labels confer access.
 $owners = @{}
@@ -116,4 +123,5 @@ if ($changed) {
 [pscustomobject]@{
     Instance=$Instance; ConfigurationVerified=$true; PolicyUpdated=$changed
     HistoricalOwnerCount=$owners.Count; HasAuthorMap=[bool]$policy.authorMapJob
+    Selection=if ($policy.selection) { $policy.selection } else { 'off' }
 }
