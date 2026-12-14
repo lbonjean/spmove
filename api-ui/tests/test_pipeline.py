@@ -608,6 +608,32 @@ class PipelineTests(TestCase):
         rows[0]["versions"][0]["bytes"]=90_000_000
         self.assertEqual(steps.first_status_delay(self.job,{},steps.selected(local)),22)
 
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    def test_later_mail_poll_is_assigned_only_on_admission_and_checked_again_after_submission(self):
+        self.job.transfer_limits=dict(download=2,upload=6,trustImport=True)
+        key=str(uuid4())
+        state=dict(phase="preparing",versionmode="current",trustImport=True,sync="current")
+        rows=[dict(path="mail/"+str(n)+".eml",id=str(n),versions=[dict(bytes=1024)]) for n in range(249)]
+        work={"ids":[r["id"] for r in rows],"import":state}
+        local=dict(package=work,batch=dict(documents=rows),outcomes={k:{"import":state} for k in work["ids"]})
+        data=dict(step="prepared",key=key,local=local,due=0,protectNumbers=True)
+        self.progress["sync"]["mailDurations"]={str(i):[9900,81000] for i in range(8)}
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        with patch("pipeline_buffer.time",return_value=10000),patch("staging_allocation.Admission.open",return_value=True):
+            parent.buffer.release(self.job,[data],1,progress=self.progress)
+        self.assertEqual(data["step"],"import")
+        self.assertTrue(store.read(blob)["laterMailPoll"])
+        local=data["local"]
+        self.assertEqual(steps.first_status_delay(self.job,data,local),68)
+        local["package"]["import"].update(phase="submitted",importid="ok")
+        self.assertEqual(steps.first_status_delay(self.job,data,local),95)
+        for change,delay in ((dict(overlapProbe=True),15),(dict(polls=1),15),(dict(attempts=1),15),
+                             (dict(laterMailPoll=False),68),(dict(protectNumbers=False),68),(dict(limited="quota"),68)):
+            self.assertEqual(steps.first_status_delay(self.job,dict(data,**change),local),delay)
+        local["batch"]["documents"][0]["versions"][0]["bytes"]=70_000_000
+        self.assertEqual(steps.first_status_delay(self.job,data,local),68)
+
     def test_large_import_waits_in_queue_without_changing_later_status_intervals(self):
         self.rows[:]=self.rows[:1]
         self.rows[0]["versions"][0]["bytes"]=230_000_000

@@ -729,6 +729,12 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
                     allocation.reserve_peer(current,pending,guard,ready=True)
                 used+=1
                 current.update(step="import",admitted=used,admittedAt=time())
+                if (keep_flow and parent_progress is not None and current.get("protectNumbers")
+                        and not vars(job).get("destination_paused") and not current.get("attempts")
+                        and vars(job).get("transfer_limits",{}).get("trustImport") is True):
+                    from import_clock import later_mail_poll,mail_group
+                    if later_mail_poll(parent_progress.get("sync",{}),now) and mail_group(current["local"]):
+                        current["laterMailPoll"]=True
                 if (keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY
                         and waiting in (MAX_VERIFY,MAX_VERIFY+1)
                         and any(d is not data and d["step"]=="prepared" for d in pending)):

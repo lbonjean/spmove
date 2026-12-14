@@ -153,6 +153,73 @@ def milliseconds(value):
     return (datetime.fromisoformat(value) - datetime(2000, 1, 1)) // timedelta(milliseconds=1)
 
 
+def mail_group(local):
+    """Only compare large, intact mail groups on the direct current path."""
+    work=local.get("package",{})
+    ids=work.get("ids",[])
+    state=work.get("import",{})
+    if (not 228<=len(ids)<=249 or work.get("deferred") or work.get("historyStaging")
+            or state.get("sync")!="current" or state.get("versionmode")!="current"
+            or state.get("trustImport") is not True or state.get("partial") or state.get("error")):
+        return False
+    rows=local.get("batch",{}).get("documents",[])
+    return ([row.get("id") for row in rows]==ids
+            and all(len(row.get("versions",[]))==1 and not row.get("omission") for row in rows)
+            and 5*sum(row.get("path","").casefold().endswith(".eml") for row in rows)>=4*len(ids)
+            and sum(row["versions"][0]["bytes"] for row in rows)<=60_000_000)
+
+
+def remember_mail(cursor,data):
+    """Record one observation when the coordinator merges a completed package."""
+    clock=data.get("serviceClock",{})
+    report=data.get("serviceReport",{})
+    received=data.get("terminalObservedAt")
+    now=time()
+    if (data["step"]!="done" or not data.get("protectNumbers") or data.get("overlapProbe")
+            or data.get("error") or data.get("limited") or data.get("pollFault")
+            or clock.get("ambiguous") or report.get("retries") or report.get("sqlWaitMs")
+            or (clock.get("issue") and clock.get("notices")!={"warning+none":1})
+            or type(received) not in (int,float) or not now-3600<received<=now):
+        return
+    local=data["local"]
+    work=local["package"]
+    state=work.get("import",{})
+    if (state.get("phase")!="verified" or not state.get("importid") or not mail_group(local)
+            or len(local["outcomes"])!=len(work["ids"])
+            or any(o.get("outcome")!="created" or o.get("previous")
+                   or o.get("contentverified")!="metadata" for o in local["outcomes"].values())):
+        return
+    try:
+        queued,start,end=[milliseconds(clock[key]) for key in ("JobQueued","JobStart","JobEnd")]
+    except (ValueError,TypeError,KeyError,OverflowError):
+        return
+    if not queued<=start<end:
+        return
+    # Compare service timestamps with each other only. Age observations
+    # separately on the coordinator clock. Keep no item paths or names.
+    recent=cursor.get("mailDurations")
+    if (not isinstance(recent,dict) or len(recent)>8
+            or any(not isinstance(value,list) or len(value)!=2 or type(value[0]) not in (int,float)
+                   or type(value[1]) is not int for value in recent.values())):
+        recent=cursor["mailDurations"]={}
+    recent[data["key"]]=[received,end-queued]
+    if len(recent)>8:
+        del recent[min(recent,key=lambda k:recent[k][0])]
+
+
+def later_mail_poll(cursor,now):
+    samples=cursor.get("mailDurations",{})
+    if not isinstance(samples,dict) or len(samples)!=8:
+        return False
+    hits=0
+    for pair in samples.values():
+        if (not isinstance(pair,list) or len(pair)!=2 or type(pair[0]) not in (int,float)
+                or not now-3600<pair[0]<=now or type(pair[1]) is not int or pair[1]<=0):
+            return False
+        hits+=75_000<=pair[1]<=100_000
+    return hits>=5
+
+
 def record(cursor, states):
     """Union completed service intervals. Replaying a checkpoint adds no time."""
     intervals = []

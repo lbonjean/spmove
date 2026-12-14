@@ -664,6 +664,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             if any(not item.get("outcome") for item in local["outcomes"].values()):
                 from package_continuation import close_unconfirmed
                 close_unconfirmed(job,data)
+            import_clock.remember_mail(cursor,data)
             state=local["package"].get("import",{})
             if state.get("phase")=="failed" and state.get("operation")=="migration-service":
                 failure_index.package_issue(cursor,"service",state.get("error"),len(local["outcomes"]))

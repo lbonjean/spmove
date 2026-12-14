@@ -432,6 +432,12 @@ def first_status_delay(job,data,progress):
         return 15
     count=len(work["ids"])
     if count>=180:
+        if (data.get("laterMailPoll") is True and data.get("protectNumbers")
+                and state.get("phase")=="submitted" and state.get("importid")
+                and not data.get("limited") and not data.get("error")):
+            from import_clock import mail_group
+            if mail_group(progress):
+                return 95
         return 68
     if count<64:
         rows=progress["batch"]["documents"]

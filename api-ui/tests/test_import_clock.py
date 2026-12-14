@@ -4,7 +4,8 @@ from unittest import TestCase
 from unittest.mock import patch
 from uuid import uuid4
 
-from import_clock import hour, idle_sample, observe, oldest, public_hour, public_idle, public_wait, record
+from import_clock import (hour, idle_sample, observe, oldest, public_hour, public_idle, public_wait, record,
+                          later_mail_poll, mail_group, remember_mail)
 from job_worker import compact_metadata
 
 
@@ -15,6 +16,62 @@ def event(start,end,**extra):
 
 
 class ImportClockTests(TestCase):
+    def mail(self):
+        state=dict(sync="current",versionmode="current",trustImport=True,phase="verified",importid="ok")
+        rows=[dict(path="private/file.EML",id=str(i),versions=[{"bytes":18800}]) for i in range(249)]
+        work={"ids":[r["id"] for r in rows],"import":state}
+        results={key:dict(outcome="created",contentverified="metadata") for key in work["ids"]}
+        clock=event(2,90,JobQueued="2026-12-12T23:30:00",issue=True,notices={"warning+none":1})["serviceClock"]
+        return dict(step="done",key="job",serviceClock=clock,terminalObservedAt=9500,protectNumbers=True,
+                    local=dict(batch=dict(documents=rows),outcomes=results,package=work))
+
+    @patch("import_clock.time",return_value=10000)
+    def test_only_recent_successful_groups_can_change_first_mail_poll(self,now):
+        data=self.mail()
+        cursor={}
+        for i in range(8):
+            data.update(key=str(i),terminalObservedAt=9500+i)
+            data["serviceClock"]["JobEnd"]=event(2,90 if i<5 else 60)["serviceClock"]["JobEnd"]
+            self.assertFalse(later_mail_poll(cursor,10000))
+            remember_mail(cursor,data)
+            remember_mail(cursor,data)
+        self.assertTrue(later_mail_poll(cursor,10000))
+        self.assertNotIn("private",json.dumps(cursor))
+        self.assertFalse(later_mail_poll(cursor,13100))
+        self.assertFalse(later_mail_poll(cursor,9490))
+        remember_mail(cursor,dict(data,key="extra",terminalObservedAt=9600))
+        self.assertEqual(len(cursor["mailDurations"]),8)
+        self.assertNotIn("0",cursor["mailDurations"])
+        self.assertFalse(later_mail_poll(cursor,10000))
+        cursor["mailDurations"]["extra"]=None
+        self.assertFalse(later_mail_poll(cursor,10000))
+        remember_mail(cursor,data)
+        self.assertEqual(len(cursor["mailDurations"]),1)
+
+    @patch("import_clock.time",return_value=10000)
+    def test_mixed_history_failed_and_ambiguous_evidence_is_excluded(self,now):
+        data=self.mail()
+        local=data["local"]
+        work=local["package"]
+        clock=data["serviceClock"]
+        self.assertTrue(mail_group(local))
+        for target,change in ((data,dict(step="verify")),(data,dict(protectNumbers=False)),
+                (data,dict(overlapProbe=True)),(data,dict(serviceReport=dict(sqlWaitMs=10))),
+                (data,dict(serviceReport=dict(retries=1))),(clock,dict(ambiguous=True)),
+                (clock,dict(notices={"warning+none":2})), (clock,dict(JobQueued="bad")),
+                (clock,dict(JobQueued=clock["JobEnd"])),(work,dict(historyStaging=True)),
+                (work,dict(deferred={"1":"failed"})),(work["import"],dict(trustImport=False)),
+                (work["import"],dict(sync="changes")),(work["import"],dict(versionmode="history")),
+                (work["import"],dict(partial=True)),(local["outcomes"]["0"],dict(outcome="failed")),
+                (local["batch"]["documents"][0],dict(versions=[dict(bytes=60_000_000)]))):
+            with self.subTest(change=change),patch.dict(target,change):
+                cursor={}
+                remember_mail(cursor,data)
+                self.assertEqual(cursor,{})
+        for row in local["batch"]["documents"][:50]:
+            row["path"]="regular.txt"
+        self.assertFalse(mail_group(local))
+
     def test_receipt_time_is_per_import_and_does_not_refresh_on_replay_or_empty_poll(self):
         uid=str(uuid4())
         report,clock={},{}
