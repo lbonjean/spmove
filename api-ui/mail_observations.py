@@ -12,6 +12,7 @@ from source_inventory import RevisionSizeMismatch, SourceGraph, revision_author
 
 
 AGE = 300
+MIN_MAIL = 128
 MAX_ROWS = MAIL_PAGES * PAGE_SIZE
 HEADER = 32 + 32 + 8  # Owner, folder scope and observation start.
 PAIR = 32 + 32
@@ -45,6 +46,27 @@ class Observation:
         return False
 
 
+class Reusable(dict):
+    """Keep the original conditional write token in memory for this delivery only."""
+    def __init__(self, rows, listing, etag):
+        super().__init__(rows)
+        self.scope = listing.scope
+        self.parent = listing.parent
+        self.etag = etag
+
+    def recheck(self, package, projected):
+        # A failed pilot or a partial selection cannot refresh the shared record.
+        keys = list(self)
+        if not projected or projected.keys() != self.keys() - {keys[0], keys[len(keys)//2], keys[-1]}:
+            return None
+        fresh = Listing(package, self.parent)
+        if fresh.scope != self.scope:
+            return None
+        fresh.options = dict(overwrite=True, etag=self.etag, match_condition=MatchConditions.IfNotModified)
+        fresh.requested = self.keys()
+        return fresh
+
+
 def buffer_only(child, reader, url, size):
     """Hold only complete bytes in the existing buffer until a live revision is known."""
     from buffered_content import BufferedReader
@@ -70,7 +92,7 @@ def eligible(package, reader, rows, parent):
     work = package.progress["package"]
     if (type(reader) is not Reader or type(reader.source) is not SourceGraph
             or reader.source.side != "source" or getattr(reader.source, "_validated_drive", None)
-            != (state["sourcesite"], state["sourcedrive"]) or not parent or len(rows) < 180
+            != (state["sourcesite"], state["sourcedrive"]) or not parent or len(rows) < MIN_MAIL
             or job.state.get("limit") or job.state.get("kind") != "library"
             or job.state.get("sync") != "current" or job.state.get("versionmode") != "current"
             or state.get("trustImport") is not True or state.get("sync") != "current"
@@ -78,7 +100,7 @@ def eligible(package, reader, rows, parent):
             or state.get("phase") != "preparing" or state.get("parent") != job.job
             or state.get("job") != work.get("child") or state.get("importid")
             or any(work.get(k) for k in ("downloaded", "pausedMail", "pausedReads", "mailcheck"))
-            or not mail_group(package.progress, minimum=180)
+            or not mail_group(package.progress, minimum=MIN_MAIL)
             or any(not state.get(k) or state[k] != job.state.get(k) for k in CONTEXT)
             or any(r.get("serial") or not r.get("etag") or len(r["versions"]) != 1
                    or r.get("deltaparent") != parent or k != r.get("id")
@@ -138,7 +160,12 @@ class Listing:
                 found[key] = Observation(identity, data[offset+32:offset+PAIR])
         if len(found) != len(rows):
             return {}
-        return {key: found[key] for key in rows}
+        selected = {key: found[key] for key in rows}
+        # A later, independent complete listing can replace this one. Do not
+        # extend the original timestamp or race expiry on every cache hit.
+        if AGE // 2 <= age < AGE - 30:
+            return Reusable(selected, self, etag)
+        return selected
 
     def observe(self, page):
         from download_check import ITEM_BUFFER, projected_version
@@ -167,7 +194,7 @@ class Listing:
                                              version["lastModifiedDateTime"]))
 
     def save(self):
-        if (self.options is None or not self.complete or len(self.body) < 180 * PAIR
+        if (self.options is None or not self.complete or len(self.body) < MIN_MAIL * PAIR
                 or not 0 <= time()-self.started < AGE):
             return 0
         self.guard()
