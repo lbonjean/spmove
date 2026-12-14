@@ -3511,6 +3511,7 @@ class PipelineTests(TestCase):
 class LegacySplitTests(TestCase):
     def setUp(self):
         fixture=PipelineTests()
+        self.addCleanup(fixture.doCleanups)
         fixture.setUp()
         self.job,self.progress=fixture.job,fixture.progress
         self.rows=fixture.rows
