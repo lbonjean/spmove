@@ -82,7 +82,8 @@ class PrivateDownloadTests(unittest.TestCase):
         for change in (dict(polls=12),dict(lastPollAt=time()-100),dict(statusReview="changed"),
                        dict(submittedAt=time()-150),dict(step="import"),dict(protectNumbers=False),
                        dict(pressurecounts={"download-source-info-429":1}),dict(stagingOpened=False),
-                       dict(pollFault="HTTP500"),dict(attempts=1)):
+                       dict(pollFault="HTTP500"),dict(attempts=1),dict(serviceReport={"retries":1}),
+                       dict(serviceReport={"sqlWaitMs":1})):
             with patch.dict(self.waiting,change):
                 self.assertFalse(ahead.plan(self.job,self.progress,self.pending))
         for field in ("download_paused","destination_paused"):
@@ -96,6 +97,36 @@ class PrivateDownloadTests(unittest.TestCase):
                      [dict(step="uncertain")],[self.waiting]):
             self.assertFalse(ahead.plan(self.job,self.progress,self.pending+more))
         self.job.optional_item.assert_not_called()
+
+    def test_only_a_clean_prepared_pair_can_extend_after_thirty_minutes(self):
+        first=self.prepare()
+        second=self.prepare()
+        self.pending.extend([first,second])
+        self.assertFalse(ahead.plan(self.job,self.progress,self.pending))
+        self.waiting.update(submittedAt=time()-1900,polls=27)
+        for change in (dict(step="package"),dict(step="download"),dict(preparedAt=None),
+                       dict(attempts=1),dict(pressurecounts={"download-source-info-low":1})):
+            with patch.dict(second,change):
+                self.assertFalse(ahead.plan(self.job,self.progress,self.pending))
+        with patch.dict(first["local"]["package"],parentPending=False):
+            self.assertFalse(ahead.plan(self.job,self.progress,self.pending))
+        self.assertFalse(ahead.plan(self.job,self.progress,self.pending+[dict(step="prepared")]*5))
+        third=self.group()
+        self.assertEqual(self.progress["pipeline"][-1]["ids"],["2"])
+        self.assertFalse(ahead.plan(self.job,self.progress,self.pending+[third]))
+        self.job.request.assert_not_called()
+
+    def test_private_stage_never_exceeds_byte_or_package_ceiling(self):
+        self.rows[0]["versions"]=[dict(bytes=3_400_000_000)]
+        first=self.prepare()
+        second=self.prepare()
+        self.assertEqual([g["ids"] for g in self.progress["pipeline"]],[["1"],["0"]])
+        self.waiting.update(submittedAt=time()-1900,polls=27)
+        self.pending.extend([first,second])
+        self.rows[2]["versions"]=[dict(bytes=12_000_000_000)]
+        self.pending.append(self.prepare())
+        self.assertFalse(ahead.plan(self.job,self.progress,self.pending))
+        self.assertEqual(ahead.budget([{}]*8,[]),0)
 
     def test_reject_closed_unobserved_duplicate_and_deep_paths(self):
         self.rows[0]["serial"]=True

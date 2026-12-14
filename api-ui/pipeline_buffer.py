@@ -715,6 +715,12 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
                     continue
                 if keep_flow and not used and min(limit,ceiling)>=2:
                     allocation.reserve_peer(current,pending,guard)
+                elif (keep_flow and used>=1 and used+1==min(limit,ceiling)
+                      and waiting<verify_limit and all(clean_import(d,now) for d in pending
+                                                        if d["step"] in ("readback","verify"))):
+                    # The slots are now full. Prepare one already downloaded
+                    # peer without reducing throughput or releasing it early.
+                    allocation.reserve_peer(current,pending,guard,ready=True)
                 used+=1
                 current.update(step="import",admitted=used,admittedAt=time())
                 if (keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY

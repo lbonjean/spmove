@@ -95,10 +95,13 @@ def dense_current(data):
                     for v in local["outcomes"].values()))
 
 
-def staged_peer(data):
+def staged_peer(data,*,ready=False):
     """Only an already assigned group with private payloads can use a spare folder."""
-    if (data["step"] not in ("package","download") or data.get("stagingOpened")
+    stages=("prepared",) if ready else ("package","download")
+    if (data["step"] not in stages or data.get("stagingOpened")
             or data.get("attempts") or data.get("error") or data.get("limited") or not dense_current(data)):
+        return False
+    if ready and (not data.get("protectNumbers") or not data.get("preparedAt")):
         return False
     work=data["local"]["package"]
     state=work["import"]
@@ -120,6 +123,7 @@ class Admission:
         self.job=job
         self.active=active_ranges(pending)
         self.single=sum(d["step"] in ("import","status") for d in pending)==1
+        self.empty=not any(d["step"] in ("import","status","uncertain") for d in pending)
         self.batch=any(d.get("protectNumbers") and d["step"]=="prepared" for d in pending)
         self.older=any(d["step"]=="import" and not d.get("stagingOpened") for d in pending)
         self.checked=False
@@ -152,8 +156,8 @@ class Admission:
         owner.guard=job.guard
         return owner
 
-    def reserve_peer(self,leader,pending,guard):
-        """Create at most one peer's normal folder before releasing a lone dense group."""
+    def reserve_peer(self,leader,pending,guard,*,ready=False):
+        """Create one peer's normal folder before any new uploads are notified."""
         import pipeline_store as store
         job=self.job
         if (not self.checked or self.blocked is not False or self.active or self.older
@@ -161,11 +165,12 @@ class Admission:
                 or leader.get("limited") or leader.get("attempts") or leader.get("reservedFor")
                 or vars(job).get("transfer_limits",{}).get("trustImport") is not True
                 or vars(job).get("destination_paused") or job.state.get("limited")
-                or sum(d["step"]=="prepared" for d in pending)!=1
+                or (ready and (not self.empty or vars(job).get("download_paused")))
+                or (not ready and sum(d["step"]=="prepared" for d in pending)!=1)
                 or any(d.get("reservedFor") for d in pending)):
             return
         for peer in sorted(pending,key=lambda d:d["step"]!="package"):
-            if not staged_peer(peer) or peer["key"]==leader["key"]:
+            if not staged_peer(peer,ready=ready) or peer["key"]==leader["key"]:
                 continue
             blob=store.record(job.blobs,job.job,peer["key"])
             with store.locked(blob) as lock:
@@ -175,7 +180,7 @@ class Admission:
                 current=store.read(blob)
                 if current["key"]!=peer["key"]:
                     raise TrialError("PackageIdentityMismatch")
-                if current["step"]!=peer["step"] or not staged_peer(current):
+                if current["step"]!=peer["step"] or not staged_peer(current,ready=ready):
                     continue
                 work=current["local"]["package"]
                 if (work["ids"]!=peer["local"]["package"]["ids"]
@@ -220,11 +225,21 @@ class Admission:
         state=work["import"]
         clock=first.get("serviceClock",{})
         peer=data["local"]["package"]
+        if clock.get("issue"):
+            # A single generic notice is common even on successful imports.
+            # Require both partial observations and the full long-wait gate.
+            from pipeline_buffer import long_wait_only
+            from time import time
+            report=first.get("serviceReport",{})
+            if (not clock.get("JobStart") or clock.get("notices")!={"warning+none":1}
+                    or report.get("retries") or report.get("sqlWaitMs")
+                    or not long_wait_only(self.job,[first,data],time())):
+                return False
         return (first["step"]=="status" and first.get("reservedPeer")==data["key"] and dense_current(first)
                 and data.get("reservedFor")==first["key"] and first["key"]!=data["key"]
                 and first.get("stagingOpened") and not first.get("error") and not first.get("limited")
                 and not first.get("pollFault") and not first.get("attempts")
-                and not any(clock.get(k) for k in ("JobEnd","ambiguous","issue"))
+                and not any(clock.get(k) for k in ("JobEnd","ambiguous"))
                 and not state.get("error") and not state.get("partial")
                 and state.get("phase")=="submitted" and bool(state.get("importid"))
                 and type(work.get("firstNumber")) is int and 0<data["reservedNumber"]<work["firstNumber"]

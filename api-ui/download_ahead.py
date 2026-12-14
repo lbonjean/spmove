@@ -1,4 +1,4 @@
-"""Use a long, confirmed number hold to stage two large current files privately."""
+"""Use a long, confirmed number hold to stage large current files privately."""
 from collections import Counter
 from time import time
 from uuid import UUID, uuid5
@@ -9,8 +9,9 @@ from trial_import import TrialError
 
 
 MIN_BYTES=500_000_000
-MAX_BYTES=12_000_000_000
-MAX_FILES=2
+FIRST_BYTES=12_000_000_000
+FIRST_FILES=2
+MAX_FILES=8
 
 
 def eligible(job,progress,pending):
@@ -18,6 +19,7 @@ def eligible(job,progress,pending):
     active=[d for d in pending if d["step"]=="status"]
     if (len(active)!=1 or not active[0].get("protectNumbers") or not active[0].get("stagingOpened")
             or not active[0].get("serviceClock",{}).get("JobStart")
+            or any(active[0].get("serviceReport",{}).get(k) for k in ("retries","sqlWaitMs"))
             or not vars(job).get("defer_folders") or job.state.get("versionmode")!="current"
             or job.state["sourcedrive"]==job.state["destdrive"] or job.state["sourcesite"]==job.state["destsite"]
             or progress["sync"].get("mode")!="current" or not progress["sync"].get("largesuccess")
@@ -38,7 +40,31 @@ def candidate(row,cursor):
             and row.get("deltaparent") and row.get("etag") and len(row.get("versions",[]))==1
             and row["id"] not in cursor.get("closedIds",{}) and not notebook(row["path"])
             and row.get("workid")==str(cursor["page"])+"/"+row["id"]
-            and type(row["versions"][0].get("bytes")) is int and MIN_BYTES<=volume(row)<=MAX_BYTES)
+            and type(row["versions"][0].get("bytes")) is int and MIN_BYTES<=volume(row)<=FIRST_BYTES)
+
+
+def budget(ahead,pending):
+    """After half an hour, extend only a fully prepared set, one assignment at a time."""
+    from pipeline_buffer import MAX_PACKAGES
+    if len(pending)>=MAX_PACKAGES-4 or len(ahead)>=MAX_FILES:
+        return 0
+    if len(ahead)<FIRST_FILES:
+        return FIRST_BYTES
+    waiting=next(d for d in pending if d["step"]=="status")
+    if waiting["submittedAt"]>time()-1800:
+        return 0
+    records={d.get("key"):d for d in pending}
+    for group in ahead:
+        data=records.get(group["child"],{})
+        work=data.get("local",{}).get("package",{})
+        state=work.get("import",{})
+        if (data.get("step")!="prepared" or not data.get("preparedAt")
+                or not work.get("parentPending") or work.get("ids")!=group["ids"]
+                or len(group["ids"])!=1 or work.get("deferred") or work.get("pausedReads")
+                or state.get("phase")!="preparing" or state.get("trustImport") is not True
+                or state.get("importid") or state.get("error")):
+            return 0
+    return 2*FIRST_BYTES
 
 
 def plan(job,progress,pending):
@@ -47,12 +73,13 @@ def plan(job,progress,pending):
         return False
     groups=progress["pipeline"]
     ahead=[g for g in groups if g.get("downloadAhead")]
-    if len(ahead)>=MAX_FILES:
+    ceiling=budget(ahead,pending)
+    if not ceiling:
         return False
     rows=progress["batch"]["documents"]
     active={k for group in groups for k in group["ids"]}
     held={k for group in ahead for k in group["ids"]}
-    room=MAX_BYTES-sum(volume(r) for r in rows if r["id"] in held)
+    room=ceiling-sum(volume(r) for r in rows if r["id"] in held)
     paths=Counter(r["path"].casefold() for r in rows)
     choices=[]
     for row in rows:

@@ -1,5 +1,6 @@
 import unittest
 from contextlib import nullcontext
+from time import time
 from unittest.mock import Mock, patch
 from uuid import uuid4,uuid5,UUID
 
@@ -236,6 +237,83 @@ class AllocationTests(unittest.TestCase):
             create.assert_called_once_with("dst")
             self.assertNotIn("reservedFor",peer)
             self.assertEqual(store.read(record)["step"],"fallback")
+
+    def test_full_wave_binds_at_most_one_extra_ready_group_without_delaying_admission(self):
+        first,leader,small,peer,other=self.assigned(1),self.assigned(200),self.assigned(46),self.assigned(199),self.assigned(64)
+        pending=[first,leader,small,peer,other]
+        self.assertTrue(staged_peer(peer,ready=True))
+        self.assertFalse(staged_peer(peer))
+        folders=[]
+        def create(op,url,body=None):
+            if op=="resolve-trial-folder":
+                self.assertTrue(url.endswith("/drives/dst/items/f3?$select=id,sharepointIds"))
+                return dict(id="f3",sharepointIds=dict(listItemId="32"))
+            self.assertEqual(op,"create-trial-folder")
+            self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
+            folders.append(body["name"])
+            return dict(id="f"+str(len(folders)),webUrl=self.job.site+"/library/"+body["name"])
+        with patch.object(Trial,"request",side_effect=create):
+            release(self.job,pending,2)
+        self.assertEqual(folders,["spmove-"+v["key"] for v in (first,leader,peer)])
+        self.assertEqual([d["step"] for d in pending],["import","import","prepared","prepared","prepared"])
+        self.assertEqual(leader["reservedPeer"],peer["key"])
+        self.assertEqual(peer["reservedFor"],leader["key"])
+        self.assertEqual(peer["reservedNumber"],32)
+        self.assertNotIn("reservedFor",other)
+        self.assertEqual(store.reserve(self.job,31,1,folder_id="30"),33)
+        leader.update(step="status")
+        work=leader["local"]["package"]
+        work.update(firstNumber=store.reserve(self.job,32,200,folder_id="31"))
+        work["import"].update(phase="submitted",importid=str(uuid4()))
+        self.persist(leader)
+        self.job.observed_list_id=42
+        with patch.object(Trial,"request") as request:
+            release(self.job,pending,4)
+            self.assertEqual(peer["step"],"prepared")
+            release(self.job,pending[1:],2)
+            self.assertEqual(peer["step"],"import")
+            self.assertEqual(peer["admitted"],2)
+            self.assertTrue(self.job.defer_folders)
+            self.assertEqual(store.reserve(self.job,43,199,folder_id="32"),234)
+            self.assertEqual(small["step"],"prepared")
+            self.assertEqual(other["step"],"prepared")
+            request.assert_not_called()
+
+    def test_ready_reservation_respects_window_and_prior_folders(self):
+        for field in ("protectNumbers","preparedAt"):
+            peer=self.assigned()
+            peer.pop(field)
+            self.assertFalse(staged_peer(peer,ready=True))
+        self.job.download_paused=True
+        with patch.object(Trial,"staging_folder") as create:
+            leader,other,waiting=self.assigned(),self.assigned(),self.assigned()
+            release(self.job,[leader,other,waiting],2)
+            self.assertEqual(create.call_count,2)
+            self.assertNotIn("reservedFor",waiting)
+            self.job.download_paused=False
+            create.reset_mock()
+            release(self.job,[self.assigned(),self.assigned(),waiting],1)
+            create.assert_called_once_with("dst")
+            self.assertNotIn("reservedFor",waiting)
+
+    def test_generic_notice_requires_recent_repeated_evidence_before_a_reserved_admission(self):
+        first,peer=self.open_pair()
+        label="JobProgress+JobQueued+JobStart+JobWarning+present34of64"
+        first.update(serviceClock=dict(JobQueued="queued",JobStart="started",issue=True,notices={"warning+none":1}),
+                     submittedAt=time()-1000,polls=15,lastPollAt=time()-10,diagnosis=label,statusReview=label)
+        first["local"]["package"]["import"]["lastevent"]="JobProgress"
+        with patch.object(Trial,"request") as request:
+            for change in (dict(polls=14),dict(statusReview="changed"),dict(lastPollAt=time()-100),
+                           dict(serviceReport={"retries":1}),dict(serviceReport={"sqlWaitMs":1})):
+                release(self.job,[dict(first,**change),peer],2)
+                self.assertEqual(peer["step"],"prepared")
+            for change in (dict(ambiguous=True),dict(notices={"warning+none":2}),dict(notices={"error+other":1})):
+                with patch.dict(first["serviceClock"],change):
+                    release(self.job,[first,peer],2)
+                    self.assertEqual(peer["step"],"prepared")
+            release(self.job,[first,peer],2)
+            self.assertEqual(peer["step"],"import")
+            request.assert_not_called()
 
     def test_no_reservation_without_spare_capacity_or_with_two_prepared_imports(self):
         peer=self.staged()
