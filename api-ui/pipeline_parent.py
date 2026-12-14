@@ -600,6 +600,24 @@ def schedule_range_review(job,progress,pending,limit,verify_limit):
     store.send(job.credential,job.job,delay=max(4,polled+30-time()))
 
 
+def folder_slice(job,progress,pending,deadline):
+    """Finish mandatory folder work without delaying the next ready assignment."""
+    from library_sync import apply_folders
+    from pipeline_window import settling_sections
+    active=any(d["step"] in ("import","status","verify") for d in pending)
+    if not active and not settling_sections(job,progress,pending,time()):
+        return
+    batch=progress["batch"]
+    before=batch.get("processed",0)
+    apply_folders(job,progress,min(deadline,monotonic()+6),lambda *args,**kwargs:None)
+    if (not active and batch.get("processed",0)>before and not vars(job).get("destination_paused")
+            and not vars(job).get("download_paused")):
+        # A new owner lease must recheck the complete window and section
+        # deadlines. Leave all assignments, their due times and the cursor alone.
+        job.pipeline_continue=True
+        job.continue_ready=True
+
+
 def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
@@ -820,9 +838,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         if (not vars(job).get("download_paused") and not vars(job).get("destination_paused") and not vars(job).get("defer_folders")
                 and job.state.get("sync")=="current" and not cooling and not job.state.get("limited")
                 and len(remaining)==len(pending) and batch.get("processed",0)<len(batch["folders"])
-                and monotonic()+2<deadline and any(d["step"] in ("import","status","verify") for d in pending)):
-            from library_sync import apply_folders
-            apply_folders(job,progress,min(deadline,monotonic()+6),lambda *args,**kwargs:None)
+                and monotonic()+2<deadline):
+            folder_slice(job,progress,pending,deadline)
         details.update(selection=dict(batch.get("selection",{}),folderhold=bool(vars(job).get("defer_folders"))),
                        packagefiles=[len(d["local"]["package"]["ids"]) for d in pending],
                        packagebytes=[sum(v["bytes"] for r in d["local"]["batch"]["documents"]
