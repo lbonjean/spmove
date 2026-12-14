@@ -12,6 +12,7 @@ import package_continuation as continuation
 import pipeline_parent as parent
 import pipeline_store as store
 from test_library_copy import Blobs
+from overview_fixture import OWNER, TENANT, configure, login
 from trial_import import TrialError
 
 
@@ -20,8 +21,8 @@ class ContinuationTests(TestCase):
         self.blobs=Blobs()
         self.key=str(uuid4())
         self.state=dict(job=self.key,site="https://target.sharepoint.com/sites/test",sync="current",versionmode="current",
-                        sourcetenant="a",desttenant="b",sourcedrive="src",destdrive="dst",sourcesite="srcsite",
-                        destsite="dstsite",submitter="test",phase="failed",kind="library",error="IncompletePackage",
+                        sourcetenant="a",desttenant=TENANT,instance="test",sourcedrive="src",destdrive="dst",sourcesite="srcsite",
+                        destsite="dstsite",submitter=OWNER,phase="failed",kind="library",error="IncompletePackage",
                         stage="sync",ended="2026-12-13T11:35:50+00:00",failed="3")
         self.job=LibraryJob(self.state,self.blobs,Mock())
         self.job.pipeline_enabled=True
@@ -56,10 +57,10 @@ class ContinuationTests(TestCase):
     def persist(self):
         self.record.upload_blob(store.encoded(self.data),overwrite=True)
 
-    def request(self,owner="test"):
+    def request(self,owner=OWNER):
         return continuation.continue_remaining(self.blobs,self.job.credential,dict(id=owner),dict(job=self.key))
 
-    def request_poll(self,owner="test"):
+    def request_poll(self,owner=OWNER):
         return continuation.continue_remaining(self.blobs,self.job.credential,dict(id=owner),
                                                dict(job=self.key,statusOnly=True))
 
@@ -425,17 +426,16 @@ class ContinuationTests(TestCase):
         waiting=[self.sibling("prepared") for _ in range(3)]
         original=self.record.data
         origin="https://operator.test"
-        account=dict(tenant="b",id="test",upn="owner@example.test")
-        policy=dict(origin=origin,operators={"owner":account})
+        policy = configure(self)
         self.blobs.create_container("spmove-ui",dict(policy=json.dumps(policy)))
-        principal=dict(identityProvider="aad",userId="owner",userDetails=account["upn"],userRoles=["authenticated"])
+        principal = login(self.blobs)
         request=Mock(method="POST",route_params={"action":"continue"},headers={
             "Origin":"https://other.invalid","X-MS-CLIENT-PRINCIPAL":base64.b64encode(json.dumps(principal).encode()).decode()})
         request.get_json.return_value=dict(job=self.key)
         @contextmanager
         def clients():
             yield self.blobs,self.job.credential
-        with patch.dict("os.environ",AzureWebJobsStorage__accountName="test",DESTINATION_TENANT_ID="b"),patch(
+        with patch.dict("os.environ",AzureWebJobsStorage__accountName="test"),patch(
                 "operator_api.clients",clients),patch("job_worker.clients",clients),patch.object(
                 store,"send") as send,patch.object(store,"download_depth",return_value=0),patch.object(
                 LibraryJob,"process_document") as publish,patch("revision_diagnostics.inspect_closed"):

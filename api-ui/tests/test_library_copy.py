@@ -294,6 +294,7 @@ class JobTests(unittest.TestCase):
         from operator_api import confirm_library
         self.state.update(phase="preview",compatible="no",currentcompatible="yes",versionmode="history",
                           selected="1",versioncount="2",currentbytes="7",selectedbytes="15")
+        enroll(self, self.blobs, self.state)
         self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
         self.job().report("selection.json",{"source":"https://src.sharepoint.com/sites/test","destination":self.state["site"]})
         self.job().report("library-inventory.json",{"documents":[{"versions":[{"bytes":7},{"bytes":8}]}]})
@@ -314,6 +315,7 @@ class JobTests(unittest.TestCase):
     def test_confirmation_is_bound_to_owner_and_frozen_selection_and_rechecks_owners(self):
         from operator_api import confirm_library
         self.state.update(phase="preview",compatible="yes")
+        enroll(self, self.blobs, self.state)
         self.blobs.create_container("spmove-job-"+self.state["job"],metadata=self.state)
         self.job().report("selection.json",{"source":"https://src.sharepoint.com/sites/test","destination":self.state["site"]})
         self.job().report("library-inventory.json",{"documents":[]})
@@ -324,7 +326,7 @@ class JobTests(unittest.TestCase):
                 confirm_library(self.blobs,self.credential,{"id":"foreign"},{},{"job":self.state["job"]})
             result = confirm_library(self.blobs,self.credential,account,{},{"job":self.state["job"]})
             self.assertEqual(result,{"job":self.state["job"]})
-            self.assertEqual(self.blobs.get_container_client("spmove-job-"+self.state["job"]).metadata["phase"],"requested")
+            self.assertEqual(control_state(self.blobs.get_container_client("spmove-job-"+self.state["job"]).metadata)["phase"],"requested")
             with self.assertRaises(ValueError):
                 confirm_library(self.blobs,self.credential,account,{},{"job":self.state["job"],"limit":99})
             owners.side_effect = PermissionError()
@@ -495,20 +497,21 @@ class JobTests(unittest.TestCase):
         from operator_api import operator_route
         import azure.functions as func
         source,destination = "https://src.sharepoint.com/sites/test",self.state["site"]
-        policy = {"origin":"https://operator.test", "operators":{"sub":{"id":self.state["submitter"],"upn":"user@example.test","tenant":"dest"}}}
-        blobs = Mock()
-        blobs.get_container_client.return_value.get_container_properties.return_value.metadata={"policy":json.dumps(policy)}
+        from overview_fixture import configure, Store, login
+        policy = configure(self)
+        blobs = Store(policy)
+        blobs.create_container = Mock(wraps=blobs.create_container)
+        claims = login(blobs, self.state["submitter"])
         @contextmanager
         def clients():
             yield blobs,self.credential
-        claims = {"identityProvider":"aad","userId":"sub","userDetails":"user@example.test","userRoles":["authenticated"]}
         payload = {"source":source,"destination":destination,"sourcedrive":"src","destdrive":"dst","mode":"history","limit":10}
         def request(data):
             return func.HttpRequest("POST","https://operator.test/api/operator/preview",route_params={"action":"preview"},
                 headers={"Origin":policy["origin"],"X-MS-CLIENT-PRINCIPAL":base64.b64encode(json.dumps(claims).encode()).decode()},body=json.dumps(data).encode())
         libs = [[{"id":"src","name":"Documents","webUrl":source+"/Docs"}],
                 [{"id":"dst","name":"Target","webUrl":destination+"/Docs"}]]
-        with patch.dict("os.environ",SOURCE_TENANT_ID="source",DESTINATION_TENANT_ID="dest",SOURCE_CLIENT_ID="source-client",SOURCE_CLIENT_SECRET="private-fixture",AZURE_CLIENT_ID="worker"), patch(
+        with patch.dict("os.environ",SOURCE_TENANT_ID="source",SOURCE_CLIENT_ID="source-client",SOURCE_CLIENT_SECRET="private-fixture",AZURE_CLIENT_ID="worker"), patch(
                 "operator_api.clients",clients),patch("operator_api.verified_sites",return_value=(Mock(),Mock(),[
                     {"id":"src-site","webUrl":source},{"id":"dst-site","webUrl":destination}])),patch(
                 "operator_api.grant_plans",return_value=[{"ready":True},{"ready":True}]),patch(
@@ -517,7 +520,7 @@ class JobTests(unittest.TestCase):
             self.assertEqual(response.status_code,202)
             state = blobs.create_container.call_args.kwargs["metadata"]
             self.assertEqual(state["kind"],"library")
-            self.assertEqual(state["phase"],"inventory-requested")
+            self.assertEqual(control_state(state)["phase"],"inventory-requested")
             trial.return_value.request.assert_not_called()
             self.assertNotIn(b"private-fixture",response.get_body())
             response = operator_route.build().get_user_function()(request(dict(payload,file="other.md")))

@@ -88,15 +88,10 @@ def process_trial(timer: func.TimerRequest):
 @app.timer_trigger(schedule="0 */1 * * * *", arg_name="timer", use_monitor=True)
 @app.queue_output(arg_name="work", queue_name="work", connection="AzureWebJobsStorage")
 def dispatch_jobs(timer: func.TimerRequest, work: func.Out[List[str]]):
-    from datetime import datetime, timezone
-    from pilot_check import due
-    import retired_stage
-    import sync_recovery
-    from job_worker import ACTIVE, cleanup_due, clients, recheck_inventory
+    from job_worker import clients
+    from job_overview import dispatch
     with clients() as (blobs, _):
-        pending = [row.metadata["job"] for row in blobs.list_containers(
-            name_starts_with="spmove-job-", include_metadata=True)
-                   if row.metadata.get("phase") in ACTIVE or row.metadata.get("parserrestore") == "pending" or sync_recovery.due(row.metadata) or retired_stage.due(row.metadata) or due(row.metadata) or recheck_inventory(row.metadata) or cleanup_due(row.metadata, datetime.now(timezone.utc))]
+        pending = dispatch(blobs)
         if pending:
             work.set(pending)
 
