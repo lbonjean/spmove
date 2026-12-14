@@ -295,12 +295,27 @@ def range_notice(parent,data):
     work=data["local"]["package"]
     state=work["import"]
     clock=data.get("serviceClock",{})
+    report=data.get("serviceReport",{})
+    if report.get("retries") or report.get("sqlWaitMs"):
+        return False
+    if clock.get("issue"):
+        # A single unclassified warning is also common on successful jobs.
+        # A later creation count can invite a fresh number check only. It
+        # cannot establish that the range is free or the import is complete.
+        count=report.get("created")
+        submitted,received,polled=data.get("submittedAt"),report.get("received"),data.get("lastPollAt")
+        if (clock.get("notices")!={"warning+none":1} or not clock.get("earlyIssue")
+                or not clock.get("JobQueued") or report.get("event")!="JobProgress"
+                or type(count) is not int or not 1<=count<=len(work["ids"])
+                or not all(type(t) in (float,int) for t in (submitted,received,polled))
+                or not 0<submitted<=received<=polled):
+            return False
     return (state.get("phase")=="submitted" and bool(state.get("importid"))
             and state.get("trustImport") is True and state.get("versionmode")=="current"
             and not state.get("error") and not state.get("partial") and not work.get("historyStaging")
             and bool(work.get("firstNumber")) and 64<=len(work["ids"])<=249
             and state.get("lastevent")=="JobProgress" and bool(clock.get("JobStart"))
-            and not any(clock.get(k) for k in ("JobEnd","ambiguous","issue")))
+            and not any(clock.get(k) for k in ("JobEnd","ambiguous")))
 
 
 def consume(stage,body):

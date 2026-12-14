@@ -2966,6 +2966,26 @@ class PipelineTests(TestCase):
             with patch.dict(obj,change):
                 self.assertFalse(worker.range_notice(owner,data))
 
+    def test_range_notice_after_a_single_generic_warning_needs_confirmed_progress(self):
+        state=dict(phase="submitted",importid=str(uuid4()),trustImport=True,versionmode="current",lastevent="JobProgress")
+        owner=dict(sync="current",pipelinestages="prepared,status,prepared",importactive="1",importlimit="3")
+        clock=dict(JobQueued="queued",JobStart="started",issue=True,earlyIssue=True,notices={"warning+none":1})
+        report=dict(event="JobProgress",created=141,received=1000.5)
+        work={"import":state,"firstNumber":20,"ids":list(range(249))}
+        data=dict(step="status",polls=1,protectNumbers=True,stagingOpened=True,submittedAt=900,lastPollAt=1001,
+                  serviceClock=clock,serviceReport=report,local=dict(package=work))
+        self.assertTrue(worker.range_notice(owner,data))
+        self.assertEqual(clock["notices"],{"warning+none":1})
+        for obj,change in ((clock,dict(notices={"warning+none":2})),(clock,dict(notices={"warning+none":1,"error":1})),
+                           (clock,dict(notices={"unbound":1})),(clock,dict(notices={"warning+none+file":1})),
+                           (clock,dict(earlyIssue=False)),(clock,dict(JobQueued=None)),(clock,dict(ambiguous=True)),
+                           (report,dict(retries=1)),(report,dict(sqlWaitMs=10)),(report,dict(event="JobWarning")),
+                           (report,dict(created=True)),(report,dict(created=0)),(report,dict(created=250)),
+                           (report,dict(received=899)),(report,dict(received=1002)),(report,dict(received=None)),
+                           (data,dict(polls=2)),(state,dict(partial=True)),(owner,dict(importactive="2"))):
+            with self.subTest(change=change),patch.dict(obj,change):
+                self.assertFalse(worker.range_notice(owner,data))
+
     def test_first_healthy_poll_can_request_only_a_marked_overlap_recheck(self):
         item=dict(phase="submitted",lastevent="JobProgress",importid=str(uuid4()))
         clock=dict(JobStart="start")
