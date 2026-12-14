@@ -516,6 +516,47 @@ class PipelineTests(TestCase):
             post.assert_called_once()
             sleep.assert_not_called()
 
+    def test_large_singleton_first_poll_is_bounded_and_excludes_recovery(self):
+        state=dict(trustImport=True,versionmode="current",phase="submitted",importid=str(uuid4()))
+        work={"ids":["file"],"import":state}
+        row=dict(id="file",versions=[dict(bytes=0)])
+        local=dict(package=work,batch=dict(documents=[row]))
+        for size,delay in [(499_999_999,22),(500_000_000,35),(500_000_001,36),
+                           (999_999_999,60),(1_000_000_000,73),(1_536_000_000,106),
+                           (2_720_000_000,180),(4_000_000_000,180)]:
+            row["versions"][0]["bytes"]=size
+            self.assertEqual(steps.first_status_delay(self.job,{},local),delay)
+        for change in (dict(phase="dispatching"),dict(importid=None),dict(partial=True),dict(error="unknown")):
+            with patch.dict(state,change):
+                self.assertEqual(steps.first_status_delay(self.job,{},local),22)
+        for change in (dict(overlapProbe=True),dict(polls=1),dict(attempts=1)):
+            self.assertEqual(steps.first_status_delay(self.job,change,local),15)
+        with patch.dict(state,trustImport=False):
+            self.assertEqual(steps.first_status_delay(self.job,{},local),15)
+        work["ids"].append("another")
+        local["batch"]["documents"].append(dict(row,id="another"))
+        self.assertEqual(steps.first_status_delay(self.job,{},local),22)
+
+    def test_large_singleton_keeps_the_delay_on_reentry_and_never_redispatches(self):
+        self.rows[:]=self.rows[:1]
+        self.rows[0]["versions"][0]["bytes"]=1_200_000_000
+        self.job.transfer_limits=dict(download=4,upload=9,trustImport=True)
+        data=self.group()
+        data["step"]="import"
+        def submit(save):
+            save("dispatching")
+            save("submitted",importid=str(uuid4()))
+        with patch.object(Package,"submit",side_effect=submit) as post,patch("time.sleep") as sleep:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",85))
+            self.assertEqual(data["firstStatusDelay"],85)
+            data["attempts"]=1
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",85))
+            data["step"]="status"
+            with patch.object(Package,"request",return_value=dict(Logs=[],NextToken="5")):
+                self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            post.assert_called_once()
+            sleep.assert_not_called()
+
     def test_durable_single_file_queue_and_no_sleep(self):
         self.rows[:]=self.rows[:1]
         data=self.group()

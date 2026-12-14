@@ -392,8 +392,18 @@ def first_status_delay(job,data,progress):
     count=len(work["ids"])
     if count>=180:
         return 68
-    if count<64 and sum(row["versions"][0]["bytes"] for row in progress["batch"]["documents"])>=90_000_000:
-        return 22
+    if count<64:
+        rows=progress["batch"]["documents"]
+        size=sum(row["versions"][0]["bytes"] for row in rows)
+        if (count==len(rows)==1 and rows[0]["id"]==work["ids"][0] and size>=500_000_000
+                and state.get("phase")=="submitted" and state.get("importid")
+                and not state.get("error") and not state.get("partial")):
+            # Measured service time increases with payload size. Schedule the
+            # first observation on the queue, leaving later polls untouched.
+            per_second=20_000_000 if size<1_000_000_000 else 16_000_000
+            return min(180,10+(size+per_second-1)//per_second)
+        if size>=90_000_000:
+            return 22
     return 15
 
 
