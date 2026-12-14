@@ -5,7 +5,7 @@ import unittest
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from trial_import import Trial, TrialError, package_container, upload_encrypted
+from trial_import import Trial, TrialError, package_container, snapshot_stream, upload_encrypted
 
 
 class Blob:
@@ -147,6 +147,65 @@ class PackageEncryptionTests(unittest.TestCase):
 
 
 class ParallelTransferTests(unittest.TestCase):
+    def test_snapshot_stream_allows_one_pending_chunk_and_joins_on_abort(self):
+        from threading import Event, current_thread
+        read=[]
+        ready=Event()
+        threads=set()
+        def chunks():
+            for n in range(10):
+                threads.add(current_thread())
+                read.append(n)
+                if n==1:
+                    ready.set()
+                yield bytes([n])
+        stats={}
+        with self.assertRaisesRegex(RuntimeError,"abort"):
+            with snapshot_stream(chunks(),10,stats) as stream:
+                self.assertEqual(next(stream),b"\x00")
+                self.assertTrue(ready.wait(3))
+                raise RuntimeError("abort")
+        self.assertEqual(read,[0,1])
+        self.assertEqual(len(threads),1)
+        self.assertFalse(threads.pop().is_alive())
+        self.assertIn("privatewait",stats)
+
+    def test_snapshot_stream_propagates_read_fault_and_invalid_counts_before_commit(self):
+        def interrupted():
+            yield b"aa"
+            raise OSError("read interrupted")
+        for chunks,error in (([b"a"],TrialError),([b"abc",b"x"],TrialError),
+                             ([b"ab",b"",b"c"],TrialError),(interrupted(),OSError)):
+            container=Container()
+            with self.assertRaises(error),snapshot_stream(chunks,3,None) as stream:
+                upload_encrypted(container,"file",stream,bytes(32))
+            self.assertFalse(hasattr(container.blob,"payload"))
+            self.assertFalse(hasattr(container.blob,"snapshot_size"))
+
+    def test_snapshot_overlap_requires_large_trusted_current_package(self):
+        from unittest.mock import Mock, patch
+        minimum=96*1024*1024
+        state=dict(sync="current",versionmode="current",package="group",trustImport=True)
+        for changes,size,expected in (({},minimum,True),({},minimum-1,False),
+                                      (dict(sync="changes"),minimum,False),
+                                      (dict(versionmode="history"),minimum,False),
+                                      (dict(package=""),minimum,False),
+                                      (dict(trustImport=False),minimum,False)):
+            child=Mock(state=dict(state,**changes),job="child",timing={},cipher_ns=0)
+            blob=child.blobs.get_blob_client.return_value
+            blob.create_snapshot.return_value={"snapshot":"frozen"}
+            download=blob.download_blob.return_value
+            download.size=size
+            revision=dict(bytes=size,trustImport=child.state["trustImport"],label="1.0",
+                          sha256=hashlib.sha256().hexdigest())
+            source_rows=dict(siteId="site",driveId="src",itemId="item",revisions=[revision])
+            child.state["sourceetag"]="original"
+            with patch("trial_import.upload_encrypted",return_value=0),patch("trial_import.snapshot_stream") as reader:
+                Trial.stage_content(child,None,source_rows,None,None,{"id":"dst"},"group","")
+            self.assertEqual(reader.called,expected)
+            self.assertEqual(child.blobs.get_blob_client.call_args.kwargs["snapshot"],"frozen")
+            download.chunks.assert_called_once()
+
     def test_sdk_parallel_blocks_keep_digest_order_and_conditional_commit(self):
         from azure.core.pipeline.transport import HttpResponse, RequestsTransport
         from azure.storage.blob import ContainerClient
@@ -181,7 +240,8 @@ class ParallelTransferTests(unittest.TestCase):
         payload=b"".join(bytes([n])*1024**2 for n in range(16))+b"tail"
         chunks=(payload[i:i+1024**2] for i in range(0,len(payload),1024**2))
         with ContainerClient("https://example.blob.core.windows.net","test",transport=Capture()) as container:
-            upload_encrypted(container,"file",chunks,bytes(32),digest,size=len(payload))
+            with snapshot_stream(chunks,len(payload),{}) as stream:
+                upload_encrypted(container,"file",stream,bytes(32),digest,size=len(payload))
         self.assertEqual([op for op,_ in calls],["block"]*5+["blocklist","properties","snapshot"])
         commit=calls[-3][1]
         self.assertEqual(commit.headers["If-None-Match"],"*")

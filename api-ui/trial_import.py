@@ -1,5 +1,6 @@
 """Run the controlled import against the two explicitly selected SharePoint sites."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
 from http.client import HTTPException
 import base64
 import hashlib
@@ -456,7 +457,11 @@ class Trial:
                     download = data.download_blob()
                 if download.size != row["bytes"]:
                     raise TrialError("StagedRevisionMismatch")
-                cost = upload_encrypted(content, name, download.chunks(), key, digest, size=download.size)
+                stream = download.chunks()
+                overlap = (digest is None and mode == "current" and self.state.get("sync") == "current"
+                           and self.state.get("package") and download.size >= 96*1024*1024)
+                with (snapshot_stream(stream,download.size,stats) if overlap else nullcontext(stream)) as chunks:
+                    cost = upload_encrypted(content, name, chunks, key, digest, size=download.size)
             self.cipher_ns = getattr(self,"cipher_ns",0) + cost
             if digest is not None and digest.hexdigest() != row["sha256"]:
                 raise TrialError("StagedRevisionMismatch")
@@ -654,6 +659,35 @@ def package_container(url):
     if parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".blob.core.windows.net"):
         raise TrialError("UnexpectedPackageContainer")
     return ContainerClient.from_container_url(url)
+
+
+@contextmanager
+def snapshot_stream(chunks,size,stats):
+    """Read one chunk ahead from a single immutable private snapshot."""
+    source=iter(chunks)
+    end=object()
+    with ThreadPoolExecutor(max_workers=1) as reader:
+        def ordered():
+            remaining=size
+            pending=reader.submit(next,source,end)
+            while True:
+                with timed(stats,"privatewait"):
+                    chunk=pending.result()
+                if chunk is end:
+                    if remaining:
+                        raise TrialError("StagedRevisionMismatch")
+                    return
+                if not chunk or len(chunk)>remaining:
+                    raise TrialError("StagedRevisionMismatch")
+                remaining-=len(chunk)
+                pending=reader.submit(next,source,end)
+                yield chunk
+
+        stream=ordered()
+        try:
+            yield stream
+        finally:
+            stream.close()
 
 
 def upload_encrypted(container, name, chunks, key, digest=None, *, size=None):
