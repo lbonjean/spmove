@@ -55,6 +55,7 @@ export type ProgressJob = {
   downloadempty?: string
   downloadsample?: string
   notebookfailed?: string
+  reportedcauses?: string[]
   packageissue?: {stage:'download'|'package'|'import'|'preparing'|'service',reason:string,count:number}
   retryafter?: string
   lastchange?: string
@@ -147,6 +148,40 @@ export function libraryProgress(job: ProgressJob) {
   return {heading, detail, percent, active}
 }
 
+const causeLabels = new Map<string,string>([
+  ['ExistingDestinationUnverified','Een bestaand doelbestand kon niet als identiek worden bevestigd.'],
+  ['DestinationFolderConflict','De doelmap is geblokkeerd of het pad is al in gebruik.'],
+  ['DestinationChangedBeforePublish','Het doel is gewijzigd of bezet geraakt vóór publicatie.'],
+  ['SourceChangedSincePreview','De bron is gewijzigd sinds de inventarisatie.'],
+  ['RevisionChanged','Een bronversie is gewijzigd tijdens de overdracht.'],
+  ['IncompleteRevision','Een versie kon niet volledig worden gelezen.'],
+  ['SourcePendingOperations','De bron verwerkt nog bewerkingen op een bestand.'],
+  ['SourceMalwareFlag','De brondienst heeft een bestand als mogelijk schadelijk gemarkeerd.'],
+  ['VersionSettingsIncompatible','De versie-instellingen van de doelbibliotheek zijn ongeschikt.'],
+  ['PublishedIdentityMismatch','De identiteit van het gepubliceerde bestand wijkt af.'],
+  ['PublishedVerificationMismatch','De controle na publicatie gaf een afwijking.'],
+  ['mismatch','De verificatie gaf een afwijking.'],
+  ['ImportErrors','SharePoint meldde fouten tijdens de import.'],
+  ['FatalError','SharePoint heeft de import afgebroken.'],
+  ['ImportStatusUnavailable','De importstatus kon niet worden vastgesteld.'],
+  ['DispatchUnconfirmed','De indiening van een import is onbevestigd.'],
+  ['HTTP403','Toegang geweigerd (HTTP 403).'],
+  ['HTTP404','Onderdeel niet gevonden (HTTP 404).'],
+  ['HTTP409','Conflict bij de aanvraag (HTTP 409).'],
+  ['HTTP412','Een voorwaarde voor de wijziging was niet meer geldig (HTTP 412).'],
+  ['HTTP423','Onderdeel vergrendeld (HTTP 423).']
+])
+
+export function reportedCauses(job: ProgressJob) {
+  if (!Array.isArray(job.reportedcauses) || !(Number(job.failed)>0 || Number(job.conflicted)>0)) return []
+  const labels = new Set<string>()
+  for (const code of job.reportedcauses) {
+    const text = causeLabels.get(code)
+    if (text) labels.add(text)
+  }
+  return Array.from(labels)
+}
+
 export function failureDetail(job: ProgressJob) {
   const notes = Number(job.notebookfailed)
   const failed = Number(job.failed)
@@ -158,7 +193,7 @@ export function failureDetail(job: ProgressJob) {
   if(issue && issue.count<=failed){
     const stage={download:'download',package:'pakketopbouw',import:'voorbereiding van de import',
       preparing:'voorbereiding',service:'SharePoint-import'}[issue.stage]
-    parts.push(`Pakketfout bij ${stage} · ${issue.count} van de ${number.format(failed)} mislukkingen · ${issue.reason}`)
+    parts.push(`Geregistreerde pakketfout bij ${stage} · ${issue.count} van de ${number.format(failed)} mislukkingen · ${issue.reason}`)
   }
   return parts.join('. ')
 }

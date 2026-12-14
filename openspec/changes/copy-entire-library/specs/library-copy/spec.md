@@ -142,6 +142,12 @@ The operator report SHALL show counts of selected, created, updated, skipped, co
 - **WHEN** a repeated job compares ten documents and finds no new revisions
 - **THEN** the summary shows ten skipped documents and zero bytes written
 
+#### Scenario: An earlier package error and more recent document issues
+
+- **WHEN** the owner views a direct job with a saved package failure and a later group containing a failure or conflict
+- **THEN** show the recognized causes from the last reported group separately from the package failure and cumulative totals
+- **AND** omit unknown codes, paths, file identities and provider messages without additional calls to private reports
+
 ### Requirement: Recoverable library job
 
 The system SHALL expose progress to the authorized job owner after sign-in, resume from persisted per-document progress and reconcile an uncertain import before proceeding.

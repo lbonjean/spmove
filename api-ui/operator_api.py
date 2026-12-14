@@ -276,6 +276,8 @@ def operator_route(req: func.HttpRequest):
                                 item["servicehour"]=info
                             if failure:=failure_index.public_issue(m):
                                 item["packageissue"]=failure
+                            if causes:=failure_index.public_causes(m):
+                                item["reportedcauses"]=causes
                         item["lastchange"] = row.last_modified.isoformat()
                         out.append(item)
                 return response({"jobs": out, "source": policy["source"], "destination": policy["destination"]})

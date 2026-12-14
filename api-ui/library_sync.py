@@ -325,9 +325,7 @@ def report(save, progress, phase="preparing", **extra):
     processed = batch.get("processed",0)
     package = progress.get("package", {})
     errors = sorted({o.get("reason","") for o in results if o.get("outcome") in ("failed","conflicted")})
-    safe = [e for e in errors if e in {"mismatch","ImportErrors","FatalError","ExistingDestinationUnverified",
-            "SourceChangedSincePreview","PublishedVerificationMismatch","DestinationChangedBeforePublish",
-            "VersionSettingsIncompatible","DestinationFolderConflict","HTTP403","HTTP404","HTTP409","HTTP412"}]
+    safe = [e for e in errors if e in failure_index.ISSUE_CODES]
     if errors:
         if issue:=failure_index.package_summary(cursor,results):
             extra["packageissue"]=issue

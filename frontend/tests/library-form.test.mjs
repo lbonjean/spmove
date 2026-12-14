@@ -5,7 +5,7 @@ import ts from 'typescript';
 
 const source = readFileSync(new URL('../src/library-form.ts',import.meta.url),'utf8');
 const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ES2022}}).outputText;
-const {downloadDetail,failureDetail,libraryOptions,volume,libraryProgress,transferLimits,publicationRate,transferRows} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
+const {downloadDetail,failureDetail,reportedCauses,libraryOptions,volume,libraryProgress,transferLimits,publicationRate,transferRows} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
 
 test('stage totals show the full volume of each package and keep queue warnings',()=>{
   const stages=Object.fromEntries(['download','package','prepared','import','status','verify'].map(
@@ -43,10 +43,22 @@ test('metadata mode excludes random hashing',()=>{
   assert.deepEqual(transferLimits({download:1,upload:4,trustImport:true,sampling:true}),{download:1,upload:4,trustImport:true})
 })
 
+test('only allowlisted job causes appear, separately from prior package errors',()=>{
+  const causes=['DestinationFolderConflict','DestinationFolderConflict','private','__proto__','HTTP404?secret']
+  const job={conflicted:'4',failed:'0',reportedcauses:causes}
+  assert.deepEqual(reportedCauses(job),['De doelmap is geblokkeerd of het pad is al in gebruik.'])
+  assert.deepEqual(reportedCauses({...job,conflicted:'0'}),[])
+  assert.deepEqual(reportedCauses({failed:'2',reportedcauses:['RevisionChanged','HTTP423']}),
+    ['Een bronversie is gewijzigd tijdens de overdracht.','Onderdeel vergrendeld (HTTP 423).'])
+  for (const bad of [null,undefined,'HTTP403',{},[null,'private message']]) {
+    assert.deepEqual(reportedCauses({...job,reportedcauses:bad}),[])
+  }
+})
+
 test('package errors explain a portion of the reported failures without adding to them',()=>{
   const job={failed:'375',packageissue:{stage:'download',reason:'HTTP403',count:249}}
-  assert.equal(failureDetail(job),'Pakketfout bij download · 249 van de 375 mislukkingen · HTTP403')
-  assert.match(failureDetail({...job,notebookfailed:'58'}),/Overige 317.*Pakketfout bij download/)
+  assert.equal(failureDetail(job),'Geregistreerde pakketfout bij download · 249 van de 375 mislukkingen · HTTP403')
+  assert.match(failureDetail({...job,notebookfailed:'58'}),/Overige 317.*Geregistreerde pakketfout bij download/)
   assert.equal(failureDetail({...job,failed:'0'}),'')
 })
 

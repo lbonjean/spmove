@@ -10,6 +10,29 @@ STAGES = ("download","package","import","preparing","service")
 REASONS = ("HTTP403","HTTP404","HTTP409","HTTP429","HTTP503","TimeoutError","SourceChangedSincePreview",
            "JobEvidenceChanged","ImportErrors","FatalError","ValueError","StageError","ImportStatusUnavailable")
 
+# The parent already retains these aggregate codes in diagnostics.issue.
+# Never forward a provider message, path or an unrecognised value to the UI.
+ISSUE_CODES=frozenset({"mismatch","ImportErrors","FatalError","ExistingDestinationUnverified",
+    "SourceChangedSincePreview","PublishedVerificationMismatch","DestinationChangedBeforePublish",
+    "VersionSettingsIncompatible","DestinationFolderConflict","HTTP403","HTTP404","HTTP409","HTTP412",
+    "HTTP423","SourceMalwareFlag","SourcePendingOperations","IncompleteRevision","RevisionChanged",
+    "PublishedIdentityMismatch","ImportStatusUnavailable","DispatchUnconfirmed"})
+
+
+def public_causes(metadata):
+    """Last reported group only. Sealed totals and package counts have different scopes."""
+    if metadata.get("kind")!="library" or metadata.get("sync") not in ("current","changes","history"):
+        return []
+    try:
+        if not any(int(metadata.get(k) or 0)>0 for k in ("failed","conflicted")):
+            return []
+        raw=json.loads(metadata.get("diagnostics") or "{}")["issue"]
+        if isinstance(raw,str) and len(raw)<=512:
+            return sorted(ISSUE_CODES.intersection(raw.split(",")))
+    except (ValueError,TypeError,KeyError,RecursionError):
+        pass
+    return []
+
 
 def package_issue(cursor,stage,reason,count):
     if stage in STAGES and 2 <= count <= 250:

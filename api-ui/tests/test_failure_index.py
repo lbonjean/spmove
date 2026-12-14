@@ -5,6 +5,22 @@ from failure_index import catch_up, count, record
 
 
 class FailureIndexTests(TestCase):
+    def test_only_known_causes_from_the_owners_aggregate_are_public(self):
+        import json
+        from failure_index import public_causes
+        from job_worker import compact_metadata
+        metadata=dict(kind="library",sync="current",conflicted="4",failed="0",issue=(
+            "DestinationFolderConflict,private detail,HTTP412,HTTP412,folder/HTTP403,HTTP404?hidden"))
+        compact_metadata(metadata)
+        self.assertEqual(public_causes(metadata),["DestinationFolderConflict","HTTP412"])
+        self.assertEqual(public_causes(dict(metadata,failed="1",conflicted="0",sync="history")),
+                         ["DestinationFolderConflict","HTTP412"])
+        for change in (dict(conflicted="0"),dict(conflicted="bad"),dict(sync="preview"),
+                       dict(kind="library-document"),dict(diagnostics="invalid")):
+            self.assertEqual(public_causes(dict(metadata,**change)),[])
+        for issue in (False,None,"",["HTTP403"],{"name":"HTTP403"},"HTTP403,"+"x"*513,"private,Other"):
+            self.assertEqual(public_causes(dict(metadata,diagnostics=json.dumps(dict(issue=issue)))),[])
+
     def test_summary_never_merges_packages_or_exposes_private_reasons(self):
         from failure_index import package_summary,public_issue,package_issue
         from job_worker import compact_metadata

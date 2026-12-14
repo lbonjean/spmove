@@ -10,6 +10,32 @@ from datetime import datetime, timezone, timedelta
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_jobs_return_issue_categories_only_for_the_submitter_without_reading_logs(self):
+        from contextlib import nullcontext
+        from unittest.mock import Mock
+        from operator_api import operator_route
+        blobs=Mock()
+        policy=dict(source={},destination={})
+        blobs.get_container_client.return_value.get_container_properties.return_value.metadata={"policy":json.dumps(policy)}
+        def row(owner,reason):
+            return SimpleNamespace(last_modified=datetime.now(timezone.utc),metadata=dict(
+                submitter=owner,job=owner,phase="completed",kind="library",sync="current",failed="2",
+                diagnostics=json.dumps(dict(issue=reason,detail="private path",packageissue=["download","HTTP404",2]))))
+        blobs.list_containers.return_value=[row("mine","RevisionChanged,private path"),row("foreign","HTTP403")]
+        req=SimpleNamespace(method="GET",route_params={"action":"jobs"})
+        with patch("operator_api.clients",return_value=nullcontext((blobs,Mock()))), \
+                patch("operator_api.operator",return_value={"id":"mine"}):
+            response=operator_route.build().get_user_function()(req)
+        self.assertEqual(response.status_code,200)
+        items=json.loads(response.get_body())["jobs"]
+        self.assertEqual(len(items),1)
+        self.assertEqual(items[0]["reportedcauses"],["RevisionChanged"])
+        self.assertEqual(items[0]["packageissue"]["reason"],"HTTP404")
+        for text in ("HTTP403","private","diagnostics","foreign"):
+            self.assertNotIn(text,json.dumps(items))
+        blobs.get_blob_client.assert_not_called()
+        blobs.get_container_client.assert_called_once_with("spmove-ui")
+
     def test_only_aggregate_counts_for_current_sample_reach_the_owner(self):
         from operator_api import transfer_snapshot
         data=dict(packagefiles=[12,87,9,10,6,4,2,1],packagebytes=[110,220,16,8,7,6,60,30],

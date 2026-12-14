@@ -6,7 +6,7 @@ import Select from 'primevue/select'
 import LibraryProgress from './LibraryProgress.vue'
 import TransferLimits from './TransferLimits.vue'
 import TransferOverview from './TransferOverview.vue'
-import {downloadDetail,failureDetail,libraryOptions,volume,type ProgressJob,transferLimits,type Limits} from './library-form'
+import {downloadDetail,failureDetail,reportedCauses,libraryOptions,volume,type ProgressJob,transferLimits,type Limits} from './library-form'
 
 type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
@@ -222,6 +222,11 @@ onUnmounted(()=>clearInterval(timer))
   <p v-if="j.sampledstopped==='yes' && j.limits && !j.limits.trustImport" role="alert">Steekproef gestopt na een afwijking. Nieuwe pakketten krijgen volledige controle.</p>
   <p v-if="j.limits?.trustImport">Nieuwe pakketten vertrouwen op de import en metadata.</p>
   <p v-if="j.limits?.trustImport || j.limits?.sampling || Number(j.metadataonly) || Number(j.sampled)">Gekopieerd · SHA-256 gecontroleerd {{Number(j.created||0)+Number(j.updated||0)-Number(j.metadataonly||0)}} (waarvan {{j.sampled||0}} steekproeven) · alleen metadata gecontroleerd {{j.metadataonly||0}} ({{volume(j.metadatabytes)}})</p>
+  <details v-if="reportedCauses(j).length">
+   <summary>Laatst gemelde oorzaken van fouten en conflicten</summary>
+   <ul><li v-for="reason in reportedCauses(j)" :key="reason">{{reason}}</li></ul>
+   <p>Deze meldingen horen bij de laatste groep met fouten of conflicten. De aantallen gelden voor de hele opdracht.</p>
+  </details>
   <p v-if="failureDetail(j)">{{failureDetail(j)}}</p>
   <p v-if="Number(j.previouslyclosed)">Van de fouten en conflicten zijn er {{j.previouslyclosed}} overgenomen uit de vorige kopie. Deze bestanden zijn niet opnieuw aangeboden.</p>
   <details v-if="Number(j.warnings)">
