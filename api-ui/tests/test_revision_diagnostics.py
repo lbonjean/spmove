@@ -91,6 +91,41 @@ class PreassignmentLengthTests(TestCase):
             self.assertEqual(row["etag"],"original")
         self.assertEqual(self.progress["sync"]["lengthChecks"],dict(checked=2,same=2))
 
+    def test_existing_word_template_diagnosis_protects_only_unassigned_templates(self):
+        lost=dict(self.row,id="lost",path="folder/old.DOTX",workid="2/lost")
+        closed=dict(outcome="failed",reason="IncompleteRevision",sourceAudit="changed-size")
+        upcoming=dict(self.row,path="folder/a.dotx")
+        self.progress.update(batch=dict(documents=[lost,upcoming]),outcomes={"lost":closed.copy()})
+        self.progress["sync"].update(lengthChecks=dict(checked=330,refreshed=23))
+        inspect_closed(self.job,self.progress)
+        inspect_closed(self.job,self.progress)
+        self.job.checkpoint.assert_called_once_with(self.progress)
+        self.reader.metadata.assert_not_called()
+        self.reader.open.assert_not_called()
+        self.assertEqual(self.progress["sync"]["sizechecks"],{"xlsx":"changed","dotx":"changed"})
+        self.reader.metadata.return_value=dict(self.item,name="a.dotx",eTag="fresh",size=5)
+        payload=self.body(206,{"Content-Range":"bytes 0-0/5"})
+        payload.read=Mock(wraps=payload.read)
+        refresh_candidates(self.job,self.progress,[lost,upcoming])
+        payload.read.assert_called_once_with(1)
+        self.reader.open.assert_called_once_with("https://graph.microsoft.com/v1.0/drives/drive/items/file/content",
+                                                length_probe=True)
+        self.assertEqual(self.progress["outcomes"],{"lost":closed})
+        self.assertEqual(lost["etag"],"original")
+        self.assertEqual((upcoming["lengthObservation"],upcoming["etag"],upcoming["versions"]),
+                         ("refreshed","fresh",[dict(bytes=5)]))
+
+    def test_only_confirmed_size_drift_can_enable_the_template_probe(self):
+        closed=dict(outcome="failed",reason="IncompleteRevision",sourceAudit="changed-tag")
+        for suffix,reason in ((".dotx","changed-tag"),(".dotx","metadata-consistent"),
+                              (".one","changed-size"),(".eml","changed-size"),("dotx","changed-size")):
+            row=dict(self.row,path="folder/template"+suffix)
+            self.progress.update(batch=dict(documents=[row]),outcomes={"file":dict(closed,sourceAudit=reason)})
+            inspect_closed(self.job,self.progress)
+        self.job.checkpoint.assert_not_called()
+        self.job.source.assert_not_called()
+        self.assertEqual(self.progress["sync"]["sizechecks"],{"xlsx":"changed"})
+
     def test_no_changed_source_snapshot_on_missing_or_inconsistent_evidence(self):
         for change in (dict(id="other"),dict(name="wrong"),dict(eTag="original"),dict(size=6),
                        dict(parentReference=dict(id="other",driveId="drive")),dict(file=None),dict(remoteItem={})):

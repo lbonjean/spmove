@@ -8,6 +8,9 @@ from urllib.error import HTTPError, URLError
 from source_inventory import GRAPH, segment, validate_drive
 
 
+LENGTH_EXTENSIONS=frozenset(("docx","dotx","xlsx","xlsm","msg"))
+
+
 def size_evidence(reader,drive,row):
     item=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(row["id"])
     url=item+"?$select=id,eTag,file,remoteItem,name,parentReference,size"
@@ -37,7 +40,17 @@ def inspect_closed(job,progress):
     for row in progress["batch"]["documents"]:
         result=progress["outcomes"].get(row["id"],{})
         if (result.get("outcome")!="failed" or result.get("reason")!="IncompleteRevision"
-                or "sourceAudit" in result or len(row["versions"])!=1):
+                or len(row["versions"])!=1):
+            continue
+        extension=row["path"].casefold().rpartition(".")[-1]
+        if "sourceAudit" in result:
+            # A previous delivery may have proved size drift before the
+            # extension became eligible. Never reopen that failed member.
+            if (result["sourceAudit"]=="changed-size" and extension in LENGTH_EXTENSIONS
+                    and progress["sync"].get("sizechecks",{}).get(extension)!="changed"):
+                progress["sync"].setdefault("sizechecks",{})[extension]="changed"
+                job.checkpoint(progress)
+                return
             continue
         try:
             reader=job.source()
@@ -51,8 +64,7 @@ def inspect_closed(job,progress):
         except (KeyError,ValueError,TypeError,IndexError,OSError):
             evidence="unknown"
         result["sourceAudit"]=evidence
-        extension=row["path"].casefold().rsplit(".",1)[-1]
-        if evidence=="changed-size" and extension in ("docx","xlsx","xlsm","msg"):
+        if evidence=="changed-size" and extension in LENGTH_EXTENSIONS:
             progress["sync"].setdefault("sizechecks",{})[extension]="changed"
         job.checkpoint(progress)
         return
@@ -250,7 +262,7 @@ def refresh_candidates(job,progress,rows):
                 or row["path"].casefold().rsplit(".",1)[-1] not in affected):
             continue
         eligible=(0<row["versions"][0]["bytes"]<=4*1024*1024
-                  and row["path"].casefold().endswith((".xlsx",".docx",".xlsm",".msg"))
+                  and row["path"].casefold().rpartition(".")[-1] in LENGTH_EXTENSIONS
                   and vars(job).get("transfer_limits",{}).get("trustImport") is True)
         if row.get("sizeChecked") and not pending and not (proven and eligible and row.get("sizeObservation")=="same"):
             continue
