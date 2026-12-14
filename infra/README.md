@@ -45,7 +45,9 @@ Use `--name testfile001.md` for an exact filename search across accessible folde
 
 ## Operator import trial
 
-Publish the timer worker with `infra/scripts/publish.ps1 -Instance devtestspmove -ResourceGroup <group> -FunctionName <function>`. It polls the private storage container `spmove-trial`. Only a trusted destination operator may submit the trial through the storage management plane. The request names one source file, one destination site, a new UUID, and the submitter object ID and UPN obtained from the operator's authenticated Graph session.
+Publish the timer worker with `infra/scripts/publish.ps1 -Instance devtestspmove -ResourceGroup <group> -FunctionName <function>`. For both Worker and Frontend, the default subscription must match the instance unless you specify `-SubscriptionId <instance-subscription-id>`. This option requires the same Azure CLI account and destination tenant. The script validates the deployment record and passes the chosen subscription to each resource operation without changing the CLI default.
+
+The timer worker polls the private storage container `spmove-trial`. Only a trusted destination operator may submit the trial through the storage management plane. The request names one source file, one destination site, a new UUID, and the submitter object ID and UPN obtained from the operator's authenticated Graph session.
 
 The worker writes source inventory, per-version fallback resolutions and import intent to the private jobs container. It stages individual versions and XML files, uploads encrypted snapshots into separate SharePoint-provisioned containers and records the import ID before polling. A crash with phase `dispatching` requires reconciliation. Never reset that phase to `requested`. A confirmed failed import may be investigated by polling the same ID again; a deliberate fresh test uses a new UUID and a new destination folder.
 
