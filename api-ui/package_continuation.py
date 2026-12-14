@@ -1,5 +1,6 @@
 """Owner-controlled continuations for sealed results and acknowledged status checks."""
 import json
+from urllib.parse import quote
 from uuid import UUID
 
 from azure.core import MatchConditions
@@ -208,19 +209,90 @@ def missing_results(job,data):
     return missing
 
 
-def check_dispatch(job,data,acknowledged,*,status_only=False):
+def check_context(job,data,*,strict):
+    service=data["local"]["package"].get("import",{})
+    if (service.get("job")!=data["key"] or service.get("parent")!=job.job
+            or any(service.get(k)!=job.state[k] for k in ("site","sourcedrive","destdrive","versionmode"))):
+        raise TrialError("IncompletePackage")
+    if strict and any(service.get(k)!=job.state.get(k) for k in
+                           ("submitter","sourcesite","destsite","sourcetenant","desttenant")):
+        raise TrialError("IncompletePackage")
+
+
+def check_index(job,data):
+    """Only isolate a single new, never published index with no service acknowledgement."""
+    local=data["local"]
+    work=local["package"]
+    rows=local["batch"]["documents"]
+    service=work["import"]
+    check_context(job,data,strict=True)
+    if (job.state.get("sync")!="current" or local["sync"]["mode"]!="current" or not local.get("inline")
+            or data["step"]!="uncertain" or data.get("error")!="StageError" or data.get("attempts")!=4
+            or not data.get("verifyadmitted") or not data.get("admitted") or not data.get("uploadStartedAt")
+            or any(k in data for k in ("submittedAt","polls","pollFault","serviceClock","terminalObservedAt",
+                                       "statusReview","readbackReview","sectionLock","protectNumbers"))
+            or set(work)-{"ids","child","import","firstNumber","singleRevisionBlobs"}
+            or len(rows)!=1 or not rows[0]["path"].casefold().endswith(".onetoc2")
+            or len(rows[0]["versions"])!=1 or rows[0].get("omission") or "priorpage" in rows[0]
+            or work["ids"]!=[rows[0]["id"]] or not bound(job,data,data["key"])):
+        raise TrialError("IncompletePackage")
+    result=local["outcomes"][rows[0]["id"]]
+    child=result["import"]
+    if (set(result)!={"child","import"} or child.get("phase")!="preparing"
+            or child.get("kind")!="library-document" or child.get("trustImport") is not True
+            or child.get("sync")!="current" or child.get("versionmode")!="current"
+            or child.get("encodedfile")!="yes" or child.get("file")!=quote(rows[0]["path"].split("/")[-1],safe="")
+            or any(child.get(k)!=job.state.get(k) for k in ("sourceclient","destclient","upn"))
+            or any(k in child for k in ("importid","cursor","lastevent","error","partial","cleaned",
+                                        "stagedid","destinationetag","assurance"))
+            or service!=dict(child,job=data["key"],phase="dispatching")):
+        raise TrialError("IncompletePackage")
+
+
+def withhold_index(job,progress,data):
+    """Apply the exact owner's seal to the parent's copy only. No status request or resubmission."""
+    seal=job.state.get("dispatchseal","")
+    if not seal.startswith(data["key"]+"/"):
+        return
+    check_index(job,data)
+    cursor=progress["sync"]
+    row=data["local"]["batch"]["documents"][0]
+    fingerprint=digest(data)
+    if (seal!=data["key"]+"/"+fingerprint or cursor["mode"]!="current" or not progress.get("inline")
+            or [r for r in progress["batch"]["documents"] if r["id"]==row["id"]]!=[row]
+            or row["id"] in progress["outcomes"] or cursor.get("withheldDispatches")
+            or any(v.get("key")==data["key"] for v in cursor.get("withheldImports",{}).values())
+            or [g["child"] for g in progress["pipeline"] if row["id"] in g["ids"]]!=[data["key"]]):
+        raise TrialError("IncompletePackage")
+    cursor["withheldDispatches"]={data["key"]:dict(seal=fingerprint,count=1)}
+    data.update(step="withheld",dispatchUnconfirmed=True)
+
+
+def locked_peer(job,data):
+    """A refused, verified section move stays on its existing bounded wait."""
+    from section_lock import eligible
+    local=data["local"]
+    lock=data.get("sectionLock",{})
+    if (data["step"]!="readback" or lock.get("count") not in (1,2)
+            or data.get("sectionRefusal")!="resourceLocked" or not data.get("submittedAt")
+            or not data.get("polls") or data.get("pollFault") or not eligible(job,data,local)):
+        return False
+    row=local["batch"]["documents"][0]
+    child=local["outcomes"][row["id"]]["import"]
+    proof=lock.get("proof",{})
+    return (child.get("assurance")=="metadata" and proof.get("item")==child["stagedid"]
+            and proof.get("etag")==child["destinationetag"] and proof.get("size")==row["versions"][0]["bytes"]
+            and all(proof.get(k) for k in ("ctag","guid","folder","parent")))
+
+
+def check_dispatch(job,data,acknowledged,*,status_only=False,allow_locked=False):
     """Keep accepted imports on the status or verification path across a restart."""
     stage=data["step"]
     service=data["local"]["package"].get("import",{})
     if stage=="download" and not service and not data.get("submittedAt"):
         return
     phase=service.get("phase")
-    if (service.get("job")!=data["key"] or service.get("parent")!=job.job
-            or any(service.get(k)!=job.state[k] for k in ("site","sourcedrive","destdrive","versionmode"))):
-        raise TrialError("IncompletePackage")
-    if status_only and any(service.get(k)!=job.state.get(k) for k in
-                           ("submitter","sourcesite","destsite","sourcetenant","desttenant")):
-        raise TrialError("IncompletePackage")
+    check_context(job,data,strict=status_only or allow_locked)
     if phase=="preparing" and stage in ("download","package","ready","prepared","import","fallback"):
         if service.get("importid") or data.get("submittedAt"):
             raise TrialError("IncompletePackage")
@@ -230,6 +302,8 @@ def check_dispatch(job,data,acknowledged,*,status_only=False):
              "readback":("imported",),"verify":("imported","verified"),"done":("verified","failed")}
     if status_only:
         allowed={"uncertain":("submitted",),"readback":("imported",)}
+    elif allow_locked and phase=="verified" and locked_peer(job,data):
+        allowed["readback"]=("verified",)
     if phase not in allowed.get(stage,()):
         raise TrialError("IncompletePackage")
     try:
@@ -267,9 +341,19 @@ def inspect(job,*,status_only=False,withhold=False):
             raise TrialError("IncompletePackage")
         if status_only and data["step"] not in ("uncertain","prepared","readback","done","fallback"):
             raise TrialError("IncompletePackage")
+        if (status_only and withhold and data["step"]=="uncertain"
+                and local["package"]["import"].get("phase")=="dispatching"):
+            if (seal or job.state.get("dispatchseal") or progress["sync"].get("withheldDispatches")
+                    or any(v.get("key")==data["key"] for v in progress["sync"].get("withheldImports",{}).values())):
+                raise TrialError("IncompletePackage")
+            check_index(job,data)
+            seal=("dispatch/"+data["key"]+"/"+digest(data),1)
+            seen.update(ids)
+            continue
         staging=(status_only and withhold and data["step"]=="uncertain" and data.get("error")=="HTTP404")
         check_dispatch(job,dict(data,step="readback") if staging else data,acknowledged,
-                       status_only=status_only and data["step"]=="uncertain")
+                       status_only=status_only and data["step"]=="uncertain",
+                       allow_locked=status_only and withhold and data["step"]=="readback")
         seen.update(ids)
         if staging:
             if seal or job.state.get("readbackseal"):
@@ -319,7 +403,9 @@ def continue_remaining(blobs,credential,account,payload):
         # A stale request or expired lease cannot overwrite a concurrent transition.
         updated=dict(state,phase="preparing",error="",ended="",retryafter="",retries="0")
         if status_only or withhold:
-            if withhold and fingerprint.startswith("readback/"):
+            if withhold and fingerprint.startswith("dispatch/"):
+                updated["dispatchseal"]=fingerprint.removeprefix("dispatch/")
+            elif withhold and fingerprint.startswith("readback/"):
                 updated["readbackseal"]=fingerprint.removeprefix("readback/")
                 updated["unconfirmed"]=str(int(state.get("unconfirmed") or 0)+count)
             elif withhold:

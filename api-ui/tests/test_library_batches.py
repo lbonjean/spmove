@@ -158,6 +158,9 @@ class BatchTests(unittest.TestCase):
             "destination-item-number":{"value":[{"Id":4}]},"library-root":{"UniqueId":str(uuid4())},
             "create-migration-job":{"value":str(uuid4())}}
         def request(operation,*args,**kwargs):
+            if operation=="create-migration-job":
+                kwargs["dispatch"]("dispatching")
+                self.assertEqual(progress["package"]["import"]["phase"],"dispatching")
             return replies[operation]
         def stage(child,source,source_rows,content,key,drive,package_id,prefix):
             child.timing.update(restage=5,privatesnapshot=7,privateinitial=11,azuretransfer=19)

@@ -293,6 +293,109 @@ class ContinuationTests(TestCase):
         with self.assertRaises(TrialError):
             continuation.withhold_failed_status(self.job,self.progress,[self.data,self.data])
 
+    def unknown_index(self):
+        self.control.metadata.update(phase="indeterminate",error="ChildImportUncertain",
+            pipelinestages="uncertain,prepared",parsercontinuation="active",parserrestore="done",
+            statusseal="prior/status",readbackseal="prior/readback",sealedpackage="older",unconfirmed="4")
+        self.rows[:]=[dict(self.rows[0],path="notebook.onetoc2")]
+        group=self.progress["pipeline"][0]
+        group["ids"]=["0"]
+        self.progress["sync"]["withheldImports"]={str(uuid4()):dict(key="prior",count=5,seal="saved")}
+        self.data=parent.initial(self.job,self.progress,group)
+        self.data.update(step="uncertain",attempts=4,verifyadmitted=1,admitted=2,uploadStartedAt=5,error="StageError")
+        self.local=self.data["local"]
+        self.work=self.local["package"]
+        self.work["import"]=dict(self.local["outcomes"]["0"]["import"],phase="dispatching",job=self.data["key"])
+        self.persist()
+        self.sibling("prepared")
+
+    def test_owner_withholds_unknown_index_once_and_keeps_both_reservations(self):
+        from pipeline_buffer import capacity
+        self.unknown_index()
+        original=self.record.data
+        with self.assertRaises(PermissionError):
+            self.request("other")
+        with self.assertRaises(TrialError):
+            self.request_poll()
+        self.assertEqual(self.request(),dict(job=self.key,unconfirmed=1))
+        with self.assertRaises(TrialError):
+            self.request()
+        self.job.state=self.control.metadata.copy()
+        self.assertEqual([self.job.state[k] for k in ("statusseal","readbackseal","sealedpackage","unconfirmed")],
+                         ["prior/status","prior/readback","older","4"])
+        self.assertEqual(self.job.state["parsercontinuation"],"")
+        report=Mock()
+        with patch.object(store,"send") as send,patch.object(store,"download_depth",return_value=0), \
+                patch("revision_diagnostics.inspect_closed"),patch.object(parent.buffer,"release"), \
+                patch("library_package.Package.submit") as submit,patch("library_package.Package.verify") as verify:
+            self.assertTrue(parent.reconcile(self.job,self.job.progress(),report))
+            submit.assert_not_called()
+            verify.assert_not_called()
+        saved=self.job.progress()
+        self.assertEqual(self.record.data,original)
+        self.assertEqual(set(saved["sync"]["withheldDispatches"]),{self.data["key"]})
+        self.assertEqual(saved["sync"]["withheldImports"],self.progress["sync"]["withheldImports"])
+        self.assertEqual(set(saved["outcomes"]),{"0"})
+        result=saved["outcomes"]["0"]
+        self.assertEqual((result["outcome"],result["reason"]),("failed","DispatchUnconfirmed"))
+        self.assertNotIn("written",result)
+        self.assertNotIn("importid",result["import"])
+        self.assertEqual((report.call_args.kwargs["withheldfiles"],report.call_args.kwargs["withheldslots"]),("6","2"))
+        self.assertNotIn(self.data["key"],[g["child"] for g in saved["pipeline"]])
+        self.assertFalse(any(self.data["key"] in call.args for call in send.call_args_list))
+        self.assertEqual(capacity(self.job,saved["sync"],[]),2)
+        self.job.transfer_limits["upload"]=2
+        self.assertEqual(capacity(self.job,saved["sync"],[]),0)
+
+    def test_unknown_index_rejects_modified_unbound_or_acknowledged_evidence(self):
+        self.unknown_index()
+        for obj,change in ((self.data,dict(submittedAt=10)),(self.data,dict(serviceClock={})),
+                (self.data,dict(polls=1)),(self.data,dict(attempts=3)),(self.work,dict(historyStaging=True)),
+                (self.work["import"],dict(importid=str(uuid4()))),(self.work["import"],dict(desttenant="other")),
+                (self.work["import"],dict(phase="submitted")),(self.work["import"],dict(trustImport=False)),
+                (self.local["outcomes"]["0"],dict(written=0)),(self.local["outcomes"]["0"],dict(publishing=True)),
+                (self.control.metadata,dict(parserrestore="pending")),(self.control.metadata,dict(dispatchseal="old"))):
+            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(TrialError):
+                self.persist()
+                self.request()
+        with patch.dict(self.rows[0],path="section.one"),self.assertRaises(TrialError):
+            continuation.check_index(self.job,self.data)
+        self.persist()
+        self.request()
+        self.job.state=self.control.metadata.copy()
+        self.data["due"]+=1
+        with self.assertRaises(TrialError):
+            continuation.withhold_index(self.job,self.job.progress(),self.data)
+        self.assertNotIn("withheldDispatches",self.job.progress()["sync"])
+
+    def test_locked_sibling_must_have_a_distinct_completed_import_and_exact_proof(self):
+        self.unknown_index()
+        peer=self.sibling("readback")
+        self.control.metadata["pipelinestages"]+=",readback"
+        local=peer["local"]
+        row=local["batch"]["documents"][0]
+        row["path"]="section.one"
+        self.job.checkpoint(self.progress)
+        service=local["package"]["import"]
+        service.update(phase="verified",cleaned="yes",importid=str(uuid4()))
+        outcome=local["outcomes"][row["id"]]
+        outcome["publishing"]=True
+        outcome["import"].update(phase="verified",stagedid="item",destinationetag="etag",assurance="metadata")
+        proof=dict(item="item",etag="etag",ctag="content",size=3,guid="guid",folder="folder",parent="parent")
+        peer.update(submittedAt=1,polls=1,terminalObservedAt=10,serviceClock=dict(JobEnd="complete"),
+                    sectionLock=dict(count=2,proof=proof),sectionRefusal="resourceLocked")
+        blob=store.record(self.blobs,self.key,peer["key"])
+        for obj,change in ((proof,dict(etag="changed")),(peer,dict(serviceClock={})),
+                (peer,dict(sectionRefusal="malwareDetected")),(peer["sectionLock"],dict(count=3)),
+                (service,dict(importid=next(iter(self.progress["sync"]["withheldImports"])))),
+                (outcome,dict(outcome="failed"))):
+            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(TrialError):
+                blob.upload_blob(store.encoded(peer),overwrite=True)
+                self.request()
+        blob.upload_blob(store.encoded(peer),overwrite=True)
+        self.assertEqual(self.request(),dict(job=self.key,unconfirmed=1))
+        self.assertEqual(store.read(blob),peer)
+
     def sibling(self,stage):
         key=str(len(self.rows))
         self.rows.append(dict(self.rows[0],id=key,path=key+".txt",workid="0/"+key))

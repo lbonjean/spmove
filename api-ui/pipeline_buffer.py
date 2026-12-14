@@ -254,12 +254,17 @@ def long_wait_only(job,states,now):
     return bool(seen) and len(seen)==occupied(states)
 
 
+def withheld(cursor):
+    """Reserve distinct slots for unavailable service IDs and unacknowledged sends."""
+    return [*cursor.get("withheldImports",{}).values(), *cursor.get("withheldDispatches",{}).values()]
+
+
 def capacity(job,cursor,states):
     """Probe acknowledged imports separately from verified publications."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
     verify=cursor.setdefault("verifywindow",dict(limit=2,success=0))
     now=int(time())
-    maximum=vars(job).get("transfer_limits",DEFAULT)["upload"]-len(cursor.get("withheldImports",{}))
+    maximum=vars(job).get("transfer_limits",DEFAULT)["upload"]-len(withheld(cursor))
     if maximum<=0:
         window.update(limit=1,success=0)
         return 0

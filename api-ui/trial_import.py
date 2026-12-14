@@ -64,7 +64,7 @@ class Trial:
         self.operation = "preflight"
         self.http = transfer_opener()
 
-    def request(self, operation, url, body=None, *, method=None, etag=None):
+    def request(self, operation, url, body=None, *, method=None, etag=None, dispatch=None):
         self.operation = operation
         pressure = getattr(getattr(self,"guard",None),"pressure",None)
         if pressure:
@@ -91,6 +91,18 @@ class Trial:
         request.add_unredirected_header("Authorization", "Bearer " + token)
         if etag:
             request.add_header("If-Match", etag)
+        create_url=self.site+"/_api/site/CreateMigrationJobEncrypted"
+        if operation=="create-migration-job" or dispatch is not None or url==create_url:
+            if (operation!="create-migration-job" or url!=create_url
+                    or not callable(dispatch) or not data or request.get_method()!="POST" or etag):
+                raise TrialError("InvalidDispatchState")
+            # A local quota gate or token acquisition can stop this delivery
+            # without a POST. Save the intent only at the transport boundary.
+            if pressure:
+                pressure.check()
+            dispatch("dispatching")
+            if getattr(self,"guard",None):
+                self.guard()
         try:
             reads = vars(pressure).get("destination_reads") if pressure else None
             if (reads is not None and category == "destination-info" and not etag
@@ -332,12 +344,11 @@ class Trial:
                         and self.job_owner.state.get("sync")=="current"):
                     progress = self.progress
                 verify_before_dispatch(source,members,progress)
-            save("dispatching")
             with timed(stats,"dispatch"):
                 result = self.request("create-migration-job", api + "/site/CreateMigrationJobEncrypted",
                                       {"gWebId": web["Id"], "azureContainerSourceUri": provision["DataContainerUri"],
                                        "azureContainerManifestUri": provision["MetadataContainerUri"], "azureQueueReportUri": None,
-                                       "options": {"AES256CBCKey": provision["EncryptionKey"]}})
+                                       "options": {"AES256CBCKey": provision["EncryptionKey"]}},dispatch=save)
             job_id = result.get("value") or result.get("CreateMigrationJobEncrypted")
             save("submitted", importid=str(UUID(job_id)))
             if self.state.get("kind") == "library-document":

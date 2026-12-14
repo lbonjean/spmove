@@ -243,6 +243,20 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **THEN** preserve that outcome and the evidence, continue eligible siblings and diagnose the cause without reopening the file
 - **AND** allow in-flight transport retries and reconciliation of uncertain submissions without repeating an import
 
+#### Scenario: A shared pause begins during local preparation of the import request
+- **WHEN** local backoff, credential acquisition or request preparation prevents a migration submission
+- **THEN** leave the package in preparation with no dispatch intent and no request sent
+- **AND** after local checks succeed, persist the dispatch intent and recheck lease ownership before transport
+- **AND** preserve ambiguity after that checkpoint until the service provides a valid acknowledgement
+
+#### Scenario: The operator excludes an isolated, unacknowledged notebook index
+- **WHEN** a stopped current-only metadata pass has exactly one uncertain dispatch for a new single-revision OneNote index, no acknowledgement and exhausted confirmation attempts
+- **THEN** allow only the submitting operator's remaining-work action under the original destination reservation, lease and conditional write
+- **AND** require exact assignment and identity, an untouched member and unchanged evidence, with no prior file, version upgrade, service event or publication
+- **AND** preserve the sealed dispatch, charge one additional import slot, record a failed item without a baseline and never request its status, publish it or submit it again
+- **AND** keep confirmed sibling imports on their original path, including a verified OneNote section with a recorded lock refusal and unchanged staging proof
+- **AND** reject altered evidence, missing peer acknowledgements, overlapping assignments and repeat requests
+
 #### Scenario: An internal tilde prevents a Graph path lookup
 - **WHEN** a direct copy stages a filename containing an internal tilde
 - **THEN** preserve its original leaf in the manifest and in the final folder, separating duplicate leaves across packages

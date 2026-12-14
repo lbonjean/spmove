@@ -608,6 +608,9 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                     and bool(data["local"]["package"].get("parentPending"))!=bool(group.get("downloadAhead")))
                 or not selection_valid(data["local"],group["ids"])):
             raise TrialError("PackageIdentityMismatch")
+        if data["step"]=="uncertain" and job.state.get("dispatchseal"):
+            from package_continuation import withhold_index
+            withhold_index(job,progress,data)
         if data["step"]=="uncertain" and job.state.get("readbackseal"):
             from package_continuation import resume_staging
             data=resume_staging(job,blob,data)
@@ -679,10 +682,11 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             visible["outcomes"][key]=progress["outcomes"][key]
         local=selected_members(local)
         if data["step"]=="withheld":
-            failure_index.package_issue(cursor,"service","ImportStatusUnavailable",len(local["outcomes"]))
+            reason="DispatchUnconfirmed" if data.get("dispatchUnconfirmed") else "ImportStatusUnavailable"
+            failure_index.package_issue(cursor,"service",reason,len(local["outcomes"]))
             for key,result in local["outcomes"].items():
                 retain(job,result)
-                progress["outcomes"][key]=dict(result,outcome="failed",reason="ImportStatusUnavailable")
+                progress["outcomes"][key]=dict(result,outcome="failed",reason=reason)
                 visible["outcomes"][key]=progress["outcomes"][key]
         elif data["step"]=="fallback":
             # The worker exhausted preparation without any dispatch. Preserve
