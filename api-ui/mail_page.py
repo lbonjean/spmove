@@ -12,20 +12,25 @@ PAGE_LIMIT=16*1024*1024
 
 class PageReader:
     """Keep the original page order, request budget and complete-list validation."""
-    def __init__(self,reader,work,stage):
+    def __init__(self,reader,work,stage,observation=None):
         self.reader=reader
         self.totals=work.setdefault(stage,{})
+        self.observation=observation
 
     def metadata(self,url):
         if self.totals.get("declined") or self.totals.get("invalid"):
-            return self.reader.metadata(url)
-        return self.reader.metadata(url,page_totals=self.totals)
+            page=self.reader.metadata(url)
+        else:
+            page=self.reader.metadata(url,page_totals=self.totals)
+        if self.observation:
+            self.observation.observe(page)
+        return page
 
 
-def large_listing(reader,work,stage):
+def large_listing(reader,work,stage,observation=None):
     """Only the fixed-origin Graph reader supports negotiated pages."""
     from graph_metadata import Reader
-    return PageReader(reader,work,stage) if type(reader) is Reader else reader
+    return PageReader(reader,work,stage,observation) if type(reader) is Reader else reader
 
 
 def read_page(response,totals,started):

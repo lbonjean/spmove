@@ -4,6 +4,7 @@ from urllib.error import HTTPError
 
 from checkpoint import BLOCK
 from dispatch_check import folder_items, grouped, large_mail, mail_pages, MIN_PER_PAGE, NORMAL_PAGES, PAGE_SIZE
+import mail_observations
 from source_inventory import GRAPH, read_revisions, revision_author, segment, utc_instant, validate_drive
 
 # Bounded independently of the Azure host and package byte target.
@@ -70,8 +71,12 @@ def read(child, reader, row, observed=None, *, blocks=None):
     if blocks is not None and (observed is not None or state.get("trustImport") is not True
                                or not ITEM_BUFFER < before["size"] <= BLOCK):
         raise ValueError("Invalid staged file")
-    revisions = read_revisions(reader,item,before,"current",buffer=child.buffer,current_blocks=blocks,
-                               trust_import=state.get("trustImport") is True,observed_current=observed)
+    if isinstance(observed,mail_observations.Observation):
+        mail_observations.buffer_only(child,reader,item+"/content",before["size"])
+        revisions = []  # Only the later live read can supply the actual revision.
+    else:
+        revisions = read_revisions(reader,item,before,"current",buffer=child.buffer,current_blocks=blocks,
+                                   trust_import=state.get("trustImport") is True,observed_current=observed)
     if blocks is not None:
         blocks.finish()
         if blocks.offset != before["size"]:
@@ -111,6 +116,8 @@ def projected_version(item,row,drive):
 
 def compare_version(projected,inventory):
     version=inventory["revisions"][0]
+    if isinstance(projected,mail_observations.Observation):
+        return "match" if projected.matches(version) else "different"
     if projected["id"]!=version["label"]:
         return "label"
     if projected["lastModifiedDateTime"]!=version["utc"]:
@@ -167,9 +174,17 @@ def published_versions(package,reader,scanned,buffered,listing=None):
     # Leave room for the original projection if the provider rejects
     # selecting temporary locations on the first listing request.
     extended=not large and kind=="mailcheck" and listing is not None and count<=PAGE_SIZE*(pages-1)
+    observation=None
     if large:
         from mail_page import large_listing
-        reader=large_listing(reader,package.progress["package"],"mailPages")
+        if listing is not None:
+            observation=mail_observations.eligible(package,reader,rows,parent)
+        if observation:
+            shared=observation.load(rows)
+            if shared:
+                package.progress["package"][kind]=dict(requests=0,eligible=len(shared),shared=len(shared))
+                return shared
+        reader=large_listing(reader,package.progress["package"],"mailPages",observation)
     items=folder_items(reader,drive,parent,rows,pages,stats,
                        fields+(",sharepointIds,@microsoft.graph.downloadUrl" if extended else ""))
     if extended and not items and stats["requests"]==1:
@@ -183,6 +198,8 @@ def published_versions(package,reader,scanned,buffered,listing=None):
             if extended:
                 listing.offer(key,items[key])
     record=package.progress["package"].setdefault(kind,{})
+    if observation and len(present)==len(rows):
+        record["observed"]=observation.save()
     for label,value in (("requests",stats["requests"]),("eligible",len(present))):
         record[label]=record.get(label,0)+value
     if extended:
@@ -208,7 +225,10 @@ def finish(package, reader, results, pool, projected=None):
             key=results[i]["itemId"]
             if key in sample and key==row["id"]:
                 field,observed=projected_version(sample[key],row,results[i]["driveId"])
-                if observed:
+                hint=projected.get(key) if projected else None
+                if observed and isinstance(hint,mail_observations.Observation):
+                    field="match" if hint.confirm(observed,results[i]) else "different"
+                elif observed:
                     field=compare_version(observed,results[i])
                 if projected and key in projected:
                     if field=="match":
@@ -226,21 +246,21 @@ def finish(package, reader, results, pool, projected=None):
         child, rows = members[position], results[index]
         key, drive = rows["itemId"], rows["driveId"]
         item = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(key)
-        revision = rows["revisions"][0]
         if projected and key in projected and key not in confirmed:
             # A partial or changed observation cannot supply the version.
             # Retrieve its metadata directly and require a subsequent item check.
             try:
-                replacement=read_revisions(reader,item,{"size":revision["bytes"]},"current",trust_import=True)
+                size=package.progress["batch"]["documents"][index]["versions"][0]["bytes"]
+                replacement=read_revisions(reader,item,{"size":size},"current",trust_import=True)
             except HTTPError as error:
                 return item_error(error)
             except ValueError:
                 return "RevisionChanged"
             rows["revisions"]=replacement
-            revision=replacement[0]
             checked_position=False
         else:
             checked_position=position in checked
+        revision=rows["revisions"][0]
         if not checked_position:
             try:
                 after = reader.metadata(item + "?$select=id,eTag,file,size,remoteItem")

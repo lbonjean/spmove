@@ -270,6 +270,14 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** retain no tokens or signed locations, put no content in queue or control records and repeat version observations and the final source check before staging
 - **AND** reject invalid buffer evidence, preserve normal reads for remaining files and remove temporary data through ordinary package cleanup
 
+#### Scenario: Neighboring packages read the same dense mail folder
+- **WHEN** a new, unbounded current copy in metadata mode selects a dense group of small mail files in a folder recently observed by this same job
+- **THEN** allow the first listing to be shared for at most five minutes through one bounded private record of identity and version fingerprints
+- **AND** bind each match to the operator, job, both endpoints, exact source folder, item, name, size and ETag, using only complete unambiguous listings of published 1.0 files
+- **AND** require independent version reads for the first, middle and last matching members and a fresh complete post-download observation before any projected revision may enter the inventory
+- **AND** use ordinary live checks for insufficient, expired or inconsistent evidence, preserve the pre-dispatch and publication checks and keep every quota gate
+- **AND** retain no names, author details, tokens, signed locations or file contents in the shared record and remove it with the job's temporary storage
+
 #### Scenario: The coordinator misses a short shared pause
 - **WHEN** a queued current worker has cleared its transient refusal and the shared deadline elapsed less than five minutes ago
 - **THEN** keep new import and verification admissions at one each until the full recovery interval expires, including when a second worker has already resumed

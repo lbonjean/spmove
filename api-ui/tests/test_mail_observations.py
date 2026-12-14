@@ -1,0 +1,264 @@
+import io
+import json
+import os
+from types import SimpleNamespace
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+from azure.core import MatchConditions
+from azure.core.exceptions import AzureError, ResourceNotFoundError
+import mail_observations as observations
+from buffered_content import BufferedReader
+from graph_metadata import Reader
+from library_job import LibraryJob
+from library_package import Package, initialize
+from pipeline_steps import download
+from source_inventory import SourceGraph
+from test_library_copy import Blobs
+from trial_import import TrialError, verify_before_dispatch
+
+
+@patch.dict(os.environ, SOURCE_TENANT_ID="tenant")
+class MailObservationTests(TestCase):
+    def setUp(self):
+        state = dict(job=str(uuid4()), kind="library", site="https://target.sharepoint.com/sites/test",
+                     sync="current", versionmode="current", sourcesite="source.sharepoint.com,group,site",
+                     sourcedrive="src", destdrive="dst", destsite="dest", sourcetenant="tenant",
+                     desttenant="tenant2", submitter="operator", sourceclient="reader", destclient="writer")
+        self.blobs = Blobs()
+        self.owner = LibraryJob(state, self.blobs, Mock())
+        self.owner.guard = Mock(pressure=None)
+        self.owner.transfer_limits = dict(trustImport=True)
+        source = self.owner._source = SourceGraph.__new__(SourceGraph)
+        source.side, source.token = "source", "synthetic-bearer"
+        source._validated_drive = state["sourcesite"], "src"
+        self.blob = self.blobs.get_blob_client("content", state["job"] + "/mail-listing.bin")
+        self.blob.upload_blob = Mock(wraps=self.blob.upload_blob)
+
+        def retrieve(**options):
+            if self.blob.data is None:
+                raise ResourceNotFoundError()
+            return SimpleNamespace(readall=lambda: self.blob.data, properties=SimpleNamespace(etag=self.blob.etag))
+
+        self.blob.download_blob = Mock(side_effect=retrieve)
+        self.facet = dict(level="published", versionId="1.0")
+        self.revision = dict(lastModifiedBy=dict(user=dict(id="example-author", displayName="sensitive")),
+                             lastModifiedDateTime="2026-01-02T03:04:05Z", size=3)
+        self.items = [dict(self.revision, id=str(n), eTag="tag-"+str(n), name=f"private-{n}.eml",
+                           parentReference=dict(id="folder", driveId="src"), file={}, publication=self.facet,
+                           **{"@microsoft.graph.downloadUrl": "signed-location"}) for n in range(500)]
+        self.reads, self.versions, self.singles, self.bodies = [], [], [], []
+        self.direct = {}
+        self.bad_body = None
+        self.clock = 1000
+        for context in (patch("mail_observations.time", side_effect=lambda: self.clock),
+                        patch.object(Reader, "metadata", side_effect=self.metadata),
+                        patch.object(BufferedReader, "receive", side_effect=self.receive)):
+            context.start()
+            self.addCleanup(context.stop)
+
+    def metadata(self, url, *, page_totals=None):
+        if "/children?" in url:
+            self.reads.append(url)
+            self.assertIsNotNone(page_totals)
+            if "page=2" in url:
+                return {"value": self.items[250:]}
+            return {"value": self.items[:250], "@odata.nextLink": url.split("?")[0]+"?page=2"}
+        index = int(url.split("/items/")[1].split("/")[0].split("?")[0])
+        self.assertIsNone(page_totals)
+        if url.endswith("/versions"):
+            self.versions.append(index)
+            return dict(value=[dict(self.direct.get(index, self.revision), id="1.0")])
+        self.singles.append(index)
+        return self.items[index]
+
+    def receive(self, host, path, size):
+        self.assertEqual(host, "graph.microsoft.com")
+        key = int(path.split("/items/")[1].split("/")[0])
+        self.bodies.append(key)
+        return io.BytesIO(b"X" if key == self.bad_body else b"ABC")
+
+    def package(self, start=0):
+        rows = [dict(id=str(i), etag=f"tag-{i}", path=f"dir/private-{i}.eml", versions=[dict(bytes=3)],
+                     workid=f"0/{i}", deltaparent="folder", parentcount=12500) for i in range(start, start+228)]
+        progress = dict(batch=dict(documents=rows), outcomes={}, sync=dict(mode="current"))
+        initialize(self.owner, progress, rows)
+        work = progress["package"]
+        work["import"] = dict(progress["outcomes"][str(start)]["import"], job=work["child"])
+        package = Package(work["import"], self.owner, progress)
+        package.buffer_lanes = 3
+        return package
+
+    def warm(self):
+        package = self.package()
+        self.assertEqual(download(package), 0)
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(package.progress["package"]["mailcheck"]["observed"], 500)
+        self.assertEqual(len(self.blob.data), 104+500*64)
+        self.assertFalse(self.blob.upload_blob.call_args.kwargs["overwrite"])
+        for word in (b"signed-location", b"private-", b"example-author", b"tag-", b"synthetic-bearer",
+                     b"2026-01", b"sensitive", b"operator", b"folder"):
+            self.assertNotIn(word, self.blob.data)
+        self.reads.clear()
+        self.versions.clear()
+        self.bodies.clear()
+        return self.package(228)
+
+    def test_share_only_first_observation_and_keep_three_controls_and_both_later_checks(self):
+        package = self.warm()
+        self.clock += 299
+        self.assertEqual(download(package), 0)
+        self.assertEqual(len(self.reads), 2)
+        self.assertEqual(sorted(self.versions), [228, 342, 455])
+        self.assertEqual(sorted(self.bodies), list(range(228, 456)))
+        self.assertEqual(self.singles, [])
+        work = package.progress["package"]
+        self.assertEqual(work["mailcheck"], dict(shared=228, eligible=228, requests=0, matched=225))
+        verify_before_dispatch(self.owner._source, package.members, package.progress)
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(work["sourcecheck"]["matched"], 228)
+        self.assertEqual(self.blob.upload_blob.call_count, 1)
+        self.assertNotIn("signed-location", json.dumps(work))
+        for member in package.members:
+            self.assertEqual(member.saved("inventory.json")["revisions"],
+                             [dict(label="1.0", utc="2026-01-02T03:04:05+00:00", bytes=3,
+                                   authorId="example-author", trustImport=True)])
+        self.items[347]["eTag"] = "other"
+        with self.assertRaisesRegex(TrialError, "SourceChangedSincePreview"):
+            verify_before_dispatch(self.owner._source, package.members, package.progress)
+
+    def test_missing_or_changed_live_projection_does_not_authorize_a_stale_revision(self):
+        package = self.warm()
+        self.items[317]["eTag"] = "changed"
+        self.items[319]["publication"] = dict(level="checkout", versionId="1.0")
+        self.items[321]["lastModifiedDateTime"] = "2026-01-04T03:04:05Z"
+        self.direct[321] = dict(self.revision, lastModifiedDateTime=self.items[321]["lastModifiedDateTime"])
+        self.assertEqual(download(package), 0)
+        self.assertEqual(sorted(self.versions), [228, 317, 319, 321, 342, 455])
+        self.assertEqual(sorted(self.singles), [317, 319, 321])
+        self.assertEqual(package.progress["package"]["deferred"], {"317": "RevisionChanged"})
+        child = package.members[317-228]
+        self.assertIsNone(self.blobs.get_blob_client("jobs", child.job+"/inventory.json").data)
+        self.assertIsNone(self.blobs.get_blob_client("content", child.job+"/"+child.job+"-revision-0.dat").data)
+        current = package.members[321-228].saved("inventory.json")["revisions"][0]
+        self.assertEqual(current["utc"], "2026-01-04T03:04:05+00:00")
+
+    def test_changed_control_disables_all_projections_and_short_body_is_not_committed(self):
+        package = self.warm()
+        self.direct[342] = dict(self.revision, lastModifiedBy=dict(user=dict(id="changed")))
+        self.bad_body = 310
+        self.assertEqual(download(package), 0)
+        self.assertEqual(sorted(self.versions), list(range(228,456)))
+        self.assertEqual(package.progress["package"]["deferred"], {"310":"IncompleteRevision"})
+        self.assertNotIn("matched", package.progress["package"]["mailcheck"])
+
+    def test_short_buffered_read_never_yields_an_inventory(self):
+        package = self.warm()
+        self.bad_body = 310
+        self.assertEqual(download(package), 0)
+        self.assertEqual(package.progress["package"]["deferred"], {"310":"IncompleteRevision"})
+        self.assertEqual(package.progress["package"]["mailcheck"]["matched"], 224)
+        member = package.members[310-228]
+        self.assertIsNone(self.blobs.get_blob_client("jobs", member.job+"/inventory.json").data)
+
+    def test_expired_evidence_is_replaced_only_at_the_read_etag(self):
+        package = self.warm()
+        self.clock += 300
+        old = self.blob.etag
+        self.assertEqual(download(package), 0)
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(self.blob.upload_blob.call_args.kwargs["etag"], old)
+        self.assertEqual(self.blob.upload_blob.call_args.kwargs["match_condition"], MatchConditions.IfNotModified)
+
+    def test_malformed_missing_unrelated_and_rebound_items_require_live_observations(self):
+        package = self.warm()
+        rows = {r["id"]:r for r in package.progress["batch"]["documents"]}
+        before = self.blob.data
+        for value in (b"", before[:-1], before+b"extra", before[:100]+b"z"*64+before[164:]):
+            self.blob.data = value
+            listing = observations.Listing(package, "folder")
+            self.assertEqual(listing.load(rows), {})
+            self.assertIsNone(listing.options)
+        self.blob.data = before
+        for field in observations.CONTEXT:
+            with patch.dict(self.owner.state, {field:"unrelated"}):
+                self.assertFalse(observations.Listing(package,"folder").load(rows))
+        self.assertFalse(observations.Listing(package,"foreign").load(rows))
+        for changes in (dict(etag="different"), dict(path="dir/different.eml"), dict(versions=[dict(bytes=9)])):
+            with patch.dict(rows["347"], changes):
+                self.assertFalse(observations.Listing(package,"folder").load(rows))
+        self.blob.download_blob.side_effect = AzureError("offline")
+        self.assertEqual(download(package), 0)
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(self.blob.upload_blob.call_count, 1)
+
+    def test_duplicate_unrequested_identity_disables_recording_and_write_race_is_optional(self):
+        self.items.append(self.items[-1])
+        self.assertEqual(download(self.package()), 0)
+        self.blob.upload_blob.assert_not_called()
+        self.items.pop()
+        self.blob.upload_blob.side_effect = AzureError("write collision")
+        self.assertEqual(download(self.package(228)), 0)
+        self.blob.upload_blob.assert_called_once()
+
+    def test_exclude_non_files_nonlocal_drafts_and_versions_without_author(self):
+        self.items[11]["publication"] = dict(level="published", versionId="2.0")
+        self.items[12].pop("file")
+        self.items[13]["publication"] = dict(self.facet, checkedOutBy={"id":"other"})
+        self.items[14]["parentReference"] = dict(id="other", driveId="src")
+        self.items[15]["remoteItem"] = {}
+        self.items[16]["folder"] = {}
+        self.items[17]["deleted"] = {}
+        self.items[18]["package"] = {}
+        self.items[19]["lastModifiedBy"] = {}
+        package = self.package()
+        rows = {r["id"]:r for r in package.progress["batch"]["documents"]}
+        listing = observations.Listing(package, "folder")
+        self.assertFalse(listing.load(rows))
+        listing.observe(dict(value=self.items))
+        self.assertEqual(listing.save(), 491)
+        self.assertFalse(observations.Listing(package, "folder").load(rows))
+        self.assertEqual(len(observations.Listing(package, "folder").load(
+            {k:v for k,v in rows.items() if not 11<=int(k)<=19})), 219)
+
+    def test_incomplete_continuation_does_not_save(self):
+        original = self.metadata
+        def partial(url, **kwargs):
+            page = original(url, **kwargs)
+            if "/children?" in url and "page=2" in url:
+                page["@odata.nextLink"] = "https://other.invalid"
+            return page
+        with patch.object(Reader, "metadata", side_effect=partial):
+            self.assertEqual(download(self.package()), 0)
+        self.blob.upload_blob.assert_not_called()
+        self.assertEqual(len(self.versions), 228)
+
+    def test_aborted_post_read_never_commits(self):
+        original = self.metadata
+        package = self.warm()
+        from copy_pressure import LocalBackoff
+        def stop(url, **kwargs):
+            if "/children?" in url:
+                raise LocalBackoff("https://graph.microsoft.com", 503, "Backoff", {}, None)
+            return original(url, **kwargs)
+        with patch.object(Reader, "metadata", side_effect=stop), self.assertRaises(LocalBackoff):
+            download(package)
+        self.assertEqual(len(self.bodies), 228)
+        for child in package.members:
+            self.assertIsNone(self.blobs.get_blob_client("jobs", child.job+"/inventory.json").data)
+            self.assertIsNone(self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat").data)
+
+    def test_restricted_selection_and_held_work_never_read_the_optional_blob(self):
+        package = self.package()
+        rows = {r["id"]:r for r in package.progress["batch"]["documents"]}
+        work = package.progress["package"]
+        reader = Reader(self.owner.source())
+        self.assertIsNotNone(observations.eligible(package,reader,rows,"folder"))
+        for obj, change in ((self.owner.state, dict(limit="225")), (work, dict(pausedMail=True)),
+                            (work, dict(downloaded={"0":"staged"})), (work, dict(historyStaging=True)),
+                            (package.state, dict(trustImport=False)), (package.state, dict(versionmode="history")),
+                            (package.state, dict(sync="history")), (rows["3"], dict(serial=True))):
+            with patch.dict(obj, change):
+                self.assertIsNone(observations.eligible(package,reader,rows,"folder"))
+        self.blob.download_blob.assert_not_called()
