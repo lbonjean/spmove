@@ -1,11 +1,14 @@
+import base64
 import json
 import os
 import time
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from azure.core.exceptions import ResourceNotFoundError
+from azure.core.exceptions import ClientAuthenticationError, ResourceNotFoundError
+from msal import ConfidentialClientApplication
 
 from site_access import (AccessError, DelegatedSite, begin_sign_in, finish_sign_in,
                          tenant_url, verified_sites, establish_grants)
@@ -33,6 +36,130 @@ class SiteAccessTests(unittest.TestCase):
         site.request = Mock()
         return site
 
+    def simulated_sign_in(self, side, *, reject=None):
+        """Exercise pinned MSAL with in-memory OIDC metadata, token endpoint and storage."""
+        tenant = self.env["SOURCE_TENANT_ID" if side == "source" else "DESTINATION_TENANT_ID"]
+        client = self.env["SOURCE_CLIENT_ID" if side == "source" else "DESTINATION_DELEGATED_CLIENT_ID"]
+        authority = f"https://login.microsoftonline.com/{tenant}"
+        token_url = authority + "/oauth2/v2.0/token"
+        http = Mock()
+        http.get.return_value = Mock(status_code=200, headers={}, text=json.dumps({
+            "authorization_endpoint": authority + "/oauth2/v2.0/authorize",
+            "token_endpoint": token_url, "issuer": authority + "/v2.0"}))
+        requests = []
+
+        def encoded(data):
+            return base64.urlsafe_b64encode(json.dumps(data).encode()).decode().rstrip("=")
+
+        def exchange(url, *, data, **kwargs):
+            self.assertEqual(url, token_url)
+            self.assertEqual(data["client_id"], client)
+            requests.append(data.copy())
+            if reject == data["grant_type"]:
+                return Mock(status_code=401, headers={}, text=json.dumps({
+                    "error": "invalid_client", "error_description": "private-trust-detail"}))
+            claims = dict(aud=client, tid=tenant, oid=self.oid, sub="synthetic", nonce=query["nonce"][0],
+                          exp=int(time.time()) + 3600, iss=authority + "/v2.0", preferred_username="fixture@example.test")
+            return Mock(status_code=200, headers={}, text=json.dumps({
+                "access_token": "delegated-" + data["grant_type"], "token_type": "Bearer", "expires_in": 3600,
+                "scope": data["scope"], "refresh_token": "synthetic-refresh",
+                "client_info": encoded({"uid": self.oid, "utid": tenant}),
+                "id_token": "fixture." + encoded(claims) + ".fixture"}))
+
+        http.post.side_effect = exchange
+
+        def offline_app(*args, **kwargs):
+            return ConfidentialClientApplication(*args, **kwargs, instance_discovery=False, http_client=http)
+
+        flow_blob, cache_blob, blobs = Mock(), Mock(), Mock()
+        owner = dict(self.account, instance="fixture", tenant=self.env["DESTINATION_TENANT_ID"])
+
+        def blob(container, path):
+            self.assertEqual(container, "jobs")
+            if path.startswith("delegated-flows/"):
+                return flow_blob
+            self.assertEqual(path, "delegated/" + owner["id"] + "/" + side + ".json")
+            return cache_blob
+
+        blobs.get_blob_client.side_effect = blob
+        with patch("site_access.msal.ConfidentialClientApplication", side_effect=offline_app):
+            url = begin_sign_in(blobs, owner, self.policy, side, self.selection)
+            query = parse_qs(urlsplit(url).query)
+            self.assertFalse(requests)
+            self.assertEqual(query["client_id"], [client])
+            self.assertEqual(query["code_challenge_method"], ["S256"])
+            self.assertEqual(query["redirect_uri"], [self.policy["origin"] + "/auth/" + side + "/callback"])
+            flow = flow_blob.upload_blob.call_args.args[0]
+            flow_blob.download_blob.return_value.readall.return_value = flow
+            params = {"state": query["state"][0], "code": "synthetic-code"}
+            for other in (dict(owner, id=str(uuid4())), dict(owner, instance="other"), dict(owner, tenant=str(uuid4()))):
+                with self.assertRaises(AccessError):
+                    finish_sign_in(blobs, other, self.policy, side, params)
+            with patch("site_access.time.time", return_value=json.loads(flow)["expires"]), self.assertRaises(AccessError):
+                finish_sign_in(blobs, owner, self.policy, side, params)
+            self.assertFalse(requests)
+            flow_blob.delete_blob.assert_not_called()
+            if reject == "authorization_code":
+                with self.assertRaises(AccessError) as error:
+                    finish_sign_in(blobs, owner, self.policy, side, params)
+                self.assertNotIn("private-trust-detail", str(error.exception))
+                cache_blob.upload_blob.assert_not_called()
+                return requests
+            self.assertEqual(finish_sign_in(blobs, owner, self.policy, side, params), self.selection)
+            flow_blob.delete_blob.assert_called_once()
+            saved = cache_blob.upload_blob.call_args.args[0]
+            self.assertNotIn(b"synthetic-assertion", saved)
+            self.assertNotIn(b"source-secret", saved)
+            cache_blob.download_blob.return_value.readall.return_value = saved
+            if reject == "refresh_token":
+                with self.assertRaises(AccessError) as error:
+                    DelegatedSite(blobs, owner, self.policy, side)
+                self.assertNotIn("private-trust-detail", str(error.exception))
+            else:
+                site = DelegatedSite(blobs, owner, self.policy, side)
+                self.assertEqual(site.tokens["https://graph.microsoft.com"], "delegated-refresh_token")
+                self.assertEqual(site.tokens[site.config["origin"]], "delegated-authorization_code")
+            return requests
+
+    def test_destination_assertion_is_fetched_for_code_and_renewal_without_a_secret(self):
+        os.environ.pop("DESTINATION_DELEGATED_CLIENT_SECRET", None)
+        with patch("site_access.ManagedIdentityCredential") as identity:
+            get = identity.return_value.__enter__.return_value.get_token
+            get.side_effect = [Mock(token="synthetic-assertion-1"), Mock(token="synthetic-assertion-2")]
+            requests = self.simulated_sign_in("destination")
+        self.assertEqual(identity.call_args_list, [call(client_id=self.env["AZURE_CLIENT_ID"])] * 2)
+        self.assertEqual(get.call_args_list, [call("api://AzureADTokenExchange/.default")] * 2)
+        self.assertEqual([r["grant_type"] for r in requests], ["authorization_code", "refresh_token"])
+        for n, data in enumerate(requests, 1):
+            self.assertEqual(data["client_assertion"], f"synthetic-assertion-{n}")
+            self.assertEqual(data["client_assertion_type"], "urn:ietf:params:oauth:client-assertion-type:jwt-bearer")
+            self.assertNotIn("client_secret", data)
+        self.assertTrue(requests[0]["code_verifier"])
+
+    def test_destination_trust_failure_never_falls_back_to_available_secret_or_app_permissions(self):
+        for grant in ("authorization_code", "refresh_token"):
+            with self.subTest(grant=grant), patch("site_access.ManagedIdentityCredential") as identity:
+                identity.return_value.__enter__.return_value.get_token.return_value.token = "synthetic-assertion"
+                requests = self.simulated_sign_in("destination", reject=grant)
+                self.assertEqual(requests[-1]["grant_type"], grant)
+                self.assertTrue(all("client_secret" not in request for request in requests))
+        with patch("site_access.ManagedIdentityCredential") as identity, self.assertRaises(AccessError) as error:
+            identity.return_value.__enter__.return_value.get_token.side_effect = ClientAuthenticationError(
+                "private-trust-detail")
+            self.simulated_sign_in("destination")
+        self.assertEqual(error.exception.code, "ClientAssertionUnavailable")
+        self.assertNotIn("private-trust-detail", str(error.exception))
+
+    def test_source_code_and_renewal_keep_the_existing_secret_and_never_request_an_assertion(self):
+        os.environ["SOURCE_CLIENT_SECRET"] = "source-secret$'\"\\synthetic 123!"
+        with patch("site_access.ManagedIdentityCredential") as identity:
+            requests = self.simulated_sign_in("source")
+        identity.assert_not_called()
+        self.assertEqual([r["grant_type"] for r in requests], ["authorization_code", "refresh_token"])
+        for data in requests:
+            self.assertEqual(data["client_secret"], os.environ["SOURCE_CLIENT_SECRET"])
+            self.assertNotIn("client_assertion", data)
+
     def test_new_sites_allowed_only_within_the_configured_tenant_hostname(self):
         self.assertEqual(tenant_url(self.selection["source"], self.policy["source"]), self.selection["source"])
         for value in ("https://foreign.sharepoint.com/sites/new", "https://src.sharepoint.com.evil.test/sites/new",
@@ -49,7 +176,9 @@ class SiteAccessTests(unittest.TestCase):
         self.assertTrue(error.exception.sign_in)
         app.assert_not_called()
         blobs.get_blob_client.return_value.download_blob.side_effect = None
-        for changed in ({"tenant":str(uuid4())}, {"client":str(uuid4())}, {"expires":time.time()-1}):
+        for changed in ({"tenant":str(uuid4())}, {"client":str(uuid4())}, {"expires":time.time()-1},
+                        {"owner":str(uuid4())}, {"side":"destination"}, {"ownerTenant":str(uuid4())},
+                        {"instance":"other"}):
             saved = dict(tenant=self.tenant, client=self.client, expires=time.time()+3600, **{})
             saved.update(changed)
             blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value = json.dumps(saved).encode()
@@ -183,8 +312,6 @@ class SiteAccessTests(unittest.TestCase):
         self.assertNotIn("sharepoint",url)
 
     def test_real_msal_generates_code_only_fragment_response_and_keeps_pkce_private(self):
-        from msal import ConfidentialClientApplication
-        from urllib.parse import urlsplit, parse_qs
         http = Mock()
         http.get.return_value.status_code = 200
         http.get.return_value.headers = {}
@@ -261,12 +388,15 @@ class SiteAccessTests(unittest.TestCase):
         blobs.get_blob_client.return_value.upload_blob.assert_not_called()
 
     def test_session_requires_account_and_tokens_for_both_audiences(self):
-        for bad in ("account","consent",None):
+        for bad in ("account","consent","refresh-account",None):
             blobs, app = Mock(), Mock()
             saved = dict(tenant=self.tenant,client=self.client,expires=time.time()+3600,oid=self.oid,cache="{}")
             blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value=json.dumps(saved).encode()
             app.get_accounts.return_value = [{"local_account_id":self.oid if bad!="account" else "foreign", "realm":self.tenant}]
-            app.acquire_token_silent.side_effect = [{"access_token":"graph"}, None if bad=="consent" else {"access_token":"sharepoint"}]
+            graph = {"access_token":"graph"}
+            if bad == "refresh-account":
+                graph["id_token_claims"] = {"oid":str(uuid4()), "tid":self.tenant, "aud":self.client}
+            app.acquire_token_silent.side_effect = [graph, None if bad=="consent" else {"access_token":"sharepoint"}]
             with self.subTest(bad=bad), patch("site_access.msal_app",return_value=app):
                 if bad:
                     with self.assertRaises(AccessError):
