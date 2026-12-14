@@ -22,12 +22,14 @@ class BlobLaneTests(TestCase):
             return blob_lanes(self.job,self.data,self.local)
         self.rows[0]["versions"][0]["bytes"]=SMALL_BLOB
         self.assertEqual(lanes(),6)
+        with patch.dict(self.work,child=self.work["child"][:-1]+"2"):
+            self.assertEqual(lanes(),6)
         for obj,change in ((self.job.state,dict(sync="history")),(self.job.state,dict(limited="quota")),
                            (self.data,dict(attempts=1)),(self.data,dict(admitted=4)),(self.data,dict(admitted=0)),
                            (self.data,dict(stagingOpened=False)),(self.data,dict(protectNumbers=False)),
                            (self.data,dict(pressurestage="import")),(self.data,dict(downloadFault="HTTP429")),
                            (self.state,dict(trustImport=False)),(self.state,dict(versionmode="history")),
-                           (self.work,dict(child=self.work["child"][:-1]+"2")),(self.work,dict(firstNumber=1)),
+                           (self.work,dict(child="")),(self.work,dict(firstNumber=1)),
                            (self.work,dict(ids=self.work["ids"][:-1])),(self.work,dict(singleRevisionBlobs=False)),
                            (self.work,dict(historyStaging=True)),(self.work,dict(deferred={"old":"x"})),
                            (self.rows[0]["versions"][0],dict(bytes=SMALL_BLOB+1)),

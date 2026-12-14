@@ -468,7 +468,7 @@ def review_due(job,data,state):
 
 
 def blob_lanes(job,data,progress):
-    """Compare small Azure transfers in the same workload without widening Graph reads."""
+    """Use six Azure lanes for eligible small mail without widening Graph reads."""
     from import_clock import mail_group
     work=progress["package"]
     if (job.state.get("sync")!="current" or job.state.get("limited")
@@ -476,14 +476,12 @@ def blob_lanes(job,data,progress):
             or data.get("attempts") or data.get("error") or data.get("limited")
             or data.get("pressurestage") or data.get("downloadFault")
             or type(data.get("admitted")) is not int or not 1<=data["admitted"]<=3
-            or work.get("singleRevisionBlobs") is not True
+            or not work.get("child") or work.get("singleRevisionBlobs") is not True
             or work.get("pausedReads") or work.get("firstNumber") or not mail_group(progress)
             or any(not row.get("etag") or not 0<=row["versions"][0]["bytes"]<=SMALL_BLOB
                    for row in progress["batch"]["documents"])):
         return 4
-    # The worker has already verified the UUID against its parent and assignment.
-    # Use one bit of it for a contemporaneous control with four lanes.
-    return 6 if work["child"][-1] in "13579bdf" else 4
+    return 6
 
 
 def advance(job,data,save):
