@@ -7,7 +7,7 @@ from pipeline_buffer import release
 import pipeline_parent as parent
 import pipeline_store as store
 from pipeline_steps import advance
-from staging_allocation import Admission, validate_folder, waiting_for_numbers
+from staging_allocation import Admission, next_parent, resume_parents, validate_folder, waiting_for_numbers
 from test_library_copy import Blobs
 from trial_import import Trial, TrialError
 
@@ -87,6 +87,81 @@ class AllocationTests(unittest.TestCase):
     def test_lower_list_read_never_reuses_an_observed_staging_number(self):
         self.assertEqual(store.reserve(self.job,31,64,folder_id="35"),36)
         self.assertEqual(store.reserve(self.job,36,64,folder_id="34"),100)
+
+    def upcoming(self):
+        names=["new/a","other/b","new/c","missing/deep/d","existing/e","existing/f","existing/g"]
+        rows=[dict(id=str(n),path=name,versions=[dict(bytes=3)]) for n,name in enumerate(names)]
+        rows[6]["serial"]=True
+        return dict(pipeline=[dict(ids=["4"])],folders={"":{"id":"root"},"existing":{"id":"ready"}},
+                    outcomes={"5":{"outcome":"failed"}},batch=dict(documents=rows),sync={},warnings={})
+
+    def test_select_one_direct_parent_only_when_all_downloads_are_waiting(self):
+        progress=self.upcoming()
+        self.assertEqual(next_parent(progress),"new")
+        progress["folders"]["new"]={"blocked":True}
+        self.assertEqual(next_parent(progress),"other")
+        progress["folders"]["other"]={"blocked":True}
+        self.assertIsNone(next_parent(progress))
+        del progress["folders"]["new"]
+        progress["batch"]["documents"][6].pop("serial")
+        self.assertIsNone(next_parent(progress))
+
+    def test_first_admission_prepares_one_parent_before_opening_staging(self):
+        first,second=self.assigned(),self.assigned()
+        progress=self.upcoming()
+        self.job.checkpoint=Mock()
+        self.job.optional_item=Mock(return_value=None)
+        calls=[]
+        def create(op,url,body):
+            self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
+            calls.append((op,body["name"]))
+            return dict(id=str(uuid4()),name=body["name"],webUrl=self.job.site+"/library/"+body["name"])
+        with patch.object(Trial,"request",side_effect=create):
+            release(self.job,[first,second],2,progress=progress)
+        self.assertEqual(calls,[("create-library-folder","new"),
+            ("create-trial-folder","spmove-"+first["key"]),("create-trial-folder","spmove-"+second["key"])])
+        self.assertTrue(progress["folders"]["new"]["created"])
+        self.job.checkpoint.assert_called_once_with(progress)
+        self.assertTrue(self.job.defer_folders)
+        self.assertFalse(resume_parents(self.job,[first,second]))
+
+    def test_parent_defers_on_pressure_and_while_downloads_are_busy(self):
+        progress=self.upcoming()
+        first=self.assigned()
+        def pause(*_):
+            self.job.destination_paused=True
+        with patch("library_sync.ensure_folder",side_effect=pause) as ensure,patch.object(Trial,"staging_folder") as open_:
+            release(self.job,[first],1,progress=progress)
+            self.assertEqual(first["step"],"prepared")
+            open_.assert_not_called()
+            self.job.destination_paused=False
+            release(self.job,[first,dict(step="download",local={})],1,progress=progress)
+            self.assertEqual(first["step"],"import")
+            ensure.assert_called_once()
+
+    def test_refill_requires_all_active_ranges_to_be_safe_even_without_a_prepared_upload(self):
+        progress=self.upcoming()
+        data=self.assigned()
+        data["step"]="status"
+        work=data["local"]["package"]
+        work["firstNumber"]=100
+        work["import"].update(phase="submitted",importid=str(uuid4()))
+        release(self.job,[data],2,progress=progress)
+        self.assertTrue(self.job.defer_folders)
+        self.job.observed_list_id=162
+        with patch("library_sync.ensure_folder") as ensure:
+            self.assertFalse(parent.refill(self.job,progress,pending=[data]))
+            ensure.assert_not_called()
+            self.assertTrue(self.job.defer_folders)
+            self.job.observed_list_id=163
+            self.job.download_paused=True
+            self.assertFalse(resume_parents(self.job,[data]))
+            self.job.download_paused=False
+            self.assertFalse(resume_parents(self.job,[]))
+            self.assertTrue(self.job.defer_folders)
+            self.assertFalse(parent.refill(self.job,progress,pending=[data]))
+            self.assertFalse(self.job.defer_folders)
+            ensure.assert_any_call(self.job,progress,"new")
 
     def test_ordinary_small_admission_keeps_its_original_folder_timing(self):
         data=self.assigned(63)

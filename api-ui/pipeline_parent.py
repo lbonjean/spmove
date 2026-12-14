@@ -345,6 +345,10 @@ def refill(job,progress,*,look_ahead=False,pending=()):
     progress["batch"]["selection"]=dict(eligible=len(available),duplicates=duplicates,
                                         unprepared=unprepared,oversize=oversize)
     if not available:
+        if unprepared and vars(job).get("defer_folders"):
+            from staging_allocation import resume_parents
+            if resume_parents(job,pending):
+                return refill(job,progress,look_ahead=look_ahead,pending=pending)
         return False
     if (not splitting and job.state.get("sync")=="current" and notebook(available[0]["path"])
             and reserve_ordinary(pending)):
@@ -664,7 +668,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         if merged or limit!=previous_limit or verify_limit!=previous_verify:
             job.checkpoint(progress)
         if not cooling and len(remaining)==len(pending):
-            buffer.release(job,pending,limit,verify_limit)
+            buffer.release(job,pending,limit,verify_limit,progress=progress)
         # Notify new work before spending time resolving another page.
         notified=progress.setdefault("notified",{})
         for data in pending:

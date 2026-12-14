@@ -44,12 +44,49 @@ def waiting_for_numbers(job,active):
     return job.observed_list_id<last
 
 
+def active_ranges(pending):
+    return [d for d in pending if d.get("protectNumbers") and d["step"] in ("import","status")]
+
+
+def resume_parents(job,pending):
+    """A download can need a folder when there is no prepared upload to run admission."""
+    if (not vars(job).get("defer_folders") or job.state.get("sync")!="current"
+            or job.state.get("limited") or vars(job).get("destination_paused")
+            or vars(job).get("download_paused")):
+        return False
+    active=active_ranges(pending)
+    if not active or waiting_for_numbers(job,active) or vars(job).get("destination_paused"):
+        return False
+    job.defer_folders=False
+    return True
+
+
+def next_parent(progress):
+    """If every future download needs a new folder, select one direct child only."""
+    active={k for group in progress["pipeline"] for k in group["ids"]}
+    folders=progress["folders"]
+    missing={}
+    for row in progress["batch"]["documents"]:
+        if (row["id"] in active or row["id"] in progress["outcomes"]
+                or row.get("serial") or row.get("omission")):
+            continue
+        path=row["path"].rpartition("/")[0]
+        if path in folders:
+            if not folders[path].get("blocked"):
+                return None
+            continue
+        parent=folders.get(path.rpartition("/")[0])
+        if path and parent and parent.get("id") and not parent.get("blocked"):
+            missing[path]=missing.get(path,0)+1
+    return max(missing,key=missing.get,default=None)
+
+
 class Admission:
     """One leased coordinator pass. All new folder writes precede queue notifications."""
 
     def __init__(self,job,pending):
         self.job=job
-        self.active=[d for d in pending if d.get("protectNumbers") and d["step"] in ("import","status")]
+        self.active=active_ranges(pending)
         self.batch=any(d.get("protectNumbers") and d["step"]=="prepared" for d in pending)
         self.older=any(d["step"]=="import" and not d.get("stagingOpened") for d in pending)
         self.checked=False
@@ -64,9 +101,9 @@ class Admission:
                 self.job.defer_folders=False
         return not self.blocked
 
-    def open(self,data,guard):
+    def open(self,data,guard,progress=None):
         if not self.batch:
-            return
+            return True
         from pipeline_worker import bound
         job=self.job
         work=data["local"]["package"]
@@ -84,6 +121,18 @@ class Admission:
             job.destination_drive()
             if not job.settings()["EnableVersioning"]:
                 raise TrialError("VersioningDisabled")
+            # Before any new range exists, reserve just one normal parent
+            # to keep readers supplied while the next range fills.
+            if (progress is not None and not vars(job).get("defer_folders")
+                    and not vars(job).get("destination_paused") and not vars(job).get("download_paused")):
+                from library_sync import ensure_folder
+                path=next_parent(progress)
+                if path:
+                    guard()
+                    job.guard()
+                    ensure_folder(job,progress,path)
+            if vars(job).get("destination_paused"):
+                return False
             self.checked=True
         guard()
         job.guard()
@@ -94,3 +143,4 @@ class Admission:
         data["stagingOpened"]=True
         if data.get("protectNumbers"):
             job.defer_folders=True
+        return True
