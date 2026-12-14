@@ -606,7 +606,22 @@ def advance(job,data,save):
                 and state.get("cleaned")=="yes" and len(work["ids"])>=64):
             from threading import Lock
             job.version_probe=(Lock(),work.setdefault("expandedCheck",{}))
-        delay=publish(job,progress)
+        import section_lock
+        if section_lock.eligible(job,data,progress):
+            job.section_delivery=data
+            try:
+                remaining=data.get("sectionLock",{}).get("until",0)-time()
+                if remaining>0:
+                    return "readback",remaining
+                delay=publish(job,progress)
+            except section_lock.LockedMove:
+                return "readback",max(0,data["sectionLock"]["until"]-time())
+            finally:
+                del job.section_delivery
+        elif data.get("sectionLock") and not all(item.get("outcome") for item in outcomes.values()):
+            raise TrialError("InvalidPackageStage")
+        else:
+            delay=publish(job,progress)
         if delay:
             return "verify",delay
     # Inspect the actual record sent to storage, including filtered packages.

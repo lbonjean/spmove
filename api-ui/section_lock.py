@@ -1,0 +1,82 @@
+"""Short, durable waits for an explicitly refused move of a new OneNote section."""
+from email.utils import parsedate_to_datetime
+from math import ceil
+
+from trial_import import TrialError
+
+
+class LockedMove(Exception):
+    """Return control to the queue without a terminal result or another import."""
+
+
+def eligible(job,data,local):
+    work=local["package"]
+    state=work["import"]
+    rows=local["batch"]["documents"]
+    clock=data.get("serviceClock",{})
+    if (len(rows)!=1 or not rows[0]["path"].casefold().endswith(".one")
+            or job.state.get("sync")!="current" or job.state.get("versionmode")!="current"
+            or not local.get("inline") or work.get("deferred") or work.get("historyStaging")
+            or state.get("phase")!="verified" or state.get("cleaned")!="yes"
+            or not state.get("importid") or not clock.get("JobEnd") or clock.get("ambiguous")
+            or state.get("trustImport") is not True or state.get("versionmode")!="current"
+            or state.get("error") or state.get("partial") or not data.get("terminalObservedAt")):
+        return False
+    row=rows[0]
+    outcome=local["outcomes"][row["id"]]
+    child=outcome["import"]
+    return (work["ids"]==[row["id"]] and len(row["versions"])==1 and not row.get("omission")
+            and not outcome.get("outcome") and not outcome.get("previous") and not outcome.get("moveobserved")
+            and not outcome.get("retrying") and not outcome.get("rechecked")
+            and bool(outcome.get("publishing"))==bool(data.get("sectionLock"))
+            and child.get("phase")=="verified" and child.get("trustImport") is True
+            and child.get("package")==work["child"] and child.get("sourceitem")==row["id"]
+            and child.get("sourceetag")==row["etag"] and bool(child.get("stagedid"))
+            and bool(child.get("destinationetag")))
+
+
+def identity(job,row,child,intent,staged,parent):
+    """Bind the wait to the same unmodified staging item and both folders."""
+    if (not parent or not intent.get("folderId") or not intent.get("target",{}).get("fileId")
+            or intent.get("driveId")!=job.state["destdrive"] or intent.get("name")!=row["path"].split("/")[-1]
+            or staged.get("id")!=child.state["stagedid"] or staged.get("eTag")!=child.state["destinationetag"]
+            or not staged.get("cTag") or staged.get("size")!=row["versions"][0]["bytes"]
+            or (staged.get("sharepointIds") or {}).get("listItemUniqueId")!=intent["target"]["fileId"]):
+        return None
+    return dict(item=staged["id"],etag=staged["eTag"],ctag=staged["cTag"],size=staged["size"],
+                guid=intent["target"]["fileId"],folder=intent["folderId"],parent=parent)
+
+
+def verify(job,row,child,intent,staged,parent):
+    previous=job.section_delivery.get("sectionLock")
+    if previous:
+        proof=identity(job,row,child,intent,staged,parent)
+        if not proof or proof!=previous["proof"]:
+            raise TrialError("VerifiedStagingChanged")
+
+
+def postpone(job,row,child,intent,staged,parent,error,now):
+    data=job.section_delivery
+    count=data.get("sectionLock",{}).get("count",0)
+    if count>=2:
+        return
+    proof=identity(job,row,child,intent,staged,parent)
+    if not proof:
+        return
+    delay=(90,240)[count]
+    hint=str(error.retry_after or "").strip()
+    if hint:
+        try:
+            if hint.isdecimal():
+                delay=max(delay,int(hint))
+            else:
+                date=parsedate_to_datetime(hint)
+                if not date.tzinfo:
+                    return
+                delay=max(delay,ceil(date.timestamp()-now))
+        except (ValueError,TypeError,OverflowError,OSError):
+            return
+    if delay>900:
+        return
+    data["sectionLock"]=dict(proof=proof,count=count+1,until=now+delay)
+    raise LockedMove from None

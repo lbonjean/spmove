@@ -635,6 +635,10 @@ class LibraryJob(Trial):
                 outcome["publicationlisted"] = True
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
                 raise TrialError("StagedIdentityMismatch")
+            parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
+            if "section_delivery" in vars(self):
+                from section_lock import verify
+                verify(self,row,child,intent,staged,parent)
             if not child.state.get("destinationetag") or not staged.get("eTag"):
                 raise TrialError("VerifiedStagingChanged")
             if staged["eTag"] != child.state["destinationetag"]:
@@ -658,7 +662,6 @@ class LibraryJob(Trial):
                         return
                     raise
             # Move only the verified new file; conflict=fail protects an external creation.
-            parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
             try:
                 moved = self.request("publish-new-file", base + "/items/" + segment(staged["id"]) +
                     "?@microsoft.graph.conflictBehavior=fail", {"parentReference":{"id":parent},
@@ -672,7 +675,10 @@ class LibraryJob(Trial):
                     if error.code=="HTTP412" and not previous and outcome.get("mediaById"):
                         outcome["moveObservation"]=move_observation(self,staged,intent)
                     return
-                if error.code=="HTTP400":
+                if error.code=="HTTP423" and not previous and "section_delivery" in vars(self):
+                    from section_lock import postpone
+                    postpone(self,row,child,intent,staged,parent,error,time.time())
+                if error.code in ("HTTP400","HTTP423"):
                     outcome["failureStage"]="publish-new-file"
                 raise
             if (not previous and self.state.get("sync")=="current" and child.state.get("package")

@@ -309,7 +309,7 @@ def capacity(job,cursor,states):
         window.update(limit=used+1,success=0)
         cursor["probeafter"]=now+STEP_SECONDS
         return window["limit"]
-    waiting=any(d["step"]=="readback" for d in states)
+    waiting=sum(readback_ready(d,now) for d in states)
     if (not recovering and window["limit"]==1 and maximum>=2 and cursor.get("largesuccess",0)>0
             and not vars(job).get("download_paused") and large_in_service(states,now)):
         window.update(limit=2,success=0)
@@ -319,7 +319,7 @@ def capacity(job,cursor,states):
     # only. Never count them as completed or infer additional Graph capacity.
     restart=(window["limit"]==1 and not vars(job).get("download_paused")
              and (window["success"]>=1 or any(recent_import(d,now) for d in states)))
-    room=not waiting or (restart and sum(d["step"]=="readback" for d in states)<verify["limit"])
+    room=not waiting or (restart and waiting<verify["limit"])
     if (room and (restart or window["limit"]>=2) and window["limit"]<maximum
             and any(d["step"]=="prepared" for d in states)
             and not any(d.get("error") or d["step"] in ("uncertain","fallback") or
@@ -636,6 +636,10 @@ def spare_publication_lane(job,pending,current,now):
     return True
 
 
+def readback_ready(data,now):
+    return data["step"]=="readback" and data.get("sectionLock",{}).get("until",0)<=now
+
+
 def release(job,pending,limit,verify_limit=2,*,progress=None):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     from staging_allocation import Admission
@@ -645,10 +649,10 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
         progress=None
     used=occupied(pending)
     verifying=sum(d["step"]=="verify" for d in pending)
-    waiting=sum(d["step"]=="readback" for d in pending)
+    now=time()
+    waiting=sum(readback_ready(d,now) for d in pending)
     # Reserve one submission lane while verification is busy. The working
     # set, owner ceiling and shared cooldown remain hard limits.
-    now=time()
     keep_flow=(job.state.get("sync")=="current" and not job.state.get("limited")
                and not any(active_limit(job,d,now) or d.get("error") for d in pending))
     overlap=(keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY and waiting in (MAX_VERIFY,MAX_VERIFY+1)
@@ -665,7 +669,7 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             order.sort(key=lambda d:0 if d["step"]=="readback" else 1 if d is first else 2)
     for data in order:
         stage=data["step"]
-        if stage=="readback" and verifying>=verify_limit:
+        if stage=="readback" and (verifying>=verify_limit or not readback_ready(data,now)):
             continue
         ceiling=limit
         if waiting>=verify_limit:
@@ -687,6 +691,8 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             if stage=="prepared" and current["key"]!=data["key"]:
                 raise TrialError("PackageIdentityMismatch")
             if stage=="readback":
+                if not readback_ready(current,now):
+                    continue
                 current.pop("thirdLane",None)
                 if (keep_flow and limit>=2 and verify_limit==MAX_VERIFY and verifying==MAX_VERIFY-1
                         and waiting>=2 and spare_publication_lane(job,pending,current,now)):

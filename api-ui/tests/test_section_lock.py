@@ -1,0 +1,154 @@
+from copy import deepcopy
+from unittest import TestCase
+from unittest.mock import Mock, patch
+from uuid import uuid4
+
+import pipeline_buffer as buffer
+import pipeline_steps as steps
+import pipeline_store as store
+from library_job import LibraryJob
+from library_package import initialize
+from test_library_copy import Blobs
+from trial_import import Trial, TrialError
+
+
+class SectionTests(TestCase):
+    def setUp(self):
+        state=dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",sync="current",
+                   sourcetenant="source",desttenant="target",sourcedrive="src",destdrive="dst",
+                   versionmode="current",kind="library")
+        job=self.job=LibraryJob(state,Blobs(),Mock())
+        job.guard=Mock(pressure=None)
+        job.checkpoint=Mock()
+        job.transfer_limits=dict(trustImport=True)
+        self.source=Mock(pressure=None)
+        self.source.metadata.return_value={"eTag":"source"}
+        job.source=Mock(return_value=self.source)
+        job.optional_item=Mock(return_value=None)
+        job.revalidate=Mock(return_value=True)
+        self.row=dict(id="id",path="book/section.ONE",etag="source",versions=[dict(bytes=200)])
+        self.local=local=dict(inline=True,sync=dict(mode="current",timing={}),folders={"book":{"id":"final"}},
+                              warnings={},outcomes={},batch=dict(documents=[self.row]))
+        initialize(job,local,[self.row])
+        work=local["package"]
+        self.outcome=local["outcomes"]["id"]
+        member=self.outcome["import"]
+        member.update(phase="verified",destinationetag="before",stagedid="new",cleaned="yes")
+        work["import"]=dict(member,job=work["child"],cleaned="yes",importid="accepted")
+        self.data=dict(step="verify",key=work["child"],terminalObservedAt=30,serviceClock={"JobEnd":"ack"},
+                       local=local)
+        Trial(member,job.blobs,job.credential).report("intent.json",
+            dict(name="section.ONE",driveId="dst",folderId="private",target={"fileId":"wanted"}))
+        self.staged=dict(id="new",eTag="before",cTag="same",file={},size=200,
+                         sharepointIds=dict(listItemUniqueId="wanted"))
+        self.moves=[]
+        self.error=TrialError("HTTP423")
+        def request(operation,url,body=None,**options):
+            if operation=="read-staged-file":
+                self.assertIn("/items/private:/section.ONE",url)
+                return self.staged
+            if operation=="publish-new-file":
+                self.assertIn("conflictBehavior=fail",url)
+                self.assertEqual(options,dict(method="PATCH",etag="before"))
+                self.moves.append(body)
+                if self.error:
+                    raise self.error
+                moved=dict(self.staged,name="section.ONE",eTag="after",parentReference=dict(id="final",driveId="dst"))
+                job.optional_item.return_value=moved
+                return moved
+            if operation=="staging-folder-etag":
+                return {"eTag":"empty"}
+            if operation=="staging-folder-contents":
+                return {"value":[]}
+            self.assertEqual(operation,"remove-empty-staging-folder")
+            return {}
+        job.request=Mock(side_effect=request)
+
+    def deliver(self,now):
+        with patch("pipeline_steps.time",return_value=now),patch("library_job.time.time",return_value=now), \
+                patch("library_package.Package.submit",side_effect=AssertionError), \
+                patch("library_package.Package.read_back",side_effect=AssertionError):
+            result=steps.advance(self.job,self.data,Mock())
+        self.assertNotIn("section_delivery",vars(self.job))
+        return result
+
+    def test_wait_keeps_import_and_fresh_reads_before_a_confirmed_move(self):
+        self.error=TrialError("HTTP423","130")
+        self.assertEqual(self.deliver(100),("readback",130))
+        self.assertNotIn("outcome",self.outcome)
+        self.assertEqual(self.deliver(211),("readback",19))
+        self.assertEqual(len(self.moves),1)
+        self.error=None
+        self.assertEqual(self.deliver(230),("done",0))
+        self.assertEqual(self.outcome["outcome"],"created")
+        self.assertEqual(self.outcome["contentverified"],"metadata")
+        self.assertEqual(self.source.metadata.call_count,2)
+        self.assertEqual(self.job.optional_item.call_count,3)
+        self.assertEqual(self.moves,[dict(name="section.ONE",parentReference={"id":"final"})]*2)
+        self.assertEqual(self.data["sectionLock"]["count"],1)
+
+    def test_bounded_and_no_replay_after_failure(self):
+        self.assertEqual(self.deliver(100),("readback",90))
+        self.assertEqual(self.deliver(190),("readback",240))
+        self.assertEqual(self.deliver(430),("done",0))
+        self.assertEqual(self.outcome["reason"],"HTTP423")
+        self.assertEqual(self.outcome["failureStage"],"publish-new-file")
+        self.assertEqual(self.deliver(600),("done",0))
+        self.assertEqual(len(self.moves),3)
+
+    def test_changed_evidence_blocks_a_second_mutation(self):
+        self.assertEqual(self.deliver(100),("readback",90))
+        original=deepcopy(self.data)
+        for change in (dict(eTag="other"),dict(cTag="other"),dict(size=201),dict(id="other")):
+            with self.subTest(change=change),patch.dict(self.staged,change):
+                self.data=deepcopy(original)
+                self.assertEqual(self.deliver(190),("done",0))
+                self.assertEqual(self.data["local"]["outcomes"]["id"]["reason"],"VerifiedStagingChanged")
+        self.job.revalidate.assert_not_called()
+        self.data=deepcopy(original)
+        self.job.optional_item.return_value=dict(id="other",sharepointIds=dict(listItemUniqueId="occupied"))
+        self.assertEqual(self.deliver(190),("done",0))
+        self.assertEqual(self.data["local"]["outcomes"]["id"]["outcome"],"conflicted")
+        self.data=deepcopy(original)
+        self.source.metadata.return_value={"eTag":"changed"}
+        self.assertEqual(self.deliver(190),("done",0))
+        self.assertEqual(self.data["local"]["outcomes"]["id"]["reason"],"SourceChangedSincePreview")
+        self.assertEqual(len(self.moves),1)
+
+    def test_no_deferral_on_unproven_import_or_an_unrelated_error(self):
+        original=deepcopy(self.data)
+        for cause in ("missing","prior","unbounded","read","conflict","ordinary","ambiguous"):
+            self.data=deepcopy(original)
+            local=self.data["local"]
+            outcome=local["outcomes"]["id"]
+            self.error=TrialError("HTTP423","901" if cause=="unbounded" else "")
+            if cause=="missing":
+                self.data.pop("terminalObservedAt")
+            if cause=="prior":
+                outcome["publishing"]=True
+            if cause=="conflict":
+                self.error=TrialError("HTTP412")
+            if cause=="ordinary":
+                local["batch"]["documents"][0]["path"]="book/file.txt"
+            if cause=="ambiguous":
+                self.data["serviceClock"]["ambiguous"]=True
+            with self.subTest(cause=cause),patch.object(self.job,"request",
+                    Mock(side_effect=self.error) if cause=="read" else self.job.request):
+                self.assertEqual(self.deliver(100),("done",0))
+                self.assertNotIn("sectionLock",self.data)
+                self.assertEqual(outcome["outcome"],"conflicted" if cause=="conflict" else "failed")
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    def test_waiting_section_takes_no_verification_slot(self):
+        self.assertEqual(self.deliver(100),("readback",90))
+        self.data.update(step="readback",due=190)
+        peer=dict(step="readback",key=str(uuid4()),local={"package":{"import":{"phase":"imported"}}},due=0)
+        pending=[self.data,peer]
+        for data in pending:
+            store.record(self.job.blobs,self.job.job,data["key"]).upload_blob(store.encoded(data))
+        with patch("pipeline_buffer.time",return_value=180):
+            buffer.release(self.job,pending,1,1)
+        self.assertEqual([d["step"] for d in pending],["readback","verify"])
+        with patch("pipeline_buffer.time",return_value=190):
+            buffer.release(self.job,[self.data],1,1)
+        self.assertEqual(self.data["step"],"verify")
