@@ -66,7 +66,7 @@ def differences(progress):
         extension = row["path"].split(".")[-1].lower()
         counts[extension if extension in types else "other"] += 1
         for field in state.get("fields","").split(","):
-            if field in ("sha256","bytes","authorId","utc","missing","unexpected","count","duplicate"):
+            if field in ("sha256","bytes","missingETag","invalidSize","authorId","utc","missing","unexpected","count","duplicate"):
                 counts[field] += 1
         if result.get("reason") in ("HTTP409","UnstableStagingRead","HTTP403","ImportErrors"):
             counts[result["reason"]] += 1
