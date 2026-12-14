@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from http.client import HTTPSConnection, HTTPException
 import json
 from threading import local
-from time import monotonic
+from time import monotonic,perf_counter_ns
 from urllib.error import HTTPError, URLError
 
 from source_inventory import GRAPH, MetadataConnectionLost, SourceGraph, TRANSFER_AGENT
@@ -19,7 +19,7 @@ class Reader:
         from source_inventory import version_pages
         yield from version_pages(self,url)
 
-    def metadata(self, url):
+    def metadata(self, url, *, page_sample=None):
         if not url.startswith(GRAPH + "/"):
             raise ValueError("Unexpected Graph URL")
         if not hasattr(self.thread, "connection"):
@@ -35,8 +35,13 @@ class Reader:
         if pressure:
             pressure.check()
         try:
+            headers={"Authorization":"Bearer "+self.source.token, "User-Agent":TRANSFER_AGENT}
+            if page_sample is not None:
+                from mail_page import request_headers
+                headers.update(request_headers(page_sample))
+                started=perf_counter_ns()
             connection.request("GET", url.removeprefix("https://graph.microsoft.com"),
-                               headers={"Authorization": "Bearer " + self.source.token, "User-Agent":TRANSFER_AGENT})
+                               headers=headers)
             with connection.getresponse() as response:
                 if pressure:
                     pressure.observe(response.status,response.headers,getattr(self.source,"side","other")+"-info")
@@ -44,7 +49,11 @@ class Reader:
                     connection.close()
                     # Never follow redirects or expose response bodies in telemetry.
                     raise HTTPError(GRAPH, response.status, "Metadata read failed", response.headers, None)
-                result=json.loads(response.read())
+                if page_sample is None:
+                    result=json.loads(response.read())
+                else:
+                    from mail_page import read_page
+                    result=read_page(response,page_sample,started)
                 self.thread.last_read=monotonic()
                 return result
         except HTTPError:

@@ -167,6 +167,11 @@ def published_versions(package,reader,scanned,buffered,listing=None):
     # Leave room for the original projection if the provider rejects
     # selecting temporary locations on the first listing request.
     extended=not large and kind=="mailcheck" and listing is not None and count<=PAGE_SIZE*(pages-1)
+    if large:
+        from graph_metadata import Reader
+        from mail_page import PageReader
+        if type(reader) is Reader:
+            reader=PageReader(reader,package.progress["package"],(count+PAGE_SIZE-1)//PAGE_SIZE)
     items=folder_items(reader,drive,parent,rows,pages,stats,
                        fields+(",sharepointIds,@microsoft.graph.downloadUrl" if extended else ""))
     if extended and not items and stats["requests"]==1:

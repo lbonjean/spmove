@@ -404,6 +404,23 @@ class DownloadCheckTests(TestCase):
     def test_large_mail_parent_preserves_two_complete_listings_and_dispatch_observation(self):
         self.check_mail_listings(100,11867,12)
 
+    def test_page_encoding_measurement_only_applies_to_the_large_mail_projection(self):
+        from graph_metadata import Reader
+        from mail_page import PageReader
+        self.mail_package()
+        scanned={row["id"]:row for row in self.rows}
+        reader=Reader(self.source)
+        for count,probe in ((7900,False),(11867,True),(22000,False)):
+            for row in self.rows:
+                row["parentcount"]=count
+            with patch("download_check.folder_items",return_value={}) as fetch:
+                self.assertFalse(download_check.published_versions(self.package,reader,scanned,set(scanned)))
+            if count==22000:
+                fetch.assert_not_called()
+                continue
+            self.assertEqual(isinstance(fetch.call_args.args[0],PageReader),probe)
+            self.assertNotIn("downloadUrl",fetch.call_args.args[-1])
+
     def test_dense_mail_keeps_three_observations_past_the_sixteenth_page(self):
         self.check_mail_listings(200,22837,23)
 
