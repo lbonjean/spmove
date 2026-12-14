@@ -86,6 +86,163 @@ class DownloadCheckTests(TestCase):
     def version_calls(self):
         return [c.args[0] for c in self.source.collection.call_args_list if c.args[0].endswith("/versions")]
 
+    def interrupted_mail(self,*,storage_error=False,local=True):
+        from contextlib import nullcontext
+        from copy_pressure import LocalBackoff, Pressure
+        from source_inventory import SourceGraph
+        from test_buffered_content import Response,HOST,SITE
+        from azure.core.exceptions import AzureError
+        self.package.job_owner.state.update(sourcesite=SITE,sourcetenant="tenant",desttenant="destination")
+        self.mail_package()
+        self.work["import"]=dict(self.package.members[0].state,job=self.package.job)
+        self.package.state=self.work["import"].copy()
+        graph=SourceGraph.__new__(SourceGraph)
+        graph.side="source"
+        graph.token="fixture-token"
+        graph._validated_drive=(SITE,"src")
+        self.package.guard.pressure=Pressure()
+        self.package.job_owner._source=graph
+        self.package.buffer_lanes=1
+        self.reads=[]
+        self.stop_at=32
+        def connect(origin,**kwargs):
+            sock=Mock()
+            def receive():
+                self.assertEqual(origin,"graph.microsoft.com")
+                n=int(sock.request.call_args.args[1].split("/items/")[1].split("/")[0])
+                self.reads.append(n)
+                if len(self.reads)==self.stop_at:
+                    graph.pressure.status=429
+                    if local:
+                        graph.pressure.shared_until=100
+                    else:
+                        graph.pressure.signals["source-content-429"]=1
+                return Response(200,f"{n:03}".encode())
+            sock.getresponse.side_effect=receive
+            return sock
+        metadata=Mock()
+        def read(url):
+            if url.endswith("/versions"):
+                return dict(value=self.source.collection(url))
+            return self.source.metadata(url)
+        metadata.metadata.side_effect=read
+        for context in (patch.object(pipeline_steps,"readers",return_value=nullcontext(metadata)),
+                        patch("buffered_content.HTTPSConnection",side_effect=connect)):
+            context.start()
+            self.addCleanup(context.stop)
+        self.blob=self.blobs.get_blob_client("content",self.package.job+"/paused-mail.dat")
+        def upload(body,metadata,overwrite):
+            self.assertFalse(overwrite)
+            self.assertEqual(set(metadata),{"selection"})
+            if storage_error:
+                raise AzureError("private")
+            self.blob.data=body
+            self.props=SimpleNamespace(etag="version",metadata=metadata,size=len(body))
+            return {"etag":"version"}
+        def download(**kwargs):
+            return SimpleNamespace(properties=self.props,size=len(self.blob.data),readall=lambda:self.blob.data)
+        self.blob.upload_blob=Mock(side_effect=upload)
+        self.blob.download_blob=Mock(side_effect=download)
+        with self.assertRaises(LocalBackoff),patch.object(Trial,"report") as report:
+            pipeline_steps.download(self.package)
+        report.assert_not_called()
+        self.assertEqual(len(self.reads),32)
+        self.assertTrue(all(b.data is None for b in self.blobs.blobs.values() if b is not self.blob))
+        self.assertFalse(self.work.get("downloaded"))
+        self.assertNotIn("fixture-token",str(self.progress))
+        self.assertNotIn("/content",str(self.progress))
+        self.assertNotIn("private",str(self.progress))
+        self.package.guard.pressure=Pressure()
+        self.stop_at=None
+        # A new leased delivery has no previous thread, stream or member buffers.
+        self.package=Package(self.work["import"],self.package.job_owner,self.progress)
+        self.package.buffer_lanes=2
+
+    def test_sibling_pause_preserves_bytes_and_rechecks_all_source_metadata(self):
+        from azure.core import MatchConditions
+        self.interrupted_mail()
+        self.assertEqual(self.work["pausedMail"]["size"],96)
+        self.assertEqual(len(self.work["pausedMail"]["positions"]),32)
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.blob.download_blob.assert_called_once_with(etag="version",match_condition=MatchConditions.IfNotModified,
+                                                        offset=0,length=96)
+        self.assertNotIn("pausedMail",self.work)
+        self.assertEqual(sorted(self.reads),list(range(100)))
+        self.assertEqual(self.work["transfers"]["carried"],32)
+        self.assertEqual(self.work["downloadcheck"],dict(requests=1,matched=100))
+        self.assertEqual(len(self.version_calls()),6)
+        for i,child in enumerate(self.package.members):
+            staged=self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat")
+            self.assertEqual(staged.data,f"{i:03}".encode())
+
+    def test_carried_mail_cannot_skip_a_changed_etag_or_publish_a_partial_result(self):
+        self.interrupted_mail()
+        self.source.items[0]["eTag"]="changed"
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(self.work["deferred"],{"0":"RevisionChanged"})
+        child=self.package.members[0]
+        self.assertIsNone(self.blobs.get_blob_client("content",child.job+"/"+child.job+"-revision-0.dat").data)
+        self.assertIsNone(self.blobs.get_blob_client("jobs",child.job+"/inventory.json").data)
+        self.assertEqual(sorted(self.reads),list(range(100)))
+
+    def test_mismatched_selection_or_blob_never_supplies_bytes(self):
+        import mail_pause
+        from source_inventory import GRAPH
+        self.interrupted_mail()
+        scanned={r["id"]:r for r in self.rows}
+        allowed={GRAPH+"/drives/src/items/"+k+"/content":3 for k in scanned}
+        record=self.work["pausedMail"]
+        for obj,change in ((self.package.state,dict(trustImport=False)),(self.package.state,dict(sync="history")),
+                (record,dict(positions=list(reversed(record["positions"])))),(record,dict(size=95)),
+                (record,dict(binding="different")),(self.rows[0],dict(etag="changed")),
+                (self.package.members[0].state,dict(desttenant="other")),(self.work,dict(historyStaging=True)),
+                (self.work,dict(downloaded={"0":"staged"}))):
+            with self.subTest(change=change),patch.dict(obj,change):
+                self.assertFalse(mail_pause.restore(self.package,scanned,allowed))
+        self.blob.download_blob.assert_not_called()
+        self.props.etag="changed"
+        self.assertFalse(mail_pause.restore(self.package,scanned,allowed))
+        self.props.etag="version"
+        self.props.size+=1
+        self.assertFalse(mail_pause.restore(self.package,scanned,allowed))
+        self.props.size-=1
+        self.props.metadata={"selection":"changed"}
+        self.assertFalse(mail_pause.restore(self.package,scanned,allowed))
+        self.blob.download_blob.side_effect=ResourceNotFoundError("gone")
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.reads),132)
+        self.assertNotIn("carried",self.work["transfers"])
+
+    def test_cache_write_failure_keeps_backoff_and_ordinary_download(self):
+        self.interrupted_mail(storage_error=True)
+        self.assertNotIn("pausedMail",self.work)
+        self.assertEqual(self.work["pausedMailWrite"],"unavailable")
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.reads),132)
+
+    def test_no_cache_on_a_source_throttle_inside_the_package(self):
+        self.interrupted_mail(local=False)
+        self.blob.upload_blob.assert_not_called()
+        self.assertNotIn("pausedMail",self.work)
+
+    def test_second_shared_pause_reuses_the_original_private_blob_without_overwriting(self):
+        from copy_pressure import LocalBackoff, Pressure
+        self.interrupted_mail()
+        original=self.work["pausedMail"].copy()
+        self.package.buffer_lanes=1
+        self.stop_at=42
+        with self.assertRaises(LocalBackoff):
+            pipeline_steps.download(self.package)
+        self.assertEqual(self.work["pausedMail"],original)
+        self.blob.upload_blob.assert_called_once()
+        self.package.guard.pressure=Pressure()
+        self.stop_at=None
+        self.package=Package(self.work["import"],self.package.job_owner,self.progress)
+        self.assertEqual(pipeline_steps.download(self.package),0)
+        self.assertEqual(len(self.reads),110)
+        self.assertEqual(self.work["downloadcheck"]["matched"],100)
+        self.assertNotIn("pausedMail",self.work)
+
     def test_pooled_mail_keeps_postcheck_and_isolates_a_missing_member(self):
         from contextlib import nullcontext
         from source_inventory import SourceGraph

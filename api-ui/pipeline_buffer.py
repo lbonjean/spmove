@@ -654,7 +654,8 @@ def spare_publication_lane(job,pending,current,now):
 
 
 def readback_ready(data,now):
-    return data["step"]=="readback" and data.get("sectionLock",{}).get("until",0)<=now
+    return (data["step"]=="readback" and data.get("sectionReadyAt",0)<=now
+            and data.get("sectionLock",{}).get("until",0)<=now)
 
 
 def release(job,pending,limit,verify_limit=2,*,progress=None):

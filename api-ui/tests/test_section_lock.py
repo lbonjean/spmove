@@ -75,6 +75,48 @@ class SectionTests(TestCase):
         self.assertNotIn("section_delivery",vars(self.job))
         return result
 
+    def imported(self):
+        self.data.update(step="status",submittedAt=10)
+        self.local["package"]["import"].update(phase="imported",cleaned="")
+        self.outcome["import"]=dict(self.outcome["import"],phase="preparing")
+
+    def test_initial_wait_is_anchored_to_the_original_terminal_observation(self):
+        self.imported()
+        self.assertEqual(self.deliver(40),("readback",320))
+        self.assertEqual(self.deliver(110),("readback",250))
+        self.data.update(step="readback")
+        self.assertFalse(buffer.readback_ready(self.data,359))
+        self.assertTrue(buffer.readback_ready(self.data,360))
+        self.data.update(step="verify")
+        self.assertEqual(self.deliver(359),("readback",1))
+        self.job.request.assert_not_called()
+        self.assertNotIn("publishing",self.outcome)
+        self.assertNotIn("sectionLock",self.data)
+
+    def test_no_initial_wait_for_unrelated_or_unproven_imports(self):
+        self.imported()
+        work=self.local["package"]
+        for obj,change in ((self.row,dict(path="book/index.onetoc2")),(self.row,dict(path="book/other.txt")),
+                (self.job.state,dict(sync="history")),(work,dict(historyStaging=True)),
+                (work["import"],dict(trustImport=False)),(work["import"],dict(importid="")),
+                (work["import"],dict(partial=True)),(self.data["serviceClock"],dict(ambiguous=True)),
+                (self.outcome,dict(previous=dict(id="old"))),(self.outcome,dict(publishing=True)),
+                (self.outcome,dict(outcome="failed")),(self.data,dict(terminalObservedAt=0))):
+            with self.subTest(change=change),patch.dict(obj,change):
+                self.assertEqual(self.deliver(40),("readback",0))
+                self.assertNotIn("sectionReadyAt",self.data)
+        self.assertEqual(self.deliver(460),("readback",0))
+        self.assertNotIn("sectionReadyAt",self.data)
+
+    def test_checked_out_or_flagged_section_never_gets_a_first_move(self):
+        for change,reason in ((dict(malware={}),"StagedSectionFlagged"),
+                              (dict(publication=dict(level="checkout")),"StagedSectionCheckedOut")):
+            with self.subTest(change=change),patch.dict(self.staged,change),patch.dict(self.outcome):
+                self.assertEqual(self.deliver(100),("done",0))
+                self.assertIn("publication,malware",self.job.request.call_args.args[1])
+                self.assertEqual(self.outcome["reason"],reason)
+        self.assertEqual(self.moves,[])
+
     def test_wait_keeps_import_and_fresh_reads_before_a_confirmed_move(self):
         self.error=TrialError("HTTP423","130")
         self.assertEqual(self.deliver(100),("readback",130))

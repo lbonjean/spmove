@@ -630,7 +630,7 @@ class LibraryJob(Trial):
                 staged=staged_by_name(child,intent)
             if staged is None:
                 fields="id,eTag,cTag,size,file,sharepointIds"
-                if vars(self).get("section_delivery",{}).get("sectionLock"):
+                if "section_delivery" in vars(self):
                     fields+=",publication,malware"
                 staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
                                       "?$select="+fields)

@@ -257,6 +257,19 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** keep confirmed sibling imports on their original path, including a verified OneNote section with a recorded lock refusal and unchanged staging proof
 - **AND** reject altered evidence, missing peer acknowledgements, overlapping assignments and repeat requests
 
+#### Scenario: An isolated new OneNote section needs time to become available
+- **WHEN** a single new current section in metadata mode has an unambiguous successful terminal import
+- **THEN** defer the first publication check for up to 330 seconds from the original terminal observation, without occupying a verification slot or sleeping in the worker
+- **AND** preserve ordinary source, target and staging checks, including explicit checkout and malware indications before the first move
+- **AND** keep subsequent lock waits bounded, preserve closed failures and exempt indexes, replacements and historical imports from this initial wait
+
+#### Scenario: A sibling's quota pause interrupts a group of small mail downloads
+- **WHEN** a metadata-only current copy has fully received at least eight buffered messages before a local shared pause
+- **THEN** allow one immutable temporary private buffer per assignment of at most 32 MiB, with no change to the shared deadline
+- **AND** bind use to the same job, assignment, sources, destination, member order, source ETags, sizes and conditional blob ETag
+- **AND** retain no tokens or signed locations, put no content in queue or control records and repeat version observations and the final source check before staging
+- **AND** reject invalid buffer evidence, preserve normal reads for remaining files and remove temporary data through ordinary package cleanup
+
 #### Scenario: An internal tilde prevents a Graph path lookup
 - **WHEN** a direct copy stages a filename containing an internal tilde
 - **THEN** preserve its original leaf in the manifest and in the final folder, separating duplicate leaves across packages

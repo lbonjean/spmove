@@ -6,6 +6,7 @@ from io import BytesIO
 import re
 from time import monotonic
 from urllib.error import HTTPError, URLError
+from copy_pressure import LocalBackoff
 from listed_content import Listing
 from source_inventory import GRAPH, SourceGraph, _client_context, segment
 
@@ -15,11 +16,12 @@ _ORDINARY = object()
 class BufferedReader:
     """One reader per download thread. Only the Graph connection gets a bearer."""
 
-    def __init__(self, source, host, allowed, listing):
+    def __init__(self, source, host, allowed, listing, paused=None):
         self.source = source
         self.host = host
         self.allowed = allowed
         self.listing = listing
+        self.paused = paused
         self.metadata = source.metadata
         self.collection = source.collection
         self._validated_drive = source._validated_drive
@@ -106,6 +108,14 @@ class BufferedReader:
     def open(self, url):
         if url not in self.allowed:
             raise ValueError("Unexpected buffered item")
+        if self.paused and url in self.paused:
+            # Only replace the byte stream. New version observations and
+            # post-read ETag checks still run before private staging.
+            if self.source.pressure:
+                self.source.pressure.check()
+            payload=self.paused.pop(url)
+            self.counts["carried"]+=1
+            return BytesIO(payload)
         if self.disabled:
             return self.source.open(url)
         size = self.allowed[url]
@@ -153,14 +163,27 @@ def readers(package, source, buffered, scanned):
     allowed = {base + segment(key) + "/content": scanned[key]["versions"][0]["bytes"] for key in buffered}
     readers = []
     listing = Listing(host,base)
+    work=package.progress["package"]
+    paused=None
+    if work.get("pausedMail"):
+        from mail_pause import restore
+        paused=restore(package,scanned,allowed)
 
     def bind(reader):
-        bounded = BufferedReader(reader, host, allowed, listing)
+        bounded = BufferedReader(reader, host, allowed, listing, paused)
         readers.append(bounded)
         return bounded
     bind.listing = listing
     try:
         yield bind
+    except LocalBackoff:
+        if (source.pressure and vars(source.pressure).get("shared_until")
+                and not any(k.endswith(("-429","-503")) for k in source.pressure.signals)):
+            from mail_pause import retain
+            retain(package,scanned,allowed)
+        raise
+    else:
+        work.pop("pausedMail",None)
     finally:
         listing.clear()
         totals = Counter(package.progress["package"].get("transfers", {}))

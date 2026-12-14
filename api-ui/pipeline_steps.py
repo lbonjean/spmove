@@ -579,9 +579,12 @@ def advance(job,data,save):
             return "done",0
         if state["phase"]!="imported":
             raise TrialError("UnexpectedPackageState")
-        return "readback",0
+        from section_lock import initial_delay
+        return "readback",initial_delay(job,data,progress,time())
     if step!="verify":
         raise TrialError("InvalidPackageStage")
+    if data.get("sectionReadyAt",0)>time():
+        return "readback",max(0,data["sectionReadyAt"]-time())
     if not state.get("trustImport") and state["phase"]=="imported" and not any(r.get("omission") for r in progress["batch"]["documents"]):
         import sample_check
         if sample_check.prepare(job,package,data,save)=="retry":

@@ -10,6 +10,38 @@ class LockedMove(Exception):
     """Return control to the queue without a terminal result or another import."""
 
 
+def initial_delay(job,data,local,now):
+    """Let a newly imported section settle before its first staging read and move."""
+    work=local["package"]
+    rows=local["batch"]["documents"]
+    state=work["import"]
+    clock=data.get("serviceClock",{})
+    observed=data.get("terminalObservedAt")
+    if (len(rows)!=1 or not rows[0]["path"].casefold().endswith(".one")
+            or job.state.get("sync")!="current" or job.state.get("versionmode")!="current"
+            or not local.get("inline") or work.get("deferred") or work.get("historyStaging")
+            or state.get("phase")!="imported" or state.get("trustImport") is not True
+            or state.get("versionmode")!="current" or not state.get("importid")
+            or state.get("partial") or state.get("error") or not clock.get("JobEnd") or clock.get("ambiguous")
+            or not observed or not 0<data.get("submittedAt",0)<=observed<=now or data.get("sectionLock")):
+        return 0
+    row=rows[0]
+    outcome=local["outcomes"][row["id"]]
+    child=outcome["import"]
+    if (work["ids"]!=[row["id"]] or len(row["versions"])!=1 or row.get("omission")
+            or child.get("phase")!="preparing" or child.get("trustImport") is not True
+            or outcome.get("outcome") or outcome.get("previous") or outcome.get("publishing")
+            or outcome.get("moveobserved") or outcome.get("retrying")):
+        return 0
+    # Use the same elapsed window as the observed two lock waits, without
+    # sending two early PATCHes or holding a verification lane. Never rebase.
+    until=observed+330
+    if until>now:
+        data["sectionReadyAt"]=until
+        return until-now
+    return 0
+
+
 def refusal(response):
     """Keep only the most specific known error code, never the message or identity."""
     known=("locked","resourceLocked","fileLocked","itemLocked","lockMismatch","lockOwnerMismatch",
@@ -57,16 +89,16 @@ def identity(job,row,child,intent,staged,parent):
 
 
 def verify(job,row,child,intent,staged,parent):
+    if staged.get("malware") is not None:
+        raise TrialError("StagedSectionFlagged")
+    facet=staged.get("publication")
+    if isinstance(facet,dict) and (facet.get("level")=="checkout" or facet.get("checkedOutBy")):
+        raise TrialError("StagedSectionCheckedOut")
     previous=job.section_delivery.get("sectionLock")
     if previous:
         proof=identity(job,row,child,intent,staged,parent)
         if not proof or proof!=previous["proof"]:
             raise TrialError("VerifiedStagingChanged")
-        if staged.get("malware") is not None:
-            raise TrialError("StagedSectionFlagged")
-        facet=staged.get("publication")
-        if isinstance(facet,dict) and (facet.get("level")=="checkout" or facet.get("checkedOutBy")):
-            raise TrialError("StagedSectionCheckedOut")
 
 
 def postpone(job,row,child,intent,staged,parent,error,now):
