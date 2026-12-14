@@ -108,7 +108,7 @@ def change(blob,update):
 
 def reserve(job,minimum,count,folder_id=None,*,gap=0):
     def allocate(data):
-        start=max(data.get("next",0),minimum)
+        start=max(data.get("next",0),minimum,int(folder_id)+1 if folder_id is not None else 0)
         if gap:
             from pipeline_buffer import MAX_PACKAGES
             if gap!=MAX_PACKAGES or not 64<=count<=249 or start+gap+count-1>2147483647:

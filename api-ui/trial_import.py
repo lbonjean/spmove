@@ -139,21 +139,37 @@ class Trial:
             records[key]=raw
         return result
 
+    def destination_drive(self):
+        graph_site = self.request("graph-site", GRAPH + "/sites/" + self.origin[8:] + ":" + self.web_path)
+        if graph_site["webUrl"].rstrip("/") != self.site:
+            raise TrialError("SiteMismatch")
+        if self.state.get("destsite") and graph_site["id"] != self.state["destsite"]:
+            raise TrialError("SiteMismatch")
+        drive_url = GRAPH + "/sites/" + segment(graph_site["id"]) + "/drive"
+        if self.state.get("destdrive"):
+            available = self.request("destination-libraries", GRAPH + "/sites/" + segment(graph_site["id"]) + "/drives")
+            if self.state["destdrive"] not in [d["id"] for d in available["value"]]:
+                raise TrialError("UnexpectedDestinationLibrary")
+            drive_url = GRAPH + "/drives/" + segment(self.state["destdrive"])
+        return graph_site,drive_url
+
+    def staging_folder(self,drive_id,*,create=True):
+        try:
+            return self.saved("folder.json")
+        except ResourceNotFoundError:
+            if not create:
+                raise TrialError("MissingStagingFolder") from None
+        created = self.request("create-trial-folder", GRAPH + "/drives/" + segment(drive_id) + "/root/children",
+                               {"name": "spmove-" + self.job, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"})
+        folder = {"id": created["id"], "webUrl": created["webUrl"]}
+        self.report("folder.json", folder)
+        return folder
+
     def submit(self, save):
         stats = getattr(self,"timing",None)
         with timed(stats,"targetsetup"):
             api = self.site + "/_api"
-            graph_site = self.request("graph-site", GRAPH + "/sites/" + self.origin[8:] + ":" + self.web_path)
-            if graph_site["webUrl"].rstrip("/") != self.site:
-                raise TrialError("SiteMismatch")
-            if self.state.get("destsite") and graph_site["id"] != self.state["destsite"]:
-                raise TrialError("SiteMismatch")
-            drive_url = GRAPH + "/sites/" + segment(graph_site["id"]) + "/drive"
-            if self.state.get("destdrive"):
-                available = self.request("destination-libraries", GRAPH + "/sites/" + segment(graph_site["id"]) + "/drives")
-                if self.state["destdrive"] not in [d["id"] for d in available["value"]]:
-                    raise TrialError("UnexpectedDestinationLibrary")
-                drive_url = GRAPH + "/drives/" + segment(self.state["destdrive"])
+            graph_site,drive_url = self.destination_drive()
             drive = self.request("graph-library", drive_url)
             library = self.request("graph-list", drive_url + "/list?$select=id,webUrl")
             web = self.request("sharepoint-web", api + "/web?$select=Id,ServerRelativeUrl,UIVersion")
@@ -214,16 +230,15 @@ class Trial:
                     for metric, elapsed in member.timing.items():
                         add(stats,metric,elapsed)
             with timed(stats,"targetfolder"):
-                folder_name = "spmove-" + self.job
-                try:
-                    folder = self.saved("folder.json")
-                except ResourceNotFoundError:
-                    created = self.request("create-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/root/children",
-                                           {"name": folder_name, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"})
-                    folder = {"id": created["id"], "webUrl": created["webUrl"]}
-                    self.report("folder.json", folder)
-                ids = self.request("resolve-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/items/" +
-                                   segment(folder["id"]) + "?$select=sharepointIds")["sharepointIds"]
+                early = getattr(self,"prepared_package",False) and self.progress["package"].get("folderReady") is True
+                folder = self.staging_folder(drive["id"],create=not early)
+                fields = "id,name,webUrl,sharepointIds,folder,parentReference,remoteItem" if early else "sharepointIds"
+                item = self.request("resolve-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/items/" +
+                                   segment(folder["id"]) + "?$select=" + fields)
+                ids = item["sharepointIds"]
+                if early:
+                    from staging_allocation import validate_folder
+                    validate_folder(self.job,drive,folder,item)
                 folder_path = urllib.parse.unquote(urllib.parse.urlsplit(folder["webUrl"]).path)
                 list_path = urllib.parse.unquote(urllib.parse.urlsplit(drive["webUrl"]).path)
                 if not folder_path.startswith(self.web_path + "/"):

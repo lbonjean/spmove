@@ -327,7 +327,7 @@ def refill(job,progress,*,look_ahead=False,pending=()):
             if job.state.get("sync")!="current" or large_active>=large_limit or available:
                 continue
         parent=row["path"].rpartition("/")[0]
-        if parent not in progress["folders"] and prepared<12:
+        if parent not in progress["folders"] and prepared<12 and not vars(job).get("defer_folders"):
             ensure_folder(job,progress,parent)
             prepared+=1
             if vars(job).get("destination_paused"):
@@ -713,13 +713,13 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                     job.checkpoint(progress)
             elif pages_read==0 and buffer.extend(job,progress,pending):
                 return reconcile(job,progress,save,pages_read=1,deadline=deadline)
-            elif not progress.get("refillblocked"):
+            elif not progress.get("refillblocked") and not vars(job).get("defer_folders"):
                 progress["refillblocked"]=True
                 job.checkpoint(progress)
         batch=progress["batch"]
         # The coordinator is the sole folder writer. Spend only a short slice
         # on attributes after notifying every eligible stage and refilling.
-        if (not download_paused and not vars(job).get("destination_paused")
+        if (not download_paused and not vars(job).get("destination_paused") and not vars(job).get("defer_folders")
                 and job.state.get("sync")=="current" and not cooling and not job.state.get("limited")
                 and len(remaining)==len(pending) and batch.get("processed",0)<len(batch["folders"])
                 and monotonic()+2<deadline and any(d["step"] in ("import","status","verify") for d in pending)):

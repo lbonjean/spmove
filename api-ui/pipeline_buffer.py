@@ -633,6 +633,8 @@ def spare_publication_lane(job,pending,current,now):
 
 def release(job,pending,limit,verify_limit=2):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
+    from staging_allocation import Admission
+    allocation=Admission(job,pending)
     used=occupied(pending)
     verifying=sum(d["step"]=="verify" for d in pending)
     waiting=sum(d["step"]=="readback" for d in pending)
@@ -652,11 +654,14 @@ def release(job,pending,limit,verify_limit=2):
             ceiling=1+int(overlap) if keep_flow and waiting+verifying<MAX_PACKAGES-2 else 0
         if stage not in WAITING or (stage=="prepared" and used>=min(limit,ceiling)):
             continue
+        if stage=="prepared" and ((allocation.active or allocation.batch) and
+                (vars(job).get("destination_paused") or job.state.get("limited") or not allocation.allow())):
+            continue
         blob=store.record(job.blobs,job.job,data["key"])
         with store.locked(blob) as lock:
             if not lock:
                 continue
-            _,save=lock
+            guard,save=lock
             current=store.read(blob)
             if current["step"]!=stage:
                 continue
@@ -671,6 +676,7 @@ def release(job,pending,limit,verify_limit=2):
             elif stage=="ready":  # Upgrade a staged download from the previous worker.
                 current.update(step="package",held=False)
             else:
+                allocation.open(current,guard)
                 used+=1
                 current.update(step="import",admitted=used,admittedAt=time())
                 if (keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY

@@ -462,6 +462,10 @@ def advance(job,data,save):
     if step=="package":
         with timed(package.timing,"prepare"):
             prepare(package)
+        if (job.state.get("sync")=="current" and state.get("versionmode")=="current"
+                and state.get("trustImport") is True and not work.get("historyStaging")
+                and 64<=len(work["ids"])<=CURRENT_ITEMS):
+            data["protectNumbers"]=True
         data.setdefault("preparedAt",time())
         return "prepared",0
     if step=="import":
