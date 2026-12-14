@@ -456,7 +456,7 @@ class RangeTests(TestCase):
         self.assertEqual(ranges.stream(graph,self.url,1599,self.blocks),16)
         self.assertEqual(len(self.content),1599)
 
-    def test_long_queued_continuation_reads_two_blocks_then_exact_tail_in_budget(self):
+    def test_long_queued_continuation_reads_short_ranges_then_exact_tail_in_budget(self):
         size=1599
         payload=bytes(i%251 for i in range(size))
         def part(url,*,interval):
@@ -469,10 +469,43 @@ class RangeTests(TestCase):
         self.blocks.source_start=4
         self.blocks.source_used=2
         self.assertLessEqual(ranges.stream(graph,self.url,size,self.blocks),16)
-        self.assertEqual(graph.open.call_args_list[0].kwargs["interval"],(4,11))
+        self.assertEqual([c.kwargs["interval"] for c in graph.open.call_args_list[:4]],
+                         [(4,11),(12,19),(20,27),(28,35)])
+        self.assertEqual(self.blocks.recovery_parts,4)
         self.assertEqual(self.content,payload[4:])
         self.assertEqual(self.blocks.recovery_window,"complete")
         self.assertEqual(self.blocks.source_continuations,2)
+
+    def test_resumed_short_ranges_stop_at_the_last_byte(self):
+        size=1599
+        def part(url,*,interval):
+            first,last=interval
+            return reply(b"x"*(last-first+1),**{"Content-Range":f"bytes {first}-{last}/{size}"})
+        graph=Mock(pressure=None)
+        graph.open.side_effect=part
+        self.blocks.source_start=1580
+        self.assertEqual(ranges.stream(graph,self.url,size,self.blocks),3)
+        self.assertEqual([c.kwargs["interval"] for c in graph.open.call_args_list],
+                         [(1580,1587),(1588,1595),(1596,1598)])
+        self.assertEqual(len(self.content),19)
+        self.assertEqual(self.blocks.recovery_parts,3)
+
+    def test_next_small_range_loss_keeps_the_existing_limit_and_offset(self):
+        self.blocks.source_start=16
+        self.blocks.source_used=2
+        graph=Mock(pressure=None)
+        graph.open.side_effect=[reply(b"a"*8,**{"Content-Range":"bytes 16-23/1599"}),
+                                RemoteDisconnected(),RemoteDisconnected()]
+        with self.assertRaises(RevisionSizeMismatch) as caught:
+            ranges.stream(graph,self.url,1599,self.blocks)
+        self.assertEqual(self.blocks.recovery_parts,1)
+        self.assertEqual(caught.exception.transfer["received"],24)
+        self.assertEqual(caught.exception.transfer["continuations"],3)
+        self.assertEqual([c.kwargs["interval"] for c in graph.open.call_args_list],
+                         [(16,23),(24,31),(24,31)])
+        self.assertEqual(self.blocks.first_interruption["start"],24)
+        self.assertEqual(self.blocks.first_interruption["end"],31)
+        self.assertEqual(self.content,b"a"*8)
 
     def test_narrowed_continuation_never_restarts_or_retries_a_failed_offset(self):
         self.blocks.source_start=896

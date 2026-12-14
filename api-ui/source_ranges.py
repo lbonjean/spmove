@@ -9,6 +9,7 @@ MIN_SIZE=96*MIB
 SPAN=64*MIB
 MAX_REQUESTS=16
 MAX_CONTINUATIONS=6
+RECOVERY_PARTS=4
 
 
 class HeaderDisconnect(ConnectionResetError):
@@ -54,14 +55,14 @@ def stream(graph,url,size,blocks):
     first_loss=None
     hop=None
     ranged=size>=MIN_SIZE
-    # A previously interrupted stream can stall again before any response
-    # headers. Start its one queued continuation with two aligned blocks.
-    # Ordinary transfers and the overall request budget remain unchanged.
+    # Several interrupted transfers completed one short range and stalled
+    # when immediately returning to a full span. Keep the next few ranges
+    # short, within the original request budget.
     initial=offset
     narrow=delayed and ranged and offset>0 and min(span,size-offset)>8*MIB
     if narrow:
-        remaining=size-offset-8*MIB
-        scale=(MAX_REQUESTS-1)*unit
+        remaining=max(0,size-offset-RECOVERY_PARTS*8*MIB)
+        scale=(MAX_REQUESTS-RECOVERY_PARTS)*unit
         span=max(span,((remaining+scale-1)//scale)*unit)
     started=monotonic()
     def mismatch(reason):
@@ -101,7 +102,7 @@ def stream(graph,url,size,blocks):
     while offset<size:
         blocks.guard()
         if offset>last:
-            width=8*MIB if narrow and offset==initial else span
+            width=8*MIB if narrow and parts<RECOVERY_PARTS else span
             last=min(offset+width,size)-1 if ranged else size-1
         # Only the redirected host receives the range. The first request
         # and a continuation after transport loss get fresh redirects.
@@ -167,6 +168,8 @@ def stream(graph,url,size,blocks):
             reconnect("short")
             continue
         parts+=1
+        if narrow and parts<=RECOVERY_PARTS:
+            blocks.recovery_parts=parts
         if narrow and request_start==initial:
             blocks.recovery_window="complete"
     blocks.source_resumed=bool(resumes or delayed)
