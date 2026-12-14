@@ -439,6 +439,98 @@ class AllocationTests(unittest.TestCase):
         progress["batch"]["documents"].append(dict(row,id="other",path="MEDIA/FILE.MP4"))
         self.assertIsNone(large_parent(progress,"new"))
 
+    def waiting_video(self):
+        progress=self.upcoming_video()
+        progress["sync"]["page"]=3
+        # A regular path is already usable. It can keep smaller packages
+        # eligible while the large file never gets a chance to start.
+        progress["batch"]["documents"][6].pop("serial")
+        self.assertIsNone(next_parent(progress))
+        return progress
+
+    def test_prepare_one_waiting_parent_when_smaller_work_remains_available(self):
+        first=self.assigned()
+        progress=self.waiting_video()
+        self.job.checkpoint=Mock()
+        self.job.optional_item=Mock(return_value=None)
+        calls=[]
+        def create(op,url,body):
+            self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
+            calls.append(body["name"])
+            return dict(name=body["name"],id=str(uuid4()),webUrl=self.job.site+"/library/"+body["name"])
+        with patch.object(Trial,"request",side_effect=create):
+            release(self.job,[first],2,progress=progress)
+        self.assertEqual(calls,["media","spmove-"+first["key"]])
+        self.assertTrue(first["waitingParentReady"])
+        self.assertTrue(progress["folders"]["media"]["created"])
+        self.job.checkpoint.assert_called_once_with(progress)
+        self.assertEqual(progress["pipeline"],[dict(ids=["4"])])
+        self.assertNotIn("video",progress["outcomes"])
+
+    def test_one_reader_may_be_busy_only_after_the_previous_range_is_filled(self):
+        first=self.assigned()
+        prior=self.assigned()
+        prior.update(step="status",stagingOpened=True)
+        work=prior["local"]["package"]
+        work["firstNumber"]=100
+        work["import"].update(phase="submitted",importid=str(uuid4()))
+        last=100+len(work["ids"])-1
+        self.job.observed_list_id=last-1
+        progress=self.waiting_video()
+        pending=[first,prior,dict(step="download",local={})]
+        self.job.checkpoint=Mock()
+        self.job.optional_item=Mock(return_value=dict(id="existing",name="media",folder={}))
+        with patch.object(Trial,"staging_folder") as create:
+            release(self.job,pending,2,progress=progress)
+            self.job.optional_item.assert_not_called()
+            create.assert_not_called()
+            self.assertEqual(first["step"],"prepared")
+            self.job.observed_list_id=last
+            release(self.job,pending,2,progress=progress)
+            create.assert_called_once()
+        self.assertTrue(first["waitingParentReady"])
+        self.assertFalse(progress["folders"]["media"]["created"])
+        self.assertEqual(progress["folders"]["media"]["id"],"existing")
+        self.job.checkpoint.assert_not_called()
+
+    def test_waiting_parent_needs_age_clear_ownership_and_an_available_reader(self):
+        for condition in ("too-new","both-busy","prior","unprotected","untrusted","one","quota","fresh",
+                          "occupied","closed","duplicate","active","ambiguous","fewer-successes"):
+            first=self.assigned()
+            progress=self.waiting_video()
+            pending=[first,dict(step="download",local={})]
+            row=progress["batch"]["documents"][-1]
+            if condition=="too-new":
+                progress["sync"]["page"]=2
+            if condition=="both-busy":
+                pending.append(dict(step="download",local={}))
+            if condition=="prior":
+                pending.append(dict(step="verify",error="fault",local=dict(package={})))
+            if condition=="unprotected":
+                pending.append(dict(step="status",local={}))
+            if condition=="fresh":
+                row["workid"]="3/video"
+            if condition=="occupied":
+                pending.append(dict(step="import",stagingOpened=True,local={}))
+            if condition=="closed":
+                progress["sync"]["closedIds"]={"video":"failed"}
+            if condition=="duplicate":
+                progress["batch"]["documents"].append(dict(row,id="another",path="MEDIA/FILE.mp4"))
+            if condition=="active":
+                progress["pipeline"].append(dict(ids=["video"]))
+            if condition=="ambiguous":
+                pending.append(dict(step="verify",local=dict(package={"import":{"phase":"dispatching"}})))
+            if condition=="fewer-successes":
+                progress["sync"]["largesuccess"]=1
+            with self.subTest(condition=condition),patch.object(Trial,"staging_folder"), \
+                    patch("library_sync.ensure_folder") as ensure, \
+                    patch.object(self.job,"download_paused",condition=="quota",create=True), \
+                    patch.dict(self.job.transfer_limits,download=1 if condition=="one" else 2,
+                               trustImport=condition!="untrusted"):
+                release(self.job,pending,3,progress=progress)
+                ensure.assert_not_called()
+                self.assertNotIn("waitingParentReady",first)
+
     def test_no_second_parent_after_pressure_slow_setup_or_occupied_import(self):
         for condition in ("pressure","slow","active","one","untrusted"):
             first=self.assigned()

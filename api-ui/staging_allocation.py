@@ -82,13 +82,14 @@ def next_parent(progress):
     return max(missing,key=missing.get,default=None)
 
 
-def large_parent(progress,ordinary):
+def large_parent(progress,ordinary,*,waiting=False):
     """Find one direct child for an idle reader, excluding ambiguous and closed work."""
     from collections import Counter
     from staging_names import notebook
     from download_ahead import MIN_BYTES
     rows=progress["batch"]["documents"]
     cursor=progress["sync"]
+    latest=cursor.get("page",-1)-(2 if waiting else 0)
     active={key for group in progress["pipeline"] for key in group["ids"]}
     folders=progress["folders"]
     candidates=[]
@@ -104,7 +105,7 @@ def large_parent(progress,ordinary):
         page,_,key=row.get("workid","").partition("/")
         if (row["id"] not in progress["outcomes"] and row["id"] not in cursor.get("closedIds",{})
                 and key==row["id"] and page.isascii() and page.isdigit() and len(page)<=10
-                and int(page)<=cursor.get("page",-1)
+                and int(page)<=latest
                 and not row.get("pendingLength") and not row.get("serial") and not row.get("omission")
                 and row.get("etag") and row.get("deltaparent") and not notebook(row["path"])
                 and path and path not in folders and parent and parent.get("id") and not parent.get("blocked")):
@@ -152,10 +153,23 @@ def staged_peer(data,*,ready=False):
     return True
 
 
+def allows_waiting_parent(data):
+    """Only acknowledged, protected imports can coexist with an extra folder."""
+    if data["step"]=="status":
+        if not data.get("protectNumbers") or not data.get("stagingOpened"):
+            return False
+    elif data["step"] not in ("download","package","prepared","verify","readback"):
+        return False
+    state=data.get("local",{}).get("package",{}).get("import",{})
+    return (not any(data.get(k) for k in ("limited","error","pollFault","attempts","reservedFor","reservedPeer"))
+            and not data.get("serviceClock",{}).get("ambiguous")
+            and not state.get("partial") and state.get("phase") not in ("dispatching","indeterminate"))
+
+
 class Admission:
     """One leased coordinator pass. All new folder writes precede queue notifications."""
 
-    def __init__(self,job,pending):
+    def __init__(self,job,pending,*,backlog=None):
         self.job=job
         self.active=active_ranges(pending)
         self.single=sum(d["step"] in ("import","status") for d in pending)==1
@@ -164,6 +178,12 @@ class Admission:
                          and all(d["step"] in ("prepared","verify","readback")
                                  and not d.get("limited") and not d.get("error")
                                  and not d.get("reservedFor") for d in pending))
+        # A continuous stream of small files can keep one reader busy for
+        # hours. A second reader may need an older file's direct parent.
+        self.backlog=None
+        if (backlog is not None and len(pending)<=12 and sum(d["step"]=="download" for d in pending)<2
+                and all(allows_waiting_parent(d) for d in pending)):
+            self.backlog=backlog
         self.batch=any(d.get("protectNumbers") and d["step"]=="prepared" for d in pending)
         self.older=any(d["step"]=="import" and not d.get("stagingOpened") for d in pending)
         self.checked=False
@@ -300,18 +320,18 @@ class Admission:
             if not job.settings()["EnableVersioning"]:
                 raise TrialError("VersioningDisabled")
             # Prepare the ordinary parent before any new number range exists.
-            if (progress is not None and not self.blocked and not vars(job).get("defer_folders")
+            if ((progress is not None or self.backlog is not None)
+                    and self.blocked is False and not vars(job).get("defer_folders")
                     and not vars(job).get("destination_paused") and not vars(job).get("download_paused")):
                 from library_sync import ensure_folder
-                path=next_parent(progress)
+                path=next_parent(progress) if progress is not None else None
+                limits=vars(job).get("transfer_limits",{})
+                current=progress if progress is not None else self.backlog
+                media=(data.get("protectNumbers") and dense_current(data)
+                       and limits.get("trustImport") is True and limits.get("download",1)>=2
+                       and current["sync"].get("mode")=="current" and current["sync"].get("largesuccess",0)>=2)
                 if path:
-                    limits=vars(job).get("transfer_limits",{})
-                    spare=None
-                    if (self.pair_ready and data.get("protectNumbers") and dense_current(data)
-                            and limits.get("trustImport") is True and limits.get("download",1)>=2
-                            and progress["sync"].get("mode")=="current"
-                            and progress["sync"].get("largesuccess",0)>=2):
-                        spare=large_parent(progress,path)
+                    spare=large_parent(progress,path) if media and self.pair_ready else None
                     guard()
                     job.guard()
                     started=monotonic()
@@ -323,6 +343,16 @@ class Admission:
                         ensure_folder(job,progress,spare)
                         if progress["folders"].get(spare,{}).get("id"):
                             data["largeParentReady"]=True
+                elif media and self.backlog is not None:
+                    # Admission.allow() has checked all protected ranges. Bind
+                    # only a folder here. The next refill must plan the file.
+                    aged=large_parent(self.backlog,None,waiting=True)
+                    if aged:
+                        guard()
+                        job.guard()
+                        ensure_folder(job,self.backlog,aged)
+                        if self.backlog["folders"].get(aged,{}).get("id"):
+                            data["waitingParentReady"]=True
             if vars(job).get("destination_paused"):
                 return False
             self.checked=True

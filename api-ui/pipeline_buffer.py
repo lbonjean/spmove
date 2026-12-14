@@ -643,7 +643,7 @@ def readback_ready(data,now):
 def release(job,pending,limit,verify_limit=2,*,progress=None):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     from staging_allocation import Admission
-    allocation=Admission(job,pending)
+    allocation=Admission(job,pending,backlog=progress)
     parent_progress=progress
     if len(pending)>=MAX_PACKAGES or any(d["step"] in ("download","package") for d in pending):
         progress=None
