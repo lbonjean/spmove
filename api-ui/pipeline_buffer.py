@@ -2,9 +2,11 @@
 from copy import copy
 from hashlib import sha256
 import json
+from math import ceil
 from trial_import import TrialError
 from time import time
 
+from copy_pressure import RECOVERY_SECONDS
 from import_clock import LONG_WAIT_SECONDS
 import pipeline_store as store
 from transfer_limits import DEFAULT, MAXIMUM
@@ -259,7 +261,7 @@ def withheld(cursor):
     return [*cursor.get("withheldImports",{}).values(), *cursor.get("withheldDispatches",{}).values()]
 
 
-def capacity(job,cursor,states):
+def capacity(job,cursor,states,*,shared_until=0):
     """Probe acknowledged imports separately from verified publications."""
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
     verify=cursor.setdefault("verifywindow",dict(limit=2,success=0))
@@ -277,11 +279,19 @@ def capacity(job,cursor,states):
     if job.state.get("limited") or any(active_limit(job,d,now) for d in states):
         for slot in (window,verify):
             slot.update(limit=1,success=0)
-        cursor["probeafter"]=now+300
+        cursor["probeafter"]=max(cursor.get("probeafter",0),now+RECOVERY_SECONDS)
         return 1
     if job.state.get("sync")!="current":
         verify.update(limit=2,success=0)
         return min(2,window["limit"])
+    # A worker can clear its transient flag before the parent sees it. Use
+    # the same absolute deadline as set_parallel even after a missed sample.
+    # Existing uploads and moves drain normally. Do not lose fresh successes.
+    if shared_until and now<shared_until+RECOVERY_SECONDS:
+        for slot in (window,verify):
+            if slot["limit"]>1:
+                slot.update(limit=1,success=0)
+        cursor["probeafter"]=max(cursor.get("probeafter",0),ceil(shared_until)+RECOVERY_SECONDS)
     done=[d for d in states if d["step"]=="done"]
     hold=False
     for data in done:
@@ -297,7 +307,7 @@ def capacity(job,cursor,states):
             # Do not cancel work already accepted by SharePoint.
             window.update(limit=max(1,window["limit"]-1),success=0)
             verify.update(success=0)
-            cursor["probeafter"]=now+300
+            cursor["probeafter"]=max(cursor.get("probeafter",0),now+300)
             return window["limit"]
         for slot,key in ((window,"admitted"),(verify,"verifyadmitted")):
             if data.get(key)==slot["limit"]:

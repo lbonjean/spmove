@@ -9,6 +9,7 @@ from checkpoint import InventoryBlocks
 import buffered_content
 import download_check
 import transfer_pause
+from copy_pressure import RECOVERY_SECONDS
 from copy_timing import add,timed
 from graph_metadata import readers
 from import_clock import LONG_WAIT_SECONDS
@@ -341,7 +342,7 @@ def recover_publication(job,progress,pressure):
     # A peer may have extended the original advisory or received a rejection.
     now=time()
     hard=store.deadline(job)
-    if hard and now-hard<300:
+    if hard and now-hard<RECOVERY_SECONDS:
         del job.resume_publication_at
         return
     publication=max(store.deadline(job,"publication-pressure"),pressure.publish_until)

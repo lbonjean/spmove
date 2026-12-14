@@ -4,6 +4,9 @@ from time import time
 from urllib.error import HTTPError
 
 
+RECOVERY_SECONDS=300
+
+
 class LocalBackoff(HTTPError):
     """Local admission check. No remote request was sent."""
 

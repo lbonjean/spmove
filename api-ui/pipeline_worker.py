@@ -7,7 +7,7 @@ from uuid import UUID,uuid5
 
 from azure.core.exceptions import ResourceModifiedError
 
-from copy_pressure import LocalBackoff, Pressure, advisory_delay, remember_minimum
+from copy_pressure import RECOVERY_SECONDS, LocalBackoff, Pressure, advisory_delay, remember_minimum
 from copy_timing import timed
 from library_job import LibraryJob,claim_key
 import pipeline_store as store
@@ -271,7 +271,7 @@ def set_parallel(job,data,pressure,hard_until,until):
     """Keep hard and destination recovery separate from a short source pause."""
     stage=data["step"]
     now=time()
-    if hard_until and now-hard_until<300:
+    if hard_until and now-hard_until<RECOVERY_SECONDS:
         job.state["parallel"]="1"
     elif pressure.publishing and until and now-until<60:
         job.state["parallel"]="1"

@@ -270,6 +270,11 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** retain no tokens or signed locations, put no content in queue or control records and repeat version observations and the final source check before staging
 - **AND** reject invalid buffer evidence, preserve normal reads for remaining files and remove temporary data through ordinary package cleanup
 
+#### Scenario: The coordinator misses a short shared pause
+- **WHEN** a queued current worker has cleared its transient refusal and the shared deadline elapsed less than five minutes ago
+- **THEN** keep new import and verification admissions at one each until the full recovery interval expires, including when a second worker has already resumed
+- **AND** allow in-flight assignments to finish, preserve any longer cooldown and count new successful publications at the reduced limit
+
 #### Scenario: Single-lane publication recovers in a large group of mail
 - **WHEN** a single verifier has made 24 consecutive new creations in this delivery in an intact metadata-only current mail group of 228 to 249 files across distinct tenants
 - **THEN** allow the next eligible message's live source check and first target path lookup to overlap within one lane only after rechecking source capacity

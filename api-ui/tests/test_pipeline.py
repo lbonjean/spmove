@@ -3503,6 +3503,45 @@ class VerificationProgressTests(TestCase):
 
 
 class SelectedThroughputTests(TestCase):
+    @patch("pipeline_buffer.time",return_value=1057)
+    def test_expired_signal_between_samples_cannot_bypass_shared_recovery(self,now):
+        from copy import deepcopy
+        import pipeline_buffer as buffer
+        job=SimpleNamespace(state=dict(sync="current"))
+        def publisher(n,done):
+            outcomes={i:{"import":{"phase":"verified"},"outcome":"created","written":i}
+                      for i in range(done)}
+            work={"import":dict(phase="verified",importid=str(n)),"ids":list(outcomes)}
+            return dict(step="verify",verifyadmitted=n,publicationFloor=49 if n==1 else 0,
+                        local=dict(package=work,outcomes=outcomes))
+        pending=[publisher(1,105),publisher(2,45),dict(step="readback")]
+        before=deepcopy(pending)
+        cursor=dict(importwindow=dict(limit=1,success=0),verifywindow=dict(limit=2,success=0),
+                    probeafter=979,verifyprobeafter=995)
+        self.assertEqual(buffer.capacity(job,cursor,pending,shared_until=1000.2),1)
+        self.assertEqual((cursor["verifywindow"]["limit"],cursor["probeafter"]),(1,1301))
+        self.assertEqual(pending,before)
+        # A later pass keeps the deadline fixed and retains new progress.
+        del pending[1]
+        cursor["verifywindow"]["success"]=1
+        now.return_value=1300
+        self.assertEqual(buffer.capacity(job,cursor,pending,shared_until=1000.2),1)
+        self.assertEqual(cursor["verifywindow"],dict(limit=1,success=1))
+        now.return_value=1301
+        buffer.capacity(job,cursor,pending,shared_until=1000.2)
+        self.assertEqual(cursor["verifywindow"]["limit"],2)
+
+    @patch("pipeline_buffer.time",return_value=1100)
+    def test_shared_recovery_honors_existing_longer_delay_and_blocks_import_growth(self,now):
+        import pipeline_buffer as buffer
+        job=SimpleNamespace(state=dict(sync="current"))
+        cursor=dict(importwindow=dict(limit=5,success=3),verifywindow=dict(limit=3,success=3),probeafter=1550)
+        self.assertEqual(buffer.capacity(job,cursor,[],shared_until=1020),1)
+        self.assertEqual(cursor["verifywindow"],dict(limit=1,success=0))
+        self.assertEqual(cursor["probeafter"],1550)
+        self.assertEqual(buffer.capacity(job,cursor,[dict(limited="HTTP503")],shared_until=1020),1)
+        self.assertEqual(cursor["probeafter"],1550)
+
     def test_only_new_creations_after_shared_backoff_can_expand_the_publication_window(self):
         import pipeline_buffer as buffer
         job=SimpleNamespace(state=dict(sync="current"))

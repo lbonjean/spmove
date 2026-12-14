@@ -664,7 +664,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             cursor.pop("sampledstopped",None)
     previous_limit=cursor.get("importwindow",{}).get("limit",2)
     previous_verify=cursor.get("verifywindow",{}).get("limit",2)
-    limit=buffer.capacity(job,cursor,states)
+    limit=buffer.capacity(job,cursor,states,shared_until=until)
     verify_limit=cursor["verifywindow"]["limit"]
     merged=False
     for data in states:
