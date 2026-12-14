@@ -10,6 +10,19 @@ from job_worker import run_job
 
 
 class DeliveryTests(unittest.TestCase):
+    def test_only_import_changes_private_read_sizes(self):
+        from job_worker import clients
+        environment = dict(AZURE_CLIENT_ID="identity", AzureWebJobsStorage__accountName="example")
+        with patch.dict("os.environ", environment), patch("job_worker.ManagedIdentityCredential"), \
+                patch("job_worker.BlobServiceClient") as service:
+            for stage in (None, "download", "package", "import", "status", "verify"):
+                with clients(stage=stage) as (_, credential):
+                    options = dict(credential=credential)
+                    if stage == "import":
+                        options.update(connection_data_block_size=64*1024, max_chunk_get_size=8*1024**2)
+                    service.assert_called_once_with("https://example.blob.core.windows.net", **options)
+                service.reset_mock()
+
     def test_two_workers_and_a_later_duplicate_dispatch_only_once(self):
         started, finish = threading.Event(), threading.Event()
         locked = threading.Lock()

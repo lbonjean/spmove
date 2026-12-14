@@ -17,10 +17,13 @@ from inventory_cancel import INVENTORY, InventoryCancelled, cancellation_check
 
 
 @contextmanager
-def clients():
+def clients(*, stage=None):
+    # Read private import snapshots in larger ranges. Keep the first GET,
+    # upload block sizes and all other queue stages at their SDK defaults.
+    reads = dict(connection_data_block_size=64*1024, max_chunk_get_size=8*1024**2) if stage == "import" else {}
     with ManagedIdentityCredential(client_id=os.environ["AZURE_CLIENT_ID"]) as credential:
         account = os.environ["AzureWebJobsStorage__accountName"]
-        with BlobServiceClient(f"https://{account}.blob.core.windows.net", credential=credential) as blobs:
+        with BlobServiceClient(f"https://{account}.blob.core.windows.net", credential=credential, **reads) as blobs:
             yield blobs, credential
 
 

@@ -238,7 +238,9 @@ class ParallelTransferTests(unittest.TestCase):
                 return response
         digest=hashlib.sha256()
         payload=b"".join(bytes([n])*1024**2 for n in range(16))+b"tail"
-        chunks=(payload[i:i+1024**2] for i in range(0,len(payload),1024**2))
+        # A private read can span two encrypted upload blocks. Finish with
+        # smaller, uneven chunks to exercise both sides of the block boundary.
+        chunks=(payload[:8*1024**2], payload[8*1024**2:9*1024**2], payload[9*1024**2:])
         with ContainerClient("https://example.blob.core.windows.net","test",transport=Capture()) as container:
             with snapshot_stream(chunks,len(payload),{}) as stream:
                 upload_encrypted(container,"file",stream,bytes(32),digest,size=len(payload))

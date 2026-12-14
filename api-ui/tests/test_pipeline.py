@@ -442,8 +442,10 @@ class PipelineTests(TestCase):
         key=data["key"]
         blob=store.record(self.blobs,self.uid,key)
         blob.upload_blob(store.encoded(data))
+        observed=[]
         @contextmanager
-        def clients():
+        def clients(*,stage):
+            observed.append(stage)
             yield self.blobs,self.job.credential
         @contextmanager
         def lock(blob):
@@ -469,6 +471,7 @@ class PipelineTests(TestCase):
             worker.consume("status",(self.uid+"/"+key).encode())
             self.assertEqual(send.call_count,1)
             self.assertEqual(send.call_args.args[3],"status")
+            self.assertEqual(observed,["download","download","import","status"])
 
     def test_sibling_throttle_interrupts_an_active_stage(self):
         with patch("pipeline_worker.time",return_value=100):
@@ -674,7 +677,7 @@ class PipelineTests(TestCase):
         blob=store.record(self.blobs,self.uid,key)
         blob.upload_blob(store.encoded(data))
         @contextmanager
-        def clients():
+        def clients(*,stage):
             yield self.blobs,self.job.credential
         @contextmanager
         def lock(blob):
@@ -809,7 +812,7 @@ class PipelineTests(TestCase):
                 record.download_blob=Mock(wraps=record.download_blob)
                 probes.append(record.download_blob)
         @contextmanager
-        def clients():
+        def clients(*,stage):
             yield self.blobs,self.job.credential
         @contextmanager
         def lock(blob):
@@ -2472,7 +2475,7 @@ class PipelineTests(TestCase):
         blob.upload_blob(store.encoded(data))
         headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18","RateLimit-Reset":"27"}
         @contextmanager
-        def clients():
+        def clients(*,stage):
             yield self.blobs,self.job.credential
         @contextmanager
         def lock(_):
@@ -2552,7 +2555,7 @@ class PipelineTests(TestCase):
         blob.upload_blob(store.encoded(data))
         headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18","RateLimit-Reset":"27"}
         @contextmanager
-        def clients():
+        def clients(*,stage):
             yield self.blobs,self.job.credential
         @contextmanager
         def lock(_):
@@ -2616,7 +2619,7 @@ class PipelineTests(TestCase):
         blob.upload_blob(store.encoded(data))
         headers={"RateLimit-Limit":"100","RateLimit-Remaining":"18","RateLimit-Reset":"27"}
         @contextmanager
-        def clients():
+        def clients(*,stage):
             yield self.blobs,self.job.credential
         @contextmanager
         def lock(_):
@@ -2719,7 +2722,7 @@ class PipelineTests(TestCase):
         blob=store.record(self.blobs,self.uid,key)
         blob.upload_blob(store.encoded(data))
         @contextmanager
-        def clients():
+        def clients(*,stage):
             yield self.blobs,self.job.credential
         @contextmanager
         def lock(blob):
@@ -2935,7 +2938,7 @@ class PipelineTests(TestCase):
         key=data["key"]
         blob=store.record(self.blobs,self.uid,key)
         @contextmanager
-        def clients():
+        def clients(*,stage):
             yield self.blobs,self.job.credential
         @contextmanager
         def lock(_):

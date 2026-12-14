@@ -282,7 +282,7 @@ def overlap_notice(data):
 def consume(stage,body):
     from job_worker import clients,control_properties
     parent,key=(str(UUID(v)) for v in body.decode().split("/"))
-    with clients() as (blobs,credential):
+    with clients(stage=stage) as (blobs,credential):
         blob=store.record(blobs,parent,key)
         with store.locked(blob) as lock:
             if not lock:
