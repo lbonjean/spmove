@@ -1,4 +1,5 @@
 """Keep Graph staging-folder allocation outside dense migration number ranges."""
+from time import monotonic
 from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
@@ -81,6 +82,41 @@ def next_parent(progress):
     return max(missing,key=missing.get,default=None)
 
 
+def large_parent(progress,ordinary):
+    """Find one direct child for an idle reader, excluding ambiguous and closed work."""
+    from collections import Counter
+    from staging_names import notebook
+    from download_ahead import MIN_BYTES
+    rows=progress["batch"]["documents"]
+    cursor=progress["sync"]
+    active={key for group in progress["pipeline"] for key in group["ids"]}
+    folders=progress["folders"]
+    candidates=[]
+    for row in rows:
+        versions=row.get("versions",[])
+        if (len(versions)!=1 or type(versions[0].get("bytes")) is not int
+                or versions[0]["bytes"]<MIN_BYTES):
+            continue
+        path=row["path"].rpartition("/")[0]
+        if (row["id"] in active or (path==ordinary and row["id"] not in progress["outcomes"])):
+            return None
+        parent=folders.get(path.rpartition("/")[0])
+        page,_,key=row.get("workid","").partition("/")
+        if (row["id"] not in progress["outcomes"] and row["id"] not in cursor.get("closedIds",{})
+                and key==row["id"] and page.isascii() and page.isdigit() and len(page)<=10
+                and int(page)<=cursor.get("page",-1)
+                and not row.get("pendingLength") and not row.get("serial") and not row.get("omission")
+                and row.get("etag") and row.get("deltaparent") and not notebook(row["path"])
+                and path and path not in folders and parent and parent.get("id") and not parent.get("blocked")):
+            candidates.append((versions[0]["bytes"],row["path"]))
+    if candidates:
+        counts=Counter(r["path"].casefold() for r in rows)
+        for _,name in sorted(candidates,reverse=True):
+            if counts[name.casefold()]==1:
+                return name.rpartition("/")[0]
+    return None
+
+
 def dense_current(data):
     """Keep the original current-only assignment intact through both admissions."""
     local=data.get("local",{})
@@ -124,6 +160,10 @@ class Admission:
         self.active=active_ranges(pending)
         self.single=sum(d["step"] in ("import","status") for d in pending)==1
         self.empty=not any(d["step"] in ("import","status","uncertain") for d in pending)
+        self.pair_ready=(self.empty and len(pending)<=12
+                         and all(d["step"] in ("prepared","verify","readback")
+                                 and not d.get("limited") and not d.get("error")
+                                 and not d.get("reservedFor") for d in pending))
         self.batch=any(d.get("protectNumbers") and d["step"]=="prepared" for d in pending)
         self.older=any(d["step"]=="import" and not d.get("stagingOpened") for d in pending)
         self.checked=False
@@ -259,16 +299,30 @@ class Admission:
             job.destination_drive()
             if not job.settings()["EnableVersioning"]:
                 raise TrialError("VersioningDisabled")
-            # Before any new range exists, reserve just one normal parent
-            # to keep readers supplied while the next range fills.
+            # Prepare the ordinary parent before any new number range exists.
             if (progress is not None and not self.blocked and not vars(job).get("defer_folders")
                     and not vars(job).get("destination_paused") and not vars(job).get("download_paused")):
                 from library_sync import ensure_folder
                 path=next_parent(progress)
                 if path:
+                    limits=vars(job).get("transfer_limits",{})
+                    spare=None
+                    if (self.pair_ready and data.get("protectNumbers") and dense_current(data)
+                            and limits.get("trustImport") is True and limits.get("download",1)>=2
+                            and progress["sync"].get("mode")=="current"
+                            and progress["sync"].get("largesuccess",0)>=2):
+                        spare=large_parent(progress,path)
                     guard()
                     job.guard()
+                    started=monotonic()
                     ensure_folder(job,progress,path)
+                    if (spare and monotonic()-started<=1 and progress["folders"].get(path,{}).get("id")
+                            and not vars(job).get("destination_paused") and not vars(job).get("download_paused")):
+                        guard()
+                        job.guard()
+                        ensure_folder(job,progress,spare)
+                        if progress["folders"].get(spare,{}).get("id"):
+                            data["largeParentReady"]=True
             if vars(job).get("destination_paused"):
                 return False
             self.checked=True

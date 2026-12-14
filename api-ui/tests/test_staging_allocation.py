@@ -9,7 +9,8 @@ from pipeline_buffer import release
 import pipeline_parent as parent
 import pipeline_store as store
 from pipeline_steps import advance
-from staging_allocation import Admission, next_parent, resume_parents, staged_peer, validate_folder, waiting_for_numbers
+from staging_allocation import (Admission, large_parent, next_parent, resume_parents, staged_peer,
+                                validate_folder, waiting_for_numbers)
 from test_library_copy import Blobs
 from trial_import import Trial, TrialError
 
@@ -397,6 +398,67 @@ class AllocationTests(unittest.TestCase):
             release(self.job,[first,dict(step="download",local={})],1,progress=progress)
             self.assertEqual(first["step"],"import")
             ensure.assert_called_once()
+
+    def upcoming_video(self):
+        progress=self.upcoming()
+        progress["sync"].update(page=2,mode="current",largesuccess=2)
+        progress["batch"]["documents"].append(dict(id="video",etag="original",workid="1/video",
+            path="media/file.mp4",deltaparent="source",versions=[dict(bytes=1_463_000_000)]))
+        return progress
+
+    def test_idle_readers_get_a_direct_media_parent_before_any_staging_folders(self):
+        progress=self.upcoming_video()
+        first=self.assigned()
+        self.job.checkpoint=Mock()
+        self.job.optional_item=Mock(return_value=None)
+        calls=[]
+        def create(op,url,body):
+            self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
+            calls.append(body["name"])
+            return dict(name=body["name"],id=str(uuid4()),webUrl=self.job.site+"/library/"+body["name"])
+        with patch.object(Trial,"request",side_effect=create):
+            release(self.job,[first],2,progress=progress)
+        self.assertEqual(calls,["new","media","spmove-"+first["key"]])
+        self.assertEqual(self.job.checkpoint.call_count,2)
+        self.assertTrue(first["largeParentReady"])
+        self.assertEqual(progress["pipeline"],[dict(ids=["4"])])
+
+    def test_large_parent_does_not_assign_or_revisit_ambiguous_work(self):
+        progress=self.upcoming_video()
+        row=progress["batch"]["documents"][-1]
+        self.assertEqual(large_parent(progress,"new"),"media")
+        for change in (dict(serial=True),dict(omission=True),dict(pendingLength=True),dict(etag=""),
+                       dict(path="sub/media/movie.mp4"),dict(path="new/movie.mp4"),dict(path="media/book.one"),
+                       dict(workid="1/video/individual"),dict(workid="3/video"),dict(versions=[dict(bytes=98)])):
+            with self.subTest(change=change),patch.dict(row,change):
+                self.assertIsNone(large_parent(progress,"new"))
+        with patch.dict(progress["sync"],closedIds={"video":"failed"}):
+            self.assertIsNone(large_parent(progress,"new"))
+        with patch.dict(progress["outcomes"],video={"outcome":"failed"}):
+            self.assertIsNone(large_parent(progress,"new"))
+        progress["batch"]["documents"].append(dict(row,id="other",path="MEDIA/FILE.MP4"))
+        self.assertIsNone(large_parent(progress,"new"))
+
+    def test_no_second_parent_after_pressure_slow_setup_or_occupied_import(self):
+        for condition in ("pressure","slow","active","one","untrusted"):
+            first=self.assigned()
+            progress=self.upcoming_video()
+            pending=[first]
+            if condition=="active":
+                pending.append(dict(step="status",local=dict(package={"import":{"phase":"submitted"}})))
+            def ensure(job,progress,path):
+                progress["folders"][path]=dict(id="confirmed")
+                if condition=="pressure":
+                    job.destination_paused=True
+            with self.subTest(condition=condition),patch.object(Trial,"staging_folder"), \
+                    patch("library_sync.ensure_folder",side_effect=ensure) as prepare, \
+                    patch("staging_allocation.monotonic",side_effect=[50,52 if condition=="slow" else 50]), \
+                    patch.object(self.job,"destination_paused",False,create=True), \
+                    patch.dict(self.job.transfer_limits,download=1 if condition=="one" else 2,
+                               trustImport=condition!="untrusted"):
+                release(self.job,pending,2,progress=progress)
+                prepare.assert_called_once_with(self.job,progress,"new")
+                self.assertNotIn("largeParentReady",first)
 
     def test_refill_requires_all_active_ranges_to_be_safe_even_without_a_prepared_upload(self):
         progress=self.upcoming()
