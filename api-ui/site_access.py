@@ -74,6 +74,18 @@ def msal_app(config, cache):
         authority="https://login.microsoftonline.com/" + config["tenant"], token_cache=cache)
 
 
+def _usable_token(result):
+    return (isinstance(result, dict) and "error" not in result
+            and isinstance(result.get("access_token"), str) and bool(result["access_token"].strip()))
+
+
+def _valid_object_id(value):
+    try:
+        return isinstance(value, str) and UUID(value).int != 0
+    except ValueError:
+        return False
+
+
 def session_blob(blobs, account, side):
     return blobs.get_blob_client("jobs", "delegated/" + str(UUID(account["id"])) + "/" + side + ".json")
 
@@ -118,9 +130,9 @@ def finish_sign_in(blobs, account, policy, side, params):
     except (OSError, RuntimeError, ValueError):
         # MSAL may include provider details or nonce values in an exception.
         raise AccessError(side, "sign-in", "AuthorizationUnavailable", True) from None
-    claims = result.get("id_token_claims", {})
-    if ("access_token" not in result or claims.get("tid") != config["tenant"]
-            or claims.get("aud") != config["client"] or not claims.get("oid")):
+    claims = result.get("id_token_claims") if _usable_token(result) else None
+    if (not isinstance(claims, dict) or claims.get("tid") != config["tenant"]
+            or claims.get("aud") != config["client"] or not _valid_object_id(claims.get("oid"))):
         raise AccessError(side, "sign-in", "ConsentOrIdentityRejected", True)
     session = {"tenant": config["tenant"], "client": config["client"], "oid": claims["oid"],
                "owner": account["id"], "instance": account.get("instance"),
@@ -142,6 +154,7 @@ class DelegatedSite:
         # Original private sessions were scoped by the owner/side blob path.
         # New records also bind the installation and operator inside the record.
         if (saved["tenant"] != self.config["tenant"] or saved["client"] != self.config["client"]
+                or not _valid_object_id(saved.get("oid"))
                 or saved.get("owner", account["id"]) != account["id"] or saved.get("side", side) != side
                 or saved.get("instance", account.get("instance")) != account.get("instance")
                 or saved.get("ownerTenant", account.get("tenant")) != account.get("tenant")
@@ -162,11 +175,13 @@ class DelegatedSite:
                 result = app.acquire_token_silent(scopes, account=accounts[0])
             except (OSError, RuntimeError, ValueError):
                 raise AccessError(side, "sign-in", "AuthorizationUnavailable", True) from None
-            if not result or "access_token" not in result:
+            if not _usable_token(result):
                 raise AccessError(side, "sign-in", "DelegatedConsentRequired", True)
+            # A cache hit can omit the ID token. Verify any claims supplied by renewal.
             claims = result.get("id_token_claims")
-            if claims is not None and (not isinstance(claims, dict) or claims.get("oid") != saved["oid"]
-                                       or claims.get("tid") != saved["tenant"] or claims.get("aud") != saved["client"]):
+            if "id_token_claims" in result and (
+                    not isinstance(claims, dict) or claims.get("oid") != saved["oid"]
+                    or claims.get("tid") != saved["tenant"] or claims.get("aud") != saved["client"]):
                 raise AccessError(side, "sign-in", "AccountMismatch", True)
             self.tokens[resource] = result["access_token"]
         # Refreshed credentials stay in memory; the next request can use the persisted refresh token.

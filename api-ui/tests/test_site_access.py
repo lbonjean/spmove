@@ -178,8 +178,8 @@ class SiteAccessTests(unittest.TestCase):
         blobs.get_blob_client.return_value.download_blob.side_effect = None
         for changed in ({"tenant":str(uuid4())}, {"client":str(uuid4())}, {"expires":time.time()-1},
                         {"owner":str(uuid4())}, {"side":"destination"}, {"ownerTenant":str(uuid4())},
-                        {"instance":"other"}):
-            saved = dict(tenant=self.tenant, client=self.client, expires=time.time()+3600, **{})
+                        {"instance":"other"}, {"oid":None}, {"oid":"invalid"}):
+            saved = dict(tenant=self.tenant, client=self.client, oid=self.oid, expires=time.time()+3600)
             saved.update(changed)
             blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value = json.dumps(saved).encode()
             with self.subTest(changed=changed), self.assertRaises(AccessError), patch("site_access.msal_app") as app:
@@ -349,8 +349,13 @@ class SiteAccessTests(unittest.TestCase):
 
     def test_callback_rejects_denied_consent_and_wrong_token_identity(self):
         valid = {"tid":self.tenant,"aud":self.client,"oid":self.oid}
-        for result in ({"error":"access_denied"}, {"access_token":"fixture","id_token_claims":dict(valid,tid=str(uuid4()))},
-                       {"access_token":"fixture","id_token_claims":dict(valid,aud=str(uuid4()))}):
+        for result in (None, {"error":"access_denied"}, {"access_token":"fixture","id_token_claims":None},
+                       {"access_token":"fixture","id_token_claims":dict(valid,tid=str(uuid4()))},
+                       {"access_token":"fixture","id_token_claims":dict(valid,aud=str(uuid4()))},
+                       {"access_token":"fixture","id_token_claims":dict(valid,oid="invalid")},
+                       {"access_token":"fixture","id_token_claims":dict(valid,oid="0"*32)},
+                       {"access_token":"fixture","id_token_claims":valid,"error":"invalid_client"},
+                       {"access_token":"","id_token_claims":valid}):
             blobs, app = Mock(), Mock()
             record = dict(owner=self.account["id"],side="source",client=self.client,tenant=self.tenant,
                           expires=time.time()+600,flow={"state":"state"},selection=self.selection)
@@ -388,7 +393,7 @@ class SiteAccessTests(unittest.TestCase):
         blobs.get_blob_client.return_value.upload_blob.assert_not_called()
 
     def test_session_requires_account_and_tokens_for_both_audiences(self):
-        for bad in ("account","consent","refresh-account",None):
+        for bad in ("account","consent","refresh-account","empty-token","invalid-claims","denied",None):
             blobs, app = Mock(), Mock()
             saved = dict(tenant=self.tenant,client=self.client,expires=time.time()+3600,oid=self.oid,cache="{}")
             blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value=json.dumps(saved).encode()
@@ -396,6 +401,12 @@ class SiteAccessTests(unittest.TestCase):
             graph = {"access_token":"graph"}
             if bad == "refresh-account":
                 graph["id_token_claims"] = {"oid":str(uuid4()), "tid":self.tenant, "aud":self.client}
+            if bad == "empty-token":
+                graph["access_token"] = ""
+            if bad == "invalid-claims":
+                graph["id_token_claims"] = None
+            if bad == "denied":
+                graph["error"] = "invalid_client"
             app.acquire_token_silent.side_effect = [graph, None if bad=="consent" else {"access_token":"sharepoint"}]
             with self.subTest(bad=bad), patch("site_access.msal_app",return_value=app):
                 if bad:
