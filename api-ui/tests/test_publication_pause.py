@@ -48,6 +48,16 @@ class PublicationPauseTests(TestCase):
         self.assertNotIn("sensitive",json.dumps(self.data))
         self.trial.http.open.assert_called_once()
 
+    def test_verify_categories_do_not_expose_details_or_change_retry_policy(self):
+        for error,category in ((TrialError("HTTP502"),"HTTP502"),(BrokenPipeError("private"),"BrokenPipeError"),
+                               (TrialError("private"),"Other")):
+            data=dict(self.data)
+            with patch("pipeline_worker.time",return_value=100):
+                retry(self.trial,data,error,SharedPressure(self.trial))
+            self.assertEqual((data["step"],data["error"],data["verifyFault"],data["due"]),
+                             ("verify","StageError",category,115))
+            self.assertNotIn("private",json.dumps(data))
+
     def test_sibling_local_backoff_preserves_the_sample_and_progress(self):
         self.data.update(publicationPause={"finished":0},attempts=2)
         _,pressure=self.refuse(429,"12",body=b'{"error":{"code":"activityLimitReached"}}')

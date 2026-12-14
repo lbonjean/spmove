@@ -270,6 +270,13 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** retain no tokens or signed locations, put no content in queue or control records and repeat version observations and the final source check before staging
 - **AND** reject invalid buffer evidence, preserve normal reads for remaining files and remove temporary data through ordinary package cleanup
 
+#### Scenario: Single-lane publication recovers in a large group of mail
+- **WHEN** a single verifier has made 24 consecutive new creations in this delivery in an intact metadata-only current mail group of 228 to 249 files across distinct tenants
+- **THEN** allow the next eligible message's live source check and first target path lookup to overlap within one lane only after rechecking source capacity
+- **AND** join both reads, repeat a slow absence observation, respect quota warnings and preserve source identity, conflicts, conditional writes, checkpoints and final checks
+- **AND** leave previous files, resumed moves and the last member on the ordinary path and keep one move at a time
+- **AND** never count old successes toward the threshold or copy response details into diagnostic counters
+
 #### Scenario: An internal tilde prevents a Graph path lookup
 - **WHEN** a direct copy stages a filename containing an internal tilde
 - **THEN** preserve its original leaf in the manifest and in the final folder, separating duplicate leaves across packages

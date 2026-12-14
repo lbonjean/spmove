@@ -9,10 +9,10 @@ from checkpoint import InventoryBlocks
 import buffered_content
 import download_check
 import transfer_pause
-from copy_timing import timed
+from copy_timing import add,timed
 from graph_metadata import readers
 from import_clock import LONG_WAIT_SECONDS
-from library_package import CURRENT_ITEMS, Package, publish_ready
+from library_package import CURRENT_ITEMS, Package, first_publication, publish_ready
 from source_inventory import GRAPH,RevisionSizeMismatch,inventory,segment,validate_drive
 from trial_import import SMALL_BLOB, TrialError
 
@@ -377,8 +377,8 @@ def publish(job,progress):
             and 64<=len(work.get("ids",[]))<=CURRENT_ITEMS
             and pressure and vars(pressure).get("publishing") is True
             and vars(pressure).get("source_reads") and vars(pressure).get("destination_reads")):
-        # One bounded pool for the whole delivery. A resumed or serial item
-        # never receives a pool from publish_ready.
+        # One bounded pool for the whole delivery. Never attach it to a
+        # resumed item or to the final member responsible for cleanup.
         with ThreadPoolExecutor(max_workers=3) as readers:
             job.publication_reader_pool=readers
             try:
@@ -386,6 +386,63 @@ def publish(job,progress):
             finally:
                 del job.publication_reader_pool
     return publish_groups(job,progress)
+
+
+def single_lane_mail(job,progress,pressure):
+    """Keep the one-move limit during recovery. Never borrow an earlier delivery's progress."""
+    from import_clock import mail_group
+    work=progress.get("package",{})
+    state=work.get("import",{})
+    return (job.state.get("parallel")=="1" and not job.state.get("limited")
+            and vars(job).get("publication_reader_pool") is not None
+            and not vars(job).get("resume_publication_at")
+            and "paired_reads" not in vars(job) and "publication_times" not in vars(job)
+            and pressure and not pressure.status and not pressure.low
+            and progress.get("inline") and progress["sync"]["mode"]=="current"
+            and state.get("cleaned")=="yes" and state.get("job")==work.get("child")
+            and state.get("parent")==job.job and mail_group(progress))
+
+
+def publish_single(job,progress,row,pressure,successes):
+    work=progress["package"]
+    result=progress["outcomes"][row["id"]]
+    child=result.get("import",{})
+    if (job.state.get("parallel")!="1" or pressure.low or pressure.status
+            or vars(pressure).get("advisory_until",0)>time() or vars(pressure).get("publish_until",0)>time()
+            or not row.get("deltaparent") or row.get("serial") or not row["path"].casefold().endswith(".eml")
+            or child.get("trustImport") is not True or child.get("cleaned")!="yes"
+            or child.get("package")!=work["child"] or result.get("moveobserved") or result.get("retrying")
+            or not first_publication(job,progress,row)):
+        job.process_document(row,progress)
+        return 0
+    if successes==24:
+        # A hard pause may have masked a separate source advisory. Recheck
+        # once at the transition, never once per file.
+        import pipeline_store as store
+        if store.download_pause(job)>time():
+            job.process_document(row,progress)
+            return None
+    stats={}
+    job.publication_times=stats
+    if successes>=24:
+        job.paired_reads=job.publication_reader_pool
+    try:
+        with timed(stats,"elapsed"):
+            job.process_document(row,progress)
+    finally:
+        vars(job).pop("paired_reads",None)
+        del job.publication_times
+    if result.get("outcome")!="created" or pressure.status or pressure.low:
+        return 0
+    # Only aggregate timings on the normal package checkpoint. The two
+    # GETs join inside publication_reads before the intent or move.
+    kind="overlap" if "puboverlap" in stats else "sequential"
+    totals=work.setdefault("singleLaneReads",{}).setdefault(kind,{})
+    add(totals,"count",1)
+    for key in ("elapsed","pubsource","pubpath","puboverlap","pubmove"):
+        if key in stats:
+            add(totals,key,stats[key])
+    return successes+1
 
 
 def publish_groups(job,progress):
@@ -400,6 +457,7 @@ def publish_groups(job,progress):
     can_pause=(job.state.get("sync")=="current" and state.get("phase")=="verified"
                and state.get("trustImport") is True and state.get("versionmode")=="current"
                and bool(state.get("importid")) and not state.get("partial") and not work.get("historyStaging"))
+    successes=0 if single_lane_mail(job,progress,pressure) else None
     for i,row in enumerate(rows):
         if outcomes[row["id"]].get("outcome"):
             continue
@@ -416,7 +474,11 @@ def publish_groups(job,progress):
         if until>time():
             return max(1,until-time())
         recover_publication(job,progress,pressure)
-        if not publish_ready(job,progress,rows[i:i+10],source_window=source_window):
+        if publish_ready(job,progress,rows[i:i+10],source_window=source_window):
+            successes=None
+        elif successes is not None:
+            successes=publish_single(job,progress,row,pressure,successes)
+        else:
             job.process_document(row,progress)
         job.checkpoint(progress)
     return 0

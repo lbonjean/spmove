@@ -143,7 +143,7 @@ class PublicationSourceTests(TestCase):
             self.assertFalse(publication_group(self.source,"src",self.progress,self.rows[:count]))
         self.source.metadata.assert_not_called()
 
-    def paired(self):
+    def paired(self,count=66):
         self.job.state.update(parallel="3",sourcetenant="origin",desttenant="destination")
         pressure=Pressure()
         pressure.publishing=True
@@ -151,7 +151,7 @@ class PublicationSourceTests(TestCase):
         pressure.source_reads=Mock()
         self.job.guard.pressure=self.source.pressure=self.source.independent_reader.return_value.pressure=pressure
         pack=self.progress["package"]
-        for n in range(10,66):
+        for n in range(10,count):
             key=str(n)
             self.rows.append(dict(self.rows[0],id=key,etag=key,path="dir/"+key+".txt"))
             self.files.append(dict(self.files[0],id=key,eTag=key,name=key+".txt"))
@@ -164,6 +164,106 @@ class PublicationSourceTests(TestCase):
         self.progress["batch"]=dict(documents=self.rows)
         self.progress["sync"]["timing"]={}
         return pressure
+
+    def recovering(self):
+        pressure=self.paired(228)
+        self.job.state["parallel"]="1"
+        for i,(row,item) in enumerate(zip(self.rows,self.files)):
+            row["path"]=f"dir/{i}.eml"
+            item["name"]=f"{i}.eml"
+            member=self.progress["outcomes"][str(i)]
+            member["import"]["cleaned"]="yes"
+            member["import"]["lastInPackage"]=i==227
+            if i<200:
+                member["outcome"]="created"
+        pressure.source_reads.metadata.side_effect=lambda _,url:self.files[int(url.split("?")[0].rsplit("/",1)[1])]
+        return pressure
+
+    @staticmethod
+    def record_move(row,local,child,found):
+        local["outcomes"][row["id"]]["outcome"]="conflicted" if found else "created"
+
+    def test_one_move_only_after_24_new_successes_pairs_reads_and_excludes_cleanup(self):
+        pressure=self.recovering()
+        gates={i:Barrier(2,timeout=4) for i in range(224,227)}
+        def metadata(reader,url):
+            i=int(url.split("?")[0].rsplit("/",1)[1])
+            self.assertEqual("paired_reads" in vars(self.job),i in gates)
+            if i in gates:
+                gates[i].wait()
+            return self.files[i]
+        def path(name):
+            i=int(name.split("/")[1].split(".")[0])
+            if i in gates:
+                gates[i].wait()
+        pressure.source_reads.metadata.side_effect=metadata
+        with patch("pipeline_store.download_pause",return_value=0) as check,patch.object(
+                self.job,"optional_item",side_effect=path) as paths,patch.object(
+                self.job,"publish",side_effect=self.record_move) as moves:
+            self.assertEqual(publish_queue(self.job,self.progress),0)
+        check.assert_called_once_with(self.job)
+        self.assertEqual((moves.call_count,paths.call_count,pressure.source_reads.metadata.call_count),(28,28,28))
+        self.assertEqual([int(call.args[0]["id"]) for call in moves.call_args_list],list(range(200,228)))
+        self.assertEqual(self.job.state["parallel"],"1")
+        self.assertEqual(self.job.checkpoint.call_count,56)
+        report=self.progress["package"]["singleLaneReads"]
+        self.assertEqual((report["sequential"]["count"],report["overlap"]["count"]),(24,3))
+        self.assertFalse({"publication_times","paired_reads","publication_reader_pool"} & vars(self.job).keys())
+        self.assertNotIn("private",str(self.progress))
+
+    def test_single_move_source_change_resets_streak_and_never_ignores_a_collision(self):
+        self.recovering()
+        self.files[224]["eTag"]="changed"
+        def path(name):
+            self.assertEqual("paired_reads" in vars(self.job),name=="dir/224.eml")
+            return {"id":"other"} if name=="dir/225.eml" else None
+        with patch("pipeline_store.download_pause",return_value=0),patch.object(
+                self.job,"optional_item",side_effect=path),patch.object(self.job,"publish",side_effect=self.record_move):
+            self.assertEqual(publish_queue(self.job,self.progress),0)
+        self.assertEqual(self.progress["outcomes"]["224"]["reason"],"SourceChangedSincePreview")
+        self.assertEqual(self.progress["outcomes"]["225"]["outcome"],"conflicted")
+        self.assertNotIn("overlap",self.progress["package"]["singleLaneReads"])
+
+    def test_no_single_lane_pair_on_outstanding_intent_low_quota_or_active_advisory(self):
+        pressure=self.recovering()
+        for kind in ("intent","low","advisory","soft","other"):
+            with self.subTest(kind=kind):
+                local=deepcopy(self.progress)
+                pressure.low=kind=="low"
+                if kind=="intent":
+                    local["outcomes"]["224"]["publishing"]=True
+                if kind=="other":
+                    local["outcomes"]["224"]["import"]["package"]="foreign"
+                if kind=="soft":
+                    self.job.resume_publication_at=10**11
+                with patch("pipeline_store.download_pause",return_value=10**11 if kind=="advisory" else 0),patch.object(
+                        self.job,"optional_item",return_value=None),patch.object(self.job,"publish",side_effect=self.record_move):
+                    self.assertEqual(publish_queue(self.job,local),0)
+                self.assertNotIn("overlap",local["package"].get("singleLaneReads",{}))
+                vars(self.job).pop("resume_publication_at",None)
+
+    def test_single_lane_checks_join_on_pressure_and_leave_no_live_reader(self):
+        pressure=self.recovering()
+        target=Event()
+        def path(name):
+            if name=="dir/224.eml":
+                target.set()
+                raise TrialError("HTTP403")
+        def metadata(reader,url):
+            i=int(url.split("?")[0].rsplit("/",1)[1])
+            if i==224:
+                self.assertTrue(target.wait(3))
+                pressure.observe(503,{"Retry-After":"120"},"source-info")
+                raise HTTPError("",503,"",{},None)
+            return self.files[i]
+        pressure.source_reads.metadata.side_effect=metadata
+        with patch("pipeline_store.download_pause",return_value=0),patch.object(
+                self.job,"optional_item",side_effect=path),patch.object(self.job,"publish",side_effect=self.record_move) as moves:
+            with self.assertRaises(LocalBackoff):
+                publish_queue(self.job,self.progress)
+        self.assertEqual((moves.call_count,pressure.status,pressure.delay),(24,503,120))
+        self.assertFalse({"publication_times","paired_reads","publication_reader_pool"} & vars(self.job).keys())
+        self.assertNotIn("publishing",self.progress["outcomes"]["224"])
 
     def test_pair_both_reads_per_member_and_preserve_collisions_and_source_changes(self):
         pressure=self.paired()

@@ -351,6 +351,20 @@ def advance(job, progress):
     return phase != "indeterminate"
 
 
+def first_publication(job,progress,row):
+    """Only a verified, untouched member of this invocation's assignment."""
+    result=progress["outcomes"].get(row["id"],{})
+    state=result.get("import",{})
+    parent=progress["folders"].get(row["path"].rpartition("/")[0],{})
+    return (state.get("phase")=="verified" and state.get("package") and not state.get("lastInPackage",True)
+            and state.get("sourceitem")==row["id"] and state.get("sourceetag")==row["etag"]
+            and state.get("parent")==job.job and result.get("child")==state.get("job")
+            and state.get("job")==str(uuid5(UUID(job.job),row.get("workid",row["id"])))
+            and all(state.get(k)==job.state.get(k) for k in ("site","destdrive","sourcedrive"))
+            and not result.get("previous") and not result.get("publishing") and not result.get("outcome")
+            and bool(parent.get("id")))
+
+
 def publish_ready(job,progress,rows,*,source_window=None):
     """Publish distinct, already verified new files. Keep replacements and cleanup serial."""
     if not progress.get("inline") or progress["sync"]["mode"] != "current":
@@ -374,18 +388,11 @@ def publish_ready(job,progress,rows,*,source_window=None):
     for row in rows[:10 if source_window is not None else lanes]:
         result = outcomes.get(row["id"],{})
         state = result.get("import",{})
-        parent = progress["folders"].get(row["path"].rpartition("/")[0],{})
         if package is not None and (state.get("package")!=package["child"] or row["id"] not in package["ids"]):
             if len(candidates)>=lanes:
                 break
             return False
-        if (state.get("phase") != "verified" or not state.get("package") or state.get("lastInPackage",True)
-                or state.get("sourceitem") != row["id"] or state.get("sourceetag") != row["etag"]
-                or state.get("parent") != job.job or result.get("child") != state.get("job")
-                or state.get("job") != str(uuid5(UUID(job.job),row.get("workid",row["id"])))
-                or any(state.get(k) != job.state.get(k) for k in ("site","destdrive","sourcedrive"))
-                or result.get("previous") or result.get("publishing") or result.get("outcome")
-                or not parent.get("id") or row["path"].casefold() in paths):
+        if not first_publication(job,progress,row) or row["path"].casefold() in paths:
             break
         candidates.append(row)
         paths.add(row["path"].casefold())

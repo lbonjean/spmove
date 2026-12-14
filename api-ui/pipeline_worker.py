@@ -130,9 +130,9 @@ def retry(job,data,error,pressure):
     if pressure.status:
         code="HTTP"+str(pressure.status)
         delay=str(pressure.delay)
-    if data["step"]=="download" or (data["step"]=="status" and phase=="submitted"):
+    if data["step"] in ("download","verify") or (data["step"]=="status" and phase=="submitted"):
         # Keep a bounded category, never an exception message or a URL.
-        field="pollFault" if data["step"]=="status" else "downloadFault"
+        field={"status":"pollFault","download":"downloadFault","verify":"verifyFault"}[data["step"]]
         data[field]=code if code in (
             "HTTP400","HTTP401","HTTP403","HTTP404","HTTP408","HTTP409","HTTP429",
             "HTTP500","HTTP502","HTTP503","HTTP504","TimeoutError","URLError","IncompleteRead",
