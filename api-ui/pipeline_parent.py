@@ -82,6 +82,9 @@ def select_package(planner,progress,scratch,rows,limit,skip_existing,*,prefer_ba
     if planner.state.get("sync")=="current":
         stats=progress["sync"].setdefault("planning",{})
         stats["attempts"]=stats.get("attempts",0)+1
+        # The planner is a shallow copy. Only aggregate counts go into the
+        # parent checkpoint, never a listing or a previous absence decision.
+        planner.planning_stats=stats
     with timed(stats,"elapsed"):
         if (prefer_batch and rows and library_package.volume(rows[0])>library_package.CURRENT_BYTES):
             ordinary=[row for row in rows if library_package.volume(row)<=library_package.CURRENT_BYTES]

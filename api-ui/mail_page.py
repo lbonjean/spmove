@@ -1,4 +1,4 @@
-"""Bound compressed metadata reads for dense source mail folders."""
+"""Bound compressed metadata reads for dense mail folders on either side."""
 from http.client import HTTPException
 import json
 from time import perf_counter_ns

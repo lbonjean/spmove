@@ -64,7 +64,7 @@ class Trial:
         self.operation = "preflight"
         self.http = transfer_opener()
 
-    def request(self, operation, url, body=None, *, method=None, etag=None, dispatch=None):
+    def request(self, operation, url, body=None, *, method=None, etag=None, dispatch=None, page_totals=None):
         self.operation = operation
         pressure = getattr(getattr(self,"guard",None),"pressure",None)
         if pressure:
@@ -109,6 +109,8 @@ class Trial:
                     and url.startswith(GRAPH + "/drives/") and operation in (
                         "destination-item", "sample-versions", "destination-path", "plan-folder",
                         "read-staged-file", "published-revisions")):
+                if operation=="plan-folder" and page_totals is not None:
+                    return reads.get(url,token,pressure,page_totals=page_totals)
                 return reads.get(url, token, pressure)
             with self.http.open(request, timeout=60) as response:
                 if pressure:

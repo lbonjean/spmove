@@ -270,6 +270,13 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** retain no tokens or signed locations, put no content in queue or control records and repeat version observations and the final source check before staging
 - **AND** reject invalid buffer evidence, preserve normal reads for remaining files and remove temporary data through ordinary package cleanup
 
+#### Scenario: Checking a destination folder with more than eight pages
+- **WHEN** an unrestricted current copy in metadata mode has at least 128 eligible mail candidates from the same large source folder
+- **THEN** allow the coordinator to inspect one corresponding destination folder beyond eight pages, bounded by 31 pages, the estimated source folder size and at least eight candidates per page
+- **AND** use only a complete unambiguous listing under the expected destination drive and folder in this selection attempt
+- **AND** preserve direct checks for existing names and incomplete evidence, pause on quota pressure and repeat all live publication and conflict checks
+- **AND** record aggregate timings and counters only, with no persisted names, listing, credentials or continuation links in planning statistics
+
 #### Scenario: Neighboring packages read the same dense mail folder
 - **WHEN** a new, unbounded current copy in metadata mode selects a dense group of small mail files in a folder recently observed by this same job
 - **THEN** allow the first listing to be shared for at most five minutes through one bounded private record of identity and version fingerprints

@@ -93,7 +93,7 @@ class DriveReads:
             except Empty:
                 return
 
-    def get(self, url, token, pressure):
+    def get(self, url, token, pressure, *, page_totals=None):
         from queue import Empty, Full
         if not url.startswith(GRAPH + "/drives/"):
             raise ValueError("Unexpected drive Graph URL")
@@ -104,11 +104,26 @@ class DriveReads:
         reusable = False
         try:
             pressure.check()
-            conn.request("GET", url.removeprefix("https://graph.microsoft.com"),
-                         headers={"Authorization":"Bearer " + token, "Accept":"application/json","User-Agent":TRANSFER_AGENT})
+            headers={"Authorization":"Bearer " + token, "Accept":"application/json","User-Agent":TRANSFER_AGENT}
+            if page_totals is not None:
+                if not page_totals.get("declined") and not page_totals.get("invalid"):
+                    headers["Accept-Encoding"]="gzip"
+                started=perf_counter_ns()
+            conn.request("GET", url.removeprefix("https://graph.microsoft.com"),headers=headers)
             with conn.getresponse() as response:
                 if response.status not in (200, 404):
                     raise HTTPError(GRAPH, response.status, "Metadata read failed", response.headers, None)
+                if page_totals is not None and response.status==200:
+                    from mail_page import read_page
+                    pressure.observe(response.status,response.headers,self.category)
+                    try:
+                        page=read_page(response,page_totals,started)
+                    except HTTPException:
+                        # No partial listing, no socket reuse. The planner
+                        # still has to check every candidate individually.
+                        return None
+                    reusable=not response.will_close
+                    return page
                 raw = response.read()
                 reusable = not response.will_close
                 if response.status == 404:
