@@ -72,12 +72,12 @@ class SharedPressure(Pressure):
             else:
                 self.advisory_until=store.throttle(self.job,delay,"download-pressure")
 
-    def check(self):
+    def check(self,*,force=False):
         super().check()
         now=time()
-        if now>=self.refresh:
+        if force or now>=self.refresh:
             with self.lock:
-                if now>=self.refresh:
+                if force or now>=self.refresh:
                     until=store.deadline(self.job)
                     self.refresh=now+2
                     if until>now:

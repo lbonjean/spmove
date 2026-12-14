@@ -265,6 +265,52 @@ class PublicationSourceTests(TestCase):
         self.assertFalse({"publication_times","paired_reads","publication_reader_pool"} & vars(self.job).keys())
         self.assertNotIn("publishing",self.progress["outcomes"]["224"])
 
+    def test_expired_503_needs_a_later_clean_owner_sample_after_new_progress(self):
+        self.recovering()
+        self.job.state.update(kind="library",phase="preparing",submitter="owner",limited="HTTP503",downloadsample="900")
+        fresh=dict(self.job.state,limited="",downloadsample="980",pipelinestages="verify,readback")
+        for change in ({},dict(limited="HTTP503"),dict(downloadsample="900"),dict(downloadsample="9971"),
+                       dict(retryafter="pending"),dict(pipelinestages="verify,verify"),
+                       dict(sync="history"),dict(job="other"),dict(destdrive="other"),dict(submitter="other"),
+                       dict(diagnostics='{"flowpause":"shared"}'),dict(diagnostics="invalid")):
+            local=deepcopy(self.progress)
+            with self.subTest(change=change),patch("pipeline_steps.time",return_value=1000),patch(
+                    "pipeline_store.download_pause",return_value=0),patch("job_worker.control_properties") as control,patch.object(
+                    self.job,"optional_item",return_value=None),patch.object(self.job,"publish",side_effect=self.record_move):
+                control.return_value.metadata=dict(fresh,**change)
+                self.assertEqual(publish_queue(self.job,local),0)
+                control.assert_called_once()
+            self.assertEqual("overlap" in local["package"]["singleLaneReads"],not change)
+            self.assertEqual(self.job.state["limited"],"HTTP503")
+        self.job.state["limited"]="HTTP429"
+        with patch("job_worker.control_properties") as control,patch.object(
+                self.job,"optional_item",return_value=None),patch.object(self.job,"publish",side_effect=self.record_move):
+            self.assertEqual(publish_queue(self.job,self.progress),0)
+        control.assert_not_called()
+        self.assertNotIn("singleLaneReads",self.progress["package"])
+
+    def test_forced_provider_check_honors_a_new_pause_before_any_more_work(self):
+        from pipeline_worker import SharedPressure
+        previous=self.recovering()
+        pressure=SharedPressure(self.job)
+        pressure.refresh=10**11
+        pressure.publishing=True
+        pressure.source_reads=previous.source_reads
+        pressure.destination_reads=previous.destination_reads
+        self.job.guard.pressure=self.source.pressure=pressure
+        for hard in (True,False):
+            local=deepcopy(self.progress)
+            with self.subTest(hard=hard),patch("pipeline_store.deadline",side_effect=[10**11] if hard else [0,10**11]),patch.object(
+                    self.job,"optional_item",return_value=None),patch.object(self.job,"publish",side_effect=self.record_move) as moves:
+                if hard:
+                    with self.assertRaises(LocalBackoff):
+                        publish_queue(self.job,local)
+                    pressure.status=pressure.shared_until=0
+                else:
+                    self.assertGreater(publish_queue(self.job,local),0)
+                self.assertEqual(moves.call_count,24)
+                self.assertNotIn("publishing",local["outcomes"]["224"])
+
     def test_pair_both_reads_per_member_and_preserve_collisions_and_source_changes(self):
         pressure=self.paired()
         gates=[Barrier(2,timeout=4) for _ in self.rows]

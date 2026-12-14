@@ -75,7 +75,7 @@ class Pressure:
                     self.source_yield_until=max(self.source_yield_until,time()+advisory_delay(headers))
             return key
 
-    def check(self):
+    def check(self,*,force=False):
         if self.status:
             raise LocalBackoff("https://graph.microsoft.com",self.status,"Backoff",
                             {"Retry-After":str(self.delay)},None)

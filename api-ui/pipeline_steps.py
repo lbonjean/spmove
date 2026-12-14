@@ -394,7 +394,7 @@ def single_lane_mail(job,progress,pressure):
     from import_clock import mail_group
     work=progress.get("package",{})
     state=work.get("import",{})
-    return (job.state.get("parallel")=="1" and not job.state.get("limited")
+    return (job.state.get("parallel")=="1" and (not job.state.get("limited") or job.state["limited"]=="HTTP503")
             and vars(job).get("publication_reader_pool") is not None
             and not vars(job).get("resume_publication_at")
             and "paired_reads" not in vars(job) and "publication_times" not in vars(job)
@@ -402,6 +402,38 @@ def single_lane_mail(job,progress,pressure):
             and progress.get("inline") and progress["sync"]["mode"]=="current"
             and state.get("cleaned")=="yes" and state.get("job")==work.get("child")
             and state.get("parent")==job.job and mail_group(progress))
+
+
+def single_lane_clear(job,pressure):
+    """A verifier may have resumed before its owner reported expiry."""
+    import json
+    import pipeline_store as store
+    from job_worker import control_properties
+    pressure.check(force=True)
+    if vars(pressure).get("publish_until",0)>time():
+        return False
+    try:
+        if store.download_pause(job)>time():
+            return False
+        if not job.state.get("limited"):
+            return True
+        # Never clear a pressure marker here. Require a later owner sample
+        # with just one publisher and no pending restriction on either side.
+        control=job.blobs.get_container_client("spmove-job-"+job.job)
+        latest=control_properties(job.blobs,control).metadata
+        if (not latest or latest.get("job")!=job.job or latest.get("phase")!="preparing"
+                or latest.get("kind")!="library" or latest.get("sync")!="current"
+                or latest.get("versionmode")!="current" or latest.get("limited") or latest.get("retryafter")
+                or latest.get("flowpause") or (latest.get("pipelinestages") or "").split(",").count("verify")!=1
+                or any(not latest.get(k) or latest[k]!=job.state.get(k) for k in
+                       ("sourcetenant","desttenant","sourcedrive","destdrive","submitter"))):
+            return False
+        sample=int(latest["downloadsample"])
+        details=json.loads(latest.get("diagnostics") or "{}")
+        return (isinstance(details,dict) and not details.get("flowpause")
+                and sample>int(job.state["downloadsample"]) and 0<=time()-sample<=150)
+    except (AzureError,KeyError,TypeError,ValueError,OSError):
+        return False
 
 
 def publish_single(job,progress,row,pressure,successes):
@@ -416,13 +448,6 @@ def publish_single(job,progress,row,pressure,successes):
             or not first_publication(job,progress,row)):
         job.process_document(row,progress)
         return 0
-    if successes==24:
-        # A hard pause may have masked a separate source advisory. Recheck
-        # once at the transition, never once per file.
-        import pipeline_store as store
-        if store.download_pause(job)>time():
-            job.process_document(row,progress)
-            return None
     stats={}
     job.publication_times=stats
     if successes>=24:
@@ -462,6 +487,8 @@ def publish_groups(job,progress):
     for i,row in enumerate(rows):
         if outcomes[row["id"]].get("outcome"):
             continue
+        if successes==24 and not single_lane_clear(job,pressure):
+            successes=None
         # Respect destination capacity at a durable group boundary. Never
         # interrupt an in-flight conditional move to obey a soft warning.
         until=vars(pressure).get("publish_until",0) if pressure is not None else 0
