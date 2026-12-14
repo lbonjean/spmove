@@ -48,6 +48,14 @@ class ImportClockTests(TestCase):
         remember_mail(cursor,data)
         self.assertEqual(len(cursor["mailDurations"]),1)
 
+    def test_prior_service_time_must_reach_the_first_delivery_in_five_groups(self):
+        samples={str(i):[9900,90_000 if i<4 else 54_000] for i in range(8)}
+        for duration in (67_999,68_000,74_999,100_000,100_001):
+            with self.subTest(duration=duration):
+                samples["4"][1]=duration
+                self.assertEqual(later_mail_poll(dict(mailDurations=samples),10000),
+                                 68_000<=duration<=100_000)
+
     @patch("import_clock.time",return_value=10000)
     def test_mixed_history_failed_and_ambiguous_evidence_is_excluded(self,now):
         data=self.mail()

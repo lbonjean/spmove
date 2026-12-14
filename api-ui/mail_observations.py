@@ -78,7 +78,7 @@ def eligible(package, reader, rows, parent):
             or state.get("phase") != "preparing" or state.get("parent") != job.job
             or state.get("job") != work.get("child") or state.get("importid")
             or any(work.get(k) for k in ("downloaded", "pausedMail", "pausedReads", "mailcheck"))
-            or not mail_group(package.progress)
+            or not mail_group(package.progress, minimum=180)
             or any(not state.get(k) or state[k] != job.state.get(k) for k in CONTEXT)
             or any(r.get("serial") or not r.get("etag") or len(r["versions"]) != 1
                    or r.get("deltaparent") != parent or k != r.get("id")

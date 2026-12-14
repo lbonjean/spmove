@@ -153,12 +153,12 @@ def milliseconds(value):
     return (datetime.fromisoformat(value) - datetime(2000, 1, 1)) // timedelta(milliseconds=1)
 
 
-def mail_group(local):
+def mail_group(local, *, minimum=228):
     """Only compare large, intact mail groups on the direct current path."""
     work=local.get("package",{})
     ids=work.get("ids",[])
     state=work.get("import",{})
-    if (not 228<=len(ids)<=249 or work.get("deferred") or work.get("historyStaging")
+    if (not minimum<=len(ids)<=249 or work.get("deferred") or work.get("historyStaging")
             or state.get("sync")!="current" or state.get("versionmode")!="current"
             or state.get("trustImport") is not True or state.get("partial") or state.get("error")):
         return False
@@ -216,7 +216,9 @@ def later_mail_poll(cursor,now):
         if (not isinstance(pair,list) or len(pair)!=2 or type(pair[0]) not in (int,float)
                 or not now-3600<pair[0]<=now or type(pair[1]) is not int or pair[1]<=0):
             return False
-        hits+=75_000<=pair[1]<=100_000
+        # A service interval at or beyond the default 68-second delivery
+        # can cost a full extra polling interval, even below 75 seconds.
+        hits+=68_000<=pair[1]<=100_000
     return hits>=5
 
 

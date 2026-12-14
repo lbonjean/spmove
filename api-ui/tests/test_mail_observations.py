@@ -11,6 +11,7 @@ from azure.core.exceptions import AzureError, ResourceNotFoundError
 import mail_observations as observations
 from buffered_content import BufferedReader
 from graph_metadata import Reader
+from import_clock import mail_group
 from library_job import LibraryJob
 from library_package import Package, initialize
 from pipeline_steps import download
@@ -79,9 +80,9 @@ class MailObservationTests(TestCase):
         self.bodies.append(key)
         return io.BytesIO(b"X" if key == self.bad_body else b"ABC")
 
-    def package(self, start=0):
+    def package(self, start=0, size=228):
         rows = [dict(id=str(i), etag=f"tag-{i}", path=f"dir/private-{i}.eml", versions=[dict(bytes=3)],
-                     workid=f"0/{i}", deltaparent="folder", parentcount=12500) for i in range(start, start+228)]
+                     workid=f"0/{i}", deltaparent="folder", parentcount=12500) for i in range(start, start+size)]
         progress = dict(batch=dict(documents=rows), outcomes={}, sync=dict(mode="current"))
         initialize(self.owner, progress, rows)
         work = progress["package"]
@@ -104,6 +105,40 @@ class MailObservationTests(TestCase):
         self.versions.clear()
         self.bodies.clear()
         return self.package(228)
+
+    def check_smaller_peer(self, size):
+        first = self.package(size=180)
+        self.assertFalse(mail_group(first.progress))
+        self.assertEqual(download(first), 0)
+        self.assertEqual(first.progress["package"]["mailcheck"]["observed"], 500)
+        self.versions.clear()
+        self.reads.clear()
+        peer = self.package(180, size)
+        self.assertFalse(mail_group(peer.progress))
+        self.assertEqual(download(peer), 0)
+        self.assertEqual(sorted(self.versions), [180, 180+size//2, 179+size])
+        self.assertEqual(len(self.reads), 2)
+        work = peer.progress["package"]
+        self.assertEqual(work["mailcheck"], dict(shared=size, eligible=size, requests=0, matched=size-3))
+        verify_before_dispatch(self.owner._source, peer.members, peer.progress)
+        self.assertEqual(len(self.reads), 4)
+        self.assertEqual(work["sourcecheck"]["matched"], size)
+        self.assertEqual(self.blob.upload_blob.call_count, 1)
+
+    def test_minimum_mail_group_shares_only_the_first_observation(self):
+        self.check_smaller_peer(180)
+
+    def test_mail_group_just_below_clock_threshold_keeps_both_live_rechecks(self):
+        self.check_smaller_peer(227)
+
+    def test_under_180_buffered_mail_messages_never_read_the_optional_blob(self):
+        package = self.package(size=179)
+        self.assertEqual(download(package), 0)
+        work = package.progress["package"]
+        self.assertEqual(work["mailcheck"]["requests"], 2)
+        self.assertNotIn("shared", work["mailcheck"])
+        self.blob.download_blob.assert_not_called()
+        self.blob.upload_blob.assert_not_called()
 
     def test_share_only_first_observation_and_keep_three_controls_and_both_later_checks(self):
         package = self.warm()
