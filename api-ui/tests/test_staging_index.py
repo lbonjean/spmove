@@ -156,7 +156,7 @@ class StagingIndexTests(TestCase):
         self.assertIsNone(lookup())
         child.state.update(trustImport=True,stagedid="0")
         self.assertEqual(lookup(),self.items[0])
-        for name in ("0.JPG","0.jpeg","0.png","0.AVI","0.MP4","0.Mov"):
+        for name in ("0.JPG","0.jpeg","0.png","0.AVI","0.MP4","0.Mov","0.MTS","0.m2ts"):
             item=dict(self.items[0],name=name)
             self.assertIsNone(publication_item({name:item},child,dict(self.intent,name=name),
                                                dict(row,path="sub/"+name)))
@@ -169,7 +169,7 @@ class StagingIndexTests(TestCase):
         child=self.children[0]
         child.state.update(sync="current",trustImport=True,stagedid="0",destdrive="dst",
                            phase="verified",destinationetag="v1")
-        for name in ("0.png","0.MP4","0.Mov"):
+        for name in ("0.png","0.MP4","0.Mov","0.MTS","0.m2ts"):
             row=dict(path="sub/"+name,versions=[dict(bytes=3)])
             intent=dict(self.intent,name=name)
             current=dict(self.items[0],name=name,eTag="v2")

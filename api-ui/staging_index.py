@@ -5,7 +5,7 @@ from source_inventory import GRAPH, children_page, segment
 from trial_import import TrialError
 
 
-MEDIA=(".jpg",".jpeg",".png",".avi",".mp4",".mov")
+MEDIA=(".jpg",".jpeg",".png",".avi",".mp4",".mov",".mts",".m2ts")
 
 
 def current_media(job,child,intent,row):
