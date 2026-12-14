@@ -5,7 +5,29 @@ import ts from 'typescript';
 
 const source = readFileSync(new URL('../src/library-form.ts',import.meta.url),'utf8');
 const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ES2022}}).outputText;
-const {downloadDetail,failureDetail,libraryOptions,volume,libraryProgress,transferLimits,publicationRate} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
+const {downloadDetail,failureDetail,libraryOptions,volume,libraryProgress,transferLimits,publicationRate,transferRows} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
+
+test('stage totals show the full volume of each package and keep queue warnings',()=>{
+  const stages=Object.fromEntries(['download','package','prepared','import','status','verify'].map(
+    (key,i)=>[key,{packages:1,files:i+1,bytes:[50,1400,0,500000,3220000000,33180000][i]}]))
+  const job={phase:'preparing',transfer:{stages},downloadsample:'300',flowpause:'source'}
+  const rows=transferRows(job)
+  assert.deepEqual(rows.map(r=>r.size),['50 B','1,4 kB','0 B','500 kB','3,22 GB','33,18 MB'])
+  assert.equal(rows[2].key,'prepared')
+  assert.equal(rows[4].title,'SharePoint')
+  assert.equal(rows[4].files,'5')
+  assert.equal(rows[5].packages,1)
+  assert.match(downloadDetail(job),/Downloadwachtrij.*Bronquotum laag/)
+  assert.doesNotMatch(downloadDetail(job),/in downloadfase/)
+  for(const changed of [{phase:'completed'},{downloadsample:''},{transfer:{stages:{}}}]){
+    assert.deepEqual(transferRows({...job,...changed}),[])
+  }
+  for(const changed of [{packages:0},{packages:12,files:12},{files:250},{files:0},{bytes:-1},{bytes:'private'}]){
+    const bad={...job,transfer:{stages:{...stages,download:{...stages.download,...changed}}}}
+    assert.deepEqual(transferRows(bad),[])
+    assert.match(downloadDetail(bad),/in downloadfase/)
+  }
+})
 
 test('publication rates survive reloads and distinguish full hour from job average',()=>{
   const job={jobrate:{documents:13,gb:1.5}}

@@ -729,9 +729,10 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 and monotonic()+2<deadline and any(d["step"] in ("import","status","verify") for d in pending)):
             from library_sync import apply_folders
             apply_folders(job,progress,min(deadline,monotonic()+6),lambda *args,**kwargs:None)
-        details.update(selection=batch.get("selection",{}),
+        details.update(selection=dict(batch.get("selection",{}),folderhold=bool(vars(job).get("defer_folders"))),
                        packagefiles=[len(d["local"]["package"]["ids"]) for d in pending],
                        packagebytes=[sum(v["bytes"] for r in d["local"]["batch"]["documents"]
+                                         if r["id"] not in d["local"]["package"].get("deferred",{})
                                          for v in r["versions"]) for d in pending])
         details.update(importactive=str(buffer.occupied(pending)),importlimit=str(limit),
                        importwaiting=str(sum(d["step"]=="prepared" for d in pending)),

@@ -191,6 +191,35 @@ def verification_counts(metadata):
     return None
 
 
+def transfer_snapshot(metadata):
+    """Return only totals by fixed stage from one existing coordinator sample."""
+    if not metadata.get("downloadsample") or metadata.get("phase")!="preparing":
+        return None
+    try:
+        stages=metadata["pipelinestages"].split(",")
+        diagnostics=json.loads(metadata["diagnostics"])
+        files=diagnostics["packagefiles"]
+        sizes=diagnostics["packagebytes"]
+        if (not isinstance(files,list) or not isinstance(sizes,list)
+                or not 1<=len(stages)<=16 or len(files)!=len(stages) or len(sizes)!=len(stages)):
+            return None
+        totals={key:dict(packages=0,files=0,bytes=0)
+                for key in ("download","package","prepared","import","status","verify")}
+        for stage,count,size in zip(stages,files,sizes,strict=True):
+            if type(count) is not int or not 1<=count<=249 or type(size) is not int or size<0:
+                return None
+            row=totals[{"ready":"package","readback":"verify"}.get(stage,stage)]
+            row["packages"]+=1
+            row["files"]+=count
+            row["bytes"]+=size
+            if row["bytes"]>2**53-1:
+                return None
+        held=(diagnostics.get("selection") or {}).get("folderhold") is True
+        return dict(stages=totals,folderhold=held and bool(totals["import"]["packages"] or totals["status"]["packages"]))
+    except (ValueError,TypeError,KeyError,AttributeError):
+        return None
+
+
 @ui.route(route="operator/{action}", methods=["GET", "POST"], auth_level=func.AuthLevel.ANONYMOUS)
 def operator_route(req: func.HttpRequest):
     try:
@@ -218,6 +247,8 @@ def operator_route(req: func.HttpRequest):
                             stages=(m.get("pipelinestages") or "").split(",")
                             item["downloadactive"]=stages.count("download")
                             item["packaging"]=stages.count("package")
+                            if snapshot:=transfer_snapshot(m):
+                                item["transfer"]=snapshot
                             if m.get("downloadsample") and (pause:=flow_pause(m)):
                                 item["flowpause"]=pause
                             item["uploading"]=stages.count("import")

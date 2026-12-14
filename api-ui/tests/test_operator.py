@@ -10,6 +10,33 @@ from datetime import datetime, timezone, timedelta
 
 
 class BoundaryTests(unittest.TestCase):
+    def test_only_aggregate_counts_for_current_sample_reach_the_owner(self):
+        from operator_api import transfer_snapshot
+        data=dict(packagefiles=[12,87,9,10,6,4,2,1],packagebytes=[110,220,16,8,7,6,60,30],
+                  selection=dict(folderhold=True,detail="private"),pipelinecheck="private")
+        sample=dict(phase="preparing",downloadsample="123",diagnostics=json.dumps(data),
+                    pipelinestages="download,download,ready,prepared,import,status,readback,verify")
+        result=transfer_snapshot(sample)
+        self.assertTrue(result["folderhold"])
+        stages=result["stages"]
+        self.assertEqual(stages["download"],dict(packages=2,files=99,bytes=330))
+        self.assertEqual(stages["package"],dict(packages=1,files=9,bytes=16))
+        self.assertEqual(stages["verify"],dict(packages=2,files=3,bytes=90))
+        self.assertNotIn("private",json.dumps(result))
+        self.assertFalse(transfer_snapshot(dict(sample,pipelinestages="download,"*7+"verify"))["folderhold"])
+
+    def test_missing_stale_or_malformed_stage_totals_are_not_exposed(self):
+        from operator_api import transfer_snapshot
+        data=dict(packagefiles=[1],packagebytes=[0])
+        sample=dict(phase="preparing",downloadsample="123",pipelinestages="import",diagnostics=json.dumps(data))
+        for change in (dict(phase="completed"),dict(downloadsample=""),dict(pipelinestages="private"),
+                       dict(diagnostics="not-json"),dict(diagnostics="[]"),dict(pipelinestages="import,import")):
+            self.assertIsNone(transfer_snapshot(dict(sample,**change)))
+        for change in (dict(packagebytes=[]),dict(packagefiles=[True]),dict(packagefiles=[250]),
+                       dict(packagefiles=["private"]),dict(packagebytes=[-1]),dict(packagebytes=[2**53]),
+                       dict(packagebytes=[True]),dict(packagefiles=[0])):
+            self.assertIsNone(transfer_snapshot(dict(sample,diagnostics=json.dumps(dict(data,**change)))))
+
     def test_operator_bound_to_enrolled_identity_and_origin(self):
         acl = {"operators":{"app-user":{"tenant":"tenant","upn":"luc@example.com","id":"oid"}},"origin":"https://operator.test"}
         claims={"userId":"app-user","identityProvider":"aad","userDetails":"luc@example.com","userRoles":["authenticated","migrationoperator"]}

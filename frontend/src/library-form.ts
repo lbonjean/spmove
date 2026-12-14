@@ -12,8 +12,16 @@ export function volume(bytes: string | number | undefined) {
   return count >= 1_000_000_000 ? (count / 1_000_000_000).toFixed(2) + ' GB' : (count / 1_000_000).toFixed(2) + ' MB';
 }
 
+const phases = [
+  ['download', 'Download'], ['package', 'Bundelen'], ['prepared', 'Klaar voor import'],
+  ['import', 'Upload'], ['status', 'SharePoint'], ['verify', 'Publicatie']
+] as const
+type PhaseTotals = {packages:number, files:number, bytes:number}
+type Transfer = {stages:Record<typeof phases[number][0],PhaseTotals>,folderhold:boolean}
+
 export type ProgressJob = {
   phase: string
+  transfer?: Transfer
   stage?: string
   scanned?: string
   itemhint?: string
@@ -73,6 +81,22 @@ export function publicationRate(job:ProgressJob) {
 }
 
 const count = (value?: string) => number.format(Number(value || 0))
+
+export function transferRows(job:ProgressJob){
+  if(job.phase!=='preparing' || !job.downloadsample || !job.transfer?.stages)return []
+  const rows=[]
+  let total=0
+  for(const [key, title] of phases){
+    const row=job.transfer.stages[key]
+    if(!row || ![row.packages,row.files,row.bytes].every(n=>Number.isSafeInteger(n) && n>=0)
+      || row.files<row.packages || row.files>249*row.packages || (!row.packages && row.bytes))return []
+    total+=row.packages
+    const size=row.bytes<1000 ? row.bytes+' B' : row.bytes<1_000_000 ? speed.format(row.bytes/1000)+' kB'
+      : row.bytes<1_000_000_000 ? speed.format(row.bytes/1_000_000)+' MB' : speed.format(row.bytes/1_000_000_000)+' GB'
+    rows.push({key,title,packages:row.packages,files:number.format(row.files),size})
+  }
+  return total && total<=16 ? rows : []
+}
 export function libraryProgress(job: ProgressJob) {
   const {phase} = job
   const total = Number(job.selected || 0)
@@ -159,7 +183,9 @@ export function downloadDetail(job: ProgressJob) {
   const idle = job.importactive==='0' && Number(job.importwaiting)>0 && !job.submitted && !job.uploading &&
     job.importidle && job.importidle>=60
     ? ` Er staan pakketten klaar. Sinds ${Math.floor(job.importidle/60)} min is bij de metingen geen actieve import gemeld.` : ''
-  return `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}. Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten${preparing} · klaar voor import ${count(job.downloadready)} documenten${imports}${pause}${delayed}${delay}${idle}`
+  const meter = `Downloadwachtrij (alle opdrachten) · ${queue}${empty} · gemeten om ${stamp}.`
+  const detail = transferRows(job).length ? '' : ` Deze opdracht · in downloadfase ${count(job.downloadfiles)} documenten${preparing} · klaar voor import ${count(job.downloadready)} documenten${imports}`
+  return meter+detail+pause+delayed+delay+idle
 }
 
 export type Limits = {download:number,upload:number,revision?:string,sampling?:boolean,trustImport?:boolean}

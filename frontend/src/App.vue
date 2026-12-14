@@ -5,6 +5,7 @@ import InputText from 'primevue/inputtext'
 import Select from 'primevue/select'
 import LibraryProgress from './LibraryProgress.vue'
 import TransferLimits from './TransferLimits.vue'
+import TransferOverview from './TransferOverview.vue'
 import {downloadDetail,failureDetail,libraryOptions,volume,type ProgressJob,transferLimits,type Limits} from './library-form'
 
 type Library={id:string,name:string}
@@ -213,11 +214,9 @@ onUnmounted(()=>clearInterval(timer))
   <p v-if="j.versioncount!=null && j.phase!=='preview'">{{j.selected}} van {{j.available}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
 
   <p v-if="j.created!==undefined && j.created!==null">Aangemaakt {{j.created}} · Bijgewerkt {{j.updated}} · Overgeslagen {{j.skipped}} · Conflicten {{j.conflicted}} · Mislukt {{j.failed}} · Geschreven {{volume(j.writtenbytes)}}</p>
-  <p v-if="downloadDetail(j)">{{downloadDetail(j)}}</p>
+  <p v-if="!j.limits && downloadDetail(j)">{{downloadDetail(j)}}</p>
   <template v-if="j.limits">
-   <p>Actieve pakketten · download {{j.downloadactive || 0}} van {{j.limits.download}} · upload en import {{j.importactive || 0}} van {{j.limits.upload}}</p>
-   <p v-if="j.submitted!=null">Pakketten · upload en indiening {{j.uploading}} · bij SharePoint ingediend, wachtend op eindstatus {{j.submitted}} · wachtend op controle {{j.awaitingverification}}</p>
-   <small>De downloadteller omvat alle documenten in een pakket tot het hele pakket is opgehaald.</small>
+   <TransferOverview :job="j" :limits="j.limits"/>
    <TransferLimits :allowSampling="j.sync==='current' && j.sampledstopped!=='yes'" :value="j.limits"  :save="values=>changeLimits(j.job,values)"/>
   </template>
   <p v-if="j.sampledstopped==='yes' && j.limits && !j.limits.trustImport" role="alert">Steekproef gestopt na een afwijking. Nieuwe pakketten krijgen volledige controle.</p>
