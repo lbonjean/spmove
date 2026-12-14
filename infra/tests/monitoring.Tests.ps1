@@ -1,4 +1,13 @@
 Describe 'Worker queue scheduling' {
+    It 'opts the rehearsal into rolling updates independently of always-ready capacity' {
+        $main = Get-Content -Raw "$PSScriptRoot/../main.bicep"
+        $instance = Get-Content -Raw "$PSScriptRoot/../instances/devtestspmove/main.bicepparam"
+        $main | Should -Match "@allowed\(\['Recreate', 'RollingUpdate'\]\)\s+param workerUpdateStrategy string = 'Recreate'"
+        $main | Should -Match "siteUpdateStrategy: \{ type: workerUpdateStrategy \}"
+        $instance | Should -Match "(?m)^param workerUpdateStrategy = 'RollingUpdate'\s*$"
+        $instance | Should -Not -Match '(?m)^param warmTransfer'
+    }
+
     It 'keeps dedicated Flex capacity opt-in and limited to the four pre-import queues' {
         $main = Get-Content -Raw "$PSScriptRoot/../main.bicep"
         $main | Should -Match 'param warmTransfer bool = false'

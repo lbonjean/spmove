@@ -12,6 +12,9 @@ param deployRbac bool = false
 param deploySecrets bool = false
 @description('Keep one billed Flex instance ready on each queue from coordination through import. Disable after the transfer.')
 param warmTransfer bool = false
+@description('Use RollingUpdate for compatible Worker releases that can share queue and checkpoint formats.')
+@allowed(['Recreate', 'RollingUpdate'])
+param workerUpdateStrategy string = 'Recreate'
 @secure()
 param sourceClientSecret string = ''
 @secure()
@@ -184,6 +187,10 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
         }
       }
       runtime: { name: 'python', version: '3.12' }
+      // Supported by the Flex API since 2023-12-01, absent from the Bicep 0.49.2 type.
+      // https://learn.microsoft.com/azure/azure-functions/flex-consumption-site-updates
+      #disable-next-line BCP037
+      siteUpdateStrategy: { type: workerUpdateStrategy }
       scaleAndConcurrency: {
         maximumInstanceCount: 40
         instanceMemoryMB: 2048

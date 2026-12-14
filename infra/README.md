@@ -65,6 +65,10 @@ The browser receives a durable job ID. A timer enqueues active job IDs. Workers 
 
 ## Worker performance
 
+The `devtestspmove` instance selects `workerUpdateStrategy = 'RollingUpdate'`. The default for other instances remains `Recreate`. Rolling updates let an existing queue invocation finish while Azure starts instances with the new code. Keep the queue format, leases and persisted records compatible across both releases. For incompatible changes let active copies finish before switching versions. Apply the strategy separately before publishing code. A first change in a region still receiving the feature may restart the host using its previous strategy. Check for idle writers first.
+
+Check the effective setting with `az functionapp update-strategy config show` and verify the host and new queue activity after publishing. Active and new versions can overlap. A deployment acknowledgement does not show that every earlier instance has drained. See [Flex Consumption update strategies](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-site-updates), checked 2026-12-14.
+
 For a sustained transfer, the optional `-WarmTransfer` switch on `scripts/deploy.ps1` keeps one 2 GB Flex instance ready for each of `process_job`, `copy_download`, `copy_package` and `copy_import`. The operator's package limits and SharePoint backoff still apply. The four instances incur baseline charges while idle. Check regional pricing and preview the infrastructure changes before a trial. Deploy the same instance without the switch to return to on-demand scaling. Publishing code alone leaves this choice unchanged.
 
 To compare the effects, use equivalent hour-long windows and record queue admission to upload start, import coverage from completed SharePoint events, document mix and accepted bytes. An invocation count alone cannot establish continuous import. See [Flex Consumption scaling and billing](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan) and [configuring always-ready counts](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#set-always-ready-instance-counts), checked 2026-12-13.
