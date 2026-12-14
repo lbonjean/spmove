@@ -4,6 +4,32 @@ from copy_timing import Delivery
 
 
 class DeliveryTests(TestCase):
+    def test_compacted_counters_survive_next_lease_with_legacy_values_and_no_extra_headers(self):
+        import json
+        from job_worker import compact_metadata
+        from copy_timing import DELIVERY_TOTALS
+        totals=dict(activems="20000",reportedms="120000",deliveries="1",gapms="15",importgapms="10")
+        evidence=dict(timing="stage=10",solo="stage=20",lastretry="HTTP503",syncpage="68",issue="Other")
+        control=dict(kind="library",sync="current",packagephase="submitted",submitter="owner",phase="preparing",
+                     dispatchseal="private",withheldslots="2",importactive="1",downloadsample="90",
+                     pipelinestages="status,prepared",ratestart="10",ratewindow="sample")
+        original=dict(control,diagnostics='{"selection":{"folderhold":true}}',**totals,**evidence)
+        compact=dict(original)
+        compact_metadata(compact)
+        self.assertEqual(len(original)-len(compact),10)
+        self.assertEqual({k:v for k,v in compact.items() if k!="diagnostics"},control)
+        self.assertEqual(json.loads(compact["diagnostics"]),dict(selection=dict(folderhold=True),**totals,**evidence))
+        with patch("time.time_ns",return_value=150_000_000_000),patch("copy_timing.perf_counter_ns",return_value=0):
+            expected=Delivery(original).snapshot()
+            self.assertEqual(Delivery(compact).snapshot(),expected)
+            compact.update(expected)
+            self.assertEqual(Delivery(compact).snapshot()["deliveries"],"3")
+            compact_metadata(compact)
+            compact_metadata(compact)
+            self.assertTrue(set(DELIVERY_TOTALS).isdisjoint(compact))
+            self.assertEqual(Delivery(compact).snapshot()["deliveries"],"3")
+            self.assertEqual(Delivery(compact).snapshot()["importgapms"],"30010")
+
     def test_saves_and_retries_do_not_double_count_elapsed_time(self):
         with patch("time.time_ns",return_value=100_000_000_000),patch(
                 "copy_timing.perf_counter_ns",side_effect=[0,5_000_000_000,20_000_000_000]):

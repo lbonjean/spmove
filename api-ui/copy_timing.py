@@ -1,6 +1,10 @@
 """Aggregate direct-copy durations on the existing checkpoint, without request logs."""
 from contextlib import contextmanager
+import json
 from time import perf_counter_ns
+
+
+DELIVERY_TOTALS = ("activems", "reportedms", "deliveries", "gapms", "importgapms")
 
 
 def add(stats,key,elapsed):
@@ -29,13 +33,16 @@ class Delivery:
         from time import time_ns
         self.start = perf_counter_ns()
         self.utc = time_ns()//1_000_000
-        self.active = int(state.get("activems","0"))
-        previous = int(state.get("reportedms","0"))
+        diagnostics = json.loads(state.get("diagnostics") or "{}")
+        # A previous worker may have written a fresher top-level snapshot.
+        totals = {k:int(state.get(k,diagnostics.get(k,"0"))) for k in DELIVERY_TOTALS}
+        self.active = totals["activems"]
+        previous = totals["reportedms"]
         gap = max(0,self.utc-previous) if previous else 0
         self.totals = {
-            "deliveries":str(int(state.get("deliveries","0"))+1),
-            "gapms":str(int(state.get("gapms","0"))+gap),
-            "importgapms":str(int(state.get("importgapms","0"))+
+            "deliveries":str(totals["deliveries"]+1),
+            "gapms":str(totals["gapms"]+gap),
+            "importgapms":str(totals["importgapms"]+
                                (gap if state.get("packagephase")=="submitted" else 0)),
         }
 

@@ -75,8 +75,12 @@ def control_properties(blobs,control):
 def compact_metadata(state):
     if state.get("kind")!="library" or not state.get("sync"):
         return
+    from copy_timing import DELIVERY_TOTALS
     diagnostics=json.loads(state.get("diagnostics") or "{}")
-    for key in ("packageissue","servicehour","importwait","importidle","flowpause","verifyprogress","selection","packagefiles","packagebytes","pressurestage","parentpressure","pipelineerrors","pipelinecheck","packagepolls","importevent","stagechecks","lastimporterror",
+    # Each metadata field costs a response header on every queue delivery.
+    # Keep counters private and leave all routing, UI and ownership fields live.
+    for key in (*DELIVERY_TOTALS,"timing","solo","lastretry","syncpage","issue",
+                "packageissue","servicehour","importwait","importidle","flowpause","verifyprogress","selection","packagefiles","packagebytes","pressurestage","parentpressure","pipelineerrors","pipelinecheck","packagepolls","importevent","stagechecks","lastimporterror",
                 "pagefolders","blockedfolders","queuedpolls","denieddepth","pathdepth","special",
                 "diffcheck","members","aheadpages","aheadreason","pagedocs","queuedpackages"):
         if key in state:
