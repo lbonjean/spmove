@@ -1,4 +1,6 @@
 from copy import deepcopy
+from io import BytesIO
+from urllib.error import HTTPError
 from unittest import TestCase
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -8,6 +10,7 @@ import pipeline_steps as steps
 import pipeline_store as store
 from library_job import LibraryJob
 from library_package import initialize
+from section_lock import refusal
 from test_library_copy import Blobs
 from trial_import import Trial, TrialError
 
@@ -95,6 +98,42 @@ class SectionTests(TestCase):
         self.assertEqual(self.outcome["failureStage"],"publish-new-file")
         self.assertEqual(self.deliver(600),("done",0))
         self.assertEqual(len(self.moves),3)
+
+    def test_graph_refusal_discards_response_text_and_unrecognized_fields(self):
+        body=b'{"error":{"code":"LOCKED","message":"private","innerError":{"code":"lockOwnerMismatch","innererror":{"code":"private"}}}}'
+        self.assertEqual(refusal(BytesIO(body)),"lockOwnerMismatch")
+        for value in (b"{}",b'{"error":{"code":"private"}}',b'{"error":null}',b"x"*10000):
+            self.assertEqual(refusal(BytesIO(value)),"unknown")
+        # Use the actual HTTP error wrapper on a synthetic destination.
+        self.job.section_delivery=self.data
+        self.job.http=Mock()
+        self.job.credential.get_token.return_value.token="local-placeholder"
+        self.job.http.open.side_effect=HTTPError("https://graph.microsoft.com",423,"private",{},BytesIO(body))
+        with patch.dict("os.environ",SOURCE_TENANT_ID="source",DESTINATION_TENANT_ID="target"), \
+                self.assertRaises(TrialError) as caught:
+            Trial.request(self.job,"publish-new-file","https://graph.microsoft.com/v1.0/drives/dst/items/id",
+                          {},method="PATCH",etag="before")
+        del self.job.section_delivery
+        self.error=caught.exception
+        self.assertEqual(self.error.lock_code,"lockOwnerMismatch")
+        self.assertEqual(self.deliver(100),("done",0))
+        self.assertNotIn("sectionLock",self.data)
+        self.assertEqual(self.data["sectionRefusal"],"lockOwnerMismatch")
+        self.assertEqual(self.outcome["reason"],"HTTP423")
+
+    def test_checked_out_or_flagged_section_never_gets_a_second_move(self):
+        self.assertEqual(self.deliver(100),("readback",90))
+        original=deepcopy(self.data)
+        for change,reason in ((dict(malware={}),"StagedSectionFlagged"),
+                              (dict(publication=dict(level="checkout")),"StagedSectionCheckedOut"),
+                              (dict(publication=dict(checkedOutBy={"id":"private"})),"StagedSectionCheckedOut")):
+            with self.subTest(change=change),patch.dict(self.staged,change):
+                self.data=deepcopy(original)
+                self.assertEqual(self.deliver(190),("done",0))
+                self.assertIn("publication,malware",self.job.request.call_args.args[1])
+                self.assertEqual(self.data["local"]["outcomes"]["id"]["reason"],reason)
+                self.assertNotIn("checkedOutBy",str(self.data))
+        self.assertEqual(len(self.moves),1)
 
     def test_changed_evidence_blocks_a_second_mutation(self):
         self.assertEqual(self.deliver(100),("readback",90))

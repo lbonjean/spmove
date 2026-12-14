@@ -118,6 +118,9 @@ class Trial:
             failure=TrialError("HTTP" + str(error.code), delay)
             if operation=="migration-progress" and error.code==500:
                 failure.status_category=status_error_category(error)
+            if operation=="publish-new-file" and error.code==423 and "section_delivery" in vars(self):
+                from section_lock import refusal
+                failure.lock_code=refusal(error)
             error.close()
             raise failure from None
 

@@ -1,5 +1,7 @@
 """Short, durable waits for an explicitly refused move of a new OneNote section."""
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
+import json
 from math import ceil
 
 from trial_import import TrialError
@@ -7,6 +9,26 @@ from trial_import import TrialError
 
 class LockedMove(Exception):
     """Return control to the queue without a terminal result or another import."""
+
+
+def refusal(response):
+    """Keep only the most specific known error code, never the message or identity."""
+    known=("locked","resourceLocked","fileLocked","itemLocked","lockMismatch","lockOwnerMismatch",
+           "lockNotFoundOrAlreadyExpired","notAllowed","accessDenied","virusDetected","malwareDetected",
+           "invalidRequest","generalException","sharingViolation","fileCheckedOut","checkedOut")
+    category="unknown"
+    try:
+        detail=json.loads(response.read(8192)).get("error")
+        for _ in range(6):
+            if not isinstance(detail,dict):
+                break
+            code=detail.get("code")
+            if isinstance(code,str):
+                category=next((k for k in known if k.casefold()==code.casefold()),category)
+            detail=detail.get("innerError",detail.get("innererror"))
+    except (ValueError,TypeError,AttributeError,OSError,HTTPException,RecursionError):
+        pass
+    return category
 
 
 def eligible(job,data,local):
@@ -53,10 +75,19 @@ def verify(job,row,child,intent,staged,parent):
         proof=identity(job,row,child,intent,staged,parent)
         if not proof or proof!=previous["proof"]:
             raise TrialError("VerifiedStagingChanged")
+        if staged.get("malware") is not None:
+            raise TrialError("StagedSectionFlagged")
+        facet=staged.get("publication")
+        if isinstance(facet,dict) and (facet.get("level")=="checkout" or facet.get("checkedOutBy")):
+            raise TrialError("StagedSectionCheckedOut")
 
 
 def postpone(job,row,child,intent,staged,parent,error,now):
     data=job.section_delivery
+    code=getattr(error,"lock_code","unknown")
+    data["sectionRefusal"]=code
+    if code in ("virusDetected","malwareDetected","fileCheckedOut","checkedOut","lockOwnerMismatch"):
+        return
     count=data.get("sectionLock",{}).get("count",0)
     if count>=2:
         return
