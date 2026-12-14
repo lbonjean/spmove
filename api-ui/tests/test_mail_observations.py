@@ -384,6 +384,21 @@ class MailObservationTests(TestCase):
         self.assertEqual(download(package),0)
         self.assertEqual(len(self.bodies),456)
 
+    def test_selective_assignment_cannot_read_or_rebuild_a_whole_folder_fingerprint(self):
+        package = self.package()
+        rows = {r["id"]:r for r in package.progress["batch"]["documents"]}
+        reader = Reader(self.owner.source())
+        selection = dict(scopeformat="1",scopekey="a"*64,scopedigest="b"*64)
+        for marker in (selection, *({k:v} for k,v in selection.items())):
+            with patch.dict(self.owner.state,marker):
+                self.assertIsNone(observations.eligible(package,reader,rows,"folder"))
+        with patch.dict(self.owner.state,selection):
+            self.assertEqual(download(package),0)
+        self.assertEqual(len(self.reads),4)
+        self.assertEqual(sorted(self.versions),[0,114,227])
+        self.blob.download_blob.assert_not_called()
+        self.blob.upload_blob.assert_not_called()
+
     def test_restricted_selection_and_held_work_never_read_the_optional_blob(self):
         package = self.package()
         rows = {r["id"]:r for r in package.progress["batch"]["documents"]}

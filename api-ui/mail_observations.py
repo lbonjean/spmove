@@ -65,6 +65,7 @@ def buffer_only(child, reader, url, size):
 def eligible(package, reader, rows, parent):
     from graph_metadata import Reader
     from import_clock import mail_group
+    from selection_scope import selected
     state = package.state
     job = package.job_owner
     work = package.progress["package"]
@@ -72,6 +73,7 @@ def eligible(package, reader, rows, parent):
             or reader.source.side != "source" or getattr(reader.source, "_validated_drive", None)
             != (state["sourcesite"], state["sourcedrive"]) or not parent or len(rows) < 180
             or job.state.get("limit") or job.state.get("kind") != "library"
+            or selected(job.state)
             or job.state.get("sync") != "current" or job.state.get("versionmode") != "current"
             or state.get("trustImport") is not True or state.get("sync") != "current"
             or state.get("versionmode") != "current" or not package.guard
