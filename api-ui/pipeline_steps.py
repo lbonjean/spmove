@@ -537,9 +537,11 @@ def first_status_delay(job,data,progress):
             and not data.get("limited") and not data.get("error")
             and state.get("phase")=="submitted" and state.get("importid")):
         # Preserve early checks for a sole import and the leader of a pair.
-        # Allow three mail files per second plus ten seconds for setup.
-        from import_clock import mail_group
-        if mail_group(progress, minimum=64):
+        # A first poll after 15 seconds usually precedes completion for
+        # other medium batches too. No change to subsequent polls.
+        from import_clock import current_group
+        from library_package import CURRENT_BYTES
+        if current_group(progress, minimum=64, max_bytes=CURRENT_BYTES):
             return max(50,min(68,10+(count+2)//3))
     if count<64:
         rows=progress["batch"]["documents"]

@@ -163,8 +163,8 @@ def milliseconds(value):
     return (datetime.fromisoformat(value) - datetime(2000, 1, 1)) // timedelta(milliseconds=1)
 
 
-def mail_group(local, *, minimum=228, timing_only=False):
-    """Only compare large, intact mail groups on the direct current path."""
+def current_group(local, *, minimum, max_bytes):
+    """Validate a complete current assignment without inferring its content type."""
     work=local.get("package",{})
     ids=work.get("ids",[])
     state=work.get("import",{})
@@ -173,10 +173,20 @@ def mail_group(local, *, minimum=228, timing_only=False):
             or state.get("trustImport") is not True or state.get("partial") or state.get("error")):
         return False
     rows=local.get("batch",{}).get("documents",[])
-    return ([row.get("id") for row in rows]==ids
-            and all(len(row.get("versions",[]))==1 and not row.get("omission") for row in rows)
-            and 100*sum(row.get("path","").casefold().endswith(".eml") for row in rows)>=(75 if timing_only else 80)*len(ids)
-            and sum(row["versions"][0]["bytes"] for row in rows)<=60_000_000)
+    if ([row.get("id") for row in rows]!=ids or any(row.get("omission")
+            or len(row.get("versions",[]))!=1 for row in rows)):
+        return False
+    sizes=[row["versions"][0].get("bytes") for row in rows]
+    return all(type(size) is int and size>=0 for size in sizes) and sum(sizes)<=max_bytes
+
+
+def mail_group(local, *, minimum=228, timing_only=False):
+    """Only compare large, intact mail groups on the direct current path."""
+    if not current_group(local,minimum=minimum,max_bytes=60_000_000):
+        return False
+    rows=local["batch"]["documents"]
+    count=sum(row.get("path","").casefold().endswith(".eml") for row in rows)
+    return 100*count>=(75 if timing_only else 80)*len(rows)
 
 
 def remember_mail(cursor,data):
