@@ -143,7 +143,7 @@ export function libraryProgress(job: ProgressJob) {
   const heading = inventory ? 'Versies inventariseren' : phase === 'preview' ? 'Inventarisatie voltooid' :
     phase === 'requested' ? 'Kopie in wachtrij' : phase === 'completed' ? 'Verwerking voltooid' : 'Kopie in uitvoering'
   const percent = terminal ? 100 : total > 0 ? Math.min(99, Math.floor(100 * done / total)) : null
-  const detail = number.format(done) + ' van ' + number.format(total) + ' documenten ' +
+  const detail = number.format(done) + (total >= done && job.selected != null ? ' van ' + number.format(total) : '') + ' documenten ' +
     (inventory || phase === 'preview' ? 'geïnventariseerd' : 'verwerkt')
   return {heading, detail, percent, active}
 }
