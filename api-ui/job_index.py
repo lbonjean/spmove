@@ -173,6 +173,10 @@ def persist(blobs, props, state, control, *, progress=False):
         metadata = dict(payload=_encode(item), changed=str(int(changed.timestamp())), published=str(int(time())),
                         revision=str(control["revision"]), status=control["status"], phase=state["phase"],
                         parentetag=str(props.etag).strip('"'), outstanding=str(len(control["pending"])))
+        # Share the existing conditional write. The log timer can skip unchanged
+        # parents without inflating summaries or touching the document index.
+        if item.get("fileLog") and (stamp := job_summary.file_log_stamp(item)):
+            metadata["filelogstamp"] = stamp
         try:
             if old is None:
                 blob.upload_blob(b"", metadata=metadata, overwrite=False)

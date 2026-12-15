@@ -59,6 +59,14 @@ def exercise(fixture):
         if obj["action"] == "settle":
             job_worker.run_job(fixture.uid)
             result = 200, dict(phase=job_control.phase(fixture.state,fixture.decision()))
+        elif obj["action"] == "final-log-row":
+            data["documents"]["late"] = dict(id="late", path="Laatste melding.docx")
+            data["outcomes"]["late"] = dict(outcome="failed", reason="HTTP403")
+            store.get_blob_client("jobs", key+"/library-progress.json").upload_blob(json.dumps(data).encode(), overwrite=True)
+            done.set_container_metadata(dict(done.metadata, failed="3"))
+            job_overview.refresh_job(store, key)
+            file_log.synchronize(store,fixture.credential)
+            result = 200, {}
         else:
             result = request(store, users[obj["user"]], obj["action"], obj.get("data"), viewer=obj.get("viewer"), **obj.get("query", {}))
         print(json.dumps(result), flush=True)

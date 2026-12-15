@@ -5,7 +5,7 @@ import json
 import logging
 import os
 import re
-from time import monotonic
+from time import monotonic, time
 
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceNotFoundError
@@ -14,7 +14,7 @@ from azure.data.tables import TableClient, UpdateMode
 import failure_index
 import job_control
 import job_index
-from job_summary import relative_path as _path
+from job_summary import file_log_stamp, relative_path as _path
 from library_job import LibraryJob, read_progress
 
 
@@ -72,14 +72,6 @@ def entry(job, row, result):
 
 def _receipt_name(scope, job=""):
     return f'file-log/v1/{scope["instance"]}/{scope["tenant"]}/{job}'
-
-
-def _stamp(item):
-    # A healthy document, speed update or folder warning never schedules a write.
-    numbers = [int(item.get(k) or 0) for k in ("failed", "conflicted", "reported", "previouslyclosed")]
-    if not any(numbers[:3]) and item["phase"] not in ("review", "indeterminate"):
-        return ""
-    return "-".join(map(str, [*numbers, item["phase"]]))
 
 
 def _load(blobs, key):
@@ -173,7 +165,7 @@ def _outcomes(blobs, job, progress, start):
 def project(blobs, table, scope, item):
     """One bounded delivery. The job cursor and its queue messages are never modified."""
     from job_worker import control_properties
-    key, stamp = item["job"], _stamp(item)
+    key, stamp = item["job"], file_log_stamp(item)
     if not stamp or item.get("fileLog") is not True:
         return
     props = control_properties(blobs, blobs.get_container_client("spmove-job-" + key))
@@ -226,14 +218,28 @@ def project(blobs, table, scope, item):
 def synchronize(blobs, credential):
     """Project changed jobs independently of the queue dispatcher and the browser."""
     scope = job_index.installation()
-    stamps = {row.name.rsplit("/", 1)[-1]: row.metadata.get("stamp")
-              for row in job_index.pages(blobs, _receipt_name(scope))}
+    stamps, pending = None, []
+    for summary in job_index.pages(blobs, job_index.prefix(scope)):
+        stamp = summary.metadata.get("filelogstamp")
+        if not stamp:
+            continue
+        if stamps is None:
+            stamps = {row.name.rsplit("/", 1)[-1]: row.metadata.get("stamp")
+                      for row in job_index.pages(blobs, _receipt_name(scope))}
+        if stamps.get(summary.name.rsplit("/", 1)[-1]) != stamp:
+            pending.append(summary)
+    if not pending:
+        return
+    # Rotate first priority on each timer tick. A single slow or unavailable
+    # partition must not hide another operator's log on every delivery.
+    start = int(time() // 30) % len(pending)
     deadline = monotonic() + 22
     with client(credential) as table:
-        for summary in job_index.pages(blobs, job_index.prefix(scope)):
+        for offset in range(len(pending)):
+            summary = pending[(start + offset) % len(pending)]
             try:
                 item = job_index.decode(summary, scope)
-                if item.get("fileLog") and (stamp := _stamp(item)) and stamps.get(item["job"]) != stamp:
+                if item.get("fileLog") and file_log_stamp(item) == summary.metadata["filelogstamp"]:
                     project(blobs, table, scope, item)
             except Exception:
                 # The next delivery can reconstruct the row from the private
@@ -255,7 +261,7 @@ def read_page(blobs, credential, state, data):
     if set(data) - {"job", "after"} or not isinstance(start, str) or start and not re.fullmatch("[a-f0-9]{64}", start):
         raise ValueError("Ongeldige logboekpagina.")
     pending = False
-    if stamp := _stamp(state):
+    if stamp := file_log_stamp(state):
         try:
             props = blobs.get_blob_client("jobs", _receipt_name(scope, key)).get_blob_properties()
             pending = props.metadata.get("stamp") != stamp

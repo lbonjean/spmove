@@ -128,6 +128,19 @@ COUNTS = (
 )
 
 
+def file_log_stamp(item):
+    """Only issue counts and settlement can require another table projection."""
+    numbers = []
+    for key in ("failed", "conflicted", "reported", "previouslyclosed"):
+        value = str(item.get(key) or 0)
+        if not re.fullmatch(r"[0-9]{1,20}", value):
+            return ""
+        numbers.append(int(value))
+    if not any(numbers[:3]) and item.get("phase") not in ("review", "indeterminate"):
+        return ""
+    return "-".join(map(str, [*numbers, item["phase"]]))
+
+
 def relative_path(value):
     # The only free text exposed is a relative library path. No provider text,
     # download locations, caller-supplied links or control characters.

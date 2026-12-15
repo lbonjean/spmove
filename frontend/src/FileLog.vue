@@ -61,8 +61,14 @@ const failed=ref(false)
 const updated=ref('')
 const controller=new AbortController()
 let timer:number
+let loadedFor=''
+function issueVersion(){
+  const {phase,reported,failed,conflicted}=props.job
+  return [phase,reported,failed,conflicted].join('/')
+}
 async function load(cursors=starts.value){
   if(busy.value)return
+  const requestedFor=issueVersion()
   busy.value=true
   try{
     const result=await props.api('file-log',{job:props.job.job,after:cursors.at(-1)},controller.signal)
@@ -70,6 +76,7 @@ async function load(cursors=starts.value){
     if(result.job!==props.job.job || !Array.isArray(result.rows))throw Error()
     starts.value=cursors
     page.value=result
+    loadedFor=requestedFor
     failed.value=false
     updated.value=new Date().toLocaleTimeString('nl-BE')
   }catch{
@@ -78,8 +85,8 @@ async function load(cursors=starts.value){
 }
 function refresh(){
   if(document.hidden)return
-  if(!page.value || page.value.pending || failed.value ||
-      !['completed','failed','cancelled','stopped','verified','mismatch'].includes(props.job.phase))void load()
+  // The final summary can arrive while a request for the previous page is in flight.
+  if(!page.value || page.value.pending || failed.value || loadedFor!==issueVersion())void load()
 }
 onMounted(()=>{
   void load()

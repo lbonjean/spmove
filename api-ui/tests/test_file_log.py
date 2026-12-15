@@ -109,10 +109,38 @@ class LogTests(TestCase):
         self.assertEqual(self.read(after="not-a-key")[0],400)
         self.assertEqual(self.read(owner="not-an-owner")[0],400)
         self.assertEqual(len(self.table.reads),before)
-        with patch("file_log.read_progress",side_effect=AssertionError) as fetch:
+        self.connect.reset_mock()
+        with patch("file_log.read_progress",side_effect=AssertionError) as fetch, patch.object(job_index, "decode") as decode:
             self.tick()
             fetch.assert_not_called()
+            decode.assert_not_called()
+            self.connect.assert_not_called()
         self.assertEqual(self.table.deliveries,[4])
+
+    def test_idle_tick_only_lists_parent_metadata_for_healthy_or_legacy_jobs(self):
+        self.parent.metadata.pop("filelog")
+        for i in range(120):
+            self.store.add(filelog="1", created=str(i), warnings="100", fieldwarnings="100")
+        self.index()
+        self.store.cost.clear()
+        self.store.folders.clear()
+        with patch.object(job_index, "decode") as decode:
+            self.tick()
+            decode.assert_not_called()
+        self.connect.assert_not_called()
+        self.assertEqual(self.store.folders, [job_index.prefix(self.scope)])
+        self.assertEqual(self.store.cost, dict(page=2))
+
+    def test_slow_first_projection_does_not_starve_other_partitions(self):
+        other = self.store.add(filelog="1", failed="1")
+        self.index()
+        with (patch("file_log.time", side_effect=[0, 30]),
+              patch("file_log.monotonic", side_effect=[0, 23, 30, 53]),
+              patch("file_log.project") as project):
+            self.tick()
+            self.tick()
+        self.assertEqual(project.call_count, 2)
+        self.assertEqual({call.args[3]["job"] for call in project.call_args_list}, {self.job, other.metadata["job"]})
 
     def test_legacy_or_wrong_scope_never_reads_or_backfills_results(self):
         self.parent.metadata.pop("filelog")
