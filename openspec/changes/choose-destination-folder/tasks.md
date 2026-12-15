@@ -19,4 +19,4 @@
 ## 4. Verification and delivery
 
 - [x] 4.1 Document operator steps and rollback. Run strict OpenSpec validation, backend tests, frontend tests, build and a Playwright exercise with isolated data.
-- [ ] 4.2 Publish Worker before frontend in the authorized test installation. Verify deployed forms and destination navigation without altering existing jobs or granting rights.
+- [x] 4.2 Publish Worker before frontend in the authorized test installation. Verify deployed forms and destination navigation without altering existing jobs or granting rights.

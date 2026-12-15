@@ -15,6 +15,19 @@ All times are UTC. The tests below used the authorized test installation. No sou
 | Controls and selection | The policy enabled profiles. Library discovery, counts, profiles and browsing returned 200. ARM string conversion had produced a capitalized boolean, which the Worker correctly treated as disabled. After the 19:20 deployment, exact lowercase readback succeeded. At 19:22 both views returned eligible archive actions on repeated requests. The completed migration remained in review because four results were unconfirmed and two slots withheld. No historical file log appeared for it. |
 | Access boundary | The linked identity, source Key Vault resolution and absence of the legacy destination setting were verified. Direct anonymous calls to the Function jobs route and roles endpoint returned 401. Anonymous SWA administration returned 401 and the public role callback returned 404. Azure MCP Best Practices was unavailable. The [SWA identity guide](https://learn.microsoft.com/en-us/azure/static-web-apps/authentication-custom) and [linked backend guide](https://learn.microsoft.com/en-us/azure/static-web-apps/functions-bring-your-own) were consulted on 15 December. |
 
+## Destination selection on 15 December 2026
+
+The [destination location change](../../../openspec/changes/choose-destination-folder/tasks.md) uses the existing delegated destination login. The [Graph library operation](https://learn.microsoft.com/en-us/graph/api/list-create?view=graph-rest-1.0) is restricted to the document library template. The [folder operation](https://learn.microsoft.com/en-us/graph/api/driveitem-post-children?view=graph-rest-1.0) takes a verified parent and a single name. No new Entra settings or permissions were required.
+
+| Check | Result |
+| --- | --- |
+| Local acceptance | 1,094 Python and 54 frontend tests passed. Type checking and the production build passed. Both [browser tests](../../../frontend/tests/browser/) ran with synthetic data. A two-version file resumed under a nested folder and caused one conditional move. A test exposed a missing package-level location check. The Worker now rejects mismatches before dispatch or publication, including when a package resumes. |
+| Packaging | Core Tools warned about the local Python version. A separate isolated Python 3.12.16 import of the publish layout matched all 24 pinned package versions and registered 15 functions. |
+| Publication | The compatible Worker was published before the SWA. All 11 tested files, including the lazy-loaded components and authentication callbacks, matched the production build byte for byte. Anonymous POSTs to the three destination functions returned 401 through the SWA and on the direct Function host. |
+| Approved test objects | Through the published SWA in Playwright, a verified operator created one document library and one child folder. Each operation returned 201. The SharePoint URL omitted the hyphen and retained two adjacent spaces. After a reload, library discovery returned one additional library. The root contained one selectable folder. Its ID matched the creation response and opening the child returned no subfolders or continuation. The operator chose the folder again. |
+| Final readback | After the Worker update in `26e5011`, all 15 functions were present and both job views returned six records. In the published form, the saved library and folder IDs still matched and both folder listings succeeded. All six work queues were empty and no job had an active lease. |
+| Boundaries | No source writes, new grants, role activation, copy submissions, job controls, historic log migration or live file transfers were part of this test. The browser only lists folders. An empty folder listing alone does not count documents. Existing reservations, version history and review decisions remain untouched. |
+
 ## Local verification
 
 | Check | Result |
