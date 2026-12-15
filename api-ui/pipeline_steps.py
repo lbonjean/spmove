@@ -47,9 +47,14 @@ def download(package):
     if trusted:
         block_items=download_check.candidates(scanned,resumed,blocks=True)
     projected={}
+    first_reads=set()
     if len(package.members)>1:
         validate_drive(source,package.state["sourcesite"],package.state["sourcedrive"])
     thread=local()
+    def read_buffered(child, reader, item):
+        if not hasattr(thread,"small"):
+            thread.small=bind(reader) if bind else reader
+        return download_check.read(child,thread.small,scanned[item],projected.get(item))
     def fetch(child):
         child.guard()
         state=child.state
@@ -62,15 +67,17 @@ def download(package):
         child.buffer={"remaining":download_check.ITEM_BUFFER,"payloads":{}}
         def revision_blob(index):
             return child.blobs.get_blob_client("content",child.job+"/"+child.job+f"-revision-{index}.dat")
+        # A first buffered read still has to publish both immutable records
+        # with create-only writes. A collision requires exact agreement.
+        if item in first_reads:
+            return read_buffered(child,reader,item)
         try:
             rows=child.saved("inventory.json")
         except ResourceNotFoundError:
             if item in paused and (item not in scanned or item in buffered or item in block_items):
                 raise TrialError("InvalidPackageStage")
             if item in buffered:
-                if not hasattr(thread,"small"):
-                    thread.small=bind(reader) if bind else reader
-                return download_check.read(child,thread.small,scanned[item],projected.get(item))
+                return read_buffered(child,reader,item)
             blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
             if item in block_items:
                 return download_check.read(child,reader,scanned[item],blocks=blocks)
@@ -161,6 +168,12 @@ def download(package):
                         and download_check.compare_version(hints[key],value)=="match"
                         for key,value in pilots.items())):
                     projected={key:value for key,value in hints.items() if key not in pilots}
+                    # The three controls ran the normal lookup and all returned
+                    # new, independently checked payloads. Never skip a probe
+                    # on a resumed read, a block transfer or an ordinary peer.
+                    if (vars(package).get("first_download") is True and trusted and not resumed and not paused
+                            and len(projected)>=128 and (not pressure or not pressure.low and not pressure.status)):
+                        first_reads=buffered.intersection(projected)
                     if listing:
                         listing.activate(chosen)
             if listing and not listing.active:
@@ -169,6 +182,11 @@ def download(package):
                 key=child.state["sourceitem"]
                 return pilots[key] if key in pilots else isolated(child)
             results=list(pool.map(remaining,package.members))
+            if first_reads:
+                # A quota pause can leave eligible children untouched. Count
+                # only attempted reads, once, on the ordinary stage save.
+                work["inventoryProbesAvoided"]=sum(key in first_reads and result is not None
+                    for key,result in zip(work["ids"],results,strict=True))
             if listing:
                 listing.clear()
             if (bind and projected and None in results and not interrupted
@@ -599,10 +617,10 @@ def blob_lanes(job,data,progress):
                    for row in progress["batch"]["documents"])):
         return 4
     # The package UUID is bound to the immutable assignment in the queue
-    # consumer. Its low bit gives a stable control group without extra writes.
-    if work["child"][-1] in "02468ace":
-        return 8 if data["admitted"]<=2 else 6
-    return 6 if data["admitted"]<=3 else 4
+    # consumer. Keep a six-lane control for the first two admissions.
+    if data["admitted"]<=2 and work["child"][-1] in "02468ace":
+        return 8
+    return 6
 
 
 def advance(job,data,save):
@@ -610,6 +628,7 @@ def advance(job,data,save):
     import selection_scope
     progress=selected(data["local"])
     work=progress["package"]
+    fresh=data.pop("newDownload",None) is True and set(work)=={"ids","child"}
     outcomes=progress["outcomes"]
     initial=outcomes[work["ids"][0]]["import"]
     state=work.setdefault("import",dict(initial,job=work["child"],phase="preparing"))
@@ -638,6 +657,15 @@ def advance(job,data,save):
     if step=="download":
         if state["phase"]!="preparing" or work.get("deferred") or state.get("importid"):
             raise TrialError("InvalidPackageStage")
+        if (fresh and job.state.get("sync")=="current" and not job.state.get("limited")
+                and not any(data.get(k) for k in ("downloadPauses","downloadFault","attempts","error","limited"))):
+            from import_clock import mail_group
+            if mail_group(progress):
+                # Consume the one-use hint under the package lease before any
+                # source read. Even a crash before the next save now resumes
+                # with the ordinary per-child inventory checks.
+                save(data)
+                package.first_download=True
         # A previous coordinator may have assigned this download without a
         # pooled reader budget. Keep it bounded during a rolling deployment.
         package.buffer_lanes=data.get("bufferLanes",2)

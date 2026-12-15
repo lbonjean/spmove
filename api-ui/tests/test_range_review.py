@@ -7,6 +7,7 @@ from uuid import uuid4
 import pipeline_parent as parent
 import pipeline_store as store
 import pipeline_worker as worker
+from staging_allocation import Admission
 
 
 class RangeReviewTests(TestCase):
@@ -128,3 +129,108 @@ class RangeReviewTests(TestCase):
         self.assertEqual(self.progress,{"sync":dict(rangeReviewed=self.data["key"])})
         self.job.checkpoint.assert_called_once_with(self.progress)
         send.assert_called_once_with(self.job.credential,self.job.job,delay=20)
+
+
+class MailReviewTests(TestCase):
+    def setUp(self):
+        self.job=SimpleNamespace(state=dict(sync="current",destdrive="drive"),
+                                 transfer_limits=dict(trustImport=True,upload=6),
+                                 defer_folders=True,observed_list_id=207,credential=object(),job=str(uuid4()),
+                                 checkpoint=Mock(),request=Mock())
+        self.progress={"sync":{}}
+        self.current=self.group(100,1000)
+        self.ready=self.group(400)
+        self.pending=[self.current,self.ready]
+        self.send=self.enterContext(patch.object(store,"send"))
+        self.now=self.enterContext(patch.object(parent,"time",return_value=1045))
+
+    def group(self,first,accepted=None):
+        ids=[str(i) for i in range(first,first+228)]
+        docs=[dict(id=k,path=k+".eml",versions=[dict(bytes=200)]) for k in ids]
+        state=dict(sync="current",versionmode="current",trustImport=True,phase="preparing")
+        work={"ids":ids,"import":state}
+        local=dict(package=work,batch=dict(documents=docs),outcomes={k:{"import":dict(state)} for k in ids})
+        data=dict(key=str(uuid4()),step="prepared",preparedAt=950,protectNumbers=True,local=local)
+        if accepted:
+            data.update(step="status",stagingOpened=True,submittedAt=accepted,due=accepted+82,firstStatusDelay=82)
+            work.update(firstNumber=first,folderReady=True)
+            state.update(phase="submitted",importid=str(uuid4()))
+        return data
+
+    def schedule(self,limit=6):
+        parent.schedule_range_review(self.job,self.progress,self.pending,limit,2)
+
+    def test_once_per_latest_ack_only_parent_id_no_status_or_capacity_change(self):
+        self.pending.append(self.group(700,1004))
+        before=deepcopy(self.pending)
+        self.schedule()
+        self.schedule()
+        self.pending.pop()
+        self.schedule()
+        self.job.checkpoint.assert_called_once_with(self.progress)
+        self.send.assert_called_once_with(self.job.credential,self.job.job,delay=27)
+        self.assertEqual(self.pending,before[:2])
+        self.assertEqual(self.progress,{"sync":dict(mailReviewAfter=1004,mailReviews=1)})
+        self.job.request.assert_not_called()
+
+    def test_next_lease_must_still_observe_the_entire_range(self):
+        self.schedule()
+        del self.job.observed_list_id
+        self.job.request.side_effect=[dict(id=str(uuid4())),dict(value=[dict(Id=326)])]
+        self.job.site="https://target.invalid"
+        self.assertFalse(Admission(self.job,self.pending).allow())
+        self.assertEqual(self.job.request.call_count,2)
+        self.assertEqual(self.ready["step"],"prepared")
+        self.assertTrue(self.job.defer_folders)
+
+    def test_current_incomplete_range_and_idle_capacity_required(self):
+        work=self.current["local"]["package"]
+        other=self.ready["local"]["package"]
+        for obj,change in ((self.job.state,dict(sync="history")),(self.job.state,dict(limited="quota")),
+                 (self.job.transfer_limits,dict(upload=1)),(self.job.transfer_limits,dict(trustImport=False)),
+                 (vars(self.job),dict(download_paused=True)),(vars(self.job),dict(destination_paused=True)),
+                 (vars(self.job),dict(observed_list_id=99)),(vars(self.job),dict(observed_list_id=327)),
+                 (vars(self.job),dict(defer_folders=False)),(vars(self.job),dict(observed_list_id=None)),
+                 (work,dict(firstNumber=0)),(work,dict(folderReady=False)),(work,dict(highestFirst=True)),
+                 (work["import"],dict(phase="dispatching")),(work["import"],dict(partial=True)),
+                 (work["import"],dict(importid="")),(self.current,dict(submittedAt=None)),
+                 (self.current,dict(protectNumbers=False)),(self.current,dict(polls=1)),
+                 (self.current,dict(overlapProbe=True)),(self.current,dict(rangeReview="direct")),
+                 (self.current,dict(firstStatusDelay=68)),(self.current,dict(due=1073)),
+                 (self.current,dict(stagingOpened=False)),(self.current,dict(attempts=1)),
+                 (self.current,dict(pollFault="HTTP500")),(self.current,dict(reservedPeer="other")),
+                 (self.ready,dict(limited=True)),(self.ready,dict(step="package")),
+                 (self.ready,dict(error="SharedBackoff")),(other,dict(parentPending=True)),
+                 (other,dict(deferred={"400":"reason"})),(other,dict(historyStaging=True)),
+                 (self.progress["sync"],dict(mailReviewAfter=1000))):
+            with self.subTest(field=change),patch.dict(obj,change):
+                self.schedule()
+        for extra in ([dict(step="import")],[dict(step="uncertain")],[dict(step="readback")]*2,
+                      [self.group(k,1000) for k in (700,1000,1300)]):
+            with patch.object(self,"pending",self.pending+extra):
+                self.schedule()
+        self.schedule(limit=1)
+        for instant in (1019,1066):
+            self.now.return_value=instant
+            self.schedule()
+        self.job.checkpoint.assert_not_called()
+        self.send.assert_not_called()
+
+    def test_checkpoint_failure_never_enqueues_and_missed_hint_does_not_repeat(self):
+        self.job.checkpoint.side_effect=RuntimeError("lease")
+        with self.assertRaises(RuntimeError):
+            self.schedule()
+        self.send.assert_not_called()
+        self.progress={"sync":{}}
+        self.job.checkpoint.side_effect=None
+        self.send.side_effect=parent.AzureError("unavailable")
+        self.schedule()
+        self.schedule()
+        self.send.assert_called_once()
+        self.assertEqual(self.current["due"],1082)
+
+    def test_slow_checkpoint_leaves_urgent_poll_to_the_existing_worker(self):
+        self.now.side_effect=[1045,1069]
+        self.schedule()
+        self.job.checkpoint.assert_called_once()
+        self.send.assert_not_called()

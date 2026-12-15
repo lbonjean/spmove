@@ -3,7 +3,7 @@ from copy import copy
 from time import time,monotonic
 from uuid import UUID
 
-from azure.core.exceptions import ResourceExistsError,ResourceNotFoundError
+from azure.core.exceptions import AzureError,ResourceExistsError,ResourceNotFoundError
 
 import library_package
 import job_gate
@@ -497,7 +497,14 @@ def initial(job,progress,group):
         local["package"]["preferredOrder"]=True
         if group.get("spacedOrder") is True and group["child"] in progress["sync"].get("spacingProbes",{}):
             local["package"]["spacedOrder"]=True
-    return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
+    data=dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
+    # Only a new assignment gets this hint. The coordinator creates its
+    # record conditionally and never adds the hint when reloading one.
+    if (job.state.get("sync")=="current" and 228<=len(rows)<=library_package.CURRENT_ITEMS
+            and vars(job).get("transfer_limits",{}).get("trustImport") is True
+            and set(local["package"])=={"ids","child"}):
+        data["newDownload"]=True
+    return data
 
 
 def check_preparation(job,pending,limit,started):
@@ -567,9 +574,25 @@ def schedule_probe(job,progress,pending):
 
 
 def schedule_range_review(job,progress,pending,limit,verify_limit):
-    """Revisit a held list range once when the other imports finished first."""
+    """Revisit a held list range once. Leave the service poll schedule alone."""
     data=next((d for d in pending if d["step"]=="status" and d.get("rangeReview")=="pending"),None)
-    if not data or data.get("polls")!=1:
+    if not data:
+        from staging_allocation import mail_review
+        cursor=progress["sync"]
+        latest=mail_review(job,pending,limit,verify_limit,time(),cursor.get("mailReviewAfter",0))
+        if latest:
+            cursor["mailReviewAfter"]=latest
+            cursor["mailReviews"]=cursor.get("mailReviews",0)+1
+            job.checkpoint(progress)
+            delay=latest+68-time()
+            if delay>0:
+                try:
+                    store.send(job.credential,job.job,delay=delay)
+                except AzureError:
+                    # This hint is optional. The ordinary poll and timer remain due.
+                    pass
+        return
+    if data.get("polls")!=1:
         return
     cursor=progress["sync"]
     limits=vars(job).get("transfer_limits",{})

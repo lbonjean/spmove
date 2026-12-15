@@ -25,7 +25,8 @@ class BlobLaneTests(TestCase):
         with patch.dict(self.work,child=self.work["child"][:-1]+"2"):
             self.assertEqual(lanes(),8)
         for obj,change in ((self.job.state,dict(sync="history")),(self.job.state,dict(limited="quota")),
-                           (self.data,dict(attempts=1)),(self.data,dict(admitted=4)),(self.data,dict(admitted=0)),
+                           (self.data,dict(attempts=1)),(self.data,dict(admitted=6)),(self.data,dict(admitted=0)),
+                           (self.data,dict(admitted=True)),(self.data,dict(admitted=5.0)),
                            (self.data,dict(stagingOpened=False)),(self.data,dict(protectNumbers=False)),
                            (self.data,dict(pressurestage="import")),(self.data,dict(downloadFault="HTTP429")),
                            (self.state,dict(trustImport=False)),(self.state,dict(versionmode="history")),
@@ -41,7 +42,7 @@ class BlobLaneTests(TestCase):
         self.assertEqual(lanes(),4)
 
     def test_first_five_azure_transfers_use_stable_groups_without_increasing_graph_capacity(self):
-        for last,expected in (("2",[8,8,6,6,6,4]),("d",[6,6,6,4,4,4])):
+        for last,expected in (("2",[8,8,6,6,6,4]),("d",[6,6,6,6,6,4])):
             with patch.dict(self.work,child=self.work["child"][:-1]+last):
                 for position,desired in enumerate(expected,1):
                     with patch.dict(self.data,admitted=position):
@@ -49,6 +50,10 @@ class BlobLaneTests(TestCase):
                         with patch.dict(self.data,attempts=1):
                             self.assertEqual(blob_lanes(self.job,self.data,self.local),4)
                         with patch.dict(self.job.state,limited="quota"):
+                            self.assertEqual(blob_lanes(self.job,self.data,self.local),4)
+                        with patch.dict(self.data,pressurestage="download"):
+                            self.assertEqual(blob_lanes(self.job,self.data,self.local),4)
+                        with patch.dict(self.work,pausedReads=True):
                             self.assertEqual(blob_lanes(self.job,self.data,self.local),4)
 
     def test_revision_and_live_pressure_rechecked_before_snapshot_transfers(self):
