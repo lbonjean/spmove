@@ -662,10 +662,26 @@ class Trial:
         if item is None and not recovering:
             item = staged_by_name(self,intent)
         self.used_listing = item is not None
+        section=False
         if item is None:
-            item = self.request("destination-item", GRAPH + "/drives/" + segment(intent["driveId"]) +
-                            "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
-                            "?$select=id,eTag,cTag,size,sharepointIds,file")
+            url = (GRAPH + "/drives/" + segment(intent["driveId"]) + "/items/" +
+                   segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
+                   "?$select=id,eTag,cTag,size,sharepointIds,file")
+            section=(not recovering and vars(self).get("section_versions") is True
+                     and vars(self).get("confirmed_current_import") is True
+                     and self.state.get("trustImport") is True and self.state.get("versionmode")=="current"
+                     and self.state.get("sync")=="current" and intent["name"].casefold().endswith(".one"))
+            if section:
+                # The ordinary staging GET remains authoritative. Never persist
+                # expanded data, response links, labels, identities or authors.
+                try:
+                    item = self.request("destination-item", url+"&$expand=versions")
+                except TrialError as error:
+                    if error.code not in ("HTTP400","HTTP403","HTTP405","HTTP501"):
+                        raise
+                    section=False
+            if not section:
+                item = self.request("destination-item",url)
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
             raise TrialError("DestinationIdentityMismatch")
         if self.state.get("trustImport") is True:
@@ -686,6 +702,9 @@ class Trial:
                 elif actual != expected:
                     fields.append("bytes")
                     extra["stagedbytes"] = str(actual)
+                    if section and valid_tag:
+                        from section_lock import initial_revision_sizes
+                        extra.update(initial_revision_sizes(item))
                 save("mismatch",fields=",".join(fields),differences=str(len(fields)),**extra)
                 return
             save("verified",assurance="metadata",stagedid=item["id"],destinationetag=item["eTag"],differences="0")

@@ -173,6 +173,9 @@ def readers(package, source, buffered, scanned):
         bounded = BufferedReader(reader, host, allowed, listing, paused)
         readers.append(bounded)
         return bounded
+    def defer_group(results,hints,projected):
+        from mail_pause import defer_group as defer
+        return defer(package,scanned,allowed,results,hints,projected)
     def received_before_refusal():
         # Invocation-local only. First publish the shared pause in retry(),
         # then consider the private buffer under this same package lease.
@@ -184,6 +187,7 @@ def readers(package, source, buffered, scanned):
                 and not work.get("pausedMailWrite") and len(allowed)==len(package.members)):
             pressure.received_mail=(package,scanned,allowed)
     bind.listing = listing
+    bind.defer_group = defer_group
     bind.received_before_refusal = received_before_refusal
     try:
         yield bind
@@ -194,7 +198,12 @@ def readers(package, source, buffered, scanned):
             retain(package,scanned,allowed)
         raise
     else:
-        work.pop("pausedMail",None)
+        # A second advisory can stop a fresh listing before the first
+        # buffered read. Keep the same immutable receipt for that case.
+        untouched=(paused and len(paused)==work.get("softMailPause")==work.get("pausedMailWrite")
+                   and getattr(source.pressure,"advisory_until",0))
+        if paused is not None and not untouched:
+            work.pop("pausedMail",None)
     finally:
         listing.clear()
         totals = Counter(package.progress["package"].get("transfers", {}))
