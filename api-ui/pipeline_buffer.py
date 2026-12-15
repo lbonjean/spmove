@@ -766,8 +766,8 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
                     if delay>68 and (not mixed or mail_group(current["local"],timing_only=True)):
                         # Older workers can still apply the longer 95s delay.
                         current["laterMailPoll"]=True
-                        if delay==82:
-                            current["mailPollDelay"]=82
+                        if delay in (74,82):
+                            current["mailPollDelay"]=delay
                 if (keep_flow and used==1 and limit>=2 and verify_limit==MAX_VERIFY
                         and waiting in (MAX_VERIFY,MAX_VERIFY+1)
                         and any(d is not data and d["step"]=="prepared" for d in pending)):
