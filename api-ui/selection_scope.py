@@ -234,8 +234,7 @@ def bind_child(job, row: dict, state: dict) -> None:
 
 def child(job, state: dict, *, row=None, current=None, decoded=False) -> None:
     """Validate a private import against the parent and its original member."""
-    if any(state.get(k) != job.state.get(k) for k in destination_location.BINDING):
-        raise ImportFailure("DestinationFolderChanged")
+    destination_location.check_import(job.state, state)
     if not selected(job.state):
         if selected(state) or "scopeitem" in state or row and "scopeproof" in row:
             raise ImportFailure("InvalidSelection")
@@ -266,6 +265,7 @@ def current_members(job, states) -> None:
 
 
 def publication(job, state, row) -> None:
+    destination_location.check_import(job.state, state)
     if selected(job.state):
         # The owner validates all choices per delivery. Use a fresh reader for
         # this item and its entire ancestry, even on a parallel publication lane.
@@ -275,6 +275,12 @@ def publication(job, state, row) -> None:
 
 def inline(job, progress: dict, reviewed=None) -> None:
     """Reconstruct the exact assignment from the reviewed page or the active direct batch."""
+    if "destfolder" in job.state:
+        package = progress["package"]
+        if "import" in package:
+            destination_location.check_import(job.state, package["import"])
+        for key in package["ids"]:
+            destination_location.check_import(job.state, progress["outcomes"][key].get("import"))
     if not selected(job.state):
         return
     try:
@@ -293,7 +299,11 @@ def assignment(job, data: dict, parent=None) -> None:
     """The package has its own lease. Its approval remains with the active parent."""
     local = data["local"]
     rows = local["batch"]["documents"]
+    if "import" in local["package"]:
+        destination_location.check_import(job.state, local["package"]["import"])
     if "destfolder" in job.state:
+        for outcome in local["outcomes"].values():
+            destination_location.check_import(job.state, outcome.get("import"))
         folders = local.get("folders", {})
         if "" in folders and folders[""].get("id") != job.state["destfolder"]:
             raise ImportFailure("DestinationFolderChanged")

@@ -7,6 +7,7 @@ from document_import import DocumentImport, ImportFailure
 from copy_timing import timed
 import job_gate
 import selection_scope
+import destination_location
 
 
 def import_context(state):
@@ -23,6 +24,7 @@ def import_context(state):
 def advance(job, progress, outcome, initial, factory=None):
     from job_worker import cleanup
     state = outcome.setdefault("import", initial)
+    destination_location.check_import(job.state, state)
     outcome["child"] = state["job"]
 
     def save(phase, **fields):

@@ -47,7 +47,7 @@ class DirectReadTests(TestCase):
         progress=dict(batch={"documents":docs},package=package,
                       outcomes={k:{"import":{"phase":"preparing","job":str(uuid4())}} for k in keys})
         with patch("library_document.advance",side_effect=failed.exception):
-            library_package.advance(Mock(),progress)
+            library_package.advance(Mock(state={}),progress)
         self.assertEqual(progress["outcomes"],{"2":{}})
         self.assertEqual(docs[2]["workid"],"2/individual")
         self.assertEqual(docs[0]["workid"],"0/regroup")

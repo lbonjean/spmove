@@ -59,6 +59,18 @@ def binding(state: dict) -> dict:
     return {}
 
 
+def check_import(parent: dict, member: dict) -> None:
+    """Check both the package's saved request and every member against the parent."""
+    from document_import import ImportFailure
+    if not isinstance(member, dict):
+        raise ImportFailure("DestinationFolderChanged")
+    if not ("destfolder" in parent or "destpath" in parent or "destfolder" in member or "destpath" in member):
+        return
+    if any(not parent.get(field) or parent[field] != member.get(field)
+           for field in ("desttenant", "destsite", "destdrive", *BINDING)):
+        raise ImportFailure("DestinationFolderChanged")
+
+
 def item_base(drive: str, target: dict | None) -> str:
     base = GRAPH + "/drives/" + segment(drive)
     return base + ("/items/" + segment(target["id"]) if target else "/root")

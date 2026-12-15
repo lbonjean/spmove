@@ -208,6 +208,14 @@ class PipelineTests(TestCase):
         self.assertEqual(member["destpath"],"Team%20A")
         with patch.dict(member,destfolder="other"):
             self.assertFalse(worker.bound(self.job,data,data["key"]))
+        work=data["local"]["package"]
+        anchored=dict(member,job=work["child"],phase="preparing")
+        with patch.dict(work,{"import":anchored}):
+            self.assertTrue(worker.bound(self.job,data,data["key"]))
+            with patch.dict(anchored,destpath="Another%20folder"):
+                self.assertFalse(worker.bound(self.job,data,data["key"]))
+            with patch.dict(anchored,destdrive="elsewhere"):
+                self.assertFalse(worker.bound(self.job,data,data["key"]))
         with patch.dict(data["local"]["folders"][""],id="root"):
             self.assertFalse(worker.bound(self.job,data,data["key"]))
 

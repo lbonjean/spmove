@@ -38,7 +38,7 @@ def current_assignment(job, data: dict, progress: dict) -> bool:
     groups = [g for g in progress.get("pipeline", []) if g["child"] == data["key"]]
     if len(groups) != 1 or not selection_valid(data["local"], groups[0]["ids"]):
         return False
-    if selection_scope.selected(job.state):
+    if selection_scope.selected(job.state) or "destfolder" in job.state:
         selection_scope.assignment(job,data,progress)
     local = data["local"]
     work = local["package"]
@@ -48,7 +48,7 @@ def current_assignment(job, data: dict, progress: dict) -> bool:
         if (service.get("job") != data["key"] or service.get("parent") != job.job
                 or any(service.get(field) != initial.get(field) for field in
                        ("site", "sourcetenant", "desttenant", "sourceclient", "destclient", "sourcedrive",
-                        "destdrive", "sourcesite", "destsite", "sourceitem", "sourceetag", "submitter",
+                        "destdrive", "destfolder", "destpath", "sourcesite", "destsite", "sourceitem", "sourceetag", "submitter",
                         "versionmode", "sync", "package", "trustImport"))):
             return False
     rows = {r["id"]: r for r in progress["batch"]["documents"]}

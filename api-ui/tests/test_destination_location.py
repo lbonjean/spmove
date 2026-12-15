@@ -177,6 +177,89 @@ class LocationWorker(TestCase):
         with self.assertRaisesRegex(ImportFailure,"DestinationFolderChanged"):
             self.job.progress()
 
+    def test_detached_inline_import_and_publication_are_rejected_before_io(self):
+        member=dict(self.job.state,job=str(uuid4()))
+        package=dict(ids=["doc"],child=str(uuid4()))
+        progress=dict(package=package,outcomes={"doc":{"import":member}})
+        selection_scope.inline(self.job,progress)
+        for key in ("destdrive","destsite","desttenant","destfolder","destpath"):
+            with patch.dict(member,{key:"different"}):
+                with self.assertRaisesRegex(ImportFailure,"DestinationFolderChanged"):
+                    selection_scope.inline(self.job,progress)
+                with self.assertRaisesRegex(ImportFailure,"DestinationFolderChanged"):
+                    selection_scope.publication(self.job,member,{"id":"doc"})
+        with patch.dict(package,{"import":dict(member,destfolder="different")}):
+            with self.assertRaisesRegex(ImportFailure,"DestinationFolderChanged"):
+                selection_scope.inline(self.job,progress)
+        self.job.request.assert_not_called()
+
+    def test_preview_copy_resumes_verified_import_and_publishes_only_below_the_approved_folder(self):
+        state=dict(self.state,versionmode="history")
+        del state["sync"]
+        source=Mock()
+        source.metadata.return_value={"eTag":"src-tag"}
+        leaf="Notes #1.txt"
+        versions=[dict(label="2.0",bytes=8),dict(label="1.0",bytes=6)]
+        document=dict(id="file",path="Nested/"+leaf,etag="src-tag",versions=versions)
+        frozen=dict(documents=[document],folders=[dict(id="dir",path="Nested",etag="src-tag",shell=True)])
+        self.job.report("library-inventory.json",frozen)
+        nested=item("sub","p","Nested",folder=True,drive="dst")
+        guid=str(uuid4())
+        staged=item("f","stage",leaf,drive="dst",eTag="verified",sharepointIds=dict(listItemUniqueId=guid))
+        moved=dict(staged,eTag="published",parentReference=dict(id="sub",driveId="dst"))
+        moves=[]
+        def graph(op,url,*body,**opts):
+            if op=="destination-folder":
+                return nested if "Group%20%231/Nested?" in url else FOLDER
+            if op=="destination-path":
+                self.assertIn("/drives/dst/items/p",url)
+                if "/items/p?" in url:
+                    return FOLDER
+                if "/items/p:/Nested?" in url:
+                    return nested
+                self.assertIn("/items/p:/Nested/Notes%20%231.txt?",url)
+                if not moves:
+                    raise ImportFailure("HTTP404")
+                return moved
+            if op=="read-staged-file":
+                return staged
+            if op=="publish-new-file":
+                self.assertIn("/items/f?@microsoft.graph.conflictBehavior=fail",url)
+                self.assertEqual(opts,dict(method="PATCH",etag="verified"))
+                moves.append(body[0])
+                return moved
+            if op=="staging-folder-etag":
+                return {"eTag":"folder-tag"}
+            if op=="staging-folder-contents":
+                return {"value":[{"id":"keep"}]}
+            raise AssertionError(op)
+        def delivery(phase):
+            worker=LibraryJob(dict(state,phase=phase),self.job.blobs,Mock())
+            worker.request=Mock(side_effect=graph)
+            worker.settings=Mock(return_value=settings())
+            worker.source=Mock(return_value=source)
+            worker.revalidate=Mock(return_value=True)
+            result=Mock()
+            with patch("folder_metadata.schema",return_value={}):
+                worker.step(result)
+            return result.call_args
+        self.assertEqual(delivery("requested").args,("preparing",))
+        self.assertFalse(moves)
+        progress=self.job.progress()
+        child_id=progress["outcomes"]["file"]["child"]
+        control=self.job.blobs.get_container_client("spmove-job-"+child_id)
+        child_state=job_control.control_state(control.metadata)
+        self.assertEqual(location.from_state(child_state),TARGET)
+        child=DocumentImport(child_state,self.job.blobs,Mock())
+        child.report("intent.json",dict(folderId="stage",name=leaf,target=dict(fileId=guid)))
+        control.metadata=job_control.control_record(dict(child_state,phase="verified",destinationetag="verified"))
+        final=delivery("preparing")
+        self.assertEqual(final.args,("completed",))
+        self.assertEqual(final.kwargs["created"],"1")
+        self.assertEqual(final.kwargs["writtenbytes"],"14")
+        self.assertEqual(moves,[dict(parentReference=dict(id="sub"),name=leaf)])
+        self.assertIn(b"published",self.job.baseline_blob(document,"history").download_blob().readall())
+
     def test_location_separates_baselines_history_and_delta_but_not_the_library_lock(self):
         root={k:v for k,v in self.state.items() if k not in META}
         jobs=[self.job,LibraryJob(root,self.job.blobs,Mock()),
