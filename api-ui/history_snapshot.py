@@ -1,11 +1,11 @@
 """Use fresh folder listings to bracket history reads for dense folders."""
 from collections import defaultdict
 
-from dispatch_check import folder_items
+from dispatch_check import PAGE_SIZE, folder_items
 from source_inventory import GRAPH, segment
 
 
-def observe(reader, drive, hints, events):
+def observe(reader, drive, hints, events, *, parent_count=None):
     """Hints select candidates only. Return no fields from the response itself."""
     groups = defaultdict(dict)
     for key, hint in hints.items():
@@ -17,6 +17,13 @@ def observe(reader, drive, hints, events):
         limit = min(8 - stats["requests"], len(candidates) // 16)
         if not limit:
             break
+        # Only the largest group can bring its normal parent read forward.
+        # A count can rule out a listing, never confirm a single identity.
+        if parent_count is not None and limit >= 4:
+            count = parent_count(reader, parent)
+            parent_count = None
+            if type(count) is int and count > PAGE_SIZE * limit:
+                continue
         fresh = folder_items(reader, drive, parent, candidates, limit, stats,
                              "id,name,parentReference,eTag,file,folder,package,remoteItem,size")
         for key, item in fresh.items():
