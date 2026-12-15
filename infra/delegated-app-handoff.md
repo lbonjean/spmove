@@ -69,7 +69,7 @@ In the destination tenant, open **Enterprise applications** and select the clien
 | App role | SWA roles | Access |
 | --- | --- | --- |
 | `Operator` | `spmoveoperator` | Submit and manage personal jobs |
-| `Administrator` | `spmoveoperator`, `spmoveadministrator` | Personal jobs plus installation-wide summaries, stop and archive controls |
+| `Administrator` | `spmoveoperator`, `spmoveadministrator` | Personal jobs plus all installation job details, file logs, stop and archive controls |
 | Neither | None for this application | No API access |
 
 Keep a roleless test user for rejection checks. Remove assignments through the same enterprise application. Review direct and group membership, then require a fresh sign-in to test revocation. Existing sessions can remain valid until assignments refresh. Invitations confer no privileges.
@@ -87,6 +87,8 @@ Keep a roleless test user for rejection checks. Remove assignments through the s
 4. Publish the frontend. The [SWA provider](https://learn.microsoft.com/en-us/azure/static-web-apps/authentication-custom) uses the destination app client ID and the dedicated SWA identity client ID. The [SWA user ID](https://learn.microsoft.com/en-us/azure/static-web-apps/user-information) identifies a website account. The destination tenant and [immutable Entra object ID](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference) identify the job owner, even after a username change. Microsoft's [role assignment tutorial](https://learn.microsoft.com/en-us/azure/static-web-apps/assign-roles-microsoft-graph) labels function-based role management as preview. Verify the internal callback and denial of direct calls in the approved installation.
 5. Test two operators, an administrator and a roleless user. Verify account switching and assignment removal after fresh sign-in. Exercise each delegated sign-in and the first site checks that acquire Graph access through silent renewal. Open another selection page when selection is approved. The [MSAL cache](https://learn.microsoft.com/en-us/entra/msal/python/advanced/msal-python-token-cache-serialization) stays in the same private per-owner, per-side blob. Renewal preserves the active browsing session and a new sign-in invalidates its old page handles.
 6. Only enable job actions and selection after the relevant [acceptance checks](README.md#verify-the-approved-test-installation) and reconciliation. Keep compatible consumers available during rollback to finish accepted decisions. Reintroducing the old reference alone cannot restore the old login flow.
+
+Verify the [file log permissions](README.md#file-log-access) without assigning users any storage roles. The administrator sees other submitters' logs but cannot pause or resume their jobs, adjust their transfer settings or use their delegated sessions.
 
 ## Source administrator, only for source setup or a changed hostname
 

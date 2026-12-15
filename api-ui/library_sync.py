@@ -377,7 +377,6 @@ def report(save, progress, phase="preparing", **extra):
         if issue:=failure_index.package_summary(cursor,results):
             extra["packageissue"]=issue
         cursor["issue"] = ",".join(safe) or "Other"
-    checks = ",".join(f"{key}={value}" for key,value in sorted(cursor.get("stagechecks",{}).items()))
     if cursor.get("lastimporterror"):
         extra["lastimporterror"] = cursor["lastimporterror"]
     extra.setdefault("pipelinestages","")
@@ -388,7 +387,7 @@ def report(save, progress, phase="preparing", **extra):
     if held:=pipeline_buffer.withheld(cursor):
         extra["withheldfiles"]=str(sum(r["count"] for r in held))
         extra["withheldslots"]=str(len(held))
-    save(phase,stage="sync",notebookfailed=failure_index.count(progress,totals["failed"]),stagechecks=checks,timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
+    save(phase,stage="sync",notebookfailed=failure_index.count(progress,totals["failed"]),timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
          pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
          issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
          fieldwarnings=str(cursor.get("fieldwarnings",0)+field_warnings(progress["warnings"])),

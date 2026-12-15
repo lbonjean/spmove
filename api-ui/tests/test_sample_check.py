@@ -102,22 +102,13 @@ class SamplingTests(TestCase):
         self.prepare()
         self.assertFalse(any(m.metadata_only for m in self.package.members))
 
-    def test_review_only_for_fully_recovered_draw_and_invalidated_on_next_stop(self):
+    def test_legacy_sample_note_never_reopens_a_disabled_draw(self):
+        import json
         import pipeline_store as store
-        group=str(uuid4())
-        state=dict(job=str(uuid4()),parent=self.job.job,package=group,phase="verified",sampled=True)
-        result={"import":state,"sampled":True,"outcome":"created","priorreason":"UnstableStagingRead"}
-        progress=dict(sync=dict(sampledstopped="yes"),outcomes=dict(file=result))
-        prior=dict(state,phase="failed",error="UnstableStagingRead")
-        work=dict(package=dict(ids=["file"],sample=[0],sampleFailure=True),outcomes={"file":{"import":prior}})
-        store.record(self.job.blobs,self.job.job,group).upload_blob(store.encoded(dict(local=work)))
         sample_check.stop(self.job)
-        with self.assertRaises(ImportFailure):
-            sample_check.review_recovery(self.job,progress)
-        result.update(stagecheck="verified")
-        sample_check.review_recovery(self.job,progress)
-        self.assertFalse(sample_check.disabled(self.job))
-        sample_check.stop(self.job)
+        marker = store.shared(self.job,"sample-failure").download_blob()
+        legacy = dict(verified=True,job=self.job.job,etag=marker.properties.etag)
+        store.shared(self.job,"sample-review").upload_blob(json.dumps(legacy).encode())
         self.assertTrue(sample_check.disabled(self.job))
 
     @patch("library_package.verify_member",return_value=dict(phase="verified"))

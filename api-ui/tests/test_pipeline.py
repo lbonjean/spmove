@@ -1861,34 +1861,40 @@ class PipelineTests(TestCase):
         self.assertEqual(pending[0]["step"],"prepared")
 
     @patch.object(store,"send")
-    @patch("staging_recheck.recover_idle",return_value=None)
-    def test_idle_capacity_never_reopens_a_failed_document(self,recover,send):
+    def test_idle_capacity_never_reopens_a_failed_document(self,send):
         self.group()
+        row = dict(id="closed",path="closed.txt",workid="0/closed",etag="original",versions=[dict(bytes=44)])
+        failed = dict(outcome="failed",reason="UnstableStagingRead")
+        self.rows.append(row)
+        self.progress["outcomes"][row["id"]] = dict(failed)
+        def remains_closed():
+            self.assertEqual(self.progress["outcomes"][row["id"]],failed)
+            self.assertFalse(any(row["id"] in group["ids"] for group in self.progress["pipeline"]))
         parent.reconcile(self.job,self.progress,self.save)
-        recover.reset_mock()
+        remains_closed()
         for group in self.progress["pipeline"]:
             blob=store.record(self.blobs,self.uid,group["child"])
             data=store.read(blob)
             data.update(step="verify",due=10**11)
             blob.upload_blob(store.encoded(data),overwrite=True)
         parent.reconcile(self.job,self.progress,self.save)
-        recover.assert_not_called()
+        remains_closed()
         data["step"]="status"
         blob.upload_blob(store.encoded(data),overwrite=True)
         with patch.object(store,"deadline",return_value=10**11):
             parent.reconcile(self.job,self.progress,self.save)
-        recover.assert_not_called()
+        remains_closed()
         with patch.object(store,"deadline",return_value=1):
             parent.reconcile(self.job,self.progress,self.save)
         # After backoff one active verifier fills the reduced window.
-        recover.assert_not_called()
+        remains_closed()
         for group in self.progress["pipeline"]:
             blob=store.record(self.blobs,self.uid,group["child"])
             data=store.read(blob)
             data["step"]="status"
             blob.upload_blob(store.encoded(data),overwrite=True)
         parent.reconcile(self.job,self.progress,self.save)
-        recover.assert_not_called()
+        remains_closed()
 
     def test_mixed_initial_downloads_reserve_last_slot_for_an_ordinary_batch(self):
         for row in self.rows[:2]:
@@ -3538,7 +3544,6 @@ class LegacySplitTests(TestCase):
         self.assertEqual(store.read(self.blob)["step"],"fallback")
 
     def test_reject_ambiguous_dispatch_or_stale_assignment(self):
-        from legacy_download import recover
         for target,change in ((self.data,dict(step="import")),(self.data,dict(error="HTTP429")),
                               (self.data["local"]["package"]["import"],dict(importid="accepted")),
                               (self.data["local"]["outcomes"]["3"],dict(publishing=True)),
@@ -3546,7 +3551,8 @@ class LegacySplitTests(TestCase):
             with patch.dict(target,change):
                 self.progress["batch"].pop("checkedfallback",None)
                 self.blob.upload_blob(store.encoded(self.data),overwrite=True)
-                recover(self.job,self.progress)
+                self.assertFalse(parent.refill(self.job,self.progress))
+                self.assertEqual(self.progress["pipeline"],[])
                 self.assertTrue(all(r["serial"] for r in self.rows))
 
 
