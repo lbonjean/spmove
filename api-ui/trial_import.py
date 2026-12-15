@@ -694,7 +694,8 @@ class Trial:
                 # The ordinary staging GET remains authoritative. Never persist
                 # expanded data, response links, labels, identities or authors.
                 try:
-                    item = self.request("destination-item", url+"&$expand=versions")
+                    from section_lock import SECTION_FIELDS
+                    item = self.request("destination-item", url+SECTION_FIELDS)
                 except TrialError as error:
                     if error.code not in ("HTTP400","HTTP403","HTTP405","HTTP501"):
                         raise
@@ -722,8 +723,9 @@ class Trial:
                     fields.append("bytes")
                     extra["stagedbytes"] = str(actual)
                     if section and valid_tag:
-                        from section_lock import initial_revision_sizes
-                        extra.update(initial_revision_sizes(item))
+                        from section_lock import bound_section, initial_revision_sizes
+                        if bound_section(item,intent["driveId"],intent["folderId"]):
+                            extra.update(initial_revision_sizes(item))
                 save("mismatch",fields=",".join(fields),differences=str(len(fields)),**extra)
                 return
             save("verified",assurance="metadata",stagedid=item["id"],destinationetag=item["eTag"],differences="0")

@@ -129,7 +129,7 @@ class SectionTests(TestCase):
             self.assertEqual(records[-1]["local"]["package"]["import"]["phase"],"imported")
             self.assertEqual(operation,"observe-section-size")
             self.assertTrue(url.startswith("https://graph.microsoft.com/v1.0/drives/dst/items/private:/section.ONE?$select="))
-            self.assertNotIn("expand",url)
+            self.assertIn("&$expand=versions",url)
             self.assertNotIn("content",url)
             clock.return_value=42
             return self.early
@@ -151,6 +151,26 @@ class SectionTests(TestCase):
             saved.assert_called_once_with("intent.json")
         self.job.request.assert_not_called()
         self.assertFalse(self.moves)
+
+    def test_only_one_complete_matching_initial_revision_supplies_early_evidence(self):
+        self.new_section()
+        version=dict(id="1.0",size=200,**{"@microsoft.graph.downloadUrl":"secret"})
+        for change,expected in (({},200),({"versions@odata.nextLink":"secret"},None),
+                                (dict(versions=[dict(version,size=201)]),None),
+                                (dict(versions=[dict(version,id="0.1")]),None),
+                                (dict(versions=[version,dict(version,id="0.9")]),None)):
+            item=dict(self.early,size=200,versions=[version])
+            item.update(change)
+            with self.subTest(expected=expected),patch("library_package.Package.request",return_value=self.log), \
+                    patch.object(Trial,"saved",return_value=self.intent),patch("pipeline_steps.time",return_value=40), \
+                    patch.object(Trial,"request",return_value=item) as read:
+                data=deepcopy(self.data)
+                self.assertEqual(steps.advance(self.job,data,Mock()),("readback",330))
+                read.assert_called_once()
+                self.assertEqual(data["serviceReport"].get("firstSectionV1Bytes"),expected)
+                self.assertNotIn("secret",repr(data))
+                self.assertEqual(data["local"]["package"]["import"]["phase"],"imported")
+                self.assertFalse(self.moves)
 
     def test_section_sample_skips_pauses_stale_identities_and_incomplete_service_evidence(self):
         self.new_section()
