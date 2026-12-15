@@ -94,6 +94,14 @@ resource pipelineQueues 'Microsoft.Storage/storageAccounts/queueServices/queues@
   parent: queues
   name: 'copy-${stage}'
 }]
+module fileLog 'modules/file-log.bicep' = {
+  name: 'file-log'
+  params: {
+    storageAccountName: storage.name
+    workerIdentityName: identity.name
+    deployRbac: deployRbac
+  }
+}
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
   name: 'kv-${trial}'
   location: location
@@ -222,7 +230,7 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
     }
   }
   // Secret references use versionless URI strings, so their creation dependency is explicit.
-  dependsOn: [monitoring, endpoints, containers, assignments, secret, destinationSecret]
+  dependsOn: [monitoring, endpoints, containers, fileLog, assignments, secret, destinationSecret]
 }
 resource swa 'Microsoft.Web/staticSites@2024-04-01' = {
   name: 'swa-${trial}'

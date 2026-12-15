@@ -2,9 +2,12 @@
 #    uv pip compile api-ui/requirements.in --python-version 3.12 --python-platform x86_64-manylinux_2_28 --output-file api-ui/requirements.txt --no-emit-index-url
 azure-core==1.41.0
     # via
+    #   azure-data-tables
     #   azure-identity
     #   azure-storage-blob
     #   azure-storage-queue
+azure-data-tables==12.7.0
+    # via -r api-ui/requirements.in
 azure-functions==1.26.0
     # via -r api-ui/requirements.in
 azure-identity==1.27.1
@@ -28,9 +31,12 @@ cryptography==51.0.1
     #   msal
     #   pyjwt
 idna==3.21
-    # via requests
+    # via
+    #   requests
+    #   yarl
 isodate==0.7.2
     # via
+    #   azure-data-tables
     #   azure-storage-blob
     #   azure-storage-queue
 markupsafe==3.0.4
@@ -42,6 +48,10 @@ msal==1.40.0
     #   msal-extensions
 msal-extensions==1.3.1
     # via azure-identity
+multidict==7.2.1
+    # via yarl
+propcache==0.5.4
+    # via yarl
 pycparser==3.12
     # via cffi
 pyjwt==2.15.1
@@ -53,6 +63,7 @@ requests==2.34.2
 typing-extensions==4.16.0
     # via
     #   azure-core
+    #   azure-data-tables
     #   azure-identity
     #   azure-storage-blob
     #   azure-storage-queue
@@ -60,3 +71,5 @@ urllib3==2.8.0
     # via requests
 werkzeug==3.1.9
     # via azure-functions
+yarl==1.25.1
+    # via azure-data-tables
