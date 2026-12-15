@@ -27,6 +27,15 @@ The two scoped previews with and without the legacy reference targeted only the 
 
 The [parent index tests](../../../api-ui/tests/test_job_overview.py) use 121 parent jobs plus either one or 500,000 synthetic child records. Each first page in the personal and administrative views used two index pages, three blob reads and one policy read. Neither view traversed the child records. For healthy and legacy jobs, the [file log timer test](../../../api-ui/tests/test_file_log.py) read two index pages with no separate parent, progress or Table calls. It also covers partition rotation, a lost batch acknowledgement and a package result arriving after the parent summary.
 
+### Local storage and concurrency checks
+
+The packaged Python 3.12 Worker and the actual Azure Blob and Table clients ran against [Azurite](https://learn.microsoft.com/en-us/azure/storage/common/storage-install-azurite) 3.35.0 using synthetic jobs, loopback endpoints and in-memory storage. The test used the Blob service API version `2024-11-04`. The Azure installation, tenant roles and current copy were untouched.
+
+- The first table transaction committed and then the test discarded its response. The next timer run replayed 100 rows and wrote the remaining 21. A further idle run made no new transaction. Both authorized users saw 121 unique rows across pages of 50, 50 and 21. Earlier jobs had no rows. The original parent and copy checkpoint retained their ETags.
+- The owner paused twice with the same request key. The Worker settled the pause and retained its destination claim. The API rejected a stale resume. A fresh resume succeeded. An administrator stopped the job, the Worker released its claim and archive and restore left it stopped.
+- Six pairs of concurrent pause and stop requests used the same starting revision and reached the conditional write together. Each pair produced one accepted decision and one stale request. Where the pause won, a new stop at the current revision settled normally. Each accepted action had one audit record.
+- A second operator could not read the file log or pause the job. A fresh simulated role assignment removed administrative access from an existing session. Removing the remaining role then blocked the personal view. These checks cover application authorization and storage semantics. Live identity federation, Azure data-plane permissions and SharePoint settlement still need the acceptance steps below.
+
 ### Local overhead measurement
 
 One in-memory run used 120 parents and 500,000 synthetic child records. A 25-job administrator page took a median 4.77 ms and a 95th percentile of 5.90 ms over 100 refreshes. The copy comparison used 384 blocks of 256 KiB (96 MiB total), the real encryption and transport checksum code, an in-memory sink and one concurrent administrator page refresh per measured pass. After warm-up, twelve runs per condition alternated in baseline, refresh, refresh, baseline order.
