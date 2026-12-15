@@ -204,7 +204,7 @@ The SWA SHALL let the submitting operator choose independent limits for concurre
 
 ### Requirement: Explicit current-only spot checks
 
-The job owner MAY opt into random SHA-256 spot checks for new current-only files following a successful SharePoint import. The default SHALL remain full verification. For each import package the worker SHALL draw one member at random per started group of 100 before verification, persist the draw and run full checks on these members first. Partial, unacknowledged, historical and replacement imports SHALL require full checks.
+The job owner MAY opt into random SHA-256 spot checks for new current-only files following a successful SharePoint import. When neither trust nor sampling is selected, the Worker SHALL perform full verification. For each import package the worker SHALL draw one member at random per started group of 100 before verification, persist the draw and run full checks on these members first. Partial, unacknowledged, historical and replacement imports SHALL require full checks.
 
 #### Scenario: A package contains OneNote components
 - **WHEN** a current-only package contains OneNote sections, indices or temporary components
@@ -369,7 +369,17 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** keep deletion observations and continue processing other source IDs
 
 ### Requirement: Explicit import and metadata trust
-The owner SHALL be able to select import and metadata trust for a direct current, changes or history job at submission or during execution. This explicit choice supersedes the content comparison and sampling requirements for newly admitted work only. The default SHALL remain full content verification. The system SHALL distinguish metadata-only creations and updates from hashed results.
+The SWA SHALL preselect import and metadata trust for new direct current, changes and history jobs. The owner MAY change the mode before submission or during execution for newly admitted work only. The system SHALL distinguish metadata-only creations and updates from hashed results.
+
+#### Scenario: Confirm a new direct job
+- **WHEN** an operator reviews a direct job before submission
+- **THEN** show the selected verification mode and indicate when content checks are omitted
+- **AND** allow the operator to cancel and clear the trust option
+- **AND** preserve the verification settings of existing jobs
+
+#### Scenario: Neither verification option is selected
+- **WHEN** a request specifies neither trust nor sampling
+- **THEN** perform full content verification
 
 #### Scenario: An acknowledged import in metadata mode
 - **WHEN** an import finishes successfully in this mode

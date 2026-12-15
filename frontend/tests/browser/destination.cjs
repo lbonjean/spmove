@@ -134,6 +134,7 @@ async function run(){
   await click('Synchronisatie starten')
   const prompt=page.getByRole('dialog',{name:'Synchronisatie bevestigen'})
   await prompt.getByText(/Alleen de selectie/).waitFor()
+  assert.ok((await prompt.innerText()).includes('geen inhoudscontrole'))
   assert.ok((await prompt.innerText()).includes('Testprofiel'))
   await page.keyboard.press('Escape')
   assert.equal(actions('sync').length,0)
@@ -154,11 +155,17 @@ async function run(){
   for(const mode of ['Direct kopiëren · huidige versies','Wijzigingen sinds de vorige kopie','Volledige historie in dezelfde bibliotheek']){
     await pick(type,mode)
     const before=actions('sync').length
+    const limits=page.locator('form .limits')
+    if(!await limits.evaluate(el=>el.open))await limits.locator('summary').click()
+    const trust=limits.getByRole('checkbox',{name:/Vertrouw op import en metadata/})
+    assert.equal(await trust.isChecked(),true)
+    if(before===2)await trust.uncheck()
     const dialog=page.getByRole('dialog',{name:'Synchronisatie bevestigen'})
     await click('Synchronisatie starten')
     await dialog.waitFor()
     assert.ok((await dialog.innerText()).includes(library.name+' / '+top.path))
     assert.ok((await dialog.innerText()).includes(mode))
+    assert.ok((await dialog.innerText()).includes(before===2?'Volledige inhoudscontrole':'geen inhoudscontrole'))
     if(before===0)await page.keyboard.press('Escape')
     else await dialog.getByRole('button',{name:'Annuleren'}).click()
     await dialog.waitFor({state:'hidden'})
@@ -167,6 +174,7 @@ async function run(){
     await dialog.getByRole('button',{name:'Nu starten'}).click()
     await page.getByText(/Synchronisatie synthetic/).first().waitFor()
     assert.equal(actions('sync').length,before+1)
+    assert.equal(actions('sync').at(-1).limits.trustImport,before===2?undefined:true)
     assert.deepEqual(actions('sync').at(-1).target,top)
   }
   assert.deepEqual(actions('sync').map(data=>data.sync),['current','changes','history'])

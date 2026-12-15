@@ -201,13 +201,13 @@ Only a matching SPMove baseline with the exact source identity, path, destinatio
 
 ### Verification policy for direct jobs
 
-Use **Opdrachtinstellingen** to set maximum concurrent download and import packages. The defaults are 2 and 10. Download accepts 1 through 8 and import accepts 1 through 10. Pressure, capacity and destination safety can reduce actual concurrency. Changes apply to new packages. An active package keeps its selected verification policy.
+Use **Opdrachtinstellingen** to set maximum concurrent download and import packages. The defaults are 2 and 10. Download accepts 1 through 8 and import accepts 1 through 10. Pressure, capacity and destination safety can reduce actual concurrency. Changes apply to new packages. An active package keeps its selected verification policy. Check the verification mode in **Synchronisatie bevestigen** before starting. Existing jobs retain their settings. Requests with no verification option use full content checks.
 
 | Choice | Effect |
 | --- | --- |
-| Both boxes off | Full content checks. This is the default. |
+| Both boxes off | Full content checks. Clear both boxes to use this mode. |
 | **Steekproef bij nieuwe bestanden** | For eligible current-only creations, select one random file per started group of 100 inside the package. Notebook components retain full checks. A failed sample disables sampling for that job. |
-| **Vertrouw op import en metadata** | Skip content hashing, destination content downloads and sampling. Keep identity and conditional publication checks. A content change that leaves the observed metadata intact can go undetected. |
+| **Vertrouw op import en metadata** | Preselected for new direct jobs in the SWA. Skip content hashing, destination content downloads and sampling. Keep identity and conditional publication checks. A content change that leaves the observed metadata intact can go undetected. |
 
 For a new file under import trust, a single matching SharePoint `JobEnd` with zero errors and no partial count can support **Gekopieerd met afwijking**. Only observed differences in size, time, author or revision count qualify. SPMove still checks staging location and tags, the intended destination, the final identity and absence of a conflict. The result has no reusable replacement baseline. The [file log](#review-file-issues) lets a person inspect the difference. An error, ambiguous submission, missing identity, unsafe file or concurrent edit cannot be waived by this setting. A failed item stays closed while other eligible files proceed.
 

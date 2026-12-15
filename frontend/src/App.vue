@@ -123,7 +123,7 @@ function identityChanged(){
  reset()
  source.value='';destination.value='';file.value=''
  notice.value='';error.value='';choices.value={}
- initialLimits.value={download:2,upload:10}
+ initialLimits.value=newJobLimits()
  versionMode.value='history';documentLimit.value='';copyType.value='library'
  busy.value=false
  useInitialLinks=false
@@ -216,7 +216,8 @@ async function setupAccess(){
  const r=await api('grants',{source:source.value,destination:destination.value})
  grants.value=r.grants;notice.value='De sitegrants zijn teruggelezen. Uitvoeringstoegang wordt bij indiening gecontroleerd.'
 }
-const initialLimits=ref<Limits>({download:2,upload:10})
+function newJobLimits():Limits{return {download:2,upload:10,trustImport:true}}
+const initialLimits=ref<Limits>(newJobLimits())
 watch([sourceDrive,destDrive,target,copyType,selection,changesMode,initialLimits],()=>{syncMessage.value=''})
 async function changeLimits(job:string,values:Limits){
  try{
@@ -245,7 +246,8 @@ async function submit(){
   if(!names.every(Boolean))throw Error('Kies beide bibliotheken opnieuw.')
   const payload={...location,...scoped,sync:copyType.value,limits:transferLimits({...initialLimits.value,sampling:copyType.value==="current"&&initialLimits.value.sampling})}
   const summary=syncLabels[copyType.value]+'\n'+names.join(' → ')+' / '+(target.value?.path || 'Hoofdmap')+(range || '\nHele bibliotheek')+profile
-  if(!await confirmSync(summary) || version!==identityVersion)return
+  const verification=payload.limits.trustImport?'Import en metadata · geen inhoudscontrole':payload.limits.sampling?'Steekproef bij nieuwe bestanden':'Volledige inhoudscontrole'
+  if(!await confirmSync(summary+'\n'+verification) || version!==identityVersion)return
   syncProblem.value=false
   syncMessage.value='Synchronisatie wordt aangevraagd…'
   try{
