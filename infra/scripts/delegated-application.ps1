@@ -184,6 +184,21 @@ function Set-DelegatedApplication {
             if ($uri -cnotin $redirects) { $redirects += $uri; $changed = $true }
         }
         $body = @{web=@{redirectUris=$redirects}}
+        if (!$source) {
+            # SWA requests code + id_token. Preserve the independent access-token setting.
+            $implicit = $app.web.implicitGrantSettings
+            if ($implicit.enableIdTokenIssuance -isnot [bool] -or $implicit.enableAccessTokenIssuance -isnot [bool]) {
+                throw 'Cannot verify the destination Web token settings.'
+            }
+            $previousAccessTokens = $implicit.enableAccessTokenIssuance
+            if (!$implicit.enableIdTokenIssuance) {
+                $body.web.implicitGrantSettings = @{
+                    enableIdTokenIssuance=$true
+                    enableAccessTokenIssuance=$previousAccessTokens
+                }
+                $changed = $true
+            }
+        }
     }
     if ($changed) {
         $null = Invoke-MgGraphRequest -Method PATCH -Uri $appUri -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 20)
@@ -209,6 +224,13 @@ function Set-DelegatedApplication {
     if ($Phase -eq 'PostDeploy') {
         foreach ($uri in $redirects) {
             if ($uri -cnotin @($verified.web.redirectUris)) { throw 'Web callback verification failed.' }
+        }
+        if (!$source) {
+            $saved = $verified.web.implicitGrantSettings
+            if ($saved.enableIdTokenIssuance -isnot [bool] -or !$saved.enableIdTokenIssuance -or
+                $saved.enableAccessTokenIssuance -isnot [bool] -or $saved.enableAccessTokenIssuance -ne $previousAccessTokens) {
+                throw 'Destination Web token settings readback failed.'
+            }
         }
         if (!$source -and @(Get-MissingDestinationTrust -Uri $trustUri -Expected $trusts).Count) {
             throw 'Federated credential readback incomplete. Check Graph propagation before rerunning PostDeploy.'
@@ -246,6 +268,7 @@ function Set-DelegatedApplication {
         ClientId=$verified.appId; ApplicationObjectId=$verified.id; Application=$verified.displayName
         ConfigurationVerified=$true; ApplicationUpdated=$changed; WebCallback=$callback
         WebsiteCallback=$websiteCallback
+        WebsiteIdTokensEnabled=$(if ($websiteCallback) { $verified.web.implicitGrantSettings.enableIdTokenIssuance })
         FederatedSubjects=$(if ($websiteCallback) { $trusts.subject })
         UserRoleIds=$(if (!$source) { $rolePlan.Ids })
         Permissions=($wanted | ForEach-Object { "$($_.type):$($_.name)" }) -join '; '
