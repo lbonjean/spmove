@@ -37,15 +37,20 @@ The service SHALL identify the submitting user by the destination tenant and the
 - **THEN** it inherits none of that submitter's jobs, delegated sessions or private selections
 
 ### Requirement: Owner-only operations
-The service SHALL authorize every job operation on the server. An administrator's additional rights on other users' jobs SHALL be limited to viewing summaries, requesting a stop, archiving and unarchiving. Neither application role SHALL bypass the existing site access checks.
+The service SHALL authorize every job operation on the server. An administrator's additional rights on other users' jobs SHALL be limited to viewing all user-facing job details and file logs, requesting a stop, archiving and unarchiving. This access MUST NOT expose another user's sign-in state, credentials, reusable selection profile or private service payloads. Neither application role SHALL bypass the existing site access checks.
 
 #### Scenario: Administrative limits
-- **WHEN** an administrator requests confirmation, continuation, transfer limit changes, private diagnostics or a saved selection belonging to another operator
+- **WHEN** an administrator requests confirmation, continuation, pause, resume, transfer limit changes, raw diagnostic payloads or a saved selection belonging to another operator
 - **THEN** the request is rejected without disclosing private data or changing the job
 
 #### Scenario: Administrator starts a migration
 - **WHEN** an administrator submits a new job without the required delegated site access
 - **THEN** the same site authorization rules apply as for any other operator
+
+#### Scenario: Supervision with both application roles
+- **WHEN** an account assigned both roles opens another submitter's file log
+- **THEN** the API authorizes the administrator view using its own current identity and the actual parent job
+- **AND** no delegated token, raw provider message, callback parameter or permission to act as the submitter is returned
 
 ### Requirement: Independent delegated sessions
 The system SHALL keep website sign-in, delegated source access and delegated destination access distinct. It SHALL bind delegated sessions to the signed-in operator and the applicable side, tenant and client. Browser responses and logs MUST exclude tokens and client credentials.

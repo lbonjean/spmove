@@ -2,12 +2,39 @@
 
 ## Purpose
 
-Let authorized users stop ongoing migration work safely while protecting existing files and reporting what happened to imports already sent to SharePoint.
+Let the owner pause and resume a library copy. Let authorized users stop migration work while protecting existing files and accounting for imports already sent to SharePoint.
 
 ## ADDED Requirements
 
+### Requirement: Reversible owner pause
+
+The service SHALL offer **Pauzeren** to the submitter of an open queued or running library copy in **Mijn opdrachten**. An accepted pause SHALL persist the actor, time and revision, block new work and show **Wordt gepauzeerd** while earlier admissions settle. The service MUST retain the destination claim, original selection, saved progress, package identities and last successful checkpoint. It SHALL offer **Hervatten** only to the same owner after safe settlement.
+
+#### Scenario: An accepted import is still running
+- **WHEN** the owner pauses while SharePoint is processing a submitted package and an old message is delivered again
+- **THEN** the Worker follows the original import to a safe outcome and admits no new download or import
+- **AND** it shows **Gepauzeerd** only after all outstanding work has settled
+
+#### Scenario: Resume after restart
+- **WHEN** the submitter resumes a safely paused copy with its original destination reservation intact
+- **THEN** the same job continues from the saved progress, without repeating a completed publication or resetting the selection
+- **AND** a repeated request cannot resume the job twice
+
+#### Scenario: The caller or job is ineligible
+- **WHEN** a different user, including an administrator, attempts to pause or resume the owner's job
+- **THEN** the action is refused and the control record stays unchanged
+- **AND** inventory, previews, single documents and terminal jobs never offer copy pause or resume controls
+
+#### Scenario: The outcome remains uncertain
+- **WHEN** an earlier submission cannot be reconciled or the destination reservation cannot be proven
+- **THEN** the job cannot resume and retains available evidence for review
+
+#### Scenario: Stop while paused
+- **WHEN** the owner or an administrator confirms a permanent stop during or after a pause
+- **THEN** the stop supersedes the pause and a delayed resume cannot restart the job
+
 ### Requirement: Authorized stop requests
-The service SHALL allow an operator to stop their own open jobs and an administrator to stop any open job in the installation. This covers queued jobs, inventory, pending previews, single-document transfers and library copies in all revision modes. The interface SHALL ask for confirmation identifying the job and owner and explaining the effect on work already submitted.
+The service SHALL allow an operator to stop their own open jobs and an administrator to stop any open job in the installation. This covers queued jobs, inventory, pending previews, single-document transfers and library copies in all revision modes, including copies that are pausing or paused. The interface SHALL ask for confirmation identifying the job and owner and explaining the effect on work already submitted.
 
 #### Scenario: Operator stops an inventory
 - **WHEN** an operator confirms cancellation of their own inventory

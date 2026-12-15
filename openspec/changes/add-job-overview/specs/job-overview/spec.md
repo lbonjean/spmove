@@ -19,19 +19,42 @@ The service SHALL offer **Mijn opdrachten** to both roles and **Alle opdrachten*
 - **AND** internal package and document work is excluded from the list
 
 ### Requirement: Useful and bounded job summaries
-The administrator overview SHALL identify the job, submitter, source and destination, state, last update and available progress, transfer and outcome counts. It SHALL support filtering by submitter, status, source and destination. Cross-owner summaries MUST exclude file-level details, private logs, session data and controls reserved for the submitter.
+Administrators SHALL see all user-facing job details, progress, transfer and outcome counts, last update and available file logs. The overview SHALL support filtering by submitter, status, source and destination. It MUST exclude session data, raw provider diagnostics, private selection rules and owner-only controls.
 
 #### Scenario: Find an active transfer
 - **WHEN** an administrator combines a submitter, status and library filters
 - **THEN** only matching authorized jobs appear and the filters remain applied during automatic refresh
+- **AND** the details identify the submitter, job, source, destination, transfer settings and any individual document path and version information
 
 #### Scenario: Review a failed job
 - **WHEN** an administrator inspects a different operator's failed copy
-- **THEN** the summary shows safe failure information and available totals without naming individual files or exposing private diagnostics
+- **THEN** the administrator can inspect available totals, safe error categories, the single-document path or the library's file log without any raw provider diagnostics
 
 #### Scenario: Access changes during refresh
 - **WHEN** a user signs out, switches accounts or loses access to the administrator view
-- **THEN** previous privileged rows and filter choices are cleared and a late response cannot restore them
+- **THEN** previous privileged rows, open log contents and filter choices are cleared and a late response cannot restore them
+
+### Requirement: Private job file log
+
+The service SHALL provide **Overzicht** and **Bestandslogboek** on eligible library jobs. It SHALL authorize the actual parent and installation before returning each page. The submitter and installation administrators SHALL be able to review the same file issues during and after a job. An operator MUST NOT read a different owner's log. The administrative view MUST NOT confer the owner's action rights.
+
+#### Scenario: Inspect a new or completed library copy
+- **WHEN** the submitter or administrator opens the log
+- **THEN** it shows a bounded page of relative source paths, outcomes, reasons and available metadata differences
+- **AND** it offers manual review without automatic repair, a retry action or a delegated session
+
+#### Scenario: An issue arrives during final settlement
+- **WHEN** the last result becomes available while the log tab is visible
+- **THEN** the page refreshes to include the new result or indicates that projection is still pending
+- **AND** the closed tab makes no periodic log requests
+
+#### Scenario: A different operator supplies a job ID
+- **WHEN** a caller requests another submitter's log without installation administrator access
+- **THEN** the service rejects the request before reading the Table or exposing file information
+
+#### Scenario: An existing job has no log marker
+- **WHEN** an authorized viewer opens that job after the upgrade
+- **THEN** its existing details remain available without a new log tab or historical projection
 
 ### Requirement: Shared archive state
 Operators SHALL be able to archive and unarchive their own settled jobs. Administrators SHALL be able to do the same for any settled job in the installation. The archive state SHALL be shared by all viewers. Pending work, unconfirmed previews, jobs being stopped and uncertain imports MUST remain visible for follow-up.
