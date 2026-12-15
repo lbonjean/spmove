@@ -1,0 +1,486 @@
+{
+  "version": 1,
+  "project": "SPMove",
+  "sources": [
+    {
+      "path": "core/general.md",
+      "reason": "Baseline for all SPMove work and reviews."
+    },
+    {
+      "path": "core/architecture.md",
+      "reason": "Baseline for all SPMove work and reviews."
+    },
+    {
+      "path": "core/security.md",
+      "reason": "Baseline for all SPMove work and reviews."
+    },
+    {
+      "path": "core/secrets.md",
+      "reason": "Managed identities, source credentials, vault settings and publish tokens.",
+      "read_when": "Planning, implementing, operating or reviewing secret input, deployment, verification or Key Vault references."
+    },
+    {
+      "path": "core/documentation.md",
+      "reason": "The operator process and the administrator handoff span two tenants.",
+      "read_when": "Designing, writing or reviewing documentation or operator handoffs and their replies. Merely suggesting a README or answering a chat question does not qualify."
+    },
+    {
+      "path": "core/collaboration.md",
+      "reason": "Retained test evidence and decision history must stay sanitized.",
+      "read_when": "Recording or reviewing project history, evidence retention or traceability requirements. Looking up lessons or reporting verification alone does not qualify."
+    },
+    {
+      "path": "workflows/azure.md",
+      "reason": "SPMove runs on Azure and relies on two Microsoft Entra registrations.",
+      "read_when": "Planning, implementing, diagnosing, operating, deploying or reviewing Azure resources, SDK calls, identity or Entra changes. Consult before substantive work with the owning modules."
+    },
+    {
+      "path": "workflows/code-reviews.md",
+      "reason": "Common criteria for every review of code or delivery.",
+      "read_when": "Reviewing code or a pull request."
+    },
+    {
+      "path": "workflows/lessons-learned.md",
+      "reason": "Apply the project lessons workflow if a lessons index exists or a verified fix warrants a reusable finding.",
+      "read_when": "Making project changes when a lessons index exists, or recording a durable finding after a verified fix."
+    },
+    {
+      "path": "workflows/pull-requests.md",
+      "reason": "Local branches, reviewable commits and change delivery.",
+      "read_when": "Preparing branches, commits or pull requests, or reviewing their delivery procedure. Mentioning future delivery or inspecting Git state alone does not qualify."
+    },
+    {
+      "path": "architecture/frontend-tables.md",
+      "reason": "Operators browse jobs, select items and page through file warnings.",
+      "read_when": "Planning, implementing, diagnosing or reviewing grids, record lists, forms, paged job views and file logs, including before UI files exist. Use alongside Vue.",
+      "paths": [
+        "frontend/src/**"
+      ]
+    },
+    {
+      "path": "architecture/fullstack.md",
+      "reason": "This application has its own SWA frontend, linked UI API, Worker and Bicep provisioning.",
+      "read_when": "Planning, changing, operating or reviewing this application’s SWA topology, UI API and worker boundaries, shared logic or caching. A single Vue component or standalone Function does not select the whole profile.",
+      "paths": [
+        "api-ui/**",
+        "frontend/**",
+        "infra/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "always": true
+        }
+      ]
+    },
+    {
+      "path": "architecture/azure.md",
+      "reason": "The host link, managed identities, Bicep topology and separate tenant administrator steps are architectural decisions.",
+      "read_when": "Planning, implementing, diagnosing, deploying, operating or reviewing cloud design, Entra registration, service principals, operator tools and handoffs. Read Operator-managed Entra registrations outside Bicep before preparing Entra scripts, commands or handoffs.",
+      "paths": [
+        "infra/**",
+        "infra/scripts/entra.ps1",
+        "process.md"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "always": true
+        }
+      ]
+    },
+    {
+      "path": "architecture/abbreviations.md",
+      "reason": "Resource modules derive names for Azure hosting, identity, storage and monitoring.",
+      "read_when": "Choosing, maintaining or reviewing abbreviations in Azure resource names, including provisioning and deployment changes.",
+      "paths": [
+        "infra/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "always": true
+        }
+      ]
+    },
+    {
+      "path": "architecture/authentication.md",
+      "reason": "SWA authentication, operator ownership, delegated sessions, workload federation and private secrets have different trust boundaries.",
+      "read_when": "Planning, implementing, diagnosing, deploying, operating or reviewing identity, authorization, authentication, sessions, app roles, grant checks or secrets.",
+      "paths": [
+        "api-ui/**",
+        "frontend/**",
+        "infra/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "when": "planning, changing, deploying, operating or reviewing Azure-related behavior"
+        }
+      ]
+    },
+    {
+      "path": "architecture/storage.md",
+      "reason": "The copy pipeline, personal views, advisory log and checkpoints depend on durable private state.",
+      "read_when": "Planning, implementing, diagnosing, deploying, operating or reviewing data persistence, access patterns, durability, cleanup or concurrency.",
+      "paths": [
+        "api-ui/**",
+        "infra/**"
+      ]
+    },
+    {
+      "path": "technologies/azure-functions.md",
+      "reason": "The linked API, timer triggers and queue consumers run as Python Functions on Flex Consumption.",
+      "read_when": "Planning, changing, deploying, operating or reviewing Function App code, triggers or configuration",
+      "paths": [
+        "api-ui/**",
+        "infra/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "always": true
+        },
+        {
+          "target": "technologies/azure-static-webapps.md#browser-authorization",
+          "when": "changing authorization at the linked UI API boundary"
+        },
+        {
+          "target": "architecture/authentication.md",
+          "when": "changing authentication or authorization"
+        }
+      ]
+    },
+    {
+      "path": "technologies/azure-static-webapps.md",
+      "reason": "Static Web Apps hosts the operator UI and links the Functions API.",
+      "read_when": "Planning, changing, deploying, operating or reviewing Static Web Apps configuration and linked API boundaries",
+      "paths": [
+        "frontend/**",
+        "api-ui/**",
+        "infra/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "always": true
+        },
+        {
+          "target": "architecture/authentication.md",
+          "when": "changing authentication, authorization or role authority"
+        }
+      ]
+    },
+    {
+      "path": "technologies/azure-storage/INDEX.md",
+      "reason": "Provisioning and runtime use both Azure Tables and Storage Queues.",
+      "read_when": "Planning, implementing, troubleshooting, deploying, operating or reviewing Azure Table or Queue access and resource initialization. Read the relevant detail modules.",
+      "paths": [
+        "api-ui/**",
+        "infra/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "always": true
+        }
+      ]
+    },
+    {
+      "path": "technologies/azure-storage/tables.md",
+      "reason": "SpmoveFileLog stores paged per-file advisory records.",
+      "read_when": "Planning, implementing, diagnosing, deploying, operating or reviewing Table access, key design, authorization, retention, projection and pagination.",
+      "paths": [
+        "api-ui/**",
+        "infra/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "always": true
+        },
+        {
+          "target": "technologies/azure-storage/INDEX.md",
+          "always": true
+        }
+      ]
+    },
+    {
+      "path": "technologies/azure-storage/queues.md",
+      "reason": "Dispatch and five copy stages use Storage Queues and bounded consumers.",
+      "read_when": "Planning, implementing, diagnosing, deploying, operating or reviewing Queue producers, triggers, backpressure, retries and recovery.",
+      "paths": [
+        "api-ui/**",
+        "infra/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "always": true
+        },
+        {
+          "target": "technologies/azure-storage/INDEX.md",
+          "always": true
+        }
+      ]
+    },
+    {
+      "path": "technologies/bicep.md",
+      "reason": "Infrastructure, scoped configuration and instance parameters use Azure Bicep.",
+      "read_when": "Planning, implementing, diagnosing, deploying, operating or reviewing Bicep templates, modules, parameters and their deployment contract.",
+      "paths": [
+        "infra/**/*.bicep",
+        "infra/**/*.bicepparam",
+        "infra/scripts/**",
+        "infra/tests/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "always": true
+        }
+      ]
+    },
+    {
+      "path": "technologies/css.md",
+      "reason": "The Vue UI includes responsive forms, results and progress displays.",
+      "read_when": "Planning, implementing, diagnosing or reviewing styles, layout, responsive behavior or deployed CSS.",
+      "paths": [
+        "frontend/src/**",
+        "frontend/public/**"
+      ]
+    },
+    {
+      "path": "technologies/devcontainers.md",
+      "reason": "A checked-in development container supplies the shared project toolchain.",
+      "read_when": "Planning, implementing, troubleshooting, operating or reviewing the development container, its image, features, setup and rebuilds.",
+      "paths": [
+        ".devcontainer/**"
+      ]
+    },
+    {
+      "path": "technologies/github-actions.md",
+      "reason": "Functions and SWA publication inherit the local package defaults. CI-specific instructions apply when the project adopts a workflow.",
+      "read_when": "Review Azure deployment defaults for local or automated publishing. Also apply the workflow rules when designing, implementing, diagnosing, deploying, operating or reviewing GitHub Actions.",
+      "paths": [
+        "infra/scripts/publish.ps1",
+        ".github/workflows/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "when": "planning, changing, deploying, operating or reviewing Azure-related behavior"
+        }
+      ]
+    },
+    {
+      "path": "technologies/powershell.md",
+      "reason": "PowerShell entrypoints handle administrator setup, deployment and publication. Pester covers the contracts.",
+      "read_when": "Planning, implementing, diagnosing, deploying, operating or reviewing PowerShell scripts, functions and tests.",
+      "paths": [
+        "infra/scripts/**",
+        "infra/tests/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "when": "planning, changing, deploying, operating or reviewing Azure-related behavior"
+        }
+      ]
+    },
+    {
+      "path": "technologies/python.md",
+      "reason": "Python implements identity, inventory, migration and job processing.",
+      "read_when": "Planning, implementing, diagnosing, deploying, operating or reviewing Python code, dependencies or tests.",
+      "paths": [
+        "api-ui/**"
+      ],
+      "dependencies": [
+        {
+          "target": "workflows/azure.md",
+          "when": "planning, changing, deploying, operating or reviewing Azure-related behavior"
+        }
+      ]
+    },
+    {
+      "path": "technologies/vue.md",
+      "reason": "Vue 3, TypeScript, Router, Vite and PrimeVue serve the operator page.",
+      "read_when": "Planning, implementing, diagnosing, building, deploying, operating or reviewing the Vue application and frontend integration.",
+      "paths": [
+        "frontend/**"
+      ],
+      "dependencies": [
+        {
+          "target": "architecture/frontend-tables.md",
+          "when": "designing, changing or reviewing frontend tables, record lists or CRUD interactions"
+        }
+      ]
+    }
+  ],
+  "external_guidance": [
+    {
+      "id": "azure-review",
+      "title": "Scope of Azure reviews",
+      "source": "Microsoft Learn · [Well-Architected security](https://learn.microsoft.com/en-us/azure/well-architected/security/) · [Azure MCP Best Practices](https://learn.microsoft.com/en-us/azure/developer/azure-mcp-server/tools/azure-best-practices)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Reviewing Azure design, deployment, SDK integration or operations.",
+      "criteria": [
+        "Trace each caller and its data flow across browser, SWA, Functions, storage, Entra, Graph and SharePoint. Verify identity and authorization separately at each trust boundary. Identify the minimum effective resource, role and operation. Require an explicit deployment scope and a recovery path for durable state.",
+        "Check private access, protection in transit and at rest, sanitized telemetry, recovery from partial operations and credential rotation. Distinguish permissions already present from provisioning permission. Report unavailable operational evidence without granting access to obtain it."
+      ],
+      "limitations": "Azure MCP Best Practices was unavailable. The official service documentation supplied the criteria here. Live tenant, platform, policy and network state require separate dated evidence."
+    },
+    {
+      "id": "azure-changes",
+      "title": "Controlled application and infrastructure rollout",
+      "source": "Microsoft Learn · [Bicep best practices](https://learn.microsoft.com/en-us/azure/azure-resource-manager/bicep/best-practices) · [Resource Manager What-If](https://learn.microsoft.com/en-us/azure/azure-resource-manager/templates/deploy-what-if)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Planning, changing, deploying or reviewing templates, scoped switches and handoffs.",
+      "criteria": [
+        "Validate the target tenant, subscription, resource group and instance against the installation record. Use typed parameters, symbolic references and deterministic ordering for dependent resources. Keep credential values out of outputs. Check generated templates and parameter files.",
+        "Preview the exact parameter combination, including default-off switches. Examine replacements, deletions, unexpected networking or role changes and complete settings collections. Treat unsupported or unevaluated changes as unknown and compare live readback to the intended state.",
+        "Verify effective application settings against the consumer contract, including exact lowercase boolean strings. Check the linked backend after a configuration restart. Do not copy secret settings into a report. Retain the last verified handoff when verification fails."
+      ],
+      "limitations": "An infrastructure preview cannot establish successful authentication, absence of drift after deployment or live availability."
+    },
+    {
+      "id": "swa-identity",
+      "title": "SWA authentication and access boundaries",
+      "source": "Microsoft Learn · [SWA custom authentication](https://learn.microsoft.com/en-us/azure/static-web-apps/authentication-custom) · [Role assignment](https://learn.microsoft.com/en-us/azure/static-web-apps/assign-roles-microsoft-graph) · [User information](https://learn.microsoft.com/en-us/azure/static-web-apps/user-information) · [Routing](https://learn.microsoft.com/en-us/azure/static-web-apps/configuration) · [Linked Functions](https://learn.microsoft.com/en-us/azure/static-web-apps/functions-bring-your-own)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Reviewing browser identity, routes, role mapping or linked Function protection.",
+      "criteria": [
+        "Bind the custom Entra provider to the destination tenant and registered application. Route resolution stops at the first matching path and method. Place the administrative GET rule before broader operator rules, restrict other methods, and ensure static fallback cannot expose API responses.",
+        "Use the platform role source to map approved tenant roles. Reject missing, foreign, ambiguous and unassigned identities. Treat invitations as obsolete for this provider. Check role changes with a fresh session. Keep authentication payloads and private identity caches outside logs.",
+        "Accept platform-provided principals only via the authenticated linked site. Check private current bindings and enforce tenant, owner and administrative permissions server-side. Direct backend and external role-callback requests must have no authority to create bindings. Verify the actual link, HTTPS, default denial and absence of bypass paths."
+      ],
+      "limitations": "Role assignment via a function is documented as preview. Verify Flex hosting compatibility on the actual installation. Multi-user, role removal and unassigned account scenarios need dedicated identities."
+    },
+    {
+      "id": "entra-sessions",
+      "title": "Application identities and delegated sessions",
+      "source": "Microsoft Learn · [Federated managed identity](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-config-app-trust-managed-identity) · [Authorization code and hybrid flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow) · [Web token settings](https://learn.microsoft.com/en-us/graph/api/resources/implicitgrantsettings?view=graph-rest-1.0)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Reviewing Entra phases, browser callbacks, account switching or silent renewal.",
+      "criteria": [
+        "Verify the application, tenant, intended role IDs and exact Web redirects. The website provider requests both a code and an ID token. Enable and confirm Web ID-token issuance on the destination app. Preserve the independent access-token setting. Check both phases against the recorded installation.",
+        "Use distinct managed identities for website and Worker. Match the same-tenant issuer, each principal ID as the subject and only api://AzureADTokenExchange as the public-cloud audience. Use the corresponding client IDs for runtime selection. Recheck the trust after propagation.",
+        "Keep the SWA session separate from the two delegated site sessions. Validate callback state, redirect, tenant and submitting operator on the correct side. Use PKCE and server-side code exchange. Clear browser fragments promptly. Keep tokens, authorization codes and caches out of URLs sent to diagnostics, browser storage and responses."
+      ],
+      "limitations": "Effective consent, Conditional Access and renewal after token expiry require authorized runtime tests. This review grants no permission to change registration or assignments."
+    },
+    {
+      "id": "key-vault",
+      "title": "Runtime credentials and rotation",
+      "source": "Microsoft Learn · [Key Vault references](https://learn.microsoft.com/en-us/azure/app-service/app-service-key-vault-references)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Reviewing secrets, configuration, deployment or workload identity changes.",
+      "criteria": [
+        "Confirm the reference uses the intended vault and secret name. Set the intended reference identity and verify that it has only required read access and network reachability. Verify resolution in the consuming app without displaying values. An enabled vault entry alone does not establish successful resolution.",
+        "Allow for app-side caching of unversioned references for up to 24 hours. Use authorized refresh or configuration rollout only when appropriate and verify service health afterward. Keep the existing credential during a reversible transition until removal is separately authorized."
+      ],
+      "limitations": "Credential validity, actual network routes and cached values cannot be inferred from code."
+    },
+    {
+      "id": "publish-artifacts",
+      "title": "Worker and website publication",
+      "source": "Microsoft Learn · [Python build options](https://learn.microsoft.com/en-us/azure/azure-functions/functions-reference-python#build-options) · [Flex Consumption](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan) · [Core Tools publish](https://learn.microsoft.com/en-us/azure/azure-functions/functions-core-tools-reference#func-azure-functionapp-publish) · [SWA CLI deployment](https://learn.microsoft.com/en-us/azure/static-web-apps/static-web-apps-cli-deploy)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Changing, reviewing or executing local packaging and publication.",
+      "criteria": [
+        "Prepare the complete Linux x86-64 Python 3.12 payload in .python_packages/lib/site-packages with locked compatible distributions. Load it in isolation. Ensure host.json is at the package root, the trigger set is discovered and the remote build is disabled for this prepared package.",
+        "Build and type-check the frontend. Verify the destination issuer, route configuration and callback artifacts inside the actual output directory. Restrict the deployment token to the publish process, select the intended site and environment and compare served assets to the build.",
+        "Publish backward-compatible consumers before exposing new commands. Wait for old hosts to drain and reconcile persisted state. Verify role denial, linked health and the callable views before enabling controls. Preserve consumers for accepted decisions and pending imports through rollback."
+      ],
+      "limitations": "The project uses the existing prepared-package deployment scripts. Local build success does not prove a healthy deployed host."
+    },
+    {
+      "id": "queue-recovery",
+      "title": "Function queues, concurrency and timers",
+      "source": "Microsoft Learn · [Queue triggers](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-queue-trigger) · [Queue identity](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-storage-queue#identity-based-connections) · [Timer triggers](https://learn.microsoft.com/en-us/azure/azure-functions/functions-bindings-timer)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Reviewing job dispatch, worker stages, retries, timer checkpoints or capacity.",
+      "criteria": [
+        "Use identity-based storage configuration for the appropriate account and service. Check queue names, encoding, visibility, batch size, per-instance concurrency and scale-out together. Apply shared limits across workers instead of relying on the batch size as a global limit.",
+        "Make every stage safe after redelivery, host interruption and stale leases. With default settings a message can be delivered five times including the first attempt before poison-queue transfer. Monitor that queue and define safe investigation without repeating uncertain imports.",
+        "Persist timer progress and recover on subsequent scheduled runs. A failed timer invocation has no automatic retry by default. Keep summary reconciliation and file-log projection separate from the copy acknowledgement path."
+      ],
+      "limitations": "Live delivery counts, queue depth, poison handling and sustained throughput need runtime evidence."
+    },
+    {
+      "id": "storage-consistency",
+      "title": "Storage keys, isolation and concurrency",
+      "source": "Microsoft Learn · [Table data roles](https://learn.microsoft.com/en-us/azure/storage/tables/assign-azure-role-data-access) · [Entity group transactions](https://learn.microsoft.com/en-us/rest/api/storageservices/performing-entity-group-transactions) · [Table queries](https://learn.microsoft.com/en-us/azure/storage/tables/table-storage-design-for-query) · [Blob concurrency](https://learn.microsoft.com/en-us/azure/storage/blobs/concurrency-manage)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Reviewing durable jobs, checkpoint ownership, log access, pagination or cleanup.",
+      "criteria": [
+        "Scope the Worker table data role to the provisioned log table. Derive partition and row keys from access patterns and stable job and file identity. Prefer exact key or partition range queries. Bind pagination to the authorized job and avoid scanning all files to render an overview.",
+        "Keep each table transaction within one table and partition with at most 100 distinct entities, one operation per entity and a total payload no larger than 4 MiB. Use repeatable keys and replay-safe writes when acknowledgement is lost.",
+        "Condition state transitions on the lease and current ETag. On a failed precondition, reload state and reconcile the decision before retrying. Prevent stale writes after loss of ownership, and avoid surfacing private blob contents."
+      ],
+      "limitations": "Actual data-plane access, firewall behavior and end-to-end file-log delivery require an authorized workload."
+    },
+    {
+      "id": "graph-access",
+      "title": "Site access and destination preparation",
+      "source": "Microsoft Learn · [Selected permissions](https://learn.microsoft.com/en-us/graph/permissions-selected-overview) · [Site permission creation](https://learn.microsoft.com/en-us/graph/api/site-post-permissions?view=graph-rest-1.0) · [Lists](https://learn.microsoft.com/en-us/graph/api/list-create?view=graph-rest-1.0) · [List templates](https://learn.microsoft.com/en-us/graph/api/resources/listinfo?view=graph-rest-1.0) · [Folder creation](https://learn.microsoft.com/en-us/graph/api/driveitem-post-children?view=graph-rest-1.0) · [Child listing](https://learn.microsoft.com/en-us/graph/api/driveitem-list-children?view=graph-rest-1.0) · [Drive items](https://learn.microsoft.com/en-us/graph/api/resources/driveitem?view=graph-rest-1.0) · [Item reference](https://learn.microsoft.com/en-us/graph/api/resources/itemreference?view=graph-rest-1.0)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Reviewing site resolution, library discovery, folder navigation or creation.",
+      "criteria": [
+        "Check tenant, canonical HTTPS site, current delegated owner evidence, site-to-drive membership and the runtime reader separately. Sites.Selected requires both consent and a specific resource assignment. Never infer a grant from sign-in, create one during discovery or expand it on a failed read.",
+        "Limit explicit destination creation to a documentLibrary list on the resolved site or one folder under a verified parent on that drive. Reject invalid names, foreign parents and remote items. Request conflict failure and check the returned identity, parent, type and name. Require a read-only refresh on an uncertain creation result.",
+        "Scope folder navigation to the authorized operator, target drive and parent. Follow a validated next page even when filtering removes every file from the current page. Encode path components once, bind the chosen folder by ID and verified relative location and block publication when it no longer matches."
+      ],
+      "limitations": "Existing access can differ between sites. Document-library creation with the installed delegated permissions and tenant policy must be checked on an authorized destination."
+    },
+    {
+      "id": "graph-synchronization",
+      "title": "Graph changes, versions and throttling",
+      "source": "Microsoft Learn · [Delta enumeration](https://learn.microsoft.com/en-us/graph/api/driveitem-delta?view=graph-rest-1.0) · [Version enumeration](https://learn.microsoft.com/en-us/graph/api/driveitem-list-versions?view=graph-rest-1.0) · [Throttling](https://learn.microsoft.com/en-us/graph/throttling)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Reviewing inventory, delta cursors, version capture, concurrency or retry policy.",
+      "criteria": [
+        "Validate returned continuation origins and drive scope and follow the complete server-supplied link through the final delta link. Keep links private. Commit a new checkpoint only after the covered run succeeds. Separate tenant, drive, selected location, scope and version semantics. An invalid cursor requires a new baseline. A source deletion must never delete a destination file.",
+        "Treat version results as newest first. Collect every required page, identify the current revision and assemble chronological import order explicitly. Verify that library settings support the requested history. Missing or unstable revision evidence prevents destructive replacement.",
+        "Respect 429 and Retry-After for each failed operation, including individual batch responses. Apply bounded backoff with jitter if a delay is absent. Reduce shared pressure and persist deferred work. Retry a potentially committed write only after the result is reconciled."
+      ],
+      "limitations": "Service limits vary by tenant and workload. A short sample cannot establish sustained capacity."
+    },
+    {
+      "id": "migration-safety",
+      "title": "SharePoint Migration API submission and settlement",
+      "source": "Microsoft Learn · [Content packages](https://learn.microsoft.com/en-us/sharepoint/dev/apis/migration-content-package) · [Migration progress](https://learn.microsoft.com/en-us/sharepoint/dev/apis/migration-job-progress-api-reference) · [Speed guidance](https://learn.microsoft.com/en-us/sharepointmigration/sharepoint-online-and-onedrive-migration-speed) · [Migration API](https://learn.microsoft.com/en-us/sharepoint/dev/apis/migration-api-overview)",
+      "consulted_on": "2026-12-15",
+      "read_when": "Reviewing packages, import state, version retention, integrity or performance.",
+      "criteria": [
+        "Create bounded encrypted packages with consistent manifest identities, source revisions, metadata and staged content. Use the project’s 225 MB fill target and 249-item ceiling below 250 MB for normal multi-file packages. Handle exceptional files separately. Do not equate service backlog limits with safe concurrent submissions.",
+        "Import into job-specific staging. A resubmission with version history can replace prior versions. Require the previous verified identity and unchanged destination before controlled replacement. An existing user file, uncertain identity or changed target must be preserved.",
+        "Persist the import identity at acknowledgement. Poll the same job from the initial position through all event pages and retain the next position. A successful submission is not settlement. Reconcile warnings, errors, partial counts, missing results and job termination before releasing reservations. Do not submit a second import to resolve an ambiguous first request.",
+        "Apply only the explicitly chosen verification mode. In trust mode a clean service result can support a reported metadata discrepancy on new files, with separate advisory rows and counts. Keep staging, final identity, path and collision checks. Report one-hour and whole-job throughput from durable publication evidence."
+      ],
+      "limitations": "Package sizing guidance differs between Microsoft pages. Project constraints are recorded below. Confirm actual live results independently of synthetic timing."
+    }
+  ],
+  "overrides": [
+    "Read the relevant OpenSpec requirements through the CLI. This project has an OpenSpec root and active change deltas with no published base specs at capture time. Use `openspec list --specs --json` first, then `openspec list --json` and `openspec show <change> --type change --json` for applicable deltas. Treat pending features as acceptance criteria for their change and distinguish them from released behavior. The installation process and `infra/README.md` supply the matching release procedure.",
+    "The user-approved migration scope and `openspec/changes/copy-entire-library/specs/library-copy/spec.md` require immutable source content and protected existing files. Never grant permissions or activate privileged roles as a side effect of discovery, deployment or testing. Site access setup is a separate explicitly authorized operation. No past file-log backfill or automatic repair of closed failures is part of the rollout.",
+    "The operator-access delta under `openspec/changes/add-job-overview/` selects destination-tenant Entra app roles, custom SWA authentication and workload federation. Apply this to the role-based release. Legacy invitation setup belongs to the older release only. Invitations do not authorize migrated users. Keep source and destination site sessions independent from website authentication. Preserve separate administrator PreDeploy and PostDeploy, and leave consent and user assignments with the tenant administrator as described in `infra/delegated-app-handoff.md`.",
+    "The job-overview and job-stop deltas in `openspec/changes/add-job-overview/` and `process.md` govern role-based job visibility and control. Administrators may read all installation jobs and issue authorized stop and archive decisions. Pause and resume remain with the owner. Never include private authentication data in summaries or logs. Root-only jobs retain their existing contract across selection upgrades.",
+    "The accepted destination-location request and `openspec/changes/select-library-items/specs/library-item-selection/spec.md` keep source selection independent of the destination. Only explicit destination actions may create content. Changing a folder must not bypass a destination-library reservation or reuse unrelated copy state. Retain the root as the default. These requirements apply to implementation and review of the corresponding features.",
+    "`infra/README.md`, `infra/scripts/deploy.ps1` and `infra/scripts/publish.ps1` use the existing PowerShell, Bicep, Functions Core Tools and SWA CLI installation flow. Preserve scoped, reversible releases to the authorized test installation and the Linux Python 3.12 prepared payload. Generic remote builds or a new azd or CI release path would change that operational contract. The GitHub Actions module supplies package defaults and applies to a future workflow, without requiring workflow creation during review.",
+    "Microsoft’s migration speed page suggests at least 250 files per transfer. The content package guide recommends staying below 250 items or 250 MB. Favor the stricter ordinary batch bounds in `api-ui/library_package.py` and the bounded asynchronous copy requirements in `openspec/changes/copy-entire-library/specs/library-copy/spec.md`. Target 225,000,000 bytes with ceilings of 249 entries and 249,999,999 bytes for grouped current-version copies. Keep service acknowledgement separate from confirmed publication. This trades more submissions for bounded work and predictable recovery.",
+    "The copy verification modes in `openspec/changes/copy-entire-library/specs/library-copy/spec.md` and `process.md` distinguish full verification, sampling and explicit import trust. A qualifying advisory discrepancy may be logged once per file. Never report service-only evidence as an independent hash check. Keep final path, identity and overwrite protections in every mode. Keep existing unittest, Node and Pester suites as the project test frameworks."
+  ],
+  "deviations": [
+    "`technologies/azure-functions.md` requires distinct functions per method and route. `api-ui/operator_api.py` still dispatches GET and POST actions through a parameterized route. No exception is recorded. This increases the chance of route and authorization drift. Compare every action to SWA method rules and plan separate host routes with coverage for denied requests.",
+    "`technologies/azure-storage/queues.md` calls for poison handling and alerts. Queue and host configuration are present in `infra/` and `api-ui/host.json`, but the repository does not establish a deployed poison-queue alert or its owner. Verify external coverage or add an operational response and alert in an approved infrastructure change. Silent stalls are a risk.",
+    "`technologies/devcontainers.md` calls for deliberate version pins and a usable setup hook. `.devcontainer/devcontainer.json` contains floating feature references and a commented setup hook. The lock file does not describe a complete project bootstrap. Verify a clean rebuild, pin required inputs and supply idempotent project setup.",
+    "The Vue module prefers PrimeVue DataTable and its list controls. The role-based release uses custom job articles in `frontend/src/App.vue` and a paged native table in `frontend/src/FileLog.vue`. Verify focus, semantics, keyboard navigation, page changes and mobile readability. Document the design decision or adopt shared components where they improve usability."
+  ],
+  "excluded": [
+    "`technologies/azure-logic-apps.md` is outside scope. Dispatch, timers and transfer work use Functions and Storage Queues.",
+    "`technologies/entra-cloud-sync.md` is outside scope. Identity registration and SharePoint document synchronization do not configure directory synchronization agents.",
+    "No separate integration API, AI workload or existing GitHub Actions workflow was identified. Embedded defaults for those boundaries apply only if they enter scope. No personal setup, account details, live credentials or workstation login instructions are part of this selection."
+  ],
+  "exemptions": []
+}
