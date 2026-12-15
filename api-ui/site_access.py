@@ -1,6 +1,7 @@
 """Tenant-bound delegated setup, separate from unattended source and target access."""
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
@@ -179,8 +180,25 @@ def _persist_renewal(blob, saved, etag, cache):
         raise AccessError(saved["side"], "sign-in", "MissingSession", True) from None
 
 
+def _destination_create(operation: str, url: str, body: dict) -> bool:
+    """Only exact Graph creation shapes. No arbitrary delegated write endpoint."""
+    if not isinstance(body, dict) or not url.startswith(GRAPH + "/"):
+        return False
+    path = url[len(GRAPH):]
+    if operation == "create-destination-library":
+        return bool(re.fullmatch(r"/sites/[a-zA-Z0-9._-]+(?:%2C[0-9a-fA-F-]{36}){2}/lists", path)
+                    and isinstance(body.get("displayName"), str)
+                    and body == {"displayName": body["displayName"], "list": {"template": "documentLibrary"}})
+    if operation == "create-destination-folder":
+        return bool(re.fullmatch(r"/drives/(?:[A-Za-z0-9_.-]|%21)+/items/[a-zA-Z0-9_.-]+/children"
+                                 r"\?@microsoft\.graph\.conflictBehavior=fail", path)
+                    and isinstance(body.get("name"), str)
+                    and body == {"name": body["name"], "folder": {}})
+    return False
+
+
 class DelegatedSite:
-    """Only this setup client can write site grants; source content APIs remain GET-only."""
+    """Delegated setup with read-only source content and limited destination creation."""
     def __init__(self, blobs, account, policy, side):
         self.side = side
         self.config = settings(side, policy)
@@ -235,7 +253,8 @@ class DelegatedSite:
             raise AccessError(self.side, operation, "UnexpectedResource")
         if body is not None:
             # Do not expose a generic delegated source write capability.
-            if operation != "site-grant" or not url.startswith(GRAPH + "/sites/") or not url.endswith("/permissions"):
+            grant = operation == "site-grant" and url.startswith(GRAPH + "/sites/") and url.endswith("/permissions")
+            if not grant and not (self.side == "destination" and _destination_create(operation, url, body)):
                 raise AccessError(self.side, operation, "MutationForbidden")
         data = None if body is None else json.dumps(body).encode()
         request = urllib.request.Request(url, data=data, headers={

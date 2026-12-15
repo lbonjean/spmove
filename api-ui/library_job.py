@@ -20,6 +20,7 @@ from source_inventory import GRAPH, SourceGraph, inventory, read_revisions, vali
 from document_import import DocumentImport, ImportFailure
 from version_comparison import compare_selected
 import folder_metadata
+import destination_location
 import library_batches
 import library_document
 import job_control
@@ -176,6 +177,7 @@ class LibraryJob(DocumentImport):
                             "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit,ForceCheckout,EffectiveBasePermissions")
 
     def step(self, save):
+        destination_location.verify_job(self)
         selection_scope.load(self,verify=True)
         if self.state["sourcetenant"] == self.state["desttenant"] or self.state["sourcedrive"] == self.state["destdrive"]:
             raise ImportFailure("SourceDestinationMustDiffer")
@@ -310,13 +312,19 @@ class LibraryJob(DocumentImport):
 
     def optional_item(self, path, *, expand_versions=False):
         base = GRAPH + "/drives/" + segment(self.state["destdrive"])
-        url = base + ("/root:/" + "/".join(segment(p) for p in path.split("/")) if path else "/root")
+        target = destination_location.from_state(self.state)
+        url = destination_location.item_base(self.state["destdrive"], target)
+        if path:
+            url += ":/" + "/".join(segment(p) for p in path.split("/"))
         fields = "?$select=id,name,eTag,cTag,size,file,folder,sharepointIds,parentReference"
         if expand_versions:
             fields += ",remoteItem,package&$expand=versions"
         try:
             try:
-                return self.request("destination-path", url + fields)
+                found = self.request("destination-path", url + fields)
+                if target and not path and (found.get("id") != target["id"] or "folder" not in found):
+                    raise ImportFailure("DestinationFolderChanged")
+                return found
             except ImportFailure as error:
                 if error.code != "HTTP403" or expand_versions or not path or not self.state.get("sync"):
                     raise
@@ -419,6 +427,7 @@ class LibraryJob(DocumentImport):
         elif progress["folders"][parent].get("blocked"):
             progress["folders"][path] = {"blocked":True}
         else:
+            destination_location.verify_parent(self, parent, progress["folders"][parent]["id"])
             try:
                 result = self.request("create-library-folder", GRAPH + "/drives/" + segment(self.state["destdrive"]) +
                     "/items/" + segment(progress["folders"][parent]["id"]) + "/children",
@@ -468,6 +477,8 @@ class LibraryJob(DocumentImport):
     def baseline_blob(self, row, mode=None):
         key = ":".join((self.state["sourcetenant"], self.state["sourcedrive"], row["id"],
                         self.state["desttenant"], self.state["destdrive"], mode or self.state["versionmode"], row["path"]))
+        if location := destination_location.binding(self.state):
+            key = json.dumps([key, location], sort_keys=True)
         return self.blobs.get_blob_client("jobs", "library-baselines/" + hashlib.sha256(key.encode()).hexdigest() + ".json")
 
     def publication_reads(self,source,url,row):
@@ -703,7 +714,9 @@ class LibraryJob(DocumentImport):
                 outcome["publicationlisted"] = True
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
                 raise ImportFailure("StagedIdentityMismatch")
-            parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
+            directory = row["path"].rpartition("/")[0]
+            parent = progress["folders"][directory]["id"]
+            destination_location.verify_parent(self, directory, parent)
             if child.state.get("serviceConfirmed"):
                 if (previous or not import_receipt.staging_file(staged, intent) or staged["id"] != child.state.get("stagedid")
                         or staged["eTag"] != child.state.get("destinationetag")
@@ -872,17 +885,10 @@ class LibraryJob(DocumentImport):
             outcome["outcome"] = "created"
         if not child.state.get("lastInPackage", True):
             return
-        # Delete only our own empty import folder, with its current ETag.
-        folder_url = base + "/items/" + segment(intent["folderId"])
-        try:
-            folder = self.request("staging-folder-etag", folder_url + "?$select=eTag")
-            children = self.request("staging-folder-contents", folder_url + "/children?$top=1")
-            if children["value"] or children.get("@odata.nextLink"):
-                progress["warnings"][row["id"] + ":staging"] = "StagingFolderNotEmpty"
-            else:
-                self.request("remove-empty-staging-folder", folder_url, method="DELETE", etag=folder["eTag"])
-        except ImportFailure as error:
-            progress["warnings"][row["id"] + ":staging"] = error.code
+        from staging_allocation import release_empty
+        warning = release_empty(self, self.state["destdrive"], intent["folderId"])
+        if warning:
+            progress["warnings"][row["id"] + ":staging"] = warning
 
     def summary(self, save, frozen, progress):
         outcomes = progress.get("outcomes", {})

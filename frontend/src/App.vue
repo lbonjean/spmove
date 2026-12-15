@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {computed, defineAsyncComponent, ref, reactive, onMounted, onUnmounted, watch} from 'vue'
 import {Jobs, type JobRow, type JobChange, type View, type Filter} from './job-overview'
+import {targetFields,type DestinationFolder,type DestinationLibrary} from './destination'
 import JobDetails from './JobDetails.vue'
 import JobHeading from './JobHeading.vue'
 import JobToolbar from './JobToolbar.vue'
@@ -13,7 +14,6 @@ import TransferLimits from './TransferLimits.vue'
 import TransferOverview from './TransferOverview.vue'
 import {downloadDetail,failureDetail,reportedCauses,libraryOptions,volume,type ProgressJob,transferLimits,type Limits} from './library-form'
 
-type Library={id:string,name:string}
 type Grant={side:string,site:string,principal:string,role:string,ready:boolean}
 type Job=JobRow & {metadataonly?:string,sampled?:string,metadatabytes?:string,sampledstopped?:string,limits?:Limits,downloadactive?:number,sync?:string,deleted?:string,checkpoint?:string,sourcedrive?:string,file?:string,limit?:string,
  available?:string,selectedbytes?:string,writtenbytes?:string,versioncount?:string,foldercount?:string,
@@ -23,13 +23,17 @@ const user=ref(''), ready=ref(false), busy=ref(false), error=ref(''), notice=ref
 function preferences(){try{return window.localStorage}catch{return undefined}}
 const listing=reactive(new Jobs<Job>(preferences()))
 let identityVersion=0, useInitialLinks=true
+const DestinationPicker=defineAsyncComponent(()=>import('./DestinationPicker.vue'))
 const LibrarySelection=defineAsyncComponent(()=>import('./LibrarySelection.vue'))
 const SelectionProfiles=defineAsyncComponent(()=>import('./SelectionProfiles.vue'))
 const signInSide=ref('')
 const grants=ref<Grant[]>([])
 const source=ref(''),destination=ref(''),file=ref('')
-const sources=ref<Library[]>([]),destinations=ref<Library[]>([])
+const sources=ref<DestinationLibrary[]>([]),destinations=ref<DestinationLibrary[]>([])
 const sourceDrive=ref(''),destDrive=ref('')
+const targetTrail=ref<DestinationFolder[]>([]), destinationBusy=ref(false)
+const creatingDestination=ref(false)
+const target=computed(()=>targetTrail.value.at(-1))
 const sourceCount=ref('')
 const hints=ref<Pick<ProgressJob,'itemhint'>>({})
 function displayProgress(job:Job){
@@ -67,7 +71,8 @@ const selectionSupported=computed(()=>!!capability.value && (copyType.value==='l
 const scopeReady=computed(()=>!selection.value || selectionSupported.value && !profileBusy.value
  && (!selection.value.profile || capability.value==='profiles') && selectionReady(selection.value,copyType.value,changesMode.value))
 watch([sourceDrive,user],()=>{selection.value=null},{flush:'sync'})
-watch(destDrive,()=>{if(selection.value?.profile)selection.value={rules:selection.value.rules}},{flush:'sync'})
+watch(destDrive,()=>{targetTrail.value=[]},{flush:'sync'})
+watch([destDrive,target],()=>{if(selection.value?.profile)selection.value={rules:selection.value.rules}},{flush:'sync'})
 watch(copyType,value=>{if(value==='file')selection.value=null},{flush:'sync'})
 function accessChanged(){
  listing.reset()
@@ -168,7 +173,8 @@ async function decide(job:Job, action:JobChange){
 function reset(){
  selection.value=null
  changesMode.value='current'
- profileBusy.value=false
+ profileBusy.value=destinationBusy.value=creatingDestination.value=false
+ targetTrail.value=[]
  sources.value=[];destinations.value=[];sourceDrive.value='';destDrive.value='';grants.value=[]
 }
 async function signIn(){
@@ -176,6 +182,7 @@ async function signIn(){
  location.assign(r.url)
 }
 async function choose(){
+ if(creatingDestination.value)return
  reset()
  const pair={source:source.value,destination:destination.value}
  const r=await api('libraries',pair)
@@ -201,7 +208,9 @@ async function showNewJob(){
  await refresh()
 }
 async function submit(){
- if(!scopeReady.value || !sourceDrive.value || !destDrive.value || listing.view!=='jobs')return
+ if(destinationBusy.value || !scopeReady.value || !sourceDrive.value || !destDrive.value || listing.view!=='jobs')return
+ const location={source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,
+   destdrive:destDrive.value,...targetFields(target.value)}
  const scoped=selectionRequest(selection.value,copyType.value,changesMode.value)
  if(syncLabels[copyType.value]){
   const names=[sources.value.find(l=>l.id===sourceDrive.value)?.name,destinations.value.find(l=>l.id===destDrive.value)?.name]
@@ -209,19 +218,19 @@ async function submit(){
   const active=selection.value?.profile
   const profile=active?'\nProfiel '+active.name+' · revisie '+active.revision+(profileBaseline.value?
     '\nDe eerste inventarisatie leest metadata van de hele bronbibliotheek.':changesMode.value==='history'?' · alle versies':' · huidige versies'):''
-  if(!names.every(Boolean) || !window.confirm(syncLabels[copyType.value]+'\n'+names.join(' → ')+range+profile+'\nStart nu zonder preview? Alleen ongewijzigde SPMove-kopieën mogen worden vervangen. Deellinks kunnen wijzigen.'))return
-  const r=await api('sync',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,...scoped,sync:copyType.value,limits:transferLimits({...initialLimits.value,sampling:copyType.value==="current"&&initialLimits.value.sampling})})
+  if(!names.every(Boolean) || !window.confirm(syncLabels[copyType.value]+'\n'+names.join(' → ')+(target.value?' / '+target.value.path:'')+range+profile+'\nStart nu zonder preview? Alleen ongewijzigde SPMove-kopieën mogen worden vervangen. Deellinks kunnen wijzigen.'))return
+  const r=await api('sync',{...location,...scoped,sync:copyType.value,limits:transferLimits({...initialLimits.value,sampling:copyType.value==="current"&&initialLimits.value.sampling})})
   notice.value='Synchronisatie '+r.job+' gestart.'
   await showNewJob()
   return
  }
  if(copyType.value==='library'){
   const options=libraryOptions(versionMode.value,documentLimit.value)
-  const r=await api('preview',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,...scoped,...options})
+  const r=await api('preview',{...location,...scoped,...options})
   notice.value='Inventarisatie '+r.job+' gestart. Bekijk de preview hieronder voordat je de kopie bevestigt.'
   await showNewJob();return
  }
- const r=await api('submit',{source:source.value,destination:destination.value,sourcedrive:sourceDrive.value,destdrive:destDrive.value,file:file.value})
+ const r=await api('submit',{...location,file:file.value})
  notice.value='Opdracht '+r.job+' is ingediend.';file.value='';await showNewJob()
 }
 async function continueRemaining(job:string){
@@ -282,8 +291,8 @@ onUnmounted(()=>{
 <main>
 <h1>{{listing.view==='all-jobs'?'Alle opdrachten':'SharePoint kopiëren'}}</h1>
 <nav v-if="listing.viewer?.administrator" class="view-switch" aria-label="Opdrachtweergave">
-  <button type="button" :aria-pressed="listing.view==='jobs'" :disabled="busy" @click="switchView('jobs')">Mijn opdrachten</button>
-  <button type="button" :aria-pressed="listing.view==='all-jobs'" :disabled="busy" @click="switchView('all-jobs')">Alle opdrachten</button>
+  <button type="button" :aria-pressed="listing.view==='jobs'" :disabled="busy || creatingDestination" @click="switchView('jobs')">Mijn opdrachten</button>
+  <button type="button" :aria-pressed="listing.view==='all-jobs'" :disabled="busy || creatingDestination" @click="switchView('all-jobs')">Alle opdrachten</button>
 </nav>
 <p v-if="!user && listing.message" role="alert">{{listing.message}}</p>
 <p v-if="error" role="alert">{{error}}</p><p v-if="notice" role="status">{{notice}}</p>
@@ -294,22 +303,24 @@ onUnmounted(()=>{
 </p>
 <template v-if="user">
 <template v-if="source && listing.view==='jobs'">
-<form @submit.prevent="run(choose)"><label>Bronlink<InputText required type="url" v-model="source" @update:model-value="reset"/></label><label>Doellink<InputText required type="url" v-model="destination" @update:model-value="reset"/></label><Button type="submit" label="Bibliotheken ophalen" :disabled="busy"/></form>
+<form @submit.prevent="run(choose)"><label>Bronlink<InputText required type="url" :disabled="creatingDestination" v-model="source" @update:model-value="reset"/></label><label>Doellink<InputText required type="url" :disabled="creatingDestination" v-model="destination" @update:model-value="reset"/></label><Button type="submit" label="Bibliotheken ophalen" :disabled="busy || creatingDestination"/></form>
 <section v-if="grants.some(g=>!g.ready)"><h2>Sitetoegang instellen</h2><p v-for="g in grants" :key="g.side">{{g.site}} · {{g.principal}} · {{g.role}} · {{g.ready?'Aanwezig':'Ontbreekt'}}</p><Button label="Ontbrekende sitegrants toestaan" @click="run(setupAccess)" :disabled="busy"/></section>
-<form v-if="sources.length && destinations.length" @submit.prevent="run(submit)">
+<form v-if="sources.length" @submit.prevent="run(submit)">
  <label>Wat wil je kopiëren?<Select v-model="copyType" :options="copyTypes" optionLabel="label" optionValue="value"/></label>
  <label>Bronbibliotheek<Select v-model="sourceDrive" :options="sources" optionLabel="name" optionValue="id"/></label>
  <small v-if="sourceCount && !selection" aria-live="polite">{{sourceCount}}</small>
- <label>Doelbibliotheek<Select v-model="destDrive" :options="destinations" optionLabel="name" optionValue="id"/></label>
+ <DestinationPicker v-model:drive="destDrive" v-model:libraries="destinations" v-model:trail="targetTrail"
+   :api="api" :source="source" :destination="destination" :disabled="busy || profileBusy"
+   @pending="destinationBusy=$event" @writing="creatingDestination=$event" @denied="denied"/>
  <fieldset v-if="sourceDrive && copyType!=='file' && (selectionSupported || selection)" :disabled="busy">
   <legend>Bereik van de kopie</legend>
   <label class="mode"><input type="radio" name="scope" :checked="!selection" @change="selection=null"/>Hele bibliotheek</label>
   <label class="mode"><input type="radio" name="scope" :checked="!!selection" :disabled="!selectionSupported"
     @change="selection={rules:[]}"/>Bestanden en mappen selecteren</label>
   <SelectionProfiles :api="api" v-if="selection && capability==='profiles' && destDrive"
-    :key="JSON.stringify([user,source,destination,sourceDrive,destDrive])"
+    :key="JSON.stringify([user,source,destination,sourceDrive,destDrive,target?.id,target?.path])"
     v-model="selection" :source="source" :destination="destination" :sourcedrive="sourceDrive" :destdrive="destDrive"
-    :disabled="busy" @pending="profileBusy=$event" @denied="denied"/>
+    :target="target" :disabled="busy || destinationBusy" @pending="profileBusy=$event" @denied="denied"/>
   <small v-else-if="selection && capability==='profiles'">Kies een doelbibliotheek om profielen te gebruiken.</small>
   <p v-else-if="selection?.profile" role="alert">Profielen zijn momenteel niet beschikbaar.</p>
   <LibrarySelection :api="api" v-if="selection && selectionSupported" :key="JSON.stringify([user,source,destination,sourceDrive])"
@@ -335,16 +346,16 @@ onUnmounted(()=>{
    <p v-else>Gebruik het wijzigingspunt van dit profiel en deze versiekeuze. Verwijderde of verplaatste bronbestanden blijven op het doel staan.</p>
   </template>
   <p v-else-if="copyType==='current' && !profileBaseline">Kopieer per groep de huidige bestanden, zonder voorafgaande volledige inventarisatie.</p>
-  <p v-else-if="copyType==='changes'">Gebruik het laatste geslaagde wijzigingspunt van dit bibliotheekpaar. Verwijderde bronbestanden blijven op het doel staan.</p>
-  <p v-else-if="selection && copyType==='history'">Kopieer alle versies binnen je selectie. Fouten en conflicten uit je laatste afgeronde directe kopie met dezelfde selectie en bibliotheken blijven uitgesloten.</p>
-  <p v-else-if="!selection">Lees de volledige bron opnieuw en vervang waar nodig eerder geverifieerde kopieën door alle actuele bronversies in dezelfde doelbibliotheek. Fouten en conflicten uit je laatste afgeronde volledige kopie van dit bibliotheekpaar blijven uitgesloten.</p>
+  <p v-else-if="copyType==='changes'">Gebruik het laatste geslaagde wijzigingspunt voor deze bron en doellocatie. Verwijderde bronbestanden blijven op het doel staan.</p>
+  <p v-else-if="selection && copyType==='history'">Kopieer alle versies binnen je selectie. Fouten en conflicten uit je laatste afgeronde directe kopie met dezelfde selectie en doellocatie blijven uitgesloten.</p>
+  <p v-else-if="!selection">Lees de volledige bron opnieuw en vervang waar nodig eerder geverifieerde kopieën door alle actuele bronversies in dezelfde doelbibliotheek. Fouten en conflicten uit je laatste afgeronde volledige kopie voor deze bron en doellocatie blijven uitgesloten.</p>
   <p v-if="profileBaseline">Voor een nieuw wijzigingspunt leest deze kopie metadata van de hele bronbibliotheek. Dat kan tijd kosten. Alleen bestanden en mappen binnen je selectie worden gekopieerd.</p>
   <p v-else-if="selection && copyType!=='changes'">Een eenmalige selectie bewaart geen wijzigingspunt.</p>
   <TransferLimits :allowSampling="copyType==='current'" :value="initialLimits"  @change="initialLimits=$event"/>
   <p>Onafhankelijk gewijzigde en onbekende doelbestanden blijven behouden. Vervanging kan deellinks wijzigen.</p>
  </div>
  <label v-else>Bestandsnaam of pad binnen de bronbibliotheek<InputText required v-model="file"/></label>
- <Button type="submit" :label="syncLabels[copyType]?'Synchronisatie starten':copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || !scopeReady || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
+ <Button type="submit" :label="syncLabels[copyType]?'Synchronisatie starten':copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || destinationBusy || !scopeReady || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
 </form>
 </template>
 <section :aria-label="listing.view==='jobs'?'Mijn opdrachten':'Alle opdrachten'">
@@ -418,7 +429,8 @@ onUnmounted(()=>{
   <p v-if="['completed','failed','indeterminate'].includes(j.phase)">Tijdelijke opslag · {{j.cleaned==='yes'?'opgeruimd':'opruiming gepland. Bij fouten geldt zeven dagen bewaartijd'}}.</p>
  </template>
  <template v-else><p v-if="j.revisions">{{j.revisions}} versies gecontroleerd · {{j.differences}} afwijkingen</p><p v-if="j.mapped">Gemapte auteur · {{j.mapped}}</p><p v-if="j.fallback">Indiener als auteur · {{j.fallback}}</p></template>
- <p v-if="j.error">{{j.error}}</p>
+ <p v-if="j.error==='DestinationFolderChanged'" role="alert">De oorspronkelijke doelmap kan niet meer worden bevestigd. Controleer het pad en kies de map opnieuw voor een nieuwe opdracht.</p>
+ <p v-else-if="j.error">{{j.error}}</p>
  </JobDetails>
 </article></section>
 </template></main></template>

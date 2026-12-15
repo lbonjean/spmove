@@ -14,6 +14,7 @@ export type JobRow = ProgressJob & {
   submitterLabel:string
   sourcename:string
   destname:string
+  destpath?:string
   sourceTenant:string
   destinationTenant:string
   kind?:string
@@ -80,7 +81,7 @@ export function stopPrompt(job:JobRow){
     stopLabel(job)==='Stoppen'?
       'Er start geen nieuw werk. SharePoint kan eerder ingediende imports nog afronden. Gekopieerde bestanden blijven staan. Je kunt deze opdracht daarna niet hervatten.':
       'De lopende aanvraag wordt afgerond. Om te kopiëren moet je opnieuw inventariseren.'
-  return [question, job.sourcename+' → '+job.destname, 'Opdracht '+job.job, 'Ingediend door '+job.submitterLabel, effect].join('\n')
+  return [question, job.sourcename+' → '+job.destname+(job.destpath?' / '+job.destpath:''), 'Opdracht '+job.job, 'Ingediend door '+job.submitterLabel, effect].join('\n')
 }
 
 function key(v:Viewer){

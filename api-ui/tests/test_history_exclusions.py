@@ -74,6 +74,19 @@ class HistoryExclusionTests(TestCase):
         self.blobs.list_containers=Mock(return_value=[
             SimpleNamespace(metadata=m,name="spmove-job-"+m["job"]) for m in rows])
 
+    def test_history_exclusion_index_is_specific_to_the_verified_folder(self):
+        self.job.state.update(destfolder="team", destpath="Team")
+        self.assertIsNone(exclusions.latest(self.job))
+        self.old.update(destfolder="other", destpath="Other")
+        self.assertIsNone(exclusions.latest(self.job))
+        self.old.update(destfolder="team", destpath="Team")
+        self.prior.state.update(self.old)
+        self.prior.checkpoint(dict(sync=dict(page=2,mode="current",end="private",failed=1,conflicted=1),
+                                   location={"destfolder":"team","destpath":"Team"}))
+        from job_control import control_record
+        self.listing([control_record(self.old)])
+        self.assertEqual(exclusions.latest(self.job)["job"],self.old["job"])
+
     def test_only_same_operator_library_pair_and_latest_completed_full_pass(self):
         later=dict(self.old,job=str(uuid4()),ended="2026-12-13T04:30:00+00:00",failed="0",conflicted="0")
         for change in ([{key:"other"} for key in exclusions.BINDING]+

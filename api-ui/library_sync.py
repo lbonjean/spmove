@@ -38,6 +38,9 @@ def cursor_blob(job):
     if selection_scope.selected(job.state):
         raise ImportFailure("InvalidSelection")
     pair = [job.state[k] for k in ("sourcetenant","sourcesite","sourcedrive","desttenant","destsite","destdrive")]
+    import destination_location
+    if location := destination_location.binding(job.state):
+        pair.append(location)
     key = sha256(json.dumps(pair).encode()).hexdigest()
     return job.blobs.get_blob_client("jobs", "library-delta/" + key + ".json")
 

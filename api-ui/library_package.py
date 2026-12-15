@@ -415,6 +415,10 @@ def publish_ready(job,progress,rows,*,source_window=None):
     if len(chosen)<2:
         return False
 
+    if "destfolder" in job.state:
+        from destination_location import verify_parent
+        for directory in {row["path"].rpartition("/")[0] for row in chosen}:
+            verify_parent(job, directory, progress["folders"][directory]["id"])
     source = job.source()
     for row in chosen:
         outcomes[row["id"]]["publishing"] = True
@@ -434,6 +438,8 @@ def publish_ready(job,progress,rows,*,source_window=None):
         state = result["import"]
         worker = LibraryJob(job.state,job.blobs,job.credential)
         worker.guard = job.guard
+        if "destfolder" in job.state:
+            worker.verified_parents = vars(job).get("verified_parents", {})
         if selection_scope.selected(job.state):
             worker.scope = job.scope
         worker.publication_times = metrics[identity]

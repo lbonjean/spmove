@@ -60,12 +60,19 @@ def children(blobs, account, source, destination, sites, data: dict) -> dict:
         if item_kind(folder, drive) != "folder" or parent is not None and folder["id"] != parent:
             raise PermissionError
         parent = identity(folder["id"])
-    root = base + "/items/" + segment(parent) + "/children"
-    url = root + "?$select=" + FIELDS + "&$top=" + str(PAGE_SIZE)
+    return folder_page(blobs, account, source, destination, sites, drive, parent, data.get("page", ""))
+
+
+def folder_page(blobs, account, source, destination, sites, drive, parent, handle, *, target=False):
+    """Use one verified page with a private cursor per operator and direction."""
+    root = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(parent) + "/children"
+    fields = FIELDS + ",package" if target else FIELDS
+    url = root + "?$select=" + fields + "&$top=" + str(PAGE_SIZE)
     context = [account.get("instance"), account.get("tenant"), account["id"], source.session, destination.session,
                [site["id"] for site in sites], drive, parent]
+    if target:
+        context.append("destination")
     binding = sha256(json.dumps(context).encode()).hexdigest()
-    handle = data.get("page", "")
     key = handle[:32] or uuid4().hex
     blob = blobs.get_blob_client("jobs", "selection-pages/" + key + ".json")
     seen = []
@@ -92,11 +99,13 @@ def children(blobs, account, source, destination, sites, data: dict) -> dict:
         return digest
 
     seen.append(checked(url))
-    page = source.request("children", url)
+    page = (destination if target else source).request("children", url)
     if not isinstance(page.get("value"), list) or len(page["value"]) > PAGE_SIZE:
         raise ValueError("De map kon niet veilig worden gelezen.")
     items, ids = [], {parent}
     for item in page["value"]:
+        if target and ("folder" not in item or any(k in item for k in ("remoteItem", "deleted", "package"))):
+            continue
         key_id = identity(item.get("id"))
         if key_id in ids:
             raise ValueError("De map is gewijzigd. Open de map opnieuw.")

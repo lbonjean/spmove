@@ -170,6 +170,8 @@ def restore(job, progress, row):
     if not previous.get("parked") or job.optional_item(row["path"]) is not None:
         return
     parent, _, name = row["path"].rpartition("/")
+    from destination_location import verify_parent
+    verify_parent(job, parent, progress["folders"][parent]["id"])
     job.request("restore-verified-copy", item_url(job, previous) + "?@microsoft.graph.conflictBehavior=fail",
                 {"parentReference":{"id":progress["folders"][parent]["id"]}, "name":name},
                 method="PATCH", etag=previous["parked"])

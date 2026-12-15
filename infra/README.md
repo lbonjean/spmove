@@ -158,6 +158,12 @@ The private installation policy starts with selection hidden. An ordinary upgrad
 
 Verify `ConfigurationVerified` and the returned `Selection` value. Resume from a pause by explicitly choosing the previous mode. Preserve private selection evidence and profile checkpoints during rollback. Keep compatible consumers available for accepted decisions and outstanding imports. No user role or SharePoint grant changes with this setting.
 
+### Publish destination selection
+
+Use the existing installation and delegated permissions. No new environment variables, role assignments, site grants, consent, secrets or Entra callbacks are part of this release. Publish the compatible Worker first and verify that `create_destination_library`, `destination_folders` and `create_destination_folder` are registered. Publish the frontend after the existing delivery checks. Follow [Choose the destination](../process.md#choose-the-destination) with an approved test site. Open and select a folder again after refreshing the library list. Prepare test objects only when the operator explicitly requests them. Creating a folder starts no copy.
+
+For rollback, hide the selection controls by restoring the prior frontend first. Keep a compatible Worker and private storage until every folder-bound job, pending preview, outstanding package and cleanup has settled. Older Workers cannot safely execute those jobs. Keep the reservation and control records intact. Root jobs retain their existing key format and require no conversion.
+
 ### Verify the approved test installation
 
 The [SWA Functions hosting table](https://learn.microsoft.com/en-us/azure/static-web-apps/apis-functions) does not explicitly list the existing Flex Consumption plan. Verify the link, the internal callback and direct access restrictions on that plan before allowing users to sign in. A failed check blocks cutover.

@@ -101,6 +101,8 @@ def apply(importer, drive, folder, target, columns, warnings):
             if not etag:
                 raise ImportFailure("FolderETagUnavailable")
             item = None  # The next field must use a fresh ETag after a write attempt.
+            from destination_location import verify_parent
+            verify_parent(importer, folder["path"], target["id"])
             importer.request("folder-field-write", url + "/fields", {name:attribute["value"]}, method="PATCH", etag=etag)
             found = importer.request("folder-field-readback", url + "/fields?$select=" + segment(name))
             if name not in found or found[name] != attribute["value"]:

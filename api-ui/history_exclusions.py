@@ -7,6 +7,7 @@ from uuid import UUID
 from document_import import ImportFailure
 import job_control
 import selection_scope
+import destination_location
 
 
 BINDING=("submitter","sourcetenant","sourcesite","sourcedrive","desttenant","destsite","destdrive")
@@ -19,7 +20,9 @@ def latest(job):
     previous=None
     for container in job.blobs.list_containers(name_starts_with="spmove-job-",include_metadata=True):
         state=container.metadata or {}
-        if (state.get("kind")!="library" or state.get("phase") not in ("completed",selection_scope.PREFIX+"completed")
+        if (state.get("kind")!="library"
+                or any(state.get(k) != job.state.get(k) for k in destination_location.BINDING)
+                or state.get("phase","").removeprefix(job_control.LOCATION_PREFIX) not in ("completed",selection_scope.PREFIX+"completed")
                 or state.get("scopekey")!=job.state.get("scopekey")
                 or state.get("sync") not in ("current","history")
                 or not all(state.get(key) and state[key]==job.state.get(key) for key in BINDING)):

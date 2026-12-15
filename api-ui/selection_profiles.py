@@ -18,6 +18,10 @@ POLICIES = ("current","history")
 
 def validate_request(action: str, data: dict) -> None:
     fields = {"source","destination","sourcedrive","destdrive"}
+    if isinstance(data, dict) and "target" in data:
+        from destination_location import validate
+        validate(data["target"])
+        fields.add("target")
     if action=="profile":
         fields.add("id")
     if action=="save-profile":

@@ -32,6 +32,17 @@ class ProfileTests(OperatorFixture):
         ref = dict(id=profile["id"],revision=profile["revision"],**fields)
         return dict(self.binding,scope=dict(format=1,rules=profile["rules"],profile=ref))
 
+    def test_profiles_are_private_to_the_destination_folder(self):
+        from selection_fixtures import item
+        target={"id":"team","path":"Team"}
+        self.dest.request.return_value=item("team",folder=True,drive="dst",name="Team")
+        created = self.call(dict(self.payload,target=target),action="save-profile")
+        self.assertEqual(self.call(self.binding,action="profiles"),{"profiles":[]})
+        listing=self.call(dict(self.binding,target=target),action="profiles")
+        self.assertEqual(listing["profiles"][0]["id"],created["id"])
+        self.dest.request.return_value=item("new",folder=True,drive="dst",name="Team")
+        self.call(dict(self.binding,target=target),400,"profiles")
+
     def test_create_list_and_reopen_use_only_delegated_metadata_and_private_storage(self):
         with patch("operator_api.grant_plans") as grants,patch("operator_api.DestinationGraph") as runtime:
             created = self.create()

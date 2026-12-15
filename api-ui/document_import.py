@@ -19,6 +19,7 @@ from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from checkpoint import stage_revision
+import destination_location
 import job_gate
 import import_receipt
 from copy_timing import timed, add
@@ -149,7 +150,8 @@ class DocumentImport:
                 if (error.code==404 and operation=="destination-path" and category=="destination-info"
                         and isinstance(pressure,CoordinatorPressure)
                         and vars(pressure.job).get("queue_coordinator") is True
-                        and url.startswith(GRAPH+"/drives/"+segment(self.state["destdrive"])+"/root:/")):
+                        and url.startswith(destination_location.item_base(self.state["destdrive"],
+                                                                         destination_location.from_state(self.state)) + ":/")):
                     category="destination-absent"
                 pressure.observe(error.code,error.headers,category)
             delay = (error.headers or {}).get("Retry-After", "")
@@ -220,6 +222,8 @@ class DocumentImport:
 
     def submit(self, save):
         job_gate.check(self, force=True)
+        if "destfolder" in self.state and not self.state.get("parent"):
+            destination_location.verify_job(self)
         stats = getattr(self,"timing",None)
         with timed(stats,"targetsetup"):
             api = self.site + "/_api"
@@ -614,10 +618,15 @@ class DocumentImport:
                  checkout=str(bool(settings["ForceCheckout"])).lower())
         source = self.saved("inventory.json")
         from staging_index import take_observation, staged_by_name
-        item = None if recovering else take_observation(self,intent)
+        single_target = "destfolder" in self.state and not self.state.get("parent") and not self.state.get("kind")
+        if single_target:
+            from destination_single import locate
+            item = locate(self, intent)
+        else:
+            item = None if recovering else take_observation(self,intent)
         if item is None and not recovering:
             item = staged_by_name(self,intent)
-        self.used_listing = item is not None
+        self.used_listing = item is not None and not single_target
         receipt = vars(self).get("service_confirmed") is True and import_receipt.enabled(self.state)
         if item is None:
             url = (GRAPH + "/drives/" + segment(intent["driveId"]) + "/items/" +
@@ -702,6 +711,16 @@ class DocumentImport:
                 and item.get("cTag") and item.get("eTag")):
             proof["contentproof"] = dict(id=item["id"],ctag=item["cTag"],etag=item["eTag"],
                                          revision=dest["revisions"][0])
+        if single_target and result["verified"]:
+            from destination_single import publish
+            item = publish(self, intent, item)
+            if item is None:
+                save("mismatch", differences="1", fields="destination", error="DestinationChangedBeforePublish")
+                return
+            from staging_allocation import release_empty
+            warning = release_empty(self, intent["driveId"], intent["folderId"], single=True)
+            if warning:
+                proof["stagingwarning"] = warning
         save("verified" if result["verified"] else "mismatch", revisions=str(len(dest["revisions"])),
              differences=str(len(result["differences"])), fields=fields, recovered="yes" if recovering else "no",
              destinationetag=item.get("eTag", ""), **proof)

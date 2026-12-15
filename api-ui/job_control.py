@@ -8,7 +8,10 @@ from azure.core import MatchConditions
 from azure.core.exceptions import HttpResponseError, ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
 
 
+import destination_location
+
 CONTROL_PREFIX = "job-controls/v1/"
+LOCATION_PREFIX = "control-destination-v1/"
 PHASE_PREFIX = "control-v1/"
 INVENTORY = ("inventory-requested", "inventorying")
 ACTIVE = ("requested", "preparing", "dispatching", "submitted", *INVENTORY)
@@ -41,6 +44,14 @@ def control_state(metadata: dict) -> dict:
     import selection_scope
     if not isinstance(metadata.get("phase", ""), str):
         raise Unavailable
+    # Earlier consumers reject this outer phase instead of copying to root.
+    wrapped = metadata.get("phase", "").startswith(LOCATION_PREFIX)
+    if wrapped != bool(_location(metadata)):
+        raise Unavailable
+    if wrapped:
+        metadata = dict(metadata, phase=metadata["phase"].removeprefix(LOCATION_PREFIX))
+        if metadata["phase"].startswith(LOCATION_PREFIX) or metadata.get("controlformat") != "1":
+            raise Unavailable
     metadata = selection_scope.control_state(metadata)
     phase = metadata.get("phase", "")
     version = metadata.get("controlformat")
@@ -66,7 +77,20 @@ def control_record(state: dict) -> dict:
         raise Unavailable
     if phase in (*ACTIVE, "preview"):
         phase = PHASE_PREFIX + phase
-    return selection_scope.control_record(dict(state, phase=phase, controlformat="1"))
+    record = selection_scope.control_record(dict(state, phase=phase, controlformat="1"))
+    if _location(state):
+        record = dict(record, phase=LOCATION_PREFIX + record["phase"])
+    return record
+
+
+def _location(state: dict) -> dict:
+    try:
+        location = destination_location.binding(state)
+        if location:
+            location.update(drive=state["destdrive"], site=state["destsite"])
+        return location
+    except (ValueError, KeyError, TypeError):
+        raise Unavailable from None
 
 
 def _id(value: str) -> str:
@@ -88,6 +112,8 @@ def _binding(state: dict) -> dict:
     except (ValueError, KeyError, TypeError, AttributeError):
         raise Unavailable from None
     binding = dict(version=1, job=job, submitter=_id(state.get("submitter")), instance=instance, tenant=tenant)
+    if location := _location(state):
+        binding["location"] = location
     if selection_scope.selected(state):
         if not selection_scope.supported(state):
             raise Unavailable
@@ -147,7 +173,7 @@ def _valid_result(value: dict) -> bool:
     result = value["result"]
     immutable = {"job", "parent", "kind", "instance", "phase", "controlformat", "submitter", "upn", "site",
                  "sourcetenant", "desttenant", "sourceclient", "destclient", "sourcesite", "destsite",
-                 "sourcedrive", "destdrive", "sync", "sourceitem", "importid",
+                 "sourcedrive", "destdrive", "destfolder", "destpath", "sync", "sourceitem", "importid",
                  "scopeformat", "scopekey", "scopedigest", "scopeitem", "inventorydigest"}
     return (isinstance(result, dict) and set(result) == {"phase", "promote", "changes"}
             and result["phase"] in (*FINAL, *STOPPED, "indeterminate", "review")
@@ -165,6 +191,7 @@ def _validate(binding: dict, value: dict) -> None:
         stop, audit = value["stop"], value["audit"]
         if (type(value["version"]) is not int or any(value[k] != v for k, v in binding.items())
                 or ("scope" in value) != ("scope" in binding)
+                or ("location" in value) != ("location" in binding)
                 or status not in STATUSES or type(value["revision"]) is not int or value["revision"] < 0
                 or type(value["archived"]) is not bool or not isinstance(value["pending"], dict)
                 or (value["archived"] and status not in (*STOPPED, "final"))
@@ -412,7 +439,7 @@ def linked_child(parent: dict, child: dict) -> bool:
             and child.get("parent") == parent.get("job")
             and all(child.get(field) == parent.get(field) for field in
                     ("submitter", "site", "sourcetenant", "desttenant", "sourcedrive", "destdrive",
-                     "sourcesite", "destsite", "sourceclient", "destclient",
+                     "sourcesite", "destsite", "sourceclient", "destclient", "destfolder", "destpath",
                      "scopeformat", "scopekey", "scopedigest")))
 
 

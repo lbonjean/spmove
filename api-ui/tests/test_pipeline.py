@@ -197,6 +197,20 @@ class PipelineTests(TestCase):
         with self.assertRaisesRegex(ImportFailure,"InvalidPackageMembers"):
             save_intents([members[1],*members[1:]],documents,"drive","folder","site",parallel=True)
 
+    def test_folder_bound_packages_cannot_swap_targets_or_fall_back_to_root(self):
+        self.job.state.update(destfolder="chosen", destpath="Team%20A")
+        self.progress.update(location={"destfolder":"chosen","destpath":"Team%20A"})
+        self.progress["folders"][""]["id"]="chosen"
+        data = self.group()
+        self.assertTrue(worker.bound(self.job, data, data["key"]))
+        member = next(iter(data["local"]["outcomes"].values()))["import"]
+        self.assertEqual(member["destfolder"],"chosen")
+        self.assertEqual(member["destpath"],"Team%20A")
+        with patch.dict(member,destfolder="other"):
+            self.assertFalse(worker.bound(self.job,data,data["key"]))
+        with patch.dict(data["local"]["folders"][""],id="root"):
+            self.assertFalse(worker.bound(self.job,data,data["key"]))
+
     def test_new_package_inherits_identity_and_mapping_without_coordinator_reports(self):
         private=dict(sourceclient=str(uuid4()),destclient=str(uuid4()),upn="demo@example.invalid",
                      authormapjob=str(uuid4()),parallel="6")

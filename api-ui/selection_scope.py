@@ -10,6 +10,7 @@ from azure.core.exceptions import ResourceNotFoundError
 import job_gate
 from selection_rules import Drive, Rules, digest, valid_entry
 from document_import import ImportFailure
+import destination_location
 
 FORMAT = 1
 PREFIX = "selected-v1/"
@@ -64,6 +65,7 @@ def binding(state: dict) -> dict:
     if not all(state.get(key) for key in (*PAIR,"job","sourceclient","destclient","site")):
         raise ImportFailure("InvalidSelection")
     value = {key:state.get(key) for key in BINDING}
+    value.update(destination_location.binding(state))
     if "instance" in state:
         value["instance"] = state["instance"]
     return value
@@ -74,6 +76,8 @@ def pair(state: dict) -> list:
     values = [state[key] for key in PAIR]
     if "instance" in state:
         values.append(state["instance"])
+    if location := destination_location.binding(state):
+        values.extend(location.values())
     if not all(isinstance(value,str) and value for value in values):
         raise ImportFailure("InvalidSelection")
     return values
@@ -150,6 +154,15 @@ def load(job, *, verify=False) -> Rules | None:
 
 
 def progress_binding(state: dict, progress: dict, *, fresh=False) -> None:
+    location = destination_location.binding(state)
+    if fresh and location:
+        progress["location"] = location
+    if progress.get("location") != (location or None):
+        raise ImportFailure("DestinationFolderChanged")
+    if location:
+        root = progress.get("folders", {}).get("")
+        if root is not None and root.get("id") != location["destfolder"]:
+            raise ImportFailure("DestinationFolderChanged")
     if fresh and selected(state):
         progress["scopedigest"] = state["scopedigest"]
     if state.get("scopedigest") != progress.get("scopedigest"):
@@ -221,6 +234,8 @@ def bind_child(job, row: dict, state: dict) -> None:
 
 def child(job, state: dict, *, row=None, current=None, decoded=False) -> None:
     """Validate a private import against the parent and its original member."""
+    if any(state.get(k) != job.state.get(k) for k in destination_location.BINDING):
+        raise ImportFailure("DestinationFolderChanged")
     if not selected(job.state):
         if selected(state) or "scopeitem" in state or row and "scopeproof" in row:
             raise ImportFailure("InvalidSelection")
@@ -278,6 +293,16 @@ def assignment(job, data: dict, parent=None) -> None:
     """The package has its own lease. Its approval remains with the active parent."""
     local = data["local"]
     rows = local["batch"]["documents"]
+    if "destfolder" in job.state:
+        folders = local.get("folders", {})
+        if "" in folders and folders[""].get("id") != job.state["destfolder"]:
+            raise ImportFailure("DestinationFolderChanged")
+        if parent is not None:
+            progress_binding(job.state, parent)
+            paths = set() if local["package"].get("parentPending") else {r["path"].rpartition("/")[0] for r in rows}
+            if (set(folders) != paths or any(v.get("blocked") or not v.get("id")
+                    or parent["folders"].get(k, {}).get("id") != v["id"] for k, v in folders.items())):
+                raise ImportFailure("DestinationFolderChanged")
     if not selected(job.state):
         if (any("scopeproof" in row for row in rows)
                 or any(selected(o.get("import",{})) for o in local["outcomes"].values())

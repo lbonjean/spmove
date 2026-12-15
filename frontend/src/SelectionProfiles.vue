@@ -3,9 +3,10 @@ import {computed, onBeforeUnmount, onMounted, ref} from 'vue'
 import InputText from 'primevue/inputtext'
 import Button from 'primevue/button'
 import Select from 'primevue/select'
+import {targetFields, type DestinationFolder} from './destination'
 import {apiError, dirty, profileList, readProfile, type Summary, type Selection, type SelectionApi} from './selection-tree'
 
-const props = defineProps<{api:SelectionApi,source:string,destination:string,sourcedrive:string,destdrive:string,disabled:boolean}>()
+const props = defineProps<{api:SelectionApi,source:string,destination:string,sourcedrive:string,destdrive:string,target?:DestinationFolder,disabled:boolean}>()
 const selection = defineModel<Selection>({required:true})
 const emit = defineEmits<{denied:[message:string, signInSide?:string, operation?:string], pending:[busy:boolean]}>()
 const profiles = ref<Summary[]>([])
@@ -30,7 +31,7 @@ async function request(action:'profiles'|'profile'|'save-profile', fields:{id?:s
   error.value = notice.value = ''
   if (action!=='profiles') emit('pending',true)
   try {
-    const data = await props.api(action,{source,destination,sourcedrive,destdrive,...fields},controller.signal)
+    const data = await props.api(action,{source,destination,sourcedrive,destdrive,...targetFields(props.target),...fields},controller.signal)
     if (pending!==controller) return
     if (action==='profiles') {
       profiles.value = profileList(data)
@@ -83,7 +84,7 @@ onBeforeUnmount(()=>{
 <template>
   <div class="profiles">
     <strong>Mijn selectieprofielen</strong>
-    <small>Een profiel hoort bij je account en deze twee bibliotheken. Opslaan verandert niets in SharePoint.</small>
+    <small>Een profiel hoort bij je account, deze bronbibliotheek en deze doellocatie. Opslaan verandert niets in SharePoint.</small>
     <div v-if="profiles.length" class="controls">
       <label>Opgeslagen profiel
         <Select v-model="picked" aria-label="Opgeslagen profiel" :options="profiles" optionLabel="name" optionValue="id"

@@ -19,6 +19,8 @@ import inventory_cancel
 import package_continuation
 import transfer_limits
 import selection_browse
+import destination_setup
+import destination_location
 import selection_scope
 import selection_profiles
 from selection_rules import Drive
@@ -52,6 +54,7 @@ def profile_request(action, blobs, account, policy, data):
     state = dict(submitter=account["id"],instance=account["instance"],sourcetenant=os.environ["SOURCE_TENANT_ID"],
                  desttenant=os.environ["DESTINATION_TENANT_ID"],sourcesite=sites[0]["id"],destsite=sites[1]["id"],
                  sourcedrive=data["sourcedrive"],destdrive=data["destdrive"])
+    state.update(destination_location.verify_input(destination, data["destdrive"], data))
     return selection_profiles.handle(action,blobs,state,source,data)
 
 
@@ -125,6 +128,13 @@ def confirm_library(blobs, credential, account, policy, data):
                     selected(libraries(graph,sites[index]["id"]),sites[index]["webUrl"],selection[side],drive)
             rules = selection_scope.load(importer, verify=True)
             rules.verify(Drive(rules.drive,lambda url:delegated_source.request("selection",url)))
+        if target := destination_location.from_state(state):
+            if not selective:
+                for graph in (delegated_destination, DestinationGraph(importer)):
+                    selected(libraries(graph, sites[1]["id"]), sites[1]["webUrl"],
+                             selection["destination"], state["destdrive"])
+            destination_location.resolve(delegated_destination.request, state["destdrive"], target)
+            destination_location.verify_job(importer)
         if not all(row["ready"] for row in grant_plans(delegated_source, delegated_destination, sites)):
             raise ValueError("Controleer eerst de sitetoegang.")
         mode = data.get("mode", state["versionmode"])
@@ -202,6 +212,77 @@ def manage_job(blobs, account, policy, action, data):
                     202 if phase in job_control.DRAINING else 200)
 
 
+def _destination_command(req: func.HttpRequest, command: str):
+    """Authenticate each operation separately from both delegated sessions."""
+    try:
+        if req.method != "POST":
+            return response({}, 405)
+        with clients() as (blobs, _):
+            policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
+            account = verified_operator(blobs, req, policy)
+            check_viewer(req, account)
+            if req.headers.get("X-SPMove-Viewer") != account["id"]:
+                raise PermissionError
+            data = req.get_json()
+            destination_setup.check_request(command, data)
+            source, destination, sites = verified_sites(blobs, account, policy, data)
+            site = sites[1]
+            drives = libraries(destination, site["id"])
+            if command == "library":
+                return response(destination_setup.library(destination, site, drives, data), 201)
+            selected(drives, site["webUrl"], data["destination"], data["destdrive"])
+            if command == "folders":
+                return response(destination_setup.folders(blobs, account, source, destination, sites, data))
+            if command == "folder":
+                from library_job import claim_key
+                key = claim_key({"desttenant": account["tenant"], "destdrive": data["destdrive"]})
+                try:
+                    blobs.get_blob_client("jobs", key).get_blob_properties()
+                except ResourceNotFoundError:
+                    pass
+                else:
+                    return response({"message": "Deze doelbibliotheek is nog gereserveerd voor een kopie."}, 409)
+                return response(destination_setup.folder(destination, data), 201)
+            return response({}, 404)
+    except destination_setup.AlreadyExists:
+        return response({"message": "Deze naam bestaat al. Vernieuw de lijst en kies de bestaande locatie."}, 409)
+    except destination_setup.Unconfirmed:
+        return response({"message": "Aanmaken is nog niet bevestigd. Vernieuw eerst de lijst en controleer de naam."}, 409)
+    except selection_browse.PageExpired:
+        return response({"message": "De pagina is verlopen. Vernieuw de map.", "expired": True}, 409)
+    except AccessError as error:
+        if error.retry_after is not None:
+            return response({"message": "SharePoint is tijdelijk bezet. Probeer het later opnieuw.",
+                             "retryAfter": error.retry_after}, 429)
+        if error.sign_in or error.operation == "owner-check":
+            return response({"message": str(error), "operation": error.operation, "signInSide": error.side}, 403)
+        if error.code == "HTTP403":
+            return response({"message": "Onvoldoende toegang tot de gekozen bestemming.",
+                             "operation": error.operation}, 403)
+        return response({"message": "De bestemming kon niet worden gecontroleerd. Vernieuw de lijst."}, 409)
+    except PermissionError:
+        return response({"message": "Geen toegang tot deze bestemming."}, 403)
+    except (ValueError, KeyError, TypeError):
+        return response({"message": "Controleer de doelbibliotheek, de map en de naam. Gebruik één geldige naam zonder pad."}, 400)
+    except (AzureError, OSError):
+        return response({"message": "De bestemming is tijdelijk niet beschikbaar. Vernieuw de lijst."}, 503)
+
+
+@ui.route(route="operator/destination/library", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
+def create_destination_library(req: func.HttpRequest):
+    return _destination_command(req, "library")
+
+
+@ui.route(route="operator/destination/folders", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
+def destination_folders(req: func.HttpRequest):
+    return _destination_command(req, "folders")
+
+
+@ui.route(route="operator/destination/folder", methods=["POST"], auth_level=func.AuthLevel.ANONYMOUS)
+def create_destination_folder(req: func.HttpRequest):
+    return _destination_command(req, "folder")
+
+
 @ui.route(route="operator/{action}", methods=["GET", "POST"], auth_level=func.AuthLevel.ANONYMOUS)
 def operator_route(req: func.HttpRequest):
     """Handle a request in the currently authenticated SWA session."""
@@ -277,8 +358,11 @@ def operator_route(req: func.HttpRequest):
                 keys |= {"sourcedrive","destdrive","sync"}
             if action == "preview":
                 keys |= {"sourcedrive", "destdrive", "mode", "limit"}
+            if "target" in data and action in ("submit", "sync", "preview"):
+                destination_location.validate(data["target"])
+                keys.add("target")
             if (not isinstance(data, dict) or set(data) != keys
-                    or not all(isinstance(data[k], str) and data[k] for k in keys - {"limit"})):
+                    or not all(isinstance(data[k], str) and data[k] for k in keys - {"limit", "target"})):
                 raise ValueError("Ongeldige invoer.")
             if action == "sync":
                 from library_sync import MODES
@@ -298,7 +382,9 @@ def operator_route(req: func.HttpRequest):
             source_libs = selected(libraries(delegated_source, source_site["id"]), source_site["webUrl"], data["source"], data.get("sourcedrive"))
             if action == "counts":
                 return response(library_counts(delegated_source, source_site, data["sourcedrive"]))
-            dest_libs = selected(libraries(delegated_destination, destination_site["id"]), destination_site["webUrl"], data["destination"], data.get("destdrive"))
+            dest_libs = libraries(delegated_destination, destination_site["id"])
+            if dest_libs or action != "libraries":
+                dest_libs = selected(dest_libs, destination_site["webUrl"], data["destination"], data.get("destdrive"))
             if rules:
                 rules.verify(Drive(rules.drive,lambda url:delegated_source.request("selection",url)),scope["rules"])
             if action == "libraries":
@@ -311,6 +397,9 @@ def operator_route(req: func.HttpRequest):
                      "sourceclient":os.environ["SOURCE_CLIENT_ID"], "destclient":os.environ["AZURE_CLIENT_ID"],
                      "job": str(uuid4()), "upn": account["upn"],
                      "submitter": account["id"], "instance":account["instance"], "phase": "requested"}
+            if "target" in data:
+                state["destdrive"] = data["destdrive"]
+                state.update(destination_location.verify_input(delegated_destination, data["destdrive"], data))
             importer = DocumentImport(state, blobs, credential)
             # Delegated ownership does not prove either unattended identity can read the selected library.
             try:
@@ -326,6 +415,7 @@ def operator_route(req: func.HttpRequest):
                 raise error from None
             try:
                 selected(libraries(DestinationGraph(importer), destination_site["id"]), destination_site["webUrl"], data["destination"], data["destdrive"])
+                destination_location.verify_job(importer)
             except ImportFailure as cause:
                 error = AccessError("destination", "runtime-read", cause.code)
                 error.site, error.principal = destination_site["webUrl"], state["destclient"]
@@ -371,6 +461,9 @@ def operator_route(req: func.HttpRequest):
             if "file" not in item:
                 raise ValueError("De bron moet een bestand zijn.")
             versions = list(source.collection(GRAPH + "/drives/" + segment(data["sourcedrive"]) + "/items/" + segment(item["id"]) + "/versions?$select=id"))
+            if "target" in data:
+                from destination_single import require_empty
+                require_empty(importer, item["name"])
             listing = importer.request("destination-list", GRAPH + "/drives/" + segment(data["destdrive"]) + "/list?$select=id")
             api = importer.site + "/_api/web"
             settings = importer.request("destination-versioning", api + "/lists(guid'" + str(UUID(listing["id"])) + "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit,EffectiveBasePermissions")

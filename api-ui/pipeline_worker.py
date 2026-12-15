@@ -116,7 +116,7 @@ def bound(job,data,key):
         if (state["job"]!=str(uuid5(UUID(job.job),row["workid"])) or state["job"]!=result["child"]
                 or state["parent"]!=job.job or state["package"]!=key or state["sourceitem"]!=row["id"]
                 or state["sourceetag"]!=row["etag"] or result.get("previous")
-                or any(state.get(k)!=job.state.get(k) for k in ("site","destdrive","sourcedrive","sourcesite",
+                or any(state.get(k)!=job.state.get(k) for k in ("site","destdrive","destfolder","destpath","sourcedrive","sourcesite",
                         "destsite","sourcetenant","desttenant","submitter","versionmode"))):
             return False
     return True
@@ -460,7 +460,7 @@ def _consume(stage,body):
                 from job_stop import current_assignment
                 if not current_assignment(job,data,job.progress()):
                     return
-            if selection_scope.selected(state):
+            if selection_scope.selected(state) or "destfolder" in state:
                 selection_scope.assignment(job,data,job.progress())
             owner=json.loads(blobs.get_blob_client("jobs",claim_key(state)).download_blob().readall())
             if owner.get("job")!=parent:
@@ -519,6 +519,9 @@ def _consume(stage,body):
                 try:
                     if stage in ("download", "package", "import"):
                         gate.check(force=True)
+                    if stage in ("import", "verify") and "destfolder" in state:
+                        from destination_location import verify_job
+                        verify_job(job)
                     if stage=="verify" and state.get("sync")=="current":
                         from graph_metadata import DestinationReads, SourceReads
                         pressure.destination_reads=DestinationReads()

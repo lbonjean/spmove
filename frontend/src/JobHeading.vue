@@ -13,6 +13,7 @@ const format=(value:string)=>new Date(value).toLocaleString('nl-BE', {dateStyle:
     <span class="phase" :class="{attention:['review','failed','indeterminate','mismatch'].includes(job.phase)}">{{phaseLabel(job)}}</span>
     <span v-if="job.archived" class="archived">Gearchiveerd</span>
   </div>
+  <p v-if="job.destpath" class="location">Doelmap · {{job.destpath}}</p>
   <p class="owner" v-if="administrative">Ingediend door {{job.submitterLabel}} · {{job.scopeformat?'Selectie':job.kind==='library'?'Bibliotheek':'Eén bestand'}}</p>
   <small>{{job.job}}<template v-if="job.lastchange"> · Bijgewerkt op {{format(job.lastchange)}}</template></small>
   <details v-if="administrative" class="tenant">
@@ -41,7 +42,7 @@ const format=(value:string)=>new Date(value).toLocaleString('nl-BE', {dateStyle:
 <style scoped>
 .job-title,.actions{display:flex;gap:.45rem .9rem;align-items:center;flex-wrap:wrap}
 h3{margin:0 auto 0 0;font-size:1.05rem}
-.owner{margin:.5rem 0 0}
+.location,.owner{margin:.5rem 0 0}
 .phase,.archived{font-size:.82rem;font-weight:600;border-radius:.35rem;padding:.18rem .62rem}
 .phase{background:#e2f5ee;color:#126346}
 .archived{background:#e7edf1;color:#3c5161}

@@ -23,6 +23,37 @@ def validate_folder(key,drive,folder,item):
         raise ImportFailure("StagedIdentityMismatch")
 
 
+def release_empty(job, drive, folder_id, *, single=False):
+    """Remove only an empty staging folder, conditional on its observed ETag."""
+    base = GRAPH + "/drives/" + segment(drive)
+    folder_url = base + "/items/" + segment(folder_id)
+    try:
+        if single:
+            name = "spmove-" + str(UUID(job.job))
+            if drive != job.state["destdrive"] or folder_id == job.state["destfolder"]:
+                return "StagedIdentityMismatch"
+            folder = job.request("staging-folder-etag", base + "/root:/" + name
+                                 + "?$select=id,name,folder,eTag,parentReference,remoteItem,deleted,package")
+            if (folder.get("id") != folder_id or folder.get("name") != name
+                    or (folder.get("parentReference") or {}).get("driveId") != drive
+                    or (folder.get("folder") or {}).get("childCount") != 0
+                    or any(key in folder for key in ("remoteItem","deleted","package"))):
+                return "StagedIdentityMismatch"
+        else:
+            folder = job.request("staging-folder-etag", folder_url + "?$select=eTag")
+        if not folder.get("eTag"):
+            return "FolderETagUnavailable"
+        children = job.request("staging-folder-contents", folder_url + "/children?$top=1")
+        if children.get("value") != [] or children.get("@odata.nextLink"):
+            return "StagingFolderNotEmpty"
+        job.request("remove-empty-staging-folder", folder_url, method="DELETE", etag=folder["eTag"])
+    except ImportFailure as error:
+        return error.code
+    except (OSError, ValueError, TypeError, AttributeError):
+        return "StagingFolderUnavailable"
+    return None
+
+
 def waiting_for_numbers(job,active):
     """Do not introduce a new list item while a dense range is still being filled."""
     last=0
