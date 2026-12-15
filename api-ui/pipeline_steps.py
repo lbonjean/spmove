@@ -707,7 +707,8 @@ def advance(job,data,save):
             package.service_clock=data.setdefault("serviceClock",{})
             package.service_report=data.setdefault("serviceReport",{})
             rows=progress["batch"]["documents"]
-            package.section_status=(job.state.get("sync")=="current" and state.get("trustImport") is True
+            package.section_status=(not data.get("terminalObservedAt") and job.state.get("sync")=="current"
+                                    and state.get("trustImport") is True
                                     and state.get("versionmode")=="current" and len(rows)==1
                                     and rows[0]["path"].casefold().endswith(".one")
                                     and work["ids"]==[rows[0]["id"]] and not work.get("deferred")
@@ -741,8 +742,12 @@ def advance(job,data,save):
             return "done",0
         if state["phase"]!="imported":
             raise TrialError("UnexpectedPackageState")
-        from section_lock import initial_delay
-        return "readback",initial_delay(job,data,progress,time())
+        from section_lock import initial_delay, observe_section
+        delay=initial_delay(job,data,progress,time())
+        if delay and vars(package).get("section_status") is True:
+            observe_section(package,data,time)
+            delay=max(0,data["sectionReadyAt"]-time())
+        return "readback",delay
     if step!="verify":
         raise TrialError("InvalidPackageStage")
     if data.get("sectionReadyAt",0)>time():

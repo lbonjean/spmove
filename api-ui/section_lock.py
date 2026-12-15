@@ -1,8 +1,14 @@
-"""Short, durable waits for an explicitly refused move of a new OneNote section."""
+"""Observe new OneNote sections and defer publication without blocking a worker."""
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from math import ceil
+from uuid import UUID, uuid5
 
+from azure.core.exceptions import AzureError, ResourceModifiedError
+
+from copy_pressure import LocalBackoff
 from graph_refusal import category
+from source_inventory import GRAPH, segment
 from trial_import import TrialError
 
 
@@ -35,7 +41,7 @@ def initial_revision_sizes(item):
 
 
 def initial_delay(job,data,local,now):
-    """Let a newly imported section settle before its first staging read and move."""
+    """Let a newly imported section settle before its first publication check."""
     work=local["package"]
     rows=local["batch"]["documents"]
     state=work["import"]
@@ -64,6 +70,61 @@ def initial_delay(job,data,local,now):
         data["sectionReadyAt"]=until
         return until-now
     return 0
+
+
+def observe_section(package,data,now):
+    """Take one optional size sample on the delivery that first saw JobEnd."""
+    from pipeline_store import deadline
+    job=package.job_owner
+    pressure=getattr(job.guard,"pressure",None)
+    report=data["serviceReport"]
+    row=package.progress["batch"]["documents"][0]
+    if (pressure is None or pressure.low or pressure.status or job.state.get("limited")
+            or any(data.get(k) for k in ("attempts","error","limited","pollFault","pressurestage"))
+            or report.get("event")!="JobEnd" or report.get("stamp")!=data["serviceClock"]["JobEnd"]
+            or report.get("retries") or report.get("sqlWaitMs") or "firstSectionBytes" in report
+            or report.get("sectionFiles")!=1 or report.get("sectionBytes")!=row["versions"][0]["bytes"]
+            or len(package.members)!=1):
+        return
+    child=package.members[0]
+    leaf=row["path"].split("/")[-1]
+    try:
+        # The status worker already checked the assignment and persisted
+        # the terminal phase. An interrupted observation is never replayed.
+        job.guard()
+        if deadline(job,"publication-pressure")>now():
+            return
+        intent=child.saved("intent.json")
+        target=intent["target"]
+        drive=job.state["destdrive"]
+        folder=intent["folderId"]
+        guid=uuid5(UUID(child.job),leaf)
+        if (not drive or not folder or not job.state.get("destsite") or intent["siteId"]!=job.state["destsite"]
+                or intent["driveId"]!=drive or child.state["file"]!=leaf or intent["name"]!=leaf
+                or target["name"]!=leaf or UUID(target["fileId"])!=guid or target["siteUrl"]!=child.site):
+            return
+        url=(GRAPH+"/drives/"+segment(drive)+"/items/"+segment(folder)+":/"+segment(leaf)
+             +"?$select=size,eTag,sharepointIds,parentReference,file,remoteItem,folder,package,deleted")
+        job.guard()
+        item=child.request("observe-section-size",url)
+        parent=item["parentReference"]
+        size=item["size"]
+        elapsed=now()-data["terminalObservedAt"]
+        if (parent["driveId"]==drive and parent["id"]==folder and UUID(item["sharepointIds"]["listItemUniqueId"])==guid
+                and isinstance(item["file"],dict) and isinstance(item["eTag"],str) and item["eTag"].strip()
+                and all(item.get(k) is None for k in ("remoteItem","folder","package","deleted"))
+                and type(size) is int and 0<=size<2**63 and 0<=elapsed<330):
+            report.update(firstSectionBytes=size,firstSectionSeconds=int(elapsed))
+    except (ResourceModifiedError,LocalBackoff):
+        raise
+    except TrialError as error:
+        # Preserve ordinary backoff on a real refusal. A redelivery will
+        # already see the saved terminal phase and skip this observation.
+        if error.code in ("HTTP429","HTTP503"):
+            raise
+    except (AzureError,HTTPException,OSError,ValueError,TypeError,AttributeError,KeyError):
+        # The later mandatory staging check is independent.
+        return
 
 
 def refusal(response):

@@ -131,7 +131,8 @@ class Trial:
                 if operation=="plan-folder" and page_totals is not None:
                     return reads.get(url,token,pressure,page_totals=page_totals)
                 return reads.get(url, token, pressure)
-            with reservation, self.http.open(request, timeout=60) as response:
+            timeout=5 if operation=="observe-section-size" else 60
+            with reservation, self.http.open(request, timeout=timeout) as response:
                 if pressure:
                     pressure.observe(response.status,response.headers,category)
                 return {} if response.status == 204 else json.load(response)
@@ -219,22 +220,28 @@ class Trial:
         with timed(stats,"targetsetup"):
             api = self.site + "/_api"
             graph_site,drive_url = self.destination_drive()
-            drive = self.request("graph-library", drive_url)
-            library = self.request("graph-list", drive_url + "/list?$select=id,webUrl")
-            web = self.request("sharepoint-web", api + "/web?$select=Id,ServerRelativeUrl,UIVersion")
-            settings = self.request("library-settings", api + "/web/lists(guid'" + str(UUID(library["id"])) +
-                                    "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit")
-            if not settings["EnableVersioning"]:
-                raise TrialError("VersioningDisabled")
-        self.operation = "source-inventory"
-        with timed(stats,"sourceauth"):
-            source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"],
-                                 os.environ["SOURCE_CLIENT_SECRET"])
+        members = getattr(self, "members", [self])
+        def finish_setup():
+            with timed(stats,"targetsetup"):
+                drive = self.request("graph-library", drive_url)
+                library = self.request("graph-list", drive_url + "/list?$select=id,webUrl")
+                web = self.request("sharepoint-web", api + "/web?$select=Id,ServerRelativeUrl,UIVersion")
+                settings = self.request("library-settings", api + "/web/lists(guid'" + str(UUID(library["id"])) +
+                                        "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit")
+                if not settings["EnableVersioning"]:
+                    raise TrialError("VersioningDisabled")
+            self.operation = "source-inventory"
+            with timed(stats,"sourceauth"):
+                source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"],
+                                     os.environ["SOURCE_CLIENT_SECRET"])
+            return drive,library,web,settings,source
+
+        setup,prepared = setup_with_evidence(self,members,finish_setup,stats)
+        drive,library,web,settings,source = setup
         mode = self.state.get("versionmode", "history")
         source.pressure = getattr(getattr(self,"guard",None),"pressure",None)
         if gate := job_gate.of(self):
             source.read_boundary = gate.check
-        members = getattr(self, "members", [self])
         if self.state.get("kind") == "library-document":
             buffer = {"remaining":16*1024*1024, "payloads":{}}
             for member in members:
@@ -246,8 +253,9 @@ class Trial:
         blob_lanes=4
         if getattr(self,"prepared_package",False):
             blob_lanes=azure_width(self,source.pressure)
-            with timed(stats,"evidence"):
-                prepared = prepared_evidence(members,workers=blob_lanes)
+            if prepared is None:
+                with timed(stats,"evidence"):
+                    prepared = prepared_evidence(members,workers=blob_lanes)
         elif len(members) > 1 and mode == "current":
             prepared = prepare_current(members, source, api, settings,stats)
         else:
@@ -929,14 +937,60 @@ def save_intents(members,documents,drive,folder,site,*,parallel,workers=4):
             save(pair)
 
 
+def setup_with_evidence(package,members,setup,stats):
+    """Overlap private reads only after the selected destination drive is confirmed."""
+    if vars(package).get("prepared_package") is not True:
+        return setup(),None
+    guard=getattr(package,"guard",None)
+    pressure=getattr(guard,"pressure",None)
+    workers=azure_width(package,pressure)
+    if (workers<=4 or not 228<=len(members)<=249 or package.state.get("phase")!="preparing"
+            or package.state.get("importid") or not guard):
+        return setup(),None
+
+    from threading import BoundedSemaphore
+    reduced=BoundedSemaphore(4)
+    def read(child):
+        guard()
+        start=time.perf_counter_ns()
+        with reduced if pressure.low else nullcontext():
+            if pressure.status:
+                pressure.check()
+            evidence=read_evidence(child)
+        return evidence,start,time.perf_counter_ns()
+
+    # The existing lane selection already proved a fresh, leased small-mail
+    # assignment. Only the caller performs Graph calls or updates timing.
+    guard()
+    pressure.check()
+    pool=ThreadPoolExecutor(max_workers=workers)
+    try:
+        tasks=pool.map(read,members)
+        start=time.perf_counter_ns()
+        result=setup()
+        end=time.perf_counter_ns()
+        joined=list(tasks)
+    finally:
+        pool.shutdown(wait=True,cancel_futures=True)
+    guard()
+    pressure.check()
+    before=min(entry[1] for entry in joined)
+    after=max(entry[2] for entry in joined)
+    add(stats,"evidence",after-before)
+    add(stats,"evidenceoverlap",max(0,min(end,after)-max(start,before)))
+    return result,[entry[0] for entry in joined]
+
+
+def read_evidence(child):
+    return child.saved("inventory.json"),child.saved("resolutions.json")
+
+
 def prepared_evidence(members,*,workers=4):
     """Read immutable private evidence in member order before provisioning."""
-    def read(child):
-        return child.saved("inventory.json"),child.saved("resolutions.json")
     if len(members)==1:
-        return [read(members[0])]
+        return [read_evidence(members[0])]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(read,members))
+        return list(pool.map(read_evidence,members))
 
 
 def stage_current(package,members,prepared,source,content,key,drive,*,workers=4):

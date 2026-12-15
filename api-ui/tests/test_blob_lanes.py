@@ -1,10 +1,117 @@
-from threading import Barrier, Lock
+from threading import Barrier, Event, Lock, get_ident
 from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import Mock,patch
+from uuid import uuid4
 
+from azure.core.exceptions import ResourceModifiedError
+from copy_pressure import Pressure, LocalBackoff
 from pipeline_steps import blob_lanes
-from trial_import import SMALL_BLOB, Trial, TrialError, azure_width, prepared_evidence, save_intents, stage_current
+from trial_import import (SMALL_BLOB, Trial, TrialError, azure_width, prepared_evidence,
+                          save_intents, setup_with_evidence, stage_current)
+
+
+class ParallelPreparationTests(TestCase):
+    def setUp(self):
+        state=dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",phase="preparing",
+                   sync="current",versionmode="current",trustImport=True)
+        package=self.package=Trial(state,Mock(),Mock())
+        package.prepared_package=True
+        package.guard=Mock(pressure=Pressure())
+        package.blob_lanes=6
+        package.timing={}
+        package.members=[SimpleNamespace(saved=Mock()) for _ in range(228)]
+
+    def test_confirmed_drive_then_parallel_private_reads_then_join_before_provision(self):
+        package=self.package
+        confirmed=Event()
+        barrier=Barrier(7,timeout=4)
+        caller=get_ident()
+        completed=[]
+        def drive():
+            confirmed.set()
+            return {"id":"site"},"https://graph.microsoft.com/v1.0/drives/d"
+        def get_record(i,name):
+            self.assertTrue(confirmed.is_set())
+            self.assertNotEqual(get_ident(),caller)
+            if name=="inventory.json" and i<6:
+                barrier.wait()
+            if name=="resolutions.json":
+                completed.append(i)
+            return (i,name)
+        def request(operation,*args,**kwargs):
+            self.assertEqual(get_ident(),caller)
+            if operation=="graph-library":
+                barrier.wait()
+            if operation=="graph-list":
+                return {"id":str(uuid4())}
+            if operation=="library-settings":
+                return {"EnableVersioning":True}
+            if operation=="provision-import-containers":
+                self.assertEqual(sorted(completed),list(range(len(package.members))))
+                raise TrialError("ReachedProvision")
+            return {}
+        package.destination_drive=drive
+        package.request=request
+        for i,member in enumerate(package.members):
+            member.saved.side_effect=lambda name,i=i:get_record(i,name)
+        with patch("trial_import.SourceGraph"),patch.dict("os.environ",SOURCE_TENANT_ID="s",
+                SOURCE_CLIENT_ID="id",SOURCE_CLIENT_SECRET="unused"),self.assertRaisesRegex(TrialError,"ReachedProvision"):
+            package.submit(Mock())
+        self.assertTrue(0<package.timing["evidenceoverlap"]<=package.timing["evidence"])
+        self.assertTrue(all(m.saved.call_count==2 for m in package.members))
+
+    def prepare(self,setup):
+        return setup_with_evidence(self.package,self.package.members,setup,self.package.timing)
+
+    def test_immutable_records_in_member_order_and_serial_fallback(self):
+        p=self.package
+        for i,member in enumerate(p.members):
+            member.saved.side_effect=[i,-i]
+        for obj,change in ((vars(p),dict(blob_lanes=4)),(vars(p),dict(prepared_package=False)),
+                (vars(p),dict(members=p.members[:227])),(p.state,dict(sync="history")),
+                (p.state,dict(phase="dispatching")),(p.state,dict(importid="sent")),
+                (p.state,dict(trustImport=False)),(vars(p.guard.pressure),dict(low=True)),
+                (vars(p.guard.pressure),dict(status=429))):
+            with self.subTest(change=list(change)),patch.dict(obj,change):
+                self.assertEqual(self.prepare(lambda:"ready"),("ready",None))
+        self.assertFalse(any(m.saved.called for m in p.members))
+        self.assertEqual(self.prepare(lambda:"ready"),("ready",[(i,-i) for i in range(len(p.members))]))
+
+    def test_lost_lease_failed_read_or_backoff_prevents_provision(self):
+        p=self.package
+        p.guard.side_effect=ResourceModifiedError("lost")
+        with self.assertRaises(ResourceModifiedError):
+            self.prepare(lambda:self.fail("lost lease"))
+        p.guard.side_effect=None
+        p.members[0].saved.side_effect=ValueError("incomplete")
+        with self.assertRaisesRegex(ValueError,"incomplete"):
+            self.prepare(lambda:"ready")
+        p.members[0].saved.side_effect=None
+        with self.assertRaises(LocalBackoff):
+            self.prepare(lambda:p.guard.pressure.observe(503,{"Retry-After":"60"},"destination-info"))
+        self.assertEqual(p.guard.pressure.delay,60)
+        p.blobs.assert_not_called()
+        self.assertNotIn("evidenceoverlap",p.timing)
+
+    def test_invalid_destination_cancel_pending_and_drain_started_reads(self):
+        started=Event()
+        release=Event()
+        done=Event()
+        def get(name):
+            started.set()
+            self.assertTrue(release.wait(4))
+            done.set()
+        for member in self.package.members:
+            member.saved.side_effect=get
+        def fail():
+            self.assertTrue(started.wait(4))
+            release.set()
+            raise TrialError("VersioningDisabled")
+        with self.assertRaisesRegex(TrialError,"VersioningDisabled"):
+            self.prepare(fail)
+        self.assertTrue(done.is_set())
+        self.assertNotIn("evidence",self.package.timing)
 
 
 class BlobLaneTests(TestCase):
