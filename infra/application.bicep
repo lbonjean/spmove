@@ -54,7 +54,7 @@ resource workerSettings 'Microsoft.Web/sites/config@2024-04-01' = {
     AzureWebJobsStorage__clientId: identity.properties.clientId
     AZURE_CLIENT_ID: identity.properties.clientId
     SPMOVE_INSTANCE: instance
-    SPMOVE_JOB_ACTIONS: string(enableJobActions)
+    SPMOVE_JOB_ACTIONS: enableJobActions ? 'true' : 'false'
     SOURCE_TENANT_ID: sourceTenantId
     SOURCE_CLIENT_ID: sourceClientId
     SOURCE_SITE_ID: sourceSiteId

@@ -80,7 +80,7 @@ Describe 'Compiled SWA and Function identity boundaries' {
             AZURE_CLIENT_ID=$outputs.workerClientId.value
             DESTINATION_DELEGATED_CLIENT_ID=$outputs.delegatedClientId.value
             SPMOVE_INSTANCE=$outputs.deployedInstance.value
-            SPMOVE_JOB_ACTIONS="[string(parameters('enableJobActions'))]"
+            SPMOVE_JOB_ACTIONS="[if(parameters('enableJobActions'), 'true', 'false')]"
         }
         foreach ($key in $expected.Keys) {
             $field = @($settings | Where-Object name -eq $key)

@@ -67,8 +67,14 @@ Describe 'Bicep secret deployment inputs' {
                 return (@{type='UserAssigned';userAssignedIdentities=@{$resourceId=$identity}} | ConvertTo-Json -Depth 4)
             }
             if ($Arguments[0] -eq 'rest' -and $Arguments[2] -eq 'post') {
-                if ($Arguments -notcontains 'keys(properties)' -or $Arguments -notcontains $subscription) {
-                    throw 'Application setting read must be limited to keys on this subscription.'
+                $query = 'keys(properties)'
+                $checkActions = $fixture.captured -and ($Arguments -match '/sites/func-spmove-fixture/config/appsettings/list')
+                if ($checkActions) {
+                    $expected = if ($fixture.captured.arguments -contains 'enableJobActions=true') { 'true' } else { 'false' }
+                    $query = "{names:keys(properties),matches:properties.SPMOVE_JOB_ACTIONS == '$expected'}"
+                }
+                if ($Arguments -cnotcontains $query -or $Arguments -notcontains $subscription) {
+                    throw 'Read only setting names and the action switch comparison on this subscription.'
                 }
                 $fixture.keyReads++
                 $sites = "https://management.azure.com/subscriptions/$subscription/resourceGroups/test-rg/providers/Microsoft.Web"
@@ -80,6 +86,9 @@ Describe 'Bicep secret deployment inputs' {
                     if ($fixture.captured) { $names += 'SPMOVE_INSTANCE','SPMOVE_JOB_ACTIONS' }
 
                     if ($fixture.extraWorker) { $names += 'OTHER_SETTING' }
+                    if ($checkActions) {
+                        return (@{names=$names; matches=(!$fixture.actionMismatch)} | ConvertTo-Json)
+                    }
                     return (ConvertTo-Json -InputObject $names)
                 }
                 if ($Arguments -contains "$sites/staticSites/swa-spmove-fixture/listAppSettings?api-version=2025-03-01") {
@@ -125,6 +134,14 @@ Describe 'Bicep secret deployment inputs' {
         $fixture.captured.arguments -join ' ' | Should -Not -Match 'main\.bicepparam|deployRbac|deploySecrets|warmTransfer|Synthetic'
         $fixture.captured.source | Should -BeNullOrEmpty
         Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
+    }
+
+    It 'does not replace the handoff if Azure stores a differently cased job action switch' {
+        $fixture.deployment | ConvertTo-Json | Set-Content -LiteralPath $record
+        $before = (Get-FileHash $record).Hash
+        $fixture.actionMismatch = $true
+        { & $entry @parameters -ApplicationOnly -EnableJobActions } | Should -Throw '*job action setting*'
+        (Get-FileHash $record).Hash | Should -BeExactly $before
     }
 
     It 'requires a matching provisioned installation before updating settings' {
