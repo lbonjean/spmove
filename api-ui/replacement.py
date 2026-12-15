@@ -41,20 +41,44 @@ def live_baseline(job,reader,row,child,existing,proof,probe):
     return match,job.optional_item(path)
 
 
-def classify(job, row, existing, outcome, *, skip_probe=None):
-    """Only direct synchronization can replace a baseline. No matches by name alone."""
+def matching_proofs(job,row,existing,skip_probe):
+    """Read each scope at most once. Only a read-only singleton check can prefer current."""
+    from import_metadata import expansion_ready
     mode = job.state["versionmode"]
     direct = bool(job.state.get("sync"))
-    for scope in ([mode, "history" if mode == "current" else "current"] if direct else [mode]):
+
+    def read(scope):
         try:
             blob = job.baseline_blob(row) if scope == mode else job.baseline_blob(row, scope)
             proof = json.loads(blob.download_blob().readall())
         except ResourceNotFoundError:
-            continue
-        if not (existing.get("id") and existing.get("eTag") and proof.get("sourceetag")
+            return
+        if (existing.get("id") and existing.get("eTag") and proof.get("sourceetag")
                 and proof.get("destinationid") == existing["id"]
                 and proof.get("destinationetag") == existing["eTag"]):
-            continue
+            return proof
+
+    prefer=(skip_probe and mode=="history" and job.state.get("sync")=="history"
+            and vars(job).get("transfer_limits",{}).get("trustImport") is True
+            and len(row["versions"])==1 and row["versions"][0].get("label")=="1.0"
+            and existing.get("cTag") and "~" not in row["path"].rsplit("/",1)[-1]
+            and expansion_ready(skip_probe))
+    current=read("current") if prefer else None
+    if (current and current.get("sourceetag")==row["etag"] and current.get("metadataChild")
+            and current.get("trustImport") is True and current.get("destinationlabel")=="1.0"):
+        yield "current",current
+        return
+    for scope in ([mode, "history" if mode == "current" else "current"] if direct else [mode]):
+        proof=current if prefer and scope=="current" else read(scope)
+        if proof:
+            yield scope,proof
+
+
+def classify(job, row, existing, outcome, *, skip_probe=None):
+    """Only direct synchronization can replace a baseline. No matches by name alone."""
+    mode = job.state["versionmode"]
+    direct = bool(job.state.get("sync"))
+    for scope,proof in matching_proofs(job,row,existing,skip_probe):
         if "metadataChild" in proof:
             # A sampled run never supplies unconditional replacement evidence.
             # Compare the live target to its original source digest first.
@@ -104,7 +128,8 @@ def classify(job, row, existing, outcome, *, skip_probe=None):
                 outcome.update(outcome="skipped",reason="")
                 return
         if direct and not (scope == "history" and mode == "current"):
-            outcome["previous"] = {"id":existing["id"], "etag":existing["eTag"]}
+            if skip_probe is None:
+                outcome["previous"] = {"id":existing["id"], "etag":existing["eTag"]}
             return
     outcome.update(outcome="conflicted", reason="ExistingDestinationUnverified")
 

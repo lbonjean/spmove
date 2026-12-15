@@ -152,14 +152,20 @@ def combined_check(job,path,child,existing,wanted,stats):
     return combined_metadata(job,path,child,existing,wanted,stats)
 
 
-def combined_metadata(job,path,child,existing,wanted,stats):
-    """Use only the second live path observation, after three independent comparisons."""
+def expansion_ready(stats):
+    """Require three independent agreements in the same verification attempt."""
     lock,counts=stats
     with lock:
         missing=counts.get("missingAuthor",0)
-        if (missing>2 or counts.get("requests")!=3+missing or counts.get("match")!=3
-                or not all(k in ("requests","match","missingAuthor","combined") for k in counts)):
-            return None
+        return (missing<=2 and counts.get("requests")==3+missing and counts.get("match")==3
+                and all(k in ("requests","match","missingAuthor","combined") for k in counts))
+
+
+def combined_metadata(job,path,child,existing,wanted,stats):
+    """Use only the second live path observation, after three independent comparisons."""
+    if not expansion_ready(stats):
+        return None
+    lock,counts=stats
     _,revision,after=read_expansion(job,path,existing,wanted)
     parent=after.get("parentReference") if after else None
     if (not revision or not isinstance(parent,dict) or parent.get("driveId")!=job.state["destdrive"]

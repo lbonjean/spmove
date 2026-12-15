@@ -1,4 +1,5 @@
 import json
+from collections import Counter
 from threading import Barrier, Lock, get_ident
 from time import monotonic
 from unittest import TestCase
@@ -8,6 +9,8 @@ from uuid import uuid4, uuid5
 
 from copy_pressure import Pressure
 from history_checks import candidates, skip_prefix
+from library_job import LibraryJob
+import replacement
 import test_history_packages as fixtures
 from trial_import import Trial, TrialError
 
@@ -154,6 +157,75 @@ class HistoryReadTests(TestCase):
         self.progress["outcomes"].clear()
         self.assertTrue(self.check())
         self.assertEqual(versions.call_count,6)
+
+    def baseline_calls(self):
+        counts=Counter()
+        lock=Lock()
+        original=LibraryJob.baseline_blob
+        def watch(owner,row,mode=None):
+            with lock:
+                counts[(row["id"],mode or owner.state["versionmode"])]+=1
+            return original(owner,row,mode)
+        self.enterContext(patch.object(LibraryJob,"baseline_blob",watch))
+        return counts
+
+    def test_only_skip_checks_after_three_controls_can_avoid_absent_history_records(self):
+        saved,versions=self.trusted_prefix()
+        counts=self.baseline_calls()
+        self.assertTrue(self.check())
+        self.assertEqual(counts,Counter([(r["id"],"current") for r in self.rows]+
+                                        [(r["id"],"history") for r in self.rows[:3]]))
+        self.assertEqual(len(self.progress["outcomes"]),34)
+        self.assertEqual((self.job.optional_item.call_count,self.read.call_count,
+                          saved.call_count,versions.call_count),(68,34,68,3))
+        self.progress["outcomes"].clear()
+        self.assertTrue(self.check())
+        self.assertEqual(counts[("0","history")],2)
+
+    def test_missing_current_and_changed_current_still_find_the_history_baseline_once(self):
+        self.trusted_prefix()
+        for i in (3,4,5):
+            row=self.rows[i]
+            self.job.baseline_blob(row).upload_blob(json.dumps(dict(
+                sourceetag=row["etag"],destinationid="old-"+str(i),destinationetag="original")).encode())
+        missing=self.job.baseline_blob(self.rows[3],"current")
+        missing.delete_blob(etag=missing.etag)
+        self.save_proof(self.rows[4],sourceetag="changed")
+        self.save_proof(self.rows[5],destinationetag="old-tag")
+        counts=self.baseline_calls()
+        self.assertTrue(self.check())
+        self.assertEqual(len(self.progress["outcomes"]),34)
+        for i in ("3","4","5"):
+            self.assertEqual((counts[i,"current"],counts[i,"history"]),(1,1))
+
+    def test_damaged_current_proof_or_changed_identity_stops_the_prefix_without_authorizing_a_move(self):
+        self.trusted_prefix()
+        self.save_proof(self.rows[3],metadataChild=str(uuid4()))
+        counts=self.baseline_calls()
+        self.assertTrue(self.check())
+        self.assertEqual(list(self.progress["outcomes"]),["0","1","2"])
+        self.assertEqual(counts["3","history"],0)
+        self.assertNotIn("pipeline",self.progress)
+        self.job.request.assert_not_called()
+
+    def test_history_writes_keep_precedence_and_no_probe_can_authorize_replacement(self):
+        self.trusted_prefix()
+        row=self.rows[0]
+        item=self.case.targets[row["path"]]
+        self.job.baseline_blob(row).upload_blob(json.dumps(dict(
+            sourceetag="prior",destinationid=item["id"],destinationetag=item["eTag"])).encode())
+        counts=self.baseline_calls()
+        result={}
+        replacement.classify(self.job,row,item,result)
+        self.assertEqual(counts,Counter({("0","history"):1}))
+        self.assertEqual(result["previous"],dict(id=item["id"],etag=item["eTag"]))
+        for changes in (dict(etag="changed"),dict(versions=row["versions"]*2)):
+            result={}
+            replacement.classify(self.job,dict(row,**changes),item,result,
+                                 skip_probe=(Lock(),dict(requests=3,match=3)))
+            self.assertNotIn("previous",result)
+            self.assertNotEqual(result.get("outcome"),"skipped")
+        self.assertEqual(counts,Counter({("0","history"):3,("0","current"):1}))
 
     def test_ambiguous_expansion_stops_combining_and_keeps_separate_confirmation(self):
         def paged(path,item):
