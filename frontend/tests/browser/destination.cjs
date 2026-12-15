@@ -19,7 +19,7 @@ async function run(){
   const page=await browser.newPage({viewport:{width:375,height:900}})
   page.setDefaultTimeout(5000)
   const errors=[], commands=[]
-  let libraries=[], created=false, hold, stale=false, denied=false
+  let lag=false, submitting, libraries=[], created=false, hold, stale=false, denied=false
   const actions=name=>commands.filter(cmd=>cmd.action===name).map(cmd=>cmd.data)
   const button=name=>page.getByRole('button',{name,exact:true})
   const click=name=>button(name).click()
@@ -38,9 +38,12 @@ async function run(){
     if(!route.startsWith('/api/operator/'))return r.abort()
     const action=route.slice('/api/operator/'.length)
     const respond=(json,status=200)=>r.fulfill({json,status})
+    const include=actions('sync').length && !lag
+    if(action==='jobs')lag=false
     if(action==='jobs'||action==='all-jobs')return respond({view:action,viewer,total:1,source,destination,
       selection:'profiles',filters:{},jobs:[{job:'job',kind:'library',phase:'completed',sourcename:'Documenten',
-      destname:library.name,destpath:target.path,submitter:viewer.id,submitterLabel:viewer.label}]})
+      destname:library.name,destpath:target.path,submitter:viewer.id,submitterLabel:viewer.label},
+      ...(include?[{job:'synthetic',kind:'library',phase:'preparing',sourcename:'Documenten',destname:library.name,submitter:viewer.id}]:[])]})
     if(req.method()!=='POST'||req.headers()['x-spmove-viewer']!==viewer.id)errors.push('identity on '+action)
     const data=req.postDataJSON()
     commands.push({action,data})
@@ -50,6 +53,10 @@ async function run(){
     if(action==='children')return respond({parent:'src-root',items:[{kind:'folder',id:'projects',name:'Projecten'}]})
     if(action==='profiles')return respond({profiles:[]})
     if(action==='save-profile')return respond({id:'profile',edit:'edit',name:data.name,rules:data.scope.rules,revision:1,eligible:[]})
+    if(action==='sync'){
+      if(submitting)await submitting
+      lag=actions('sync').length===1
+    }
     if(['preview','sync','submit'].includes(action))return respond({job:'synthetic'})
     if(action==='destination/library'){
       if(data.name!==library.name)return respond({message:'Aanmaak niet bevestigd. Vernieuw de lijst.'},409)
@@ -171,8 +178,16 @@ async function run(){
     await dialog.waitFor({state:'hidden'})
     assert.equal(actions('sync').length,before)
     await click('Synchronisatie starten')
+    let confirm
+    submitting=new Promise(resolve=>{confirm=resolve})
     await dialog.getByRole('button',{name:'Nu starten'}).click()
+    await page.getByText('Synchronisatie wordt aangevraagd…').waitFor()
+    assert.ok(await page.locator('form button[type=submit]').last().isDisabled())
+    confirm()
     await page.getByText(/Synchronisatie synthetic/).first().waitFor()
+    if(before===0)await page.getByText(/De opdracht is ontvangen/).waitFor()
+    await page.locator('#job-synthetic:focus').waitFor()
+    assert.ok(await page.locator('#job-synthetic').evaluate(el=>el.getBoundingClientRect().top<innerHeight))
     assert.equal(actions('sync').length,before+1)
     assert.equal(actions('sync').at(-1).limits.trustImport,before===2?undefined:true)
     assert.deepEqual(actions('sync').at(-1).target,top)

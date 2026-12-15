@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import {computed, defineAsyncComponent, ref, reactive, onMounted, onUnmounted, watch} from 'vue'
+import {nextTick, computed, defineAsyncComponent, ref, reactive, onMounted, onUnmounted, watch} from 'vue'
 import {Jobs, type JobRow, type JobChange, type View, type Filter} from './job-overview'
 import {targetFields,type DestinationFolder,type DestinationLibrary} from './destination'
 import JobDetails from './JobDetails.vue'
@@ -99,6 +99,43 @@ const syncDialog=ref<HTMLDialogElement>()
 const syncSummary=ref('')
 const syncMessage=ref('')
 const syncProblem=ref(false)
+const syncPending=ref(false)
+const syncFeedback=ref<HTMLElement>()
+const latestSync=ref('')
+const waitingForJob=ref('')
+let retryOverview:ReturnType<typeof setTimeout>|undefined
+function clearFollow(){
+ clearTimeout(retryOverview)
+ waitingForJob.value=''
+}
+function showCard(id:string){
+ const card=document.getElementById('job-'+id)
+ if(!card || listing.view!=='jobs')return
+ card.focus({preventScroll:true})
+ card.scrollIntoView({block:'start'})
+}
+function followSync(id:string){
+ clearFollow()
+ waitingForJob.value=id
+ let remaining=4
+ function retry(){
+  if(waitingForJob.value!==id || !remaining--)return
+  if(!listing.loading && !document.hidden)void refresh()
+  retryOverview=setTimeout(retry,2500)
+ }
+ retryOverview=setTimeout(retry,1500)
+}
+watch(()=>listing.rows,rows=>{
+ const id=waitingForJob.value
+ if(id && rows.some(job=>job.job===id)){
+  clearFollow()
+  nextTick(()=>{if(latestSync.value===id)showCard(id)})
+ }
+})
+function clearSync(){
+ clearFollow()
+ latestSync.value=syncMessage.value=''
+}
 let finishSyncPrompt:((confirmed:boolean)=>void)|undefined
 function answerSync(confirmed=false){
  const resolve=finishSyncPrompt
@@ -116,6 +153,8 @@ function confirmSync(summary:string){
 }
 function identityChanged(){
  answerSync()
+ syncPending.value=false
+ clearSync()
  identityVersion++
  user.value=''
  capability.value=''
@@ -171,6 +210,7 @@ async function run(fn:()=>Promise<void>){
 }
 function switchView(view:View){
  if(view===listing.view || !listing.switchView(view))return
+ clearSync()
  capability.value=''
  error.value='';notice.value=''
  void refresh()
@@ -191,7 +231,7 @@ async function decide(job:Job, action:JobChange){
  await refresh()
 }
 function reset(){
- syncMessage.value=''
+ clearSync()
  selection.value=null
  changesMode.value='current'
  profileBusy.value=destinationBusy.value=creatingDestination.value=false
@@ -218,7 +258,7 @@ async function setupAccess(){
 }
 function newJobLimits():Limits{return {download:2,upload:10,trustImport:true}}
 const initialLimits=ref<Limits>(newJobLimits())
-watch([sourceDrive,destDrive,target,copyType,selection,changesMode,initialLimits],()=>{syncMessage.value=''})
+watch([sourceDrive,destDrive,target,copyType,selection,changesMode,initialLimits],()=>{if(!syncPending.value)clearSync()})
 async function changeLimits(job:string,values:Limits){
  try{
   const limits=await api('limits',{job,limits:transferLimits(values),revision:values.revision})
@@ -242,24 +282,32 @@ async function submit(){
   const active=selection.value?.profile
   const profile=active?'\nProfiel '+active.name+' · revisie '+active.revision+(profileBaseline.value?
     '\nDe eerste inventarisatie leest metadata van de hele bronbibliotheek.':changesMode.value==='history'?' · alle versies':' · huidige versies'):''
-  syncMessage.value=''
+  clearSync()
   if(!names.every(Boolean))throw Error('Kies beide bibliotheken opnieuw.')
   const payload={...location,...scoped,sync:copyType.value,limits:transferLimits({...initialLimits.value,sampling:copyType.value==="current"&&initialLimits.value.sampling})}
   const summary=syncLabels[copyType.value]+'\n'+names.join(' → ')+' / '+(target.value?.path || 'Hoofdmap')+(range || '\nHele bibliotheek')+profile
   const verification=payload.limits.trustImport?'Import en metadata · geen inhoudscontrole':payload.limits.sampling?'Steekproef bij nieuwe bestanden':'Volledige inhoudscontrole'
   if(!await confirmSync(summary+'\n'+verification) || version!==identityVersion)return
   syncProblem.value=false
+  syncPending.value=true
   syncMessage.value='Synchronisatie wordt aangevraagd…'
+  nextTick(()=>syncFeedback.value?.scrollIntoView({block:'nearest'}))
   try{
    const r=await api('sync',payload)
    if(version!==identityVersion)return
+   if(typeof r.job!=='string' || !r.job)throw Error('Controleer Mijn opdrachten voordat je opnieuw start.')
+   latestSync.value=r.job
    syncMessage.value='Synchronisatie '+r.job+' gestart.'
+   followSync(r.job)
   }catch(cause){
    if(version===identityVersion){
     syncProblem.value=true
     syncMessage.value=(cause as Error).message
+    nextTick(()=>syncFeedback.value?.scrollIntoView({block:'nearest'}))
    }
    return
+  }finally{
+   if(version===identityVersion)syncPending.value=false
   }
   await showNewJob()
   return
@@ -405,8 +453,13 @@ onUnmounted(()=>{
   <p>Onafhankelijk gewijzigde en onbekende doelbestanden blijven behouden. Vervanging kan deellinks wijzigen.</p>
  </div>
  <label v-else>Bestandsnaam of pad binnen de bronbibliotheek<InputText required v-model="file"/></label>
- <Button type="submit" :label="syncLabels[copyType]?'Synchronisatie starten':copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || destinationBusy || !scopeReady || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
- <p v-if="syncMessage && syncLabels[copyType]" :role="syncProblem?'alert':'status'">{{syncMessage}}</p>
+ <p v-if="destinationBusy" role="status">Rond eerst de keuze van de bestemming af. Kies bij een geopende map ‘Deze map kiezen’ of ‘Annuleren’.</p>
+ <Button type="submit" :loading="syncPending" :label="syncLabels[copyType]?'Synchronisatie starten':copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || destinationBusy || !scopeReady || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
+ <div ref="syncFeedback" v-if="syncMessage" class="sync-feedback" :role="syncProblem?'alert':'status'">
+  {{syncMessage}}
+  <span v-if="waitingForJob">De opdracht is ontvangen. De voortgang verschijnt hier automatisch.</span>
+  <Button v-else-if="latestSync && listing.rows.some(j=>j.job===latestSync)" type="button" label="Voortgang bekijken" text size="small" @click="showCard(latestSync)"/>
+ </div>
 </form>
 </template>
 <section :aria-label="listing.view==='jobs'?'Mijn opdrachten':'Alle opdrachten'">
@@ -414,7 +467,8 @@ onUnmounted(()=>{
 <JobToolbar :administrative="listing.view==='all-jobs'" :archived="listing.archived" :busy="busy" :loading="listing.loading"
  :total="listing.total" :page="listing.pages.length" :next="!!listing.nextPage" :checked="listing.checked" :message="listing.message"
  :filters="listing.filters" :options="listing.options" @filter="filter" @archived="showArchive" @page="movePage" @refresh="refresh"/>
-<article v-for="j in listing.rows" :key="j.job">
+<article v-for="j in listing.rows" :key="j.job" :id="'job-'+j.job" tabindex="-1">
+ <strong v-if="latestSync===j.job" class="started">Synchronisatie gestart</strong>
  <JobHeading :job="j" :administrative="listing.view==='all-jobs'" :busy="busy" :checked="listing.checked"
    @decide="action=>run(()=>decide(j,action))"/>
  <JobDetails :key="[listing.viewer?.id,listing.view,j.job].join('/')" :job="j" :api="api">
@@ -486,6 +540,9 @@ onUnmounted(()=>{
 </article></section>
 </template></main></template>
 <style>
+.sync-feedback{margin-top:.7rem;overflow-wrap:anywhere}
+.sync-feedback span,.started{display:block;color:#046447;margin:.35rem 0}
+article:focus{outline:2px solid #047857;scroll-margin-top:1rem}
 dialog{width:min(30rem,calc(100% - 2rem));border:1px solid #d3dee0;border-radius:.7rem;padding:1.4rem;color:#18323c;overflow-wrap:anywhere}
 dialog::backdrop{background:#102e3a80}
 dialog h2{margin:0;font-size:1.3rem}
