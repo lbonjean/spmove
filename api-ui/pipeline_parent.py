@@ -16,7 +16,7 @@ import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
 from revision_preflight import record_drift, refresh_candidates
 from staging_names import notebook
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def can_split(job,row):
@@ -201,19 +201,19 @@ def adopt(job,progress):
             or state.get("phase")!="submitted" or not state.get("importid")
             or job.state.get("limited")):
         return
-    from trial_import import Trial
+    from document_import import DocumentImport
     from pipeline_worker import bound
     UUID(state["importid"])
     group=dict(ids=work["ids"],child=work["child"])
     if state["job"]!=group["child"] or state.get("parent")!=job.job:
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     data=initial(job,progress,group)
     data["step"]="status"
     data["local"]["package"]=work
     data["local"]["outcomes"]={k:progress["outcomes"][k] for k in group["ids"]}
     if not bound(job,data,group["child"]):
-        raise TrialError("PackageIdentityMismatch")
-    target=Trial(state,job.blobs,job.credential).saved("target.json")
+        raise ImportFailure("PackageIdentityMismatch")
+    target=DocumentImport(state,job.blobs,job.credential).saved("target.json")
     store.reserve(job,int(target["itemNumber"])+len(group["ids"]),0)
     # The existing page is the outbox until the status record has been created.
     progress["adopted"]=data
@@ -411,7 +411,7 @@ def initial(job,progress,group):
         from download_ahead import candidate
         if (len(rows)!=1 or job.state.get("sync")!="current" or "upgrades" in group
                 or not candidate(rows[0],progress["sync"])):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         parents=set()
     local=dict(inline=True,folders={p:progress["folders"][p] for p in parents},
                batch=dict(documents=rows),outcomes={},warnings={},
@@ -420,7 +420,7 @@ def initial(job,progress,group):
     if len(rows)==1 and rows[0].get("omission"):
         local["outcomes"][rows[0]["id"]]["retrying"]="failed"
     if local["package"] != dict(ids=group["ids"],child=group["child"]):
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     if group.get("downloadAhead"):
         local["package"]["parentPending"]=True
     elif "upgrades" in group:
@@ -604,7 +604,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 or (data["step"] in ("download","package","prepared")
                     and bool(data["local"]["package"].get("parentPending"))!=bool(group.get("downloadAhead")))
                 or not selection_valid(data["local"],group["ids"])):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         selection_scope.assignment(job,data,progress)
         if data["step"]=="uncertain" and job.state.get("dispatchseal"):
             from package_continuation import withhold_index
@@ -712,7 +712,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             progress["outcomes"].update(local["outcomes"])
             progress["warnings"].update(local["warnings"])
         else:
-            raise TrialError("UnexpectedPackageState")
+            raise ImportFailure("UnexpectedPackageState")
         cursor["queuedpackages"]=cursor.get("queuedpackages",0)+1
         cursor["queuedpolls"]=cursor.get("queuedpolls",0)+data.get("polls",0)
     if pending:

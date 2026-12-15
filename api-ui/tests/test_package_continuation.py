@@ -13,7 +13,7 @@ import pipeline_parent as parent
 import pipeline_store as store
 from test_library_copy import Blobs
 from overview_fixture import OWNER, TENANT, configure, login
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class ContinuationTests(TestCase):
@@ -97,7 +97,7 @@ class ContinuationTests(TestCase):
         with self.assertRaises(PermissionError):
             self.request("other")
         self.assertEqual(self.request(),dict(job=self.key,unconfirmed=2))
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             self.request()
         self.assertEqual(self.record.data,original)
         self.job.state=control_state(self.control.metadata).copy()
@@ -110,7 +110,7 @@ class ContinuationTests(TestCase):
         with patch.object(store,"locked",lock):
             changed=store.read(self.record)
             changed["polls"]+=1
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 continuation.resume_staging(self.job,self.record,changed)
             data=continuation.resume_staging(self.job,self.record,store.read(self.record))
         self.assertEqual(self.job.saved("sync/unconfirmed/"+self.job.state["readbackseal"]+".json"),before)
@@ -129,7 +129,7 @@ class ContinuationTests(TestCase):
                     self.assertEqual(entry["outcome"],"failed")
             return 0
         with patch("library_package.Package.submit") as submit,patch("library_package.Package.verify") as poll,\
-                patch("trial_import.Trial.read_back") as readback,patch("job_worker.cleanup"),\
+                patch("document_import.DocumentImport.read_back") as readback,patch("job_worker.cleanup"),\
                 patch("staging_index.publication_index"),patch.object(pipeline_steps,"publish",side_effect=publish):
             self.assertEqual(pipeline_steps.advance(self.job,data,Mock()),("done",0))
             submit.assert_not_called()
@@ -148,7 +148,7 @@ class ContinuationTests(TestCase):
                 (result,dict(previous={"id":"old"})),(result["import"],dict(stagedid="")),
                 (result["import"],dict(assurance="other")),(result["import"],dict(destinationetag="")),
                 (self.local["outcomes"]["2"],dict(outcome="created"))):
-            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(TrialError):
+            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(ImportFailure):
                 self.persist()
                 self.request()
 
@@ -160,10 +160,10 @@ class ContinuationTests(TestCase):
         service=self.work["import"].copy()
         with self.assertRaises(PermissionError):
             self.request_poll("other")
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             self.request()
         self.assertEqual(self.request_poll(),dict(job=self.key,statusOnly=True))
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             self.request_poll()
         self.assertEqual(self.record.data,before)
         self.job.state=control_state(self.control.metadata).copy()
@@ -194,14 +194,14 @@ class ContinuationTests(TestCase):
                 (self.work["import"],dict(desttenant="other")),(self.work["import"],dict(trustImport=False)),
                 (self.local["outcomes"]["0"],dict(written=0)),(self.local["outcomes"]["1"],dict(publishing=True)),
                 (self.data,dict(statusReview={"attempts":4})),(self.control.metadata,dict(parserrestore="pending"))):
-            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(TrialError):
+            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(ImportFailure):
                 self.persist()
                 self.request_poll()
         self.persist()
         self.request_poll()
         self.job.state=control_state(self.control.metadata).copy()
         self.data["local"]["package"]["import"]["cursor"]="9"
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             continuation.resume_poll(self.job,self.record,self.data)
 
     def test_coordinator_schedules_only_status_for_the_approved_acknowledgement(self):
@@ -225,7 +225,7 @@ class ContinuationTests(TestCase):
         from copy_pressure import Pressure
         self.stopped_poll()
         self.data.update(step="status",attempts=0)
-        retry(self.job,self.data,TrialError("HTTP500"),Pressure())
+        retry(self.job,self.data,ImportFailure("HTTP500"),Pressure())
         self.assertEqual(self.data["step"],"uncertain")
         self.assertEqual(self.data["pollFault"],"HTTP500")
         self.persist()
@@ -250,7 +250,7 @@ class ContinuationTests(TestCase):
 
     def test_only_documented_status_codes_are_kept(self):
         from io import BytesIO
-        from trial_import import status_error_category
+        from document_import import status_error_category
         for data,category in [
                 (b'{"error":{"code":"-2147213145, Hidden message","message":"private"}}',"JobNotFound"),
                 (b'{"odata.error":{"code":-2147213146}}',"JobStatusExpired"),
@@ -267,11 +267,11 @@ class ContinuationTests(TestCase):
         self.data["pollFault"]="HTTP500"
         for obj,change in ((self.data,dict(pollFault="HTTP503")),(self.data["statusReview"],dict(seal="other")),
                            (self.local["outcomes"]["0"],dict(publishing=True))):
-            with patch.dict(obj,change),self.assertRaises(TrialError):
+            with patch.dict(obj,change),self.assertRaises(ImportFailure):
                 self.persist()
                 self.request()
         self.persist()
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             self.request_poll()
         self.request()
         self.assertEqual(self.control.metadata["statusseal"],original)
@@ -280,7 +280,7 @@ class ContinuationTests(TestCase):
         self.assertTrue(self.control.metadata["withheldseal"].startswith(self.data["key"]+"/"))
         self.job.state=control_state(self.control.metadata)
         self.data["attempts"]+=1
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             continuation.withhold_failed_status(self.job,self.progress,[self.data])
 
     def test_status_500_cannot_release_an_ambiguous_dispatch_or_lost_publication(self):
@@ -293,7 +293,7 @@ class ContinuationTests(TestCase):
                 continuation.withhold_failed_status(self.job,self.progress,[self.data])
                 self.assertEqual(self.data["step"],"uncertain")
                 self.assertFalse(self.progress["sync"].get("withheldImports"))
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             continuation.withhold_failed_status(self.job,self.progress,[self.data,self.data])
 
     def unknown_index(self):
@@ -318,10 +318,10 @@ class ContinuationTests(TestCase):
         original=self.record.data
         with self.assertRaises(PermissionError):
             self.request("other")
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             self.request_poll()
         self.assertEqual(self.request(),dict(job=self.key,unconfirmed=1))
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             self.request()
         self.job.state=control_state(self.control.metadata).copy()
         self.assertEqual([self.job.state[k] for k in ("statusseal","readbackseal","sealedpackage","unconfirmed")],
@@ -358,16 +358,16 @@ class ContinuationTests(TestCase):
                 (self.work["import"],dict(phase="submitted")),(self.work["import"],dict(trustImport=False)),
                 (self.local["outcomes"]["0"],dict(written=0)),(self.local["outcomes"]["0"],dict(publishing=True)),
                 (self.control.metadata,dict(parserrestore="pending")),(self.control.metadata,dict(dispatchseal="old"))):
-            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(TrialError):
+            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(ImportFailure):
                 self.persist()
                 self.request()
-        with patch.dict(self.rows[0],path="section.one"),self.assertRaises(TrialError):
+        with patch.dict(self.rows[0],path="section.one"),self.assertRaises(ImportFailure):
             continuation.check_index(self.job,self.data)
         self.persist()
         self.request()
         self.job.state=control_state(self.control.metadata).copy()
         self.data["due"]+=1
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             continuation.withhold_index(self.job,self.job.progress(),self.data)
         self.assertNotIn("withheldDispatches",self.job.progress()["sync"])
 
@@ -392,7 +392,7 @@ class ContinuationTests(TestCase):
                 (peer,dict(sectionRefusal="malwareDetected")),(peer["sectionLock"],dict(count=3)),
                 (service,dict(importid=next(iter(self.progress["sync"]["withheldImports"])))),
                 (outcome,dict(outcome="failed"))):
-            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(TrialError):
+            with self.subTest(change=change),patch.dict(obj,change),self.assertRaises(ImportFailure):
                 blob.upload_blob(store.encoded(peer),overwrite=True)
                 self.request()
         blob.upload_blob(store.encoded(peer),overwrite=True)
@@ -460,7 +460,7 @@ class ContinuationTests(TestCase):
         with patch.object(self.control,"set_container_metadata",wraps=self.control.set_container_metadata) as save:
             self.assertEqual(self.request(),dict(job=self.key,unconfirmed=1))
             self.assertEqual(save.call_args.kwargs,dict(lease=self.control,etag="etag",match_condition=MatchConditions.IfNotModified))
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 self.request()
             save.assert_called_once()
         self.assertEqual(control_state(self.control.metadata)["phase"],"preparing")
@@ -492,7 +492,7 @@ class ContinuationTests(TestCase):
             with self.subTest(stage=stage,fields=list(change)),patch.dict(service,change):
                 data["step"]=stage
                 record.upload_blob(store.encoded(data),overwrite=True)
-                with self.assertRaises(TrialError):
+                with self.assertRaises(ImportFailure):
                     self.request()
                 self.assertEqual(self.control.metadata["phase"],"failed")
         # A saved acknowledgement belongs on the polling path even if the
@@ -510,7 +510,7 @@ class ContinuationTests(TestCase):
             self.request("other")
         for change in (dict(phase="completed"),dict(phase="preparing"),dict(error="HTTP403"),
                        dict(cleaned="yes"),dict(sync="history"),dict(sealedpackage="old")):
-            with patch.dict(self.control.metadata,change),self.assertRaises(TrialError):
+            with patch.dict(self.control.metadata,change),self.assertRaises(ImportFailure):
                 self.request()
         release_destination(self.blobs,self.state)
         claim_destination(self.blobs,dict(self.state,job=str(uuid4())))
@@ -525,7 +525,7 @@ class ContinuationTests(TestCase):
                            (result,dict(written=3)),(result,dict(previous={"id":"old"})),
                            (result["import"],dict(sourceetag="other")),(self.work,dict(deferred={})),
                            (self.local["batch"]["documents"][0],dict(path="different"))):
-            with patch.dict(obj,change),self.assertRaises(TrialError):
+            with patch.dict(obj,change),self.assertRaises(ImportFailure):
                 self.persist()
                 self.request()
         self.persist()
@@ -536,5 +536,5 @@ class ContinuationTests(TestCase):
         self.job.state=control_state(self.control.metadata).copy()
         self.data["polls"]=42
         self.persist()
-        with self.assertRaisesRegex(TrialError,"IncompletePackage"):
+        with self.assertRaisesRegex(ImportFailure,"IncompletePackage"):
             parent.reconcile(self.job,self.job.progress(),Mock())

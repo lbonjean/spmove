@@ -41,11 +41,11 @@ def matches(child, item, drive):
             except ValueError:
                 # The drive projection sometimes omits the author. Resolve
                 # only this exact revision, never the current item's editor.
-                from trial_import import TrialError
+                from document_import import ImportFailure
                 path=url.removesuffix("/versions")+"/listItem/versions/"+segment(label)
                 try:
                     details=child.request("published-revisions",path)
-                except TrialError as error:
+                except ImportFailure as error:
                     if error.code not in ("HTTP400","HTTP403","HTTP404"):
                         raise
                     return False
@@ -107,10 +107,10 @@ def expanded_revision(item,independent=None):
 
 
 def read_expansion(job,path,existing,wanted,independent=None):
-    from trial_import import TrialError
+    from document_import import ImportFailure
     try:
         after=job.optional_item(path,expand_versions=True)
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code not in ("HTTP400","HTTP403","HTTP405","HTTP501"):
             raise
         return error.code,None,None

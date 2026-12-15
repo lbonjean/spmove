@@ -45,10 +45,10 @@ def start_scan(drive, rules=None):
 def selected_page(source, scan, rules):
     """Read one selected folder page or a bounded group of isolated files."""
     from selection_rules import FIELDS, digest
-    from trial_import import TrialError
+    from document_import import ImportFailure
     if (scan.get("scope")!=digest(rules.rules) or source.base!=scan["base"]
             or source.drive!=rules.drive):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     pending = scan["pending"]
     rows, children, additions, paths = [], [], {}, {}
 
@@ -60,11 +60,11 @@ def selected_page(source, scan, rules):
         previous = additions.get(key) or scan["identities"].get(key)
         occupied = paths.get(path.casefold()) or scan["paths"].get(path.casefold())
         if previous and previous!=signature or occupied and occupied!=key:
-            raise TrialError("AmbiguousLibraryContents")
+            raise ImportFailure("AmbiguousLibraryContents")
         if previous:
             return False
         if not entry["etag"]:
-            raise TrialError("IncompleteEnumeration")
+            raise ImportFailure("IncompleteEnumeration")
         additions[key], paths[path.casefold()] = signature,key
         details = {"ancestors":entry["ancestors"]}
         if shell:
@@ -81,18 +81,18 @@ def selected_page(source, scan, rules):
         if consumed and entry["kind"]!="file":
             break
         if not rules.matches(entry):
-            raise TrialError("SelectionReviewRequired")
+            raise ImportFailure("SelectionReviewRequired")
         if head.get("seed"):
             for key in entry["ancestors"]:
                 ancestor = source.resolve(key)
                 admit(ancestor, shell=not rules.matches(ancestor))
             admit(entry)
         elif head["path"]!=entry["path"] or head["ancestors"]!=entry["ancestors"]:
-            raise TrialError("SelectionReviewRequired")
+            raise ImportFailure("SelectionReviewRequired")
         consumed += 1
         if entry["kind"]=="file":
             if not head.get("seed") or scan.get("next"):
-                raise TrialError("InvalidSelection")
+                raise ImportFailure("InvalidSelection")
             if consumed==100:
                 break
             continue
@@ -100,10 +100,10 @@ def selected_page(source, scan, rules):
         route = source.base + "/items/" + segment(entry["id"]) + "/children"
         url = scan["next"] or route + "?$select=" + FIELDS + "&$top=100"
         if not children_page(route,url) or url in scan["seen"]:
-            raise TrialError("IncompleteEnumeration")
+            raise ImportFailure("IncompleteEnumeration")
         reply = source.read(url)
         if not isinstance(reply.get("value"),list) or len(reply["value"])>100:
-            raise TrialError("IncompleteEnumeration")
+            raise ImportFailure("IncompleteEnumeration")
         for item in reply["value"]:
             child = source.child(entry,item)
             if rules.matches(child) and admit(child) and child["kind"]=="folder":
@@ -112,7 +112,7 @@ def selected_page(source, scan, rules):
             next_link = reply["@odata.nextLink"]
             seen = [*scan["seen"],url]
             if not children_page(route,next_link) or next_link in seen:
-                raise TrialError("IncompleteEnumeration")
+                raise ImportFailure("IncompleteEnumeration")
             children.append(dict(id=entry["id"],path=entry["path"],ancestors=entry["ancestors"]))
         break
     # Keep the caller's cursor intact until the complete page is safe.

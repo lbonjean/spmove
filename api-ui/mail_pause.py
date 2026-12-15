@@ -105,8 +105,8 @@ def defer_group(package,scanned,allowed,results,hints,projected):
             or len(results)!=len(package.members) or len(projected)!=len(hints)-3):
         return False
     keys=list(hints)
-    pilots={keys[0],keys[len(keys)//2],keys[-1]}
-    if (projected.keys()!=hints.keys()-pilots or not hints.keys()<=scanned.keys()
+    samples={keys[0],keys[len(keys)//2],keys[-1]}
+    if (projected.keys()!=hints.keys()-samples or not hints.keys()<=scanned.keys()
             or any(not large_mail(scanned[k]) for k in keys)
             or len({scanned[k].get("deltaparent") for k in keys})!=1):
         return False
@@ -121,7 +121,7 @@ def defer_group(package,scanned,allowed,results,hints,projected):
     remaining=len(keys)-len(received)
     count=max(scanned[k]["parentcount"] for k in keys)
     if (len(received)<8 or remaining<64 or count<=PAGE_SIZE*(remaining//MIN_PER_PAGE)
-            or not pilots.issubset(work["ids"][i] for i in received)):
+            or not samples.issubset(work["ids"][i] for i in received)):
         return False
     retain(package,scanned,allowed,expected=received)
     if not work.get("pausedMail"):

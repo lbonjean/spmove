@@ -13,7 +13,7 @@ from azure.core.exceptions import HttpResponseError, ResourceModifiedError, Reso
 from azure.identity import ManagedIdentityCredential
 from azure.storage.blob import BlobServiceClient
 
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 import selection_scope
 from inventory_cancel import INVENTORY, InventoryCancelled, cancellation_check
 import job_control
@@ -182,15 +182,15 @@ def run_job(job_id):
                 state = job_control.control_state(props.metadata)
             if state.get("kind") == "library":
                 from library_job import LibraryJob
-                trial = LibraryJob(state, blobs, credential)
+                importer = LibraryJob(state, blobs, credential)
             else:
-                trial = Trial(state, blobs, credential)
+                importer = DocumentImport(state, blobs, credential)
 
             def guard():
                 if lost.is_set():
                     raise ResourceModifiedError("Job lease lost")
 
-            trial.guard = guard
+            importer.guard = guard
             guard.job_gate = gate
             from copy_pressure import CoordinatorPressure, Pressure, choose, width
             from copy_timing import Delivery
@@ -203,7 +203,7 @@ def run_job(job_id):
                 nonlocal props, state
                 guard()
                 if phase == "preview":
-                    trial.check_cancel(force=True)
+                    importer.check_cancel(force=True)
                 if phase in (*TERMINAL, "review", "cancelled") and not state.get("ended"):
                     values["ended"] = datetime.now(timezone.utc).isoformat()
                 if isinstance(pressure,CoordinatorPressure) and pressure.signals:
@@ -254,7 +254,7 @@ def run_job(job_id):
                                     "IncompleteDelta", "DeltaCheckpointChanged"))
                 if selection_scope.selected(state) and phase == "failed" and state.get("sync"):
                     cursor_rejected = (cursor_rejected or state.get("error") in (
-                        "SelectionReviewRequired", "SelectionBaselineRequired")) and selection_scope.retry_safe(trial)
+                        "SelectionReviewRequired", "SelectionBaselineRequired")) and selection_scope.retry_safe(importer)
                 service_ended = (gate.kind == "single" and phase == "failed" and state.get("importid")
                                  and state.get("operation") == "migration-service"
                                  and state.get("error") in ("FatalError", "ImportErrors"))
@@ -275,16 +275,16 @@ def run_job(job_id):
             def settle():
                 from job_stop import settle_parent
                 gate.settling = True
-                # Trial already decoded the stored file name at construction.
-                trial.state.update({k: v for k, v in state.items() if k != "file"})
-                settle_parent(trial, state, gate, save)
+                # DocumentImport already decoded the stored file name at construction.
+                importer.state.update({k: v for k, v in state.items() if k != "file"})
+                settle_parent(importer, state, gate, save)
 
             if not child and status == "completing":
                 # Completion already won. Only replay its final obligations.
                 result = gate.value["result"]
                 if result["promote"]:
                     from library_sync import finish
-                    finish(trial, trial.progress(), save)
+                    finish(importer, importer.progress(), save)
                 else:
                     save(result["phase"], **result["changes"])
                 return
@@ -301,7 +301,7 @@ def run_job(job_id):
                 from destination_settings import restore_parser
                 if not job_control._claimed(blobs, state):
                     return
-                restore_parser(trial)
+                restore_parser(importer)
                 save(state["phase"],parserrestore="done")
                 return
             if status == "review":
@@ -318,9 +318,9 @@ def run_job(job_id):
                         gate.check(force)
                     except job_control.Stopping:
                         raise InventoryCancelled from None
-                trial.check_cancel = check_cancel
+                importer.check_cancel = check_cancel
                 try:
-                    trial.check_cancel()
+                    importer.check_cancel()
                 except InventoryCancelled:
                     save("cancelled", retryafter="", ended=datetime.now(timezone.utc).isoformat())
                     return
@@ -332,10 +332,10 @@ def run_job(job_id):
                     from library_job import release_destination
                     if phase not in ("failed", "indeterminate"):
                         release_destination(blobs, state)
-                    progress = trial.progress()
+                    progress = importer.progress()
                     if progress.get("inline"):
                         from library_document import cleanup_retained
-                        cleanup_retained(trial, progress)
+                        cleanup_retained(importer, progress)
                     children = [row["child"] for row in progress.get("outcomes", {}).values()
                                 if row.get("child") and "import" not in row]
                     if any(blobs.get_container_client("spmove-job-" + child).get_container_properties().metadata.get("cleaned") != "yes"
@@ -358,17 +358,17 @@ def run_job(job_id):
                         changes = choose(state)
                         if changes:
                             save(phase,**changes)
-                            trial.state.update(changes)
-                    trial.pipeline_enabled = bool(state.get("sync") and os.environ.get("AzureWebJobsStorage__accountName"))
-                    if (delivery is not None or history) and trial.pipeline_enabled:
+                            importer.state.update(changes)
+                    importer.pipeline_enabled = bool(state.get("sync") and os.environ.get("AzureWebJobsStorage__accountName"))
+                    if (delivery is not None or history) and importer.pipeline_enabled:
                         from graph_metadata import DestinationReads, SourceReads
                         if history:
                             pressure.source_reads = SourceReads()
                         else:
-                            guard.pressure = pressure = CoordinatorPressure(trial)
+                            guard.pressure = pressure = CoordinatorPressure(importer)
                         pressure.destination_reads = DestinationReads()
                         try:
-                            trial.step(save)
+                            importer.step(save)
                         finally:
                             pressure.destination_reads.close()
                             del pressure.destination_reads
@@ -376,16 +376,16 @@ def run_job(job_id):
                                 pressure.source_reads.close()
                                 del pressure.source_reads
                     else:
-                        trial.step(save)
+                        importer.step(save)
                     # The output binding sends one UUID only after the finally block
                     # releases the lease. The timer still recovers lost deliveries.
-                    ready_notice=(vars(trial).get("prepared_notice") is True
+                    ready_notice=(vars(importer).get("prepared_notice") is True
                                   and isinstance(pressure,CoordinatorPressure) and pressure.download_only)
                     progressed = (delivery is not None and (int(state.get("created") or 0) > initial_count
-                                  or getattr(trial,"pipeline_continue",False) is True))
+                                  or getattr(importer,"pipeline_continue",False) is True))
                     if history and not state.get("pipelinestages"):
-                        progressed = history_progress(state)>before or vars(trial).get("exclusion_continue") is True
-                    if (progressed and getattr(trial,"continue_ready",False)
+                        progressed = history_progress(state)>before or vars(importer).get("exclusion_continue") is True
+                    if (progressed and getattr(importer,"continue_ready",False)
                             and state["phase"] == "preparing" and not state.get("packagephase")
                             and not state.get("retryafter") and not state.get("limited")
                             and not pressure.status and (not pressure.low or ready_notice) and not lost.is_set()):
@@ -394,11 +394,11 @@ def run_job(job_id):
                 elif phase in ("requested", "preparing"):
                     gate.abandon_unsent(state)
                     save("preparing")
-                    trial.submit(save)
+                    importer.submit(save)
                 elif phase == "submitted":
-                    trial.verify(save)
+                    importer.verify(save)
                 elif phase == "dispatching":
-                    trial.read_back(save, recovering=True)
+                    importer.read_back(save, recovering=True)
             except InventoryCancelled:
                 save("cancelled", retryafter="", ended=datetime.now(timezone.utc).isoformat())
             except job_control.Stopping:
@@ -413,7 +413,7 @@ def run_job(job_id):
                     # A lost acknowledgement must not overwrite the winning
                     # result with an unrelated error or repeat its transfer.
                     raise
-                code = error.code if isinstance(error, TrialError) else type(error).__name__
+                code = error.code if isinstance(error, ImportFailure) else type(error).__name__
                 if isinstance(error, ValueError) and str(error) in {
                     "IncompleteEnumeration", "InvalidLibraryPath", "AmbiguousLibraryContents",
                     "UnsupportedLibraryItem", "IncompleteRevisionInventory", "SourceChanged",
@@ -434,22 +434,22 @@ def run_job(job_id):
                     attempts = int(state.get("retries", "0")) + 1
                     if attempts <= 10:
                         seconds = max(int(delay) if delay.isdecimal() else 0, min(900, 30 * 2 ** attempts))
-                        if getattr(trial,"pipeline_enabled",False) is True:
+                        if getattr(importer,"pipeline_enabled",False) is True:
                             from pipeline_store import throttle
                             seconds=max(seconds,pressure.delay)
-                            throttle(trial,seconds)
+                            throttle(importer,seconds)
                         resume = datetime.now(timezone.utc) + timedelta(seconds=seconds)
                         limits = {}
                         if state.get("sync")=="current":
                             limits = dict(limited=code,parallel=str(max(1,width(state)//2)),
                                           throttles=str(int(state.get("throttles","0"))+1))
                         save(state["phase"], retries=str(attempts), retryafter=resume.isoformat(),
-                             operation=trial.operation,**limits)
+                             operation=importer.operation,**limits)
                         return
                 if state["phase"] in ("dispatching", "submitted"):
                     attempts = int(state.get("checks", "0")) + 1
                     save("indeterminate" if attempts >= 10 else state["phase"], checks=str(attempts),
-                         operation=trial.operation, error=code)
+                         operation=importer.operation, error=code)
                 else:
                     transient = (isinstance(error, (ServiceRequestError, ServiceResponseError, TimeoutError, ConnectionError))
                                  or isinstance(error, urllib.error.URLError) and not isinstance(error, urllib.error.HTTPError)
@@ -457,9 +457,9 @@ def run_job(job_id):
                                  or code in ("UnstableRevisionRead","HTTP408","HTTP429","HTTP500","HTTP502","HTTP503","HTTP504","DirectoryUnavailable"))
                     attempts = int(state.get("retries","0")) + 1
                     if transient and attempts <= 3:
-                        save(state["phase"], retries=str(attempts), operation=trial.operation, lastretry=code)
+                        save(state["phase"], retries=str(attempts), operation=importer.operation, lastretry=code)
                     else:
-                        save("failed", operation=trial.operation, error=str(code))
+                        save("failed", operation=importer.operation, error=str(code))
         except job_control.Stopping:
             # A pause or stop also wins a race with the error handler's final save.
             # The timer will deliver the durable decision under a fresh lease.

@@ -25,18 +25,18 @@ param sourceClientSecret string = ''
 param destinationDelegatedClientSecret string = ''
 
 var suffix = uniqueString(resourceGroup().id, instance)
-var trial = 'spmove-${suffix}'
+var resourceStem = 'spmove-${suffix}'
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: 'id-${trial}'
+  name: 'id-${resourceStem}'
   location: location
 }
 // This identity proves SWA sign-in only. It receives no Worker or storage permissions.
 resource swaIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: 'id-swa-${trial}'
+  name: 'id-swa-${resourceStem}'
   location: staticSiteLocation
 }
 resource network 'Microsoft.Network/virtualNetworks@2024-05-01' = {
-  name: 'vnet-${trial}'
+  name: 'vnet-${resourceStem}'
   location: location
   properties: {
     addressSpace: { addressPrefixes: ['10.46.0.0/24'] }
@@ -112,7 +112,7 @@ module fileLog 'modules/file-log.bicep' = {
   }
 }
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
-  name: 'kv-${trial}'
+  name: 'kv-${resourceStem}'
   location: location
   properties: {
     tenantId: tenant().tenantId
@@ -168,21 +168,21 @@ resource vaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (
   }
 }
 resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
-  name: 'plan-${trial}'
+  name: 'plan-${resourceStem}'
   location: location
   kind: 'functionapp'
   sku: { name: 'FC1', tier: 'FlexConsumption' }
   properties: { reserved: true }
 }
 module monitoring 'modules/monitoring.bicep' = {
-  name: 'monitoring-${trial}'
-  params: { trial: trial, location: location }
+  name: 'monitoring-${resourceStem}'
+  params: { resourceStem: resourceStem, location: location }
 }
 resource insights 'Microsoft.Insights/components@2020-02-02' existing = {
-  name: 'appi-${trial}'
+  name: 'appi-${resourceStem}'
 }
 resource worker 'Microsoft.Web/sites@2024-04-01' = {
-  name: 'func-${trial}'
+  name: 'func-${resourceStem}'
   location: location
   kind: 'functionapp,linux'
   tags: { 'hidden-link: /app-insights-resource-id': insights.id }
@@ -246,7 +246,7 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
   dependsOn: [monitoring, endpoints, containers, fileLog, assignments, secret, destinationSecret]
 }
 resource swa 'Microsoft.Web/staticSites@2024-04-01' = {
-  name: 'swa-${trial}'
+  name: 'swa-${resourceStem}'
   location: staticSiteLocation
   sku: { name: 'Standard', tier: 'Standard' }
   identity: {
@@ -275,7 +275,7 @@ resource linkedAuth 'Microsoft.Web/sites/config@2025-03-01' existing = {
   name: 'authsettingsV2'
 }
 module backendProtection 'modules/linked-backend-auth.bicep' = {
-  name: 'linked-auth-${trial}'
+  name: 'linked-auth-${resourceStem}'
   params: {
     workerName: worker.name
     linkedClientId: linkedAuth.properties.identityProviders.azureStaticWebApps.registration.clientId

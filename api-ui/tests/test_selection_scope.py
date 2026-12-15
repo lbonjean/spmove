@@ -10,7 +10,7 @@ from library_job import LibraryJob, claim_destination
 from selection_fixtures import OperatorFixture
 from test_selection_rules import choice, fixture_items
 from test_library_copy import settings
-from trial_import import TrialError
+from document_import import ImportFailure
 import selection_scope as scope
 import job_control
 
@@ -61,18 +61,18 @@ class ScopeTests(OperatorFixture):
         for value in (None,b"invalid",b"[]",json.dumps(dict(original,format=2)).encode(),
                       json.dumps(dict(original,rules=[choice("root")])).encode()):
             self.snapshot.data = value
-            with self.assertRaises(TrialError), patch.object(self.job,"preview") as preview:
+            with self.assertRaises(ImportFailure), patch.object(self.job,"preview") as preview:
                 self.job.step(Mock())
             preview.assert_not_called()
         self.snapshot.data = json.dumps(original).encode()
         for change in (dict(submitter="else"),dict(instance="else"),dict(destdrive="else"),dict(sourcesite="else"),
                        dict(versionmode="current"),dict(scopeformat="2"),dict(scopekey="0"*64),
                        dict(limit="99"),dict(scopedigest="0"*64)):
-            with patch.dict(self.job.state,change),self.assertRaises(TrialError):
+            with patch.dict(self.job.state,change),self.assertRaises(ImportFailure):
                 scope.load(self.job)
         progress = self.job.progress()
         progress.pop("scopedigest")
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             self.job.checkpoint(progress)
 
     def test_active_delivery_checks_for_stop_before_reading_any_source_rule(self):

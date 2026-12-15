@@ -284,17 +284,17 @@ class SubmissionTests(unittest.TestCase):
                     "resolve-submitter":{"LoginName":login}}[op]
         with patch.dict(os.environ,DESTINATION_TENANT_ID=TENANT,SOURCE_SITE_ID="src",SOURCE_TENANT_ID="src",
                         SOURCE_CLIENT_ID="id",SOURCE_CLIENT_SECRET="fixture",AZURE_CLIENT_ID="worker"), patch("operator_api.clients",clients),patch(
-                    "operator_api.Trial") as trial,patch("operator_api.SourceGraph",side_effect=runtime_source_error) as graph,patch(
+                    "operator_api.DocumentImport") as importer,patch("operator_api.SourceGraph",side_effect=runtime_source_error) as graph,patch(
                     "operator_api.verified_sites",side_effect=access_failure,return_value=(Mock(),Mock(),[
                         {"id":"new-source-site","webUrl":source},{"id":"dest","webUrl":web}])),patch(
                     "operator_api.grant_plans",return_value=[{"ready":True},{"ready":True}]),patch(
                     "operator_api.libraries",side_effect=[
                         [{"id":"src","webUrl":source+"/Docs"}],[{"id":"dst","webUrl":web+"/Docs"}],
                         [{"id":"src","webUrl":source+"/Docs"}],[{"id":"dst","webUrl":web+"/Docs"}]]):
-            trial.return_value.request.side_effect=api
-            trial.return_value.origin="https://target.sharepoint.com"
-            trial.return_value.web_path="/sites/trial"
-            trial.return_value.site=web
+            importer.return_value.request.side_effect=api
+            importer.return_value.origin="https://target.sharepoint.com"
+            importer.return_value.web_path="/sites/trial"
+            importer.return_value.site=web
             graph.return_value.metadata.return_value={"id":"file","name":"test.md","file":{}}
             graph.return_value.collection.return_value=[{"id":"1.0"}]
             result=operator_route.build().get_user_function()(req)

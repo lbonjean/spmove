@@ -49,13 +49,13 @@ class DeliveryTests(unittest.TestCase):
         def clients():
             yield blobs, object()
         calls = []
-        def submit(trial, save):
-            calls.append(trial.job)
+        def submit(importer, save):
+            calls.append(importer.job)
             started.set()
             if not finish.wait(5):
                 raise RuntimeError("test timed out")
             save("submitted",importid=str(uuid4()))
-        with patch("job_worker.clients",clients), patch("job_worker.Trial.submit",submit), patch("job_worker.Trial.verify") as verify:
+        with patch("job_worker.clients",clients), patch("job_worker.DocumentImport.submit",submit), patch("job_worker.DocumentImport.verify") as verify:
             first = threading.Thread(target=run_job,args=(job,))
             first.start()
             self.assertTrue(started.wait(5))

@@ -6,7 +6,7 @@ from azure.core.exceptions import ResourceNotFoundError
 from selection_pages import CHUNK, read, store
 from selection_rules import digest, valid_entry
 import selection_scope
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 def member(entry):
@@ -16,15 +16,15 @@ def member(entry):
 
 def previous(job, record):
     """The successful prior run owns the immutable membership pages."""
-    owner = Trial(dict(job.state,job=record["job"],scopedigest=record["scopedigest"]),job.blobs,job.credential)
+    owner = DocumentImport(dict(job.state,job=record["job"],scopedigest=record["scopedigest"]),job.blobs,job.credential)
     try:
         frozen = owner.saved("scope.json")
         if (digest(frozen)!=owner.state["scopedigest"] or frozen["binding"]["job"]!=owner.job
                 or selection_scope.scope_key(frozen)!=job.state["scopekey"] or frozen["mode"]!=job.state["versionmode"]
                 or frozen["binding"]["sync"] not in (frozen["mode"],"changes") or frozen["binding"]["limit"]):
-            raise TrialError("SelectionBaselineRequired")
+            raise ImportFailure("SelectionBaselineRequired")
     except (ResourceNotFoundError,TypeError,KeyError,ValueError):
-        raise TrialError("SelectionBaselineRequired") from None
+        raise ImportFailure("SelectionBaselineRequired") from None
     return owner,frozen["binding"]["sync"]!="changes"
 
 
@@ -34,26 +34,26 @@ def pages(job, owner, token, root):
         manifest = read(owner,"members",token)
         if (manifest["format"]!=1 or manifest["root"]!=root or not isinstance(manifest["pages"],list)
                 or type(manifest["count"]) is not int or manifest["count"]<0):
-            raise TrialError("SelectionBaselineRequired")
+            raise ImportFailure("SelectionBaselineRequired")
         rows = {}
         for page in manifest["pages"]:
             job.guard()
             records = read(owner,"member-page",page)
             if not isinstance(records,list) or not 1<=len(records)<=CHUNK:
-                raise TrialError("SelectionBaselineRequired")
+                raise ImportFailure("SelectionBaselineRequired")
             for row in records:
                 valid_entry(dict(row,drive=job.scope.drive),job.scope.drive)
                 if (row["id"] in rows or not row["ancestors"] or row["ancestors"][0]!=root
                         or row!=member(row) or not row["etag"] or not job.scope.matches(row)):
-                    raise TrialError("SelectionBaselineRequired")
+                    raise ImportFailure("SelectionBaselineRequired")
                 rows[row["id"]] = row
         if len(rows)!=manifest["count"]:
-            raise TrialError("SelectionBaselineRequired")
+            raise ImportFailure("SelectionBaselineRequired")
         return rows
-    except (TrialError,TypeError,KeyError,ValueError) as error:
-        if isinstance(error,TrialError) and error.code not in ("InvalidSelection","SelectionUnavailable"):
+    except (ImportFailure,TypeError,KeyError,ValueError) as error:
+        if isinstance(error,ImportFailure) and error.code not in ("InvalidSelection","SelectionUnavailable"):
             raise
-        raise TrialError("SelectionBaselineRequired") from None
+        raise ImportFailure("SelectionBaselineRequired") from None
 
 
 class Index:
@@ -90,7 +90,7 @@ class Index:
         path = "/".join(row["path"]).casefold()
         old = self.rows.get(key)
         if self.paths.get(path,key)!=key or old and old["kind"]!=row["kind"]:
-            raise TrialError("SelectionReviewRequired")
+            raise ImportFailure("SelectionReviewRequired")
         if old:
             self.unbind(old)
         self.rows[key] = row
@@ -104,7 +104,7 @@ class Index:
                 key = pending.pop()
                 if self.changes and key in self.emitted:
                     # A branch walk and the final feed observation disagree.
-                    raise TrialError("SelectionReviewRequired")
+                    raise ImportFailure("SelectionReviewRequired")
                 if key in self.rows:
                     self.unbind(self.rows.pop(key))
                 pending.extend(self.children.pop(key,()))
@@ -120,7 +120,7 @@ class Index:
             if value["kind"]=="file":
                 self.files.add(value["id"])
         else:
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
 
     def change(self, action, value):
         self.apply(action,value)
@@ -137,7 +137,7 @@ class Index:
     def snapshot(self, job, root):
         for rule in job.scope.rules:
             if rule["include"] and rule["id"]!=root and rule["id"] not in self.rows:
-                raise TrialError("SelectionBaselineRequired")
+                raise ImportFailure("SelectionBaselineRequired")
         ids = sorted(self.rows)
         chunks = []
         for offset in range(0,len(ids),CHUNK):

@@ -10,7 +10,7 @@ import job_gate
 from library_inventory import revisions, selected_page, start_scan
 from selection_rules import digest
 import selection_scope
-from trial_import import TrialError
+from document_import import ImportFailure
 
 CHUNK = 512
 
@@ -26,13 +26,13 @@ def store(job, kind: str, value) -> str:
 
 def read(job, kind: str, token: str):
     if not isinstance(token,str) or not re.fullmatch(r"[a-f0-9]{64}",token):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     try:
         value = job.saved(f"scope/{kind}/{token}.json")
     except (ResourceNotFoundError,ValueError):
-        raise TrialError("SelectionUnavailable") from None
+        raise ImportFailure("SelectionUnavailable") from None
     if digest([job.state["scopedigest"],kind,value])!=token:
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     return value
 
 
@@ -43,7 +43,7 @@ def start(job) -> str:
         from selection_feed import start as profile_start
         return profile_start(job)
     if job.state["sync"] not in ("current","history") or job.state["sync"]!=job.state["versionmode"]:
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     scan = start_scan(job.state["sourcedrive"],job.scope)
     return store(job,"cursor",dict(scan=scan,pages=[],tail=[]))
 
@@ -76,7 +76,7 @@ def tree_page(job, state: dict, link: str):
 def resolve(job, cursor: dict, progress: dict) -> None:
     if (cursor.get("scopedigest")!=job.state.get("scopedigest") or not vars(job).get("scope")
             or cursor["mode"]!=job.state["versionmode"]):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     state = read(job,"cursor",cursor["link"])
     if job.scope_profile:
         from selection_feed import page
@@ -94,7 +94,7 @@ def resolve(job, cursor: dict, progress: dict) -> None:
         elif key in events:
             size = row.pop("size")
             if type(size) is not int or size<0 or not etag:
-                raise TrialError("UnsupportedLibraryItem")
+                raise ImportFailure("UnsupportedLibraryItem")
             if cursor["mode"]=="current":
                 row.update(deltaparent=row["ancestors"][-1],versions=[{"bytes":size}])
             documents.append(row)

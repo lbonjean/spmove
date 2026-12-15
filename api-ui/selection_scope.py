@@ -9,7 +9,7 @@ from azure.core.exceptions import ResourceNotFoundError
 
 import job_gate
 from selection_rules import Drive, Rules, digest, valid_entry
-from trial_import import TrialError
+from document_import import ImportFailure
 
 FORMAT = 1
 PREFIX = "selected-v1/"
@@ -44,7 +44,7 @@ def control_record(state: dict) -> dict:
     if not selected(state):
         return state
     if not supported(state) or state["phase"].startswith("selected-"):
-        raise TrialError("UnsupportedSelection")
+        raise ImportFailure("UnsupportedSelection")
     return dict(state,phase=PREFIX+state["phase"])
 
 
@@ -62,7 +62,7 @@ def paused(blobs, state: dict) -> bool:
 
 def binding(state: dict) -> dict:
     if not all(state.get(key) for key in (*PAIR,"job","sourceclient","destclient","site")):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     value = {key:state.get(key) for key in BINDING}
     if "instance" in state:
         value["instance"] = state["instance"]
@@ -75,7 +75,7 @@ def pair(state: dict) -> list:
     if "instance" in state:
         values.append(state["instance"])
     if not all(isinstance(value,str) and value for value in values):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     return values
 
 
@@ -87,19 +87,19 @@ def parse(scope: dict, drive: str, *, profiles=False) -> Rules:
     if (not isinstance(scope,dict) or not (set(scope)=={"format","rules"}
             or profiles and set(scope)=={"format","rules","profile"} and isinstance(scope["profile"],dict))
             or type(scope["format"]) is not int or scope["format"]!=FORMAT):
-        raise TrialError("UnsupportedSelection")
+        raise ImportFailure("UnsupportedSelection")
     return Rules(drive,scope["rules"])
 
 
 def check_profile(state, rules, profile) -> None:
     if profile is None:
         if state.get("sync")=="changes":
-            raise TrialError("SelectionBaselineRequired")
+            raise ImportFailure("SelectionBaselineRequired")
         return
     from selection_profiles import uuid
     if (not isinstance(profile,dict) or set(profile)!={"id","revision","digest"} or not uuid(profile["id"])
             or type(profile["revision"]) is not int or profile["revision"]<1 or profile["digest"]!=digest(rules.rules)):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
 
 
 def freeze(job, rules: Rules, profile=None) -> dict:
@@ -108,7 +108,7 @@ def freeze(job, rules: Rules, profile=None) -> dict:
     snapshot = dict(format=FORMAT,binding=binding(state),rules=rules.rules,
                     mode=state["versionmode"],profile=profile)
     if rules.drive!=state["sourcedrive"] or snapshot["mode"] not in ("history","current"):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     job.report("scope.json",snapshot)
     return dict(scopeformat=str(FORMAT),scopekey=scope_key(snapshot),scopedigest=digest(snapshot))
 
@@ -119,26 +119,26 @@ def load(job, *, verify=False) -> Rules | None:
     if not selected(state):
         return None
     if not supported(state):
-        raise TrialError("UnsupportedSelection")
+        raise ImportFailure("UnsupportedSelection")
     try:
         value = job.saved("scope.json")
         if (set(value)!={"format","binding","rules","mode","profile"} or type(value["format"]) is not int
                 or value["format"]!=FORMAT or value["mode"] not in ("history","current")
                 or digest(value)!=state["scopedigest"] or value["binding"]!=binding(state)
                 or scope_key(value)!=state["scopekey"] or state["job"]!=job.job):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         if state["versionmode"]!=value["mode"] and not (
                 not state.get("sync") and value["mode"]=="history" and state["versionmode"]=="current"
                 and state.get("confirmedmode")=="current"):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         rules = Rules(state["sourcedrive"],value["rules"])
         check_profile(state,rules,value["profile"])
         if rules.rules!=value["rules"]:
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
     except ResourceNotFoundError:
-        raise TrialError("SelectionUnavailable") from None
+        raise ImportFailure("SelectionUnavailable") from None
     except (ValueError,TypeError,KeyError,AttributeError):
-        raise TrialError("InvalidSelection") from None
+        raise ImportFailure("InvalidSelection") from None
     job.scope = rules
     job.scope_profile = value["profile"]
     if verify:
@@ -153,14 +153,14 @@ def progress_binding(state: dict, progress: dict, *, fresh=False) -> None:
     if fresh and selected(state):
         progress["scopedigest"] = state["scopedigest"]
     if state.get("scopedigest") != progress.get("scopedigest"):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
 
 
 def retry_safe(job) -> bool:
     """A rejected lookup may free the destination only with no outstanding dispatch or move."""
     try:
         progress = job.progress()
-    except (TrialError,ValueError,ResourceNotFoundError):
+    except (ImportFailure,ValueError,ResourceNotFoundError):
         return False
     cursor = progress.get("sync",{})
     if (progress.get("pipeline") or progress.get("package") or progress.get("adopted")
@@ -178,11 +178,11 @@ def member(job, row: dict, *, folder=False, seal=False, current=None) -> None:
     """Bind the approved identity and original location to this parent."""
     if not selected(job.state):
         if "scopeproof" in row:
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         return
     rules = vars(job).get("scope")
     if not rules:
-        raise TrialError("SelectionUnavailable")
+        raise ImportFailure("SelectionUnavailable")
     try:
         entry = dict(drive=rules.drive,id=row["id"],kind="folder" if folder else "file",
                      path=row["path"].split("/"),ancestors=row["ancestors"])
@@ -191,22 +191,22 @@ def member(job, row: dict, *, folder=False, seal=False, current=None) -> None:
         if shell:
             if not folder or rules.matches(entry) or not any(
                     r["include"] and entry["id"] in r["ancestors"] for r in rules.rules):
-                raise TrialError("InvalidSelection")
+                raise ImportFailure("InvalidSelection")
         elif not rules.matches(entry):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         proof = digest([job.state["scopedigest"],entry,shell])
         if seal:
             row["scopeproof"] = proof
         if row.get("scopeproof")!=proof:
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         if current is not None:
             live = current.resolve(entry["id"])
             if any(live[k]!=entry[k] for k in entry):
-                raise TrialError("SelectionReviewRequired")
+                raise ImportFailure("SelectionReviewRequired")
             if live["etag"]!=row["etag"]:
-                raise TrialError("SourceChangedSincePreview")
+                raise ImportFailure("SourceChangedSincePreview")
     except (ValueError,TypeError,KeyError,AttributeError):
-        raise TrialError("InvalidSelection") from None
+        raise ImportFailure("InvalidSelection") from None
 
 
 def approval(row: dict) -> dict:
@@ -223,7 +223,7 @@ def child(job, state: dict, *, row=None, current=None, decoded=False) -> None:
     """Validate a private import against the parent and its original member."""
     if not selected(job.state):
         if selected(state) or "scopeitem" in state or row and "scopeproof" in row:
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         return
     try:
         approved = state["scopeitem"]
@@ -236,9 +236,9 @@ def child(job, state: dict, *, row=None, current=None, decoded=False) -> None:
                 or state["parent"]!=job.job or state["sourceitem"]!=approved["id"]
                 or state["sourceetag"]!=approved["etag"] or state.get("encodedfile")!="yes"
                 or state["file"]!=(name if decoded else quote(name,safe=""))):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
     except (ValueError,TypeError,KeyError,AttributeError):
-        raise TrialError("InvalidSelection") from None
+        raise ImportFailure("InvalidSelection") from None
 
 
 def current_members(job, states) -> None:
@@ -271,7 +271,7 @@ def inline(job, progress: dict, reviewed=None) -> None:
                      sync=dict(mode=job.state["versionmode"]))
         assignment(job,dict(parent=job.job,key=work["child"],local=local))
     except (ValueError,TypeError,KeyError,AttributeError):
-        raise TrialError("InvalidSelection") from None
+        raise ImportFailure("InvalidSelection") from None
 
 
 def assignment(job, data: dict, parent=None) -> None:
@@ -282,7 +282,7 @@ def assignment(job, data: dict, parent=None) -> None:
         if (any("scopeproof" in row for row in rows)
                 or any(selected(o.get("import",{})) for o in local["outcomes"].values())
                 or selected(local["package"].get("import",{}))):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         return
     try:
         key = data["key"]
@@ -291,7 +291,7 @@ def assignment(job, data: dict, parent=None) -> None:
         if (not ids or len(ids)!=len(set(ids)) or set(ids)!=set(local["outcomes"])
                 or work["child"]!=key or data["parent"]!=job.job or local["sync"]["mode"]!=job.state["versionmode"]
                 or key!=str(uuid5(UUID(job.job),"package/"+rows[0].get("workid",rows[0]["id"])))):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         if parent is not None:
             progress_binding(job.state,parent)
             groups = [g for g in parent["pipeline"] if g["child"]==key]
@@ -303,27 +303,27 @@ def assignment(job, data: dict, parent=None) -> None:
                            or value["id"]!=parent["folders"][path]["id"] for path,value in local["folders"].items())
                     or any((approval(approved[r["id"]]),approved[r["id"]]["versions"])!=(approval(r),r["versions"])
                            for r in rows)):
-                raise TrialError("InvalidSelection")
+                raise ImportFailure("InvalidSelection")
         for row in rows:
             result = local["outcomes"][row["id"]]
             state = result["import"]
             if state["package"]!=key or state["job"]!=result["child"]:
-                raise TrialError("InvalidSelection")
+                raise ImportFailure("InvalidSelection")
             child(job,state,row=row)
         if "import" in work:
             state = work["import"]
             if state["job"]!=key or state["package"]!=key or state["sourceitem"] not in ids:
-                raise TrialError("InvalidSelection")
+                raise ImportFailure("InvalidSelection")
             original = local["outcomes"][state["sourceitem"]]
             child(job,dict(state,job=original["child"]),row=original["import"]["scopeitem"])
     except (ValueError,TypeError,KeyError,AttributeError):
-        raise TrialError("InvalidSelection") from None
+        raise ImportFailure("InvalidSelection") from None
 
 
 def inventory(job, frozen: dict) -> None:
     if selected(job.state) and (frozen.get("scopedigest")!=job.state["scopedigest"]
                                or digest(frozen)!=job.state.get("inventorydigest")):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
 
 
 def inventory_marker(job, frozen: dict) -> dict:

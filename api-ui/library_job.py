@@ -17,7 +17,7 @@ from library_inventory import start_scan, scan_group, select_tree, revisions, co
 from copy_timing import add, timed
 from copy_pressure import LocalBackoff
 from source_inventory import GRAPH, SourceGraph, inventory, read_revisions, validate_drive, segment, revision_author, utc_instant
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 from version_comparison import compare_selected
 import folder_metadata
 import library_batches
@@ -108,11 +108,11 @@ def release_destination(blobs, state):
 
 
 class DestinationReader:
-    def __init__(self, trial):
-        self.trial = trial
+    def __init__(self, importer):
+        self.importer = importer
 
     def metadata(self, url):
-        return self.trial.request("library-read", url)
+        return self.importer.request("library-read", url)
 
 
 def read_progress(blobs, job):
@@ -125,7 +125,7 @@ def read_progress(blobs, job):
         return {"documents":{}, "folders":{}, "warnings":{}}, None
 
 
-class LibraryJob(Trial):
+class LibraryJob(DocumentImport):
     def request(self, operation, url, *args, **kwargs):
         stats=vars(self).get("publication_times")
         if stats is None:
@@ -149,7 +149,7 @@ class LibraryJob(Trial):
         progress, self._progress_etag = read_progress(self.blobs, self.job)
         fresh = self._progress_etag is None
         if fresh and selection_scope.selected(self.state) and self.state.get("phase") not in ("inventory-requested","requested"):
-            raise TrialError("SelectionUnavailable")
+            raise ImportFailure("SelectionUnavailable")
         selection_scope.progress_binding(self.state,progress,fresh=fresh)
         return progress
 
@@ -178,7 +178,7 @@ class LibraryJob(Trial):
     def step(self, save):
         selection_scope.load(self,verify=True)
         if self.state["sourcetenant"] == self.state["desttenant"] or self.state["sourcedrive"] == self.state["destdrive"]:
-            raise TrialError("SourceDestinationMustDiffer")
+            raise ImportFailure("SourceDestinationMustDiffer")
         if self.state["phase"] in ("inventory-requested", "inventorying"):
             self.preview(save)
         elif self.state["phase"] in ("requested", "preparing"):
@@ -192,12 +192,12 @@ class LibraryJob(Trial):
         self.operation = "source-tree"
         rules = vars(self).get("scope")
         if bool(rules)!=selection_scope.selected(self.state):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         if "scan" not in progress:
             progress["scan"] = start_scan(self.state["sourcedrive"],rules)
         scan = progress["scan"]
         if bool(rules)!=("scope" in scan):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         # Older scans have no folder counter. Recover it once from the committed parts.
         if "folders" not in scan:
             scan["folders"] = sum(len(self.saved(part)) for part in scan["parts"]) - scan["documents"]
@@ -238,7 +238,7 @@ class LibraryJob(Trial):
         limit = int(self.state["limit"]) if self.state.get("limit") else None
         selection = select_tree(all_rows(), limit)
         if selection["available"] != scan["documents"]:
-            raise TrialError("IncompleteEnumeration")
+            raise ImportFailure("IncompleteEnumeration")
         if rules:
             for kind in ("documents","folders"):
                 for row in selection[kind]:
@@ -262,7 +262,7 @@ class LibraryJob(Trial):
                 return
         progress.pop("scan", None)
         if selection.get("scopedigest")!=self.state.get("scopedigest"):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         if "pageSize" in selection:
             return library_batches.preview(self, source, selection, progress, save)
         self.operation = "source-revisions"
@@ -282,14 +282,14 @@ class LibraryJob(Trial):
         documents = [progress["documents"][row["id"]] for row in selection["documents"]]
         settings = self.settings()
         if not int(settings["EffectiveBasePermissions"]["Low"]) & (1 << 30):
-            raise TrialError("DestinationFullControlRequired")
+            raise ImportFailure("DestinationFullControlRequired")
         result = dict(selection, documents=documents, settings=settings, inline=True)
         warnings = progress["warnings"]
         columns = {}
         if result["folders"]:
             try:
                 columns = folder_metadata.schema(source, self.state["sourcesite"], self.state["sourcedrive"])
-            except (TrialError, ValueError, OSError):
+            except (ImportFailure, ValueError, OSError):
                 folder_metadata.warning(warnings, "", "*", "schema", "SourceFolderSchemaUnavailable")
         for folder in result["folders"]:
             self.check_cancel()
@@ -317,7 +317,7 @@ class LibraryJob(Trial):
         try:
             try:
                 return self.request("destination-path", url + fields)
-            except TrialError as error:
+            except ImportFailure as error:
                 if error.code != "HTTP403" or expand_versions or not path or not self.state.get("sync"):
                     raise
                 # Resolve one segment relative to a verified parent. Never treat a
@@ -327,13 +327,13 @@ class LibraryJob(Trial):
                     raise
                 folder = self.optional_item(parent)
                 if not folder or "folder" not in folder:
-                    raise TrialError("HTTP403") from None
+                    raise ImportFailure("HTTP403") from None
                 relative = base + "/items/" + segment(folder["id"]) + ":/" + segment(name)
                 item = self.request("destination-relative", relative + fields)
                 if item.get("parentReference",{}).get("id") != folder["id"]:
-                    raise TrialError("DestinationParentMismatch")
+                    raise ImportFailure("DestinationParentMismatch")
                 return item
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code == "HTTP404":
                 if (self.state.get("sync") in ("history","changes") and not expand_versions
                         and "~" in path.rsplit("/",1)[-1]):
@@ -349,7 +349,7 @@ class LibraryJob(Trial):
         claim_destination(self.blobs, self.state)
         progress = self.progress()
         if not library_batches.accepts(frozen, self.settings(), self.state["versionmode"]):
-            raise TrialError("VersionSettingsChanged")
+            raise ImportFailure("VersionSettingsChanged")
         if "pageSize" in frozen:
             return library_batches.copy(self, frozen, progress, save, DestinationReader(self))
         if frozen["folders"]:
@@ -360,13 +360,13 @@ class LibraryJob(Trial):
                 found = source.metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
                                         "/items/" + segment(folder["id"]) + "?$select=eTag")
                 if found["eTag"] != folder["etag"]:
-                    raise TrialError("SourceFolderChangedSincePreview")
+                    raise ImportFailure("SourceFolderChangedSincePreview")
         # Preview rows and execution outcomes are separate durable records.
         outcomes = progress.setdefault("outcomes", {})
         if "" not in progress["folders"]:
             root = self.optional_item("")
             if not root or "folder" not in root:
-                raise TrialError("DestinationRootUnavailable")
+                raise ImportFailure("DestinationRootUnavailable")
             progress["folders"][""] = {"id":root["id"], "created":False}
         for folder in frozen["folders"]:
             job_gate.check(self)
@@ -379,7 +379,7 @@ class LibraryJob(Trial):
         if frozen["folders"] and not progress.get("folderfieldschecked"):
             try:
                 columns = folder_metadata.schema(DestinationReader(self), self.state["destsite"], self.state["destdrive"])
-            except (TrialError, ValueError):
+            except (ImportFailure, ValueError):
                 columns = {}
                 folder_metadata.warning(progress["warnings"], "", "*", "schema", "DestinationFolderSchemaUnavailable")
             for folder in frozen["folders"]:
@@ -425,7 +425,7 @@ class LibraryJob(Trial):
                     {"name":name, "folder":{}, "@microsoft.graph.conflictBehavior":"fail"})
                 progress["folders"][path] = {"id":result["id"], "created":True,
                                              "nameverified":result.get("name")==name}
-            except TrialError as error:
+            except ImportFailure as error:
                 if error.code != "HTTP409":
                     raise
                 return False  # Re-read a racing creation on the next leased delivery.
@@ -434,7 +434,7 @@ class LibraryJob(Trial):
     def process_document(self, row, progress):
         selection_scope.member(self,row)
         if selection_scope.selected(self.state) and not progress.get("inline"):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         # A filtered package shares each result with the durable checkpoint,
         # but has its own mapping. Preserve that shared result on errors too.
         result = progress["outcomes"].setdefault(row["id"], {})
@@ -444,7 +444,7 @@ class LibraryJob(Trial):
         else:
             try:
                 self.document(row, progress)
-            except TrialError as error:
+            except ImportFailure as error:
                 if error.code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
                     raise
                 result.update(outcome="failed", reason=error.code)
@@ -462,7 +462,7 @@ class LibraryJob(Trial):
                 delay = (error.headers or {}).get("Retry-After", "")
                 error.close()
                 if code in ("HTTP408", "HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
-                    raise TrialError(code, delay) from None
+                    raise ImportFailure(code, delay) from None
                 result.update(outcome="failed", reason=code)
 
     def baseline_blob(self, row, mode=None):
@@ -582,7 +582,7 @@ class LibraryJob(Trial):
             if not outcome.get("publishing"):
                 outcome["publishing"] = True
                 self.checkpoint(progress)
-            child = Trial(child_state, self.blobs, self.credential)
+            child = DocumentImport(child_state, self.blobs, self.credential)
             child.guard = getattr(self,"guard",None)
             with timed(progress.get("sync",{}).get("solo") if not child_state.get("package") else None,"publish"):
                 self.publish(row, progress, child, existing)
@@ -645,7 +645,7 @@ class LibraryJob(Trial):
         url=GRAPH+"/drives/"+segment(self.state["destdrive"])+"/items/"+segment(final["id"])+"/versions?$top=2"
         try:
             page=self.request("published-revisions",url)
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code not in ("HTTP400","HTTP404"):
                 raise
             return False
@@ -702,22 +702,22 @@ class LibraryJob(Trial):
             elif not outcome.get("mediaById"):
                 outcome["publicationlisted"] = True
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
-                raise TrialError("StagedIdentityMismatch")
+                raise ImportFailure("StagedIdentityMismatch")
             parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
             if child.state.get("serviceConfirmed"):
                 if (previous or not import_receipt.staging_file(staged, intent) or staged["id"] != child.state.get("stagedid")
                         or staged["eTag"] != child.state.get("destinationetag")
                         or staged["cTag"] != child.state.get("stagedctag")
                         or staged["size"] != import_receipt.stage_size(child.state, row["versions"][0]["bytes"])):
-                    raise TrialError("VerifiedStagingChanged")
+                    raise ImportFailure("VerifiedStagingChanged")
             if "section_delivery" in vars(self):
                 from section_lock import verify
                 verify(self,row,child,intent,staged,parent)
             if not child.state.get("destinationetag") or not staged.get("eTag"):
-                raise TrialError("VerifiedStagingChanged")
+                raise ImportFailure("VerifiedStagingChanged")
             if staged["eTag"] != child.state["destinationetag"]:
                 if not progress.get("inline") or not self.revalidate(child, staged):
-                    raise TrialError("VerifiedStagingChanged")
+                    raise ImportFailure("VerifiedStagingChanged")
                 # The conditional move still requires this exact rechecked ETag.
                 outcome["rechecked"] = True
             if previous and child.state.get("trustImport") and not self.revalidate(child, staged):
@@ -726,7 +726,7 @@ class LibraryJob(Trial):
             if previous:
                 try:
                     replacement.park(self, progress, row, old, intent)
-                except TrialError as error:
+                except ImportFailure as error:
                     if error.code in ("HTTP409", "HTTP412", "DestinationChangedBeforePublish"):
                         outcome.update(outcome="conflicted", reason="DestinationChangedBeforePublish",
                                        conflictStage="park"+error.code if error.code.startswith("HTTP") else "previousMissing")
@@ -740,7 +740,7 @@ class LibraryJob(Trial):
                 moved = self.request("publish-new-file", base + "/items/" + segment(staged["id"]) +
                     "?@microsoft.graph.conflictBehavior=fail", {"parentReference":{"id":parent},
                     "name":row["path"].rsplit("/", 1)[-1]}, method="PATCH", etag=staged["eTag"])
-            except TrialError as error:
+            except ImportFailure as error:
                 if error.code in ("HTTP409", "HTTP412"):
                     if previous:
                         replacement.restore(self, progress, row)
@@ -766,7 +766,7 @@ class LibraryJob(Trial):
             else:
                 existing = self.optional_item(row["path"])
         if not acknowledged and (not existing or existing.get("sharepointIds", {}).get("listItemUniqueId") != wanted):
-            raise TrialError("PublishedIdentityMismatch")
+            raise ImportFailure("PublishedIdentityMismatch")
         reused = not previous and not child.state.get("trustImport") and self.unchanged_content(child,staged,existing)
         if not reused and child.state.get("contentproof"):
             proof=child.state["contentproof"]
@@ -778,7 +778,7 @@ class LibraryJob(Trial):
                 outcome["fullcheck"]="content-tag"
             else:
                 outcome["fullcheck"]="audit"
-        probe=vars(self).get("version_probe")
+        probe=vars(self).get("version_checks")
         by_id=acknowledged and not previous and child.state.get("trustImport") is True and "~" in row["path"].rsplit("/",1)[-1]
         candidate=probe and acknowledged and not previous and child.state.get("trustImport") is True and not by_id
         combined=None
@@ -881,7 +881,7 @@ class LibraryJob(Trial):
                 progress["warnings"][row["id"] + ":staging"] = "StagingFolderNotEmpty"
             else:
                 self.request("remove-empty-staging-folder", folder_url, method="DELETE", etag=folder["eTag"])
-        except TrialError as error:
+        except ImportFailure as error:
             progress["warnings"][row["id"] + ":staging"] = error.code
 
     def summary(self, save, frozen, progress):

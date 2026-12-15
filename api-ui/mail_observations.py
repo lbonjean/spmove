@@ -55,7 +55,7 @@ class Reusable(dict):
         self.etag = etag
 
     def recheck(self, package, projected):
-        # A failed pilot or a partial selection cannot refresh the shared record.
+        # A failed sample or a partial selection cannot refresh the shared record.
         keys = list(self)
         if not projected or projected.keys() != self.keys() - {keys[0], keys[len(keys)//2], keys[-1]}:
             return None

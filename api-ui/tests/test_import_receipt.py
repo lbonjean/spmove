@@ -6,7 +6,7 @@ from uuid import uuid4
 import import_receipt
 from library_job import LibraryJob
 from library_package import Package, initialize
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 class Receipts(TestCase):
@@ -50,7 +50,7 @@ class Receipts(TestCase):
         member = package.members[0]
         member.saved = Mock(side_effect=self.facts.__getitem__)
         member.request = Mock(return_value=self.staged)
-        with patch("trial_import.inventory", side_effect=AssertionError):
+        with patch("document_import.inventory", side_effect=AssertionError):
             package.read_back(lambda phase, **data:self.packet.update(data, phase=phase))
         member.request.assert_called_once()
         self.assertNotIn("$expand", member.request.call_args.args[1])
@@ -58,7 +58,7 @@ class Receipts(TestCase):
         self.state["lastInPackage"] = False
 
     def publish(self, *, change=None, already=None, refusal=None):
-        child = Trial(self.state, self.job.blobs, self.job.credential)
+        child = DocumentImport(self.state, self.job.blobs, self.job.credential)
         child.saved = Mock(side_effect=self.facts.__getitem__)
         child.request = Mock(return_value={"value":[self.version]})
         final = dict(self.staged, parentReference=dict(id="final", driveId="drive"), eTag="after")
@@ -97,7 +97,7 @@ class Receipts(TestCase):
 
     def test_stage_etag_drift_requires_new_proof_and_uses_rechecked_if_match(self):
         from library_job import LibraryJob
-        from trial_import import TrialError
+        from document_import import ImportFailure
         job = LibraryJob(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",destdrive="dst"),Mock(),Mock())
         row = dict(id="item",path="file.txt")
         progress = dict(inline=True,outcomes={"item":{}},folders={"":{"id":"root"}})
@@ -105,10 +105,10 @@ class Receipts(TestCase):
         child.saved.return_value = {"target":{"fileId":"original"},"folderId":"staged","name":"file.txt"}
         staged = {"id":"id","eTag":"new","sharepointIds":{"listItemUniqueId":"original"}}
         with patch.object(job,"request",return_value=staged) as request,patch.object(job,"revalidate",return_value=False):
-            with self.assertRaisesRegex(TrialError,"VerifiedStagingChanged"):
+            with self.assertRaisesRegex(ImportFailure,"VerifiedStagingChanged"):
                 job.publish(row,progress,child,None)
             request.assert_called_once()
-        with patch.object(job,"request",side_effect=[staged,TrialError("HTTP412")]) as request,patch.object(
+        with patch.object(job,"request",side_effect=[staged,ImportFailure("HTTP412")]) as request,patch.object(
                 job,"revalidate",return_value=True) as proof:
             job.publish(row,progress,child,None)
             proof.assert_called_once_with(child,staged)
@@ -133,7 +133,7 @@ class Receipts(TestCase):
         self.poll(self.end)
         self.stage()
         for change in (dict(parentReference=dict(id="other",driveId="drive")),dict(malware={}),dict(cTag="changed")):
-            with self.subTest(change=change),patch.dict(self.staged,change),self.assertRaisesRegex(TrialError,"VerifiedStagingChanged"):
+            with self.subTest(change=change),patch.dict(self.staged,change),self.assertRaisesRegex(ImportFailure,"VerifiedStagingChanged"):
                 self.publish()
             self.assertEqual(self.job.request.call_count,1)
 
@@ -181,7 +181,7 @@ class Receipts(TestCase):
         self.job.request.assert_not_called()
         self.assertEqual(self.result["outcome"], "conflicted")
         self.result.pop("outcome")
-        self.publish(refusal=TrialError("HTTP409"))
+        self.publish(refusal=ImportFailure("HTTP409"))
         self.assertEqual(self.result["outcome"], "conflicted")
         self.assertNotIn("observation", self.result)
         self.job.baseline_blob.assert_not_called()
@@ -189,11 +189,11 @@ class Receipts(TestCase):
     def test_replacement_and_changed_or_flagged_stage_are_never_moved(self):
         self.poll(self.end)
         self.stage()
-        with patch.dict(self.result, previous={"id":"original"}), self.assertRaisesRegex(TrialError,"VerifiedStagingChanged"):
+        with patch.dict(self.result, previous={"id":"original"}), self.assertRaisesRegex(ImportFailure,"VerifiedStagingChanged"):
             self.publish()
         for change in (dict(size=0),dict(eTag="changed"),dict(cTag="changed"),dict(id="other"),
                        dict(malware={}),dict(publication=dict(level="checkout")),dict(folder={}),dict(deleted={})):
-            with self.subTest(change=change),patch.dict(self.staged,change),self.assertRaisesRegex(TrialError,"VerifiedStagingChanged"):
+            with self.subTest(change=change),patch.dict(self.staged,change),self.assertRaisesRegex(ImportFailure,"VerifiedStagingChanged"):
                 self.publish()
             self.assertEqual(self.job.request.call_count,1)
         self.job.baseline_blob.assert_not_called()

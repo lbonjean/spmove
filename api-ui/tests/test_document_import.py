@@ -5,7 +5,7 @@ import unittest
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from trial_import import Trial, TrialError, package_container, snapshot_stream, upload_encrypted
+from document_import import DocumentImport, ImportFailure, package_container, snapshot_stream, upload_encrypted
 
 
 class Blob:
@@ -34,9 +34,9 @@ class PackageEncryptionTests(unittest.TestCase):
         from uuid import uuid4
         credential=Mock()
         state={"job":str(uuid4()),"site":"https://target.sharepoint.com/sites/trial","sourceclient":str(uuid4())}
-        trial=Trial(state,Mock(),credential)
-        with patch.dict(os.environ,SOURCE_CLIENT_ID=str(uuid4())),self.assertRaises(TrialError) as error:
-            trial.request("graph-site","https://graph.microsoft.com/v1.0/sites/target")
+        importer=DocumentImport(state,Mock(),credential)
+        with patch.dict(os.environ,SOURCE_CLIENT_ID=str(uuid4())),self.assertRaises(ImportFailure) as error:
+            importer.request("graph-site","https://graph.microsoft.com/v1.0/sites/target")
         self.assertEqual(error.exception.code,"JobIdentityConfigurationChanged")
         credential.get_token.assert_not_called()
 
@@ -48,8 +48,8 @@ class PackageEncryptionTests(unittest.TestCase):
         for field in ("sourcesite","sourcedrive","sourceitem"):
             with self.subTest(field=field):
                 source = Mock()
-                member = Trial(dict(state, **{field:""}), Mock(), Mock())
-                with self.assertRaisesRegex(TrialError, "MissingSourceBinding"):
+                member = DocumentImport(dict(state, **{field:""}), Mock(), Mock())
+                with self.assertRaisesRegex(ImportFailure, "MissingSourceBinding"):
                     member.prepare_source(source, "api", {}, Mock())
                 self.assertEqual(source.mock_calls, [])
 
@@ -70,7 +70,7 @@ class PackageEncryptionTests(unittest.TestCase):
             self.assertFalse(blob.overwrite)
 
     def test_container_requires_trusted_https_storage_origin(self):
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             package_container("https://example.com/manifest")
 
     def test_small_snapshots_upload_ciphertext_and_md5_atomically(self):
@@ -120,20 +120,20 @@ class PackageEncryptionTests(unittest.TestCase):
 
     def test_evidence_keeps_member_order_and_aborts_on_missing_record(self):
         from unittest.mock import Mock
-        from trial_import import prepared_evidence
+        from document_import import prepared_evidence
         children=[Mock() for _ in range(10)]
         for i,child in enumerate(children):
             child.saved.side_effect=lambda name,index=i:(index,name)
         self.assertEqual(prepared_evidence(children),[
             ((i,"inventory.json"),(i,"resolutions.json")) for i in range(10)])
-        children[4].saved.side_effect=TrialError("missing")
-        with self.assertRaises(TrialError):
+        children[4].saved.side_effect=ImportFailure("missing")
+        with self.assertRaises(ImportFailure):
             prepared_evidence(children)
 
     def test_mixed_staging_limits_large_files_to_two(self):
         from threading import Barrier, Lock
         from unittest.mock import Mock
-        from trial_import import stage_current
+        from document_import import stage_current
         members=[Mock(job=str(i)) for i in range(6)]
         sizes=[5,5,1,1,5,5]
         prepared=[(dict(revisions=[dict(bytes=n*1024*1024)]),None) for n in sizes]
@@ -187,8 +187,8 @@ class ParallelTransferTests(unittest.TestCase):
         def interrupted():
             yield b"aa"
             raise OSError("read interrupted")
-        for chunks,error in (([b"a"],TrialError),([b"abc",b"x"],TrialError),
-                             ([b"ab",b"",b"c"],TrialError),(interrupted(),OSError)):
+        for chunks,error in (([b"a"],ImportFailure),([b"abc",b"x"],ImportFailure),
+                             ([b"ab",b"",b"c"],ImportFailure),(interrupted(),OSError)):
             container=Container()
             with self.assertRaises(error),snapshot_stream(chunks,3,None) as stream:
                 upload_encrypted(container,"file",stream,bytes(32))
@@ -213,8 +213,8 @@ class ParallelTransferTests(unittest.TestCase):
                           sha256=hashlib.sha256().hexdigest())
             source_rows=dict(siteId="site",driveId="src",itemId="item",revisions=[revision])
             child.state["sourceetag"]="original"
-            with patch("trial_import.upload_encrypted",return_value=0),patch("trial_import.snapshot_stream") as reader:
-                Trial.stage_content(child,None,source_rows,None,None,{"id":"dst"},"group","")
+            with patch("document_import.upload_encrypted",return_value=0),patch("document_import.snapshot_stream") as reader:
+                DocumentImport.stage_content(child,None,source_rows,None,None,{"id":"dst"},"group","")
             self.assertEqual(reader.called,expected)
             self.assertEqual(child.blobs.get_blob_client.call_args.kwargs["snapshot"],"frozen")
             download.chunks.assert_called_once()

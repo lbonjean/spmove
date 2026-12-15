@@ -11,7 +11,7 @@ from control_fixture import enroll
 from job_worker import run_job
 from library_job import LibraryJob
 from test_library_copy import Blobs
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class PressureTests(TestCase):
@@ -156,7 +156,7 @@ class PressureTests(TestCase):
             job.queue_coordinator=active
             pressure.destination_reads.get.side_effect=HTTPError("",code,"issue",low,None)
             with self.subTest(operation=operation,code=code,active=active),patch("pipeline_store.throttle") as throttle:
-                with self.assertRaisesRegex(TrialError,"HTTP"+str(code)):
+                with self.assertRaisesRegex(ImportFailure,"HTTP"+str(code)):
                     job.request(operation,"https://graph.microsoft.com/v1.0/drives/dst/"+uri)
                 self.assertFalse(pressure.destination_only)
                 self.assertTrue(pressure.low)

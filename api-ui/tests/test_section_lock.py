@@ -15,7 +15,7 @@ from library_job import LibraryJob
 from library_package import initialize
 from section_lock import refusal
 from test_library_copy import Blobs
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 class SectionTests(TestCase):
@@ -43,12 +43,12 @@ class SectionTests(TestCase):
         work["import"]=dict(member,job=work["child"],cleaned="yes",importid="accepted")
         self.data=dict(step="verify",key=work["child"],terminalObservedAt=30,serviceClock={"JobEnd":"ack"},
                        local=local)
-        Trial(member,job.blobs,job.credential).report("intent.json",
+        DocumentImport(member,job.blobs,job.credential).report("intent.json",
             dict(name="section.ONE",driveId="dst",folderId="private",target={"fileId":"wanted"}))
         self.staged=dict(id="new",eTag="before",cTag="same",file={},size=200,
                          sharepointIds=dict(listItemUniqueId="wanted"))
         self.moves=[]
-        self.error=TrialError("HTTP423")
+        self.error=ImportFailure("HTTP423")
         def request(operation,url,body=None,**options):
             if operation=="read-staged-file":
                 self.assertIn("/items/private:/section.ONE",url)
@@ -140,7 +140,7 @@ class SectionTests(TestCase):
         self.assertEqual(self.moves,[])
 
     def test_wait_keeps_import_and_fresh_reads_before_a_confirmed_move(self):
-        self.error=TrialError("HTTP423","130")
+        self.error=ImportFailure("HTTP423","130")
         self.assertEqual(self.deliver(100),("readback",130))
         self.assertNotIn("outcome",self.outcome)
         self.assertEqual(self.deliver(211),("readback",19))
@@ -174,8 +174,8 @@ class SectionTests(TestCase):
         self.job.credential.get_token.return_value.token="local-placeholder"
         self.job.http.open.side_effect=HTTPError("https://graph.microsoft.com",423,"private",{},BytesIO(body))
         with patch.dict("os.environ",SOURCE_TENANT_ID="source",DESTINATION_TENANT_ID="target"), \
-                self.assertRaises(TrialError) as caught:
-            Trial.request(self.job,"publish-new-file","https://graph.microsoft.com/v1.0/drives/dst/items/id",
+                self.assertRaises(ImportFailure) as caught:
+            DocumentImport.request(self.job,"publish-new-file","https://graph.microsoft.com/v1.0/drives/dst/items/id",
                           {},method="PATCH",etag="before")
         del self.job.section_delivery
         self.error=caught.exception
@@ -224,13 +224,13 @@ class SectionTests(TestCase):
             self.data=deepcopy(original)
             local=self.data["local"]
             outcome=local["outcomes"]["id"]
-            self.error=TrialError("HTTP423","901" if cause=="unbounded" else "")
+            self.error=ImportFailure("HTTP423","901" if cause=="unbounded" else "")
             if cause=="missing":
                 self.data.pop("terminalObservedAt")
             if cause=="prior":
                 outcome["publishing"]=True
             if cause=="conflict":
-                self.error=TrialError("HTTP412")
+                self.error=ImportFailure("HTTP412")
             if cause=="ordinary":
                 local["batch"]["documents"][0]["path"]="book/file.txt"
             if cause=="ambiguous":

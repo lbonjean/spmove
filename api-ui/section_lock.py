@@ -4,7 +4,7 @@ from math import ceil
 
 from graph_refusal import category
 from import_receipt import stage_size
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class LockedMove(Exception):
@@ -91,15 +91,15 @@ def identity(job,row,child,intent,staged,parent):
 
 def verify(job,row,child,intent,staged,parent):
     if staged.get("malware") is not None:
-        raise TrialError("StagedSectionFlagged")
+        raise ImportFailure("StagedSectionFlagged")
     facet=staged.get("publication")
     if isinstance(facet,dict) and (facet.get("level")=="checkout" or facet.get("checkedOutBy")):
-        raise TrialError("StagedSectionCheckedOut")
+        raise ImportFailure("StagedSectionCheckedOut")
     previous=job.section_delivery.get("sectionLock")
     if previous:
         proof=identity(job,row,child,intent,staged,parent)
         if not proof or proof!=previous["proof"]:
-            raise TrialError("VerifiedStagingChanged")
+            raise ImportFailure("VerifiedStagingChanged")
 
 
 def postpone(job,row,child,intent,staged,parent,error,now):

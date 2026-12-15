@@ -5,7 +5,7 @@ from uuid import uuid4
 import sample_check
 import transfer_limits
 from test_library_copy import Blobs
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class SamplingTests(TestCase):
@@ -78,8 +78,8 @@ class SamplingTests(TestCase):
             self.assertIsNone(sample_check.metadata(*args))
         child.request.return_value={"value":[version],"@odata.nextLink":"more"}
         self.assertIsNone(sample_check.metadata(*args))
-        child.request.side_effect=TrialError("HTTP429")
-        with self.assertRaises(TrialError):
+        child.request.side_effect=ImportFailure("HTTP429")
+        with self.assertRaises(ImportFailure):
             sample_check.metadata(*args)
 
     @patch("library_package.verify_member")
@@ -112,7 +112,7 @@ class SamplingTests(TestCase):
         work=dict(package=dict(ids=["file"],sample=[0],sampleFailure=True),outcomes={"file":{"import":prior}})
         store.record(self.job.blobs,self.job.job,group).upload_blob(store.encoded(dict(local=work)))
         sample_check.stop(self.job)
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             sample_check.review_recovery(self.job,progress)
         result.update(stagecheck="verified")
         sample_check.review_recovery(self.job,progress)

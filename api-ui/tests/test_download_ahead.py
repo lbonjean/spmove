@@ -13,7 +13,7 @@ import pipeline_worker as worker
 from library_job import LibraryJob
 from library_sync import start
 from test_library_copy import Blobs
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
@@ -150,7 +150,7 @@ class PrivateDownloadTests(unittest.TestCase):
         self.assertEqual(data["step"],"prepared")
         self.job.request.assert_not_called()
         with patch("pipeline_steps.Package.submit") as submit:
-            with self.assertRaisesRegex(TrialError,"InvalidPackageStage"):
+            with self.assertRaisesRegex(ImportFailure,"InvalidPackageStage"):
                 steps.advance(self.job,dict(data,step="import"),Mock())
             submit.assert_not_called()
         self.job.observed_list_id=1148
@@ -184,7 +184,7 @@ class PrivateDownloadTests(unittest.TestCase):
         for field in ("path","etag","workid","deltaparent"):
             progress=deepcopy(self.progress)
             progress["batch"]["documents"][1][field]="changed"
-            with self.assertRaisesRegex(TrialError,"PackageIdentityMismatch"):
+            with self.assertRaisesRegex(ImportFailure,"PackageIdentityMismatch"):
                 buffer.release(self.job,[data],1,progress=progress)
         self.job.request.assert_not_called()
 

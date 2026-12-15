@@ -15,7 +15,7 @@ from copy_timing import add,timed
 from graph_metadata import readers
 from library_package import CURRENT_ITEMS, Package, first_publication, publish_ready
 from source_inventory import GRAPH,RevisionSizeMismatch,inventory,segment,validate_drive
-from trial_import import SMALL_BLOB, TrialError
+from document_import import SMALL_BLOB, ImportFailure
 
 
 def download(package):
@@ -32,7 +32,7 @@ def download(package):
             not isinstance(paused,dict) or set(paused)-set(work["ids"]) or set(resumed)&set(paused) or
             (paused and (mode!="current" or package.state.get("trustImport") is not True)) or
             any(status not in ("staged",*MEMBER_ERRORS) for status in resumed.values())):
-        raise TrialError("InvalidPackageStage")
+        raise ImportFailure("InvalidPackageStage")
     scanned = {}
     if mode=="current" and package.job_owner.state.get("sync")=="current":
         if not resumed:
@@ -74,7 +74,7 @@ def download(package):
             rows=child.saved("inventory.json")
         except ResourceNotFoundError:
             if item in paused and (item not in scanned or item in buffered or item in block_items):
-                raise TrialError("InvalidPackageStage")
+                raise ImportFailure("InvalidPackageStage")
             if item in buffered:
                 return read_buffered(child,reader,item)
             blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
@@ -113,7 +113,7 @@ def download(package):
             child.guard()
             child.report("inventory.json",rows)
         if (rows["siteId"],rows["driveId"],rows["itemId"])!=(site,drive,item):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         base=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(item)
         for i,row in enumerate(rows["revisions"]):
             url=base+("/content" if not i else "/versions/"+segment(row["label"])+"/content")
@@ -154,19 +154,19 @@ def download(package):
             with timed(package.timing,"versionprojection"):
                 listing=bind.listing if bind else None
                 hints=download_check.published_versions(package,metadata,scanned,buffered,listing)
-            pilots={}
+            samples={}
             if hints:
                 # Read three actual payloads with the ordinary versions API.
                 # Their results retain their original manifest positions.
                 keys=list(hints)
                 chosen={keys[0],keys[len(keys)//2],keys[-1]}
                 children=[m for m in package.members if m.state["sourceitem"] in chosen]
-                pilots={child.state["sourceitem"]:result for child,result in
+                samples={child.state["sourceitem"]:result for child,result in
                         zip(children,pool.map(isolated,children),strict=True)}
-                if (set(pilots)==chosen and all(isinstance(value,dict)
+                if (set(samples)==chosen and all(isinstance(value,dict)
                         and download_check.compare_version(hints[key],value)=="match"
-                        for key,value in pilots.items())):
-                    projected={key:value for key,value in hints.items() if key not in pilots}
+                        for key,value in samples.items())):
+                    projected={key:value for key,value in hints.items() if key not in samples}
                     # The three controls ran the normal lookup and all returned
                     # new, independently checked payloads. Never skip a probe
                     # on a resumed read, a block transfer or an ordinary peer.
@@ -179,7 +179,7 @@ def download(package):
                 listing.clear()
             def remaining(child):
                 key=child.state["sourceitem"]
-                return pilots[key] if key in pilots else isolated(child)
+                return samples[key] if key in samples else isolated(child)
             results=list(pool.map(remaining,package.members))
             if first_reads:
                 # A quota pause can leave eligible children untouched. Count
@@ -191,7 +191,7 @@ def download(package):
             if (bind and projected and None in results and not interrupted
                     and bind.defer_group(results,hints,projected)):
                 # No inventory for the deferred messages exists yet. The next
-                # delivery must repeat the pilots and observe live revisions.
+                # delivery must repeat the samples and observe live revisions.
                 work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v=="staged"}
                 return max(1,pressure.advisory_until-time())
             download_check.finish(package,metadata,results,pool,projected,hints=hints,
@@ -278,7 +278,7 @@ def prepare(package):
             expected=planned[child.state["sourceitem"]]
             if len(versions)!=len(expected) or any(row[k]!=actual[k]
                     for row,actual in zip(expected,versions) for k in fields):
-                raise TrialError("SourceChangedSincePreview")
+                raise ImportFailure("SourceChangedSincePreview")
 
 
 def cleanup_current(job,progress,*,original=None):
@@ -636,10 +636,10 @@ def advance(job,data,save):
         elif step=="verify":
             selection_scope.load(job,verify=True)
     if work.get("parentPending") and step not in ("download","package"):
-        raise TrialError("InvalidPackageStage")
+        raise ImportFailure("InvalidPackageStage")
     if step=="download":
         if state["phase"]!="preparing" or work.get("deferred") or state.get("importid"):
-            raise TrialError("InvalidPackageStage")
+            raise ImportFailure("InvalidPackageStage")
         if (fresh and job.state.get("sync")=="current" and not job.state.get("limited")
                 and not any(data.get(k) for k in ("downloadPauses","downloadFault","attempts","error","limited"))):
             from import_clock import mail_group
@@ -683,7 +683,7 @@ def advance(job,data,save):
             if "firstStatusDelay" not in data:
                 data["firstStatusDelay"]=first_status_delay(job,data,progress)
             return "status",data["firstStatusDelay"]
-        raise TrialError("MissingImportId")
+        raise ImportFailure("MissingImportId")
     if step=="status":
         if state["phase"]=="submitted":
             package.status_only=True
@@ -710,11 +710,11 @@ def advance(job,data,save):
                 result.update(outcome="failed",reason=state.get("error","PackageImportFailed"))
             return "done",0
         if state["phase"]!="imported":
-            raise TrialError("UnexpectedPackageState")
+            raise ImportFailure("UnexpectedPackageState")
         from section_lock import initial_delay
         return "readback",initial_delay(job,data,progress,time())
     if step!="verify":
-        raise TrialError("InvalidPackageStage")
+        raise ImportFailure("InvalidPackageStage")
     if data.get("sectionReadyAt",0)>time():
         return "readback",max(0,data["sectionReadyAt"]-time())
     if not state.get("trustImport") and state["phase"]=="imported" and not any(r.get("omission") for r in progress["batch"]["documents"]):
@@ -737,11 +737,11 @@ def advance(job,data,save):
         with timed(package.timing,"verifyread"):
             package.read_back(update,recovering=state["phase"]=="dispatching")
     if state["phase"]!="verified":
-        raise TrialError("IncompletePackageReadback")
+        raise ImportFailure("IncompletePackageReadback")
     for pos,key in enumerate(work["ids"]):
         child=outcomes[key]["import"]
         if child["phase"] not in ("failed","mismatch","verified"):
-            raise TrialError("IncompletePackageReadback")
+            raise ImportFailure("IncompletePackageReadback")
         if child["phase"]=="failed" and child.get("error")=="StagedItemNotFound":
             outcomes[key].update(outcome="failed",reason="StagedItemNotFound")
         child["lastInPackage"]=pos==len(work["ids"])-1
@@ -756,7 +756,7 @@ def advance(job,data,save):
         # the parent. Queue verification never publishes an upgrade.
         if (job.state.get("sync")!="history" or state.get("versionmode")!="history"
                 or not state.get("importid") or state.get("partial")):
-            raise TrialError("InvalidPackageStage")
+            raise ImportFailure("InvalidPackageStage")
         return "staged",0
     with timed(package.timing,"verifypublish"):
         from staging_index import publication_index
@@ -765,7 +765,7 @@ def advance(job,data,save):
                 and state.get("importid") and state.get("trustImport") is True and not state.get("partial")
                 and state.get("cleaned")=="yes" and len(work["ids"])>=64):
             from threading import Lock
-            job.version_probe=(Lock(),work.setdefault("expandedCheck",{}))
+            job.version_checks=(Lock(),work.setdefault("expandedCheck",{}))
         import section_lock
         if section_lock.eligible(job,data,progress):
             job.section_delivery=data
@@ -779,7 +779,7 @@ def advance(job,data,save):
             finally:
                 del job.section_delivery
         elif data.get("sectionLock") and not all(item.get("outcome") for item in outcomes.values()):
-            raise TrialError("InvalidPackageStage")
+            raise ImportFailure("InvalidPackageStage")
         else:
             delay=publish(job,progress)
         if delay:

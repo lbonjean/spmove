@@ -3,7 +3,7 @@ from unittest.mock import Mock, patch
 from uuid import uuid4
 
 from destination_settings import restore_parser
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class RestorationTests(TestCase):
@@ -25,13 +25,13 @@ class RestorationTests(TestCase):
 
     def test_no_new_change_or_unconditional_write(self):
         for change in (dict(parserrestore="done"),dict(kind="document"),dict(parent="other")):
-            with patch.dict(self.job.state,change),self.assertRaises(TrialError):
+            with patch.dict(self.job.state,change),self.assertRaises(ImportFailure):
                 restore_parser(self.job)
         self.job.request.assert_not_called()
         for change in (dict(Title="other"),dict(BaseTemplate=100),{"odata.etag":"*"},{"odata.etag":None}):
             self.job.request.reset_mock()
             self.job.request.side_effect=[self.listing,dict(self.fields,**change)]
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 restore_parser(self.job)
             self.assertEqual(self.job.request.call_count,2)
         self.job.request.reset_mock()

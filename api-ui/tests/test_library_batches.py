@@ -7,13 +7,13 @@ import library_document
 from control_fixture import enroll
 from job_control import control_state
 from test_library_copy import Blobs, Graph, LibraryJob, settings
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 class BatchTests(unittest.TestCase):
     def test_resumed_inline_package_cannot_exceed_or_replace_the_reviewed_selection(self):
         from selection_fixtures import selected_job
-        from trial_import import TrialError
+        from document_import import ImportFailure
         import library_package
         job = selected_job([("projects",True),("archive",False),("keep",True)])
         job.step(Mock())
@@ -24,7 +24,7 @@ class BatchTests(unittest.TestCase):
         job.checkpoint(progress)
         with patch("library_document.advance",return_value=dict(phase="submitted")) as stage:
             for invalid in (rows[1:],[dict(rows[0],etag="other"),*rows[1:]]):
-                with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+                with self.assertRaisesRegex(ImportFailure,"InvalidSelection"):
                     library_package.advance(job,job.progress(),reviewed=invalid)
             stage.assert_not_called()
             self.assertFalse(library_package.advance(job,job.progress(),reviewed=rows))
@@ -53,7 +53,7 @@ class BatchTests(unittest.TestCase):
         first[0]["versions"].reverse()
         import json
         job.blobs.get_blob_client("jobs",job.job+"/inventory/documents/0.json").data = json.dumps(dict(rows=first)).encode()
-        with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+        with self.assertRaisesRegex(ImportFailure,"InvalidSelection"):
             library_batches.inventory_rows(job,frozen,"documents",0)
 
     def setUp(self):
@@ -93,8 +93,8 @@ class BatchTests(unittest.TestCase):
         def verify(save, recovering):
             self.assertTrue(recovering)
             save("verified", destinationetag="verified")
-        with patch.object(Trial, "submit",side_effect=dispatch) as submit, patch.object(
-                Trial,"read_back",side_effect=verify), patch("job_worker.cleanup") as cleanup:
+        with patch.object(DocumentImport, "submit",side_effect=dispatch) as submit, patch.object(
+                DocumentImport,"read_back",side_effect=verify), patch("job_worker.cleanup") as cleanup:
             library_document.advance(job,progress,outcome,initial)
             resumed = job.progress()
             state = library_document.advance(job,resumed,resumed["outcomes"]["doc"],initial)
@@ -107,7 +107,7 @@ class BatchTests(unittest.TestCase):
         progress = self.job.progress()
         outcome = progress.setdefault("outcomes", {}).setdefault("doc", {})
         initial = dict(self.state,phase="dispatching",checks=9)
-        with patch.object(Trial,"read_back",side_effect=TrialError("HTTP404")), patch.object(Trial,"submit") as submit:
+        with patch.object(DocumentImport,"read_back",side_effect=ImportFailure("HTTP404")), patch.object(DocumentImport,"submit") as submit:
             state = library_document.advance(self.job,progress,outcome,initial)
             self.assertEqual(state["phase"], "indeterminate")
             submit.assert_not_called()
@@ -126,7 +126,7 @@ class BatchTests(unittest.TestCase):
             original(job,progress,kind,offset)
             if kind == "documents":
                 raise TimeoutError
-        with patch("folder_metadata.schema",return_value={}), patch.object(Trial,"submit") as submit:
+        with patch("folder_metadata.schema",return_value={}), patch.object(DocumentImport,"submit") as submit:
             with patch("library_batches.archive",side_effect=crash), self.assertRaises(TimeoutError):
                 job.copy(self.save)
             self.assertEqual(job.progress()["copy"]["documents"],1)
@@ -160,15 +160,15 @@ class BatchTests(unittest.TestCase):
         def submit(save):
             save("dispatching")
             raise TimeoutError
-        def readback(trial,save,recovering):
+        def readback(importer,save,recovering):
             self.assertTrue(recovering)
-            if trial.state["sourceitem"] == "1" and calls[0] == 0:
+            if importer.state["sourceitem"] == "1" and calls[0] == 0:
                 calls[0] += 1
-                raise TrialError("HTTP404")
+                raise ImportFailure("HTTP404")
             save("verified",destinationetag="etag")
         calls = [0]
-        with patch.object(Trial,"submit",side_effect=submit) as post, patch.object(
-                Trial,"read_back",autospec=True,side_effect=readback) as verify, patch("job_worker.cleanup"):
+        with patch.object(DocumentImport,"submit",side_effect=submit) as post, patch.object(
+                DocumentImport,"read_back",autospec=True,side_effect=readback) as verify, patch("job_worker.cleanup"):
             self.assertFalse(library_package.advance(self.job,progress))
             self.assertFalse(library_package.advance(self.job,self.job.progress()))
             self.assertTrue(library_package.advance(self.job,self.job.progress()))
@@ -200,8 +200,8 @@ class BatchTests(unittest.TestCase):
             "resolve-submitter":dict(LoginName="i:0#.f|membership|user@example.test",UserId={"NameId":"1234567890abcdef"}),
             "provision-import-containers":dict(EncryptionKey=base64.b64encode(bytes(32)),DataContainerUri="data",
                                                 MetadataContainerUri="xml"),
-            "create-trial-folder":dict(id="folder",webUrl=site+"/docs/spmove-"+package_id),
-            "resolve-trial-folder":{"sharepointIds":{"listItemUniqueId":str(uuid4())}},
+            "create-staging-folder":dict(id="folder",webUrl=site+"/docs/spmove-"+package_id),
+            "resolve-staging-folder":{"sharepointIds":{"listItemUniqueId":str(uuid4())}},
             "destination-item-number":{"value":[{"Id":4}]},"library-root":{"UniqueId":str(uuid4())},
             "create-migration-job":{"value":str(uuid4())}}
         def request(operation,*args,**kwargs):
@@ -214,11 +214,11 @@ class BatchTests(unittest.TestCase):
             return {"1.0":dict(name=prefix+"r.dat",snapshot="snapshot",sha256="a"*64,bytes=1)}
         revision = dict(label="1.0",authorId="author",utc="2026-01-01T00:00:00Z",sha256="a"*64,bytes=1)
         with patch.dict(os.environ,SOURCE_TENANT_ID=str(uuid4()),SOURCE_CLIENT_ID="client",SOURCE_CLIENT_SECRET="fake"), \
-                patch("trial_import.SourceGraph",return_value=Graph()),patch("trial_import.inventory",return_value={"revisions":[revision]}), \
-                patch("trial_import.package_container"),patch("trial_import.upload_encrypted"), \
-                patch.object(Blob,"create_snapshot",create=True),patch.object(Trial,"stage_content",autospec=True,side_effect=stage), \
-                patch.object(Trial,"request",side_effect=request) as calls,patch.object(Trial,"verify",side_effect=TrialError("HTTP503")):
-            with self.assertRaisesRegex(TrialError, "HTTP503"):
+                patch("document_import.SourceGraph",return_value=Graph()),patch("document_import.inventory",return_value={"revisions":[revision]}), \
+                patch("document_import.package_container"),patch("document_import.upload_encrypted"), \
+                patch.object(Blob,"create_snapshot",create=True),patch.object(DocumentImport,"stage_content",autospec=True,side_effect=stage), \
+                patch.object(DocumentImport,"request",side_effect=request) as calls,patch.object(DocumentImport,"verify",side_effect=ImportFailure("HTTP503")):
+            with self.assertRaisesRegex(ImportFailure, "HTTP503"):
                 library_package.advance(self.job,progress)
         for metric, total in dict(restage=10,privatesnapshot=14,privateinitial=22,azuretransfer=38).items():
             self.assertEqual(progress["sync"]["timing"][metric], total)
@@ -229,7 +229,7 @@ class BatchTests(unittest.TestCase):
         self.assertEqual([f.get("ListItemIntId") for f in files],["5","6"])
         self.assertEqual(len({f.get("FileValue") for f in files}),2)
         for i,entry in enumerate(files):
-            child = Trial(progress["outcomes"][str(i)]["import"],self.blobs,Mock())
+            child = DocumentImport(progress["outcomes"][str(i)]["import"],self.blobs,Mock())
             self.assertEqual(child.saved("intent.json")["target"]["fileId"],entry.get("Id"))
         self.assertEqual(self.job.progress()["package"]["import"]["phase"],"submitted")
 
@@ -244,7 +244,7 @@ class BatchTests(unittest.TestCase):
         def clients():
             yield self.blobs, self.job.credential
         before = datetime.now(timezone.utc)
-        with patch("job_worker.clients",clients),patch.object(LibraryJob,"copy",side_effect=TrialError("HTTP429","240")) as copy:
+        with patch("job_worker.clients",clients),patch.object(LibraryJob,"copy",side_effect=ImportFailure("HTTP429","240")) as copy:
             run_job(self.state["job"])
             run_job(self.state["job"])
             copy.assert_called_once()

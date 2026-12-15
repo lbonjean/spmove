@@ -5,7 +5,7 @@ from copy_pressure import CoordinatorPressure
 from copy_timing import add, timed
 from dispatch_check import MAIL_PAGES, MIN_PER_PAGE, NORMAL_PAGES, PAGE_SIZE, large_mail
 from source_inventory import GRAPH, children_page, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def planning_paused(job):
@@ -29,7 +29,7 @@ def folder_names(job, folder, pages=2, *, totals=None):
             else:
                 add(totals,"requests",1)
                 page = job.request("plan-folder",url,page_totals=totals)
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code in ("HTTP400","HTTP403","HTTP404","HTTP410"):
                 return None
             raise

@@ -9,14 +9,14 @@ from library_package import initialize
 from publication_rate import rates, record
 from source_inventory import read_revisions
 from transfer_limits import validate
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 class TrustTests(TestCase):
     def setUp(self):
         self.state=dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",destdrive="dst",
                         sync="current",versionmode="current",trustImport=True)
-        self.child=Trial(self.state,Mock(),Mock())
+        self.child=DocumentImport(self.state,Mock(),Mock())
         self.version=dict(id="1.0",size=5,lastModifiedBy={"user":{"id":"dest"}},lastModifiedDateTime="2026-01-01T00:00:00Z")
         self.item=dict(id="id",eTag="etag",size=5,file={},sharepointIds=dict(listItemUniqueId=str(uuid4())))
         self.rows=[dict(label="3.0",bytes=5,utc="2026-01-01T00:00:00+00:00",trustImport=True)]
@@ -68,12 +68,12 @@ class TrustTests(TestCase):
                      {"versions":[dict(self.version,lastModifiedBy={})]},
                      {"versions":[dict(self.version,id="2.0")]},{"versions":[dict(self.version,size=4)]}):
             self.assertIsNone(expanded_revision(dict(self.item,**data))[1])
-        for value in (None,dict(self.item,eTag="different"),dict(self.item,id="other"),TrialError("HTTP400")):
+        for value in (None,dict(self.item,eTag="different"),dict(self.item,id="other"),ImportFailure("HTTP400")):
             job.optional_item=Mock(side_effect=[value,self.item])
             self.assertIs(compare_expansion(job,"p",self.child,self.item,wanted,(Lock(),{})),self.item)
             self.assertEqual(job.optional_item.call_count,2)
-        job.optional_item=Mock(side_effect=TrialError("HTTP429"))
-        with self.assertRaisesRegex(TrialError,"HTTP429"):
+        job.optional_item=Mock(side_effect=ImportFailure("HTTP429"))
+        with self.assertRaisesRegex(ImportFailure,"HTTP429"):
             compare_expansion(job,"p",self.child,self.item,wanted,(Lock(),{}))
         self.assertEqual(job.optional_item.call_count,1)
 
@@ -170,7 +170,7 @@ class TrustTests(TestCase):
     def test_move_with_combined_confirmation_records_baseline_only_on_full_success(self):
         from threading import Lock
         job=LibraryJob(dict(self.state,job=str(uuid4())),Mock(),Mock())
-        job.version_probe=(Lock(),dict(requests=3,match=3))
+        job.version_checks=(Lock(),dict(requests=3,match=3))
         child=self.child
         child.state.update(phase="verified",parent=job.job,package=str(uuid4()),lastInPackage=False,
                            destinationetag="before")
@@ -217,10 +217,10 @@ class TrustTests(TestCase):
         job=LibraryJob(self.state,Mock(),Mock())
         self.child.request=Mock(return_value=self.item)
         save=Mock()
-        with patch("trial_import.inventory",side_effect=AssertionError), patch("library_job.inventory",side_effect=AssertionError):
+        with patch("document_import.inventory",side_effect=AssertionError), patch("library_job.inventory",side_effect=AssertionError):
             self.child.read_back(save)
             self.assertEqual(save.call_args.kwargs["assurance"],"metadata")
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 self.child.read_back(save,recovering=True)
             self.child.request.return_value=dict(value=[self.version])
             self.assertTrue(job.revalidate(self.child,self.item))
@@ -329,12 +329,12 @@ class TrustTests(TestCase):
     def test_identity_checks_cannot_accept_a_new_parent_or_mask_service_pressure(self):
         from path_identity import anchored_item
         job=LibraryJob(self.state,Mock(),Mock())
-        job.request=Mock(side_effect=[TrialError("HTTP404"),TrialError("HTTP429")])
+        job.request=Mock(side_effect=[ImportFailure("HTTP404"),ImportFailure("HTTP429")])
         job.optional_item=Mock(side_effect=[None,dict(id="new",folder={}),dict(id="p",file={}),
                                            dict(id="p",folder={}),dict(id="p",folder={})])
         for expected in ["parent","parent","parent","missing"]:
             self.assertEqual(anchored_item(job,"dir/file~1.cab","id","p","guid"),(None,expected))
-        with self.assertRaisesRegex(TrialError,"HTTP429"):
+        with self.assertRaisesRegex(ImportFailure,"HTTP429"):
             anchored_item(job,"dir/file~1.cab","id","p","guid")
 
 

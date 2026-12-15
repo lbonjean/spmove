@@ -19,7 +19,7 @@ import pipeline_steps
 import pipeline_store as store
 from source_inventory import SourceGraph
 from test_library_copy import settings
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 from worker_stop_fixture import DELTA, WorkerStopFixture
 
 
@@ -34,7 +34,7 @@ class RecoveryTests(WorkerStopFixture):
         self.assertNotIn(self.container.metadata["phase"], controls.ACTIVE)
         self.assertNotIn(self.document.metadata["phase"], controls.ACTIVE)
         self.assertFalse(job_worker.should_dispatch(self.blobs, self.document.metadata))
-        with patch.object(Trial, "submit") as submit, patch.dict("os.environ", SPMOVE_JOB_ACTIONS="false"):
+        with patch.object(DocumentImport, "submit") as submit, patch.dict("os.environ", SPMOVE_JOB_ACTIONS="false"):
             job_worker.run_job(self.child)
             self.run_parent()
             job_worker.run_job(self.child)
@@ -54,7 +54,7 @@ class RecoveryTests(WorkerStopFixture):
             self.run_parent()
         self.assertEqual(self.decision()["status"], "stopping")
         self.assert_reserved()
-        with patch.object(Trial, "submit") as submit, patch.object(Trial, "read_back") as recover:
+        with patch.object(DocumentImport, "submit") as submit, patch.object(DocumentImport, "read_back") as recover:
             job_worker.run_job(self.child)
             self.run_parent()
             submit.assert_not_called()
@@ -72,7 +72,7 @@ class RecoveryTests(WorkerStopFixture):
         self.assert_reserved()
         self.assertTrue(job_worker.should_dispatch(self.blobs, self.document.metadata))
         reply = dict(Logs=[dict(JobId=imported, Event="JobEnd", TotalErrors=1)])
-        with patch.object(Trial, "request", return_value=reply) as poll, patch.object(Trial, "submit") as submit:
+        with patch.object(DocumentImport, "request", return_value=reply) as poll, patch.object(DocumentImport, "submit") as submit:
             for key in (forged, self.child, self.child):
                 job_worker.run_job(key)
             self.run_parent()
@@ -151,7 +151,7 @@ class RecoveryTests(WorkerStopFixture):
             self.run_parent()
             self.assertEqual(store.read(self.packages[0])["step"], "status")
             self.deliver("import")
-            with patch.object(Trial, "request", return_value=dict(Logs=[
+            with patch.object(DocumentImport, "request", return_value=dict(Logs=[
                     dict(JobId=imported, Event="JobEnd", TotalErrors=1)])):
                 self.deliver("status")
             self.run_parent()
@@ -303,8 +303,8 @@ class RecoveryTests(WorkerStopFixture):
         self.stop()
         replies = [dict(Logs=[], NextToken=37), dict(Logs=[
             dict(JobId=service["importid"], Event="JobEnd", TotalErrors=1)])]
-        with patch.object(Trial, "request", side_effect=replies) as polls, \
-                patch.object(Trial, "submit") as submit, patch("next_reads.read_ahead") as reads:
+        with patch.object(DocumentImport, "request", side_effect=replies) as polls, \
+                patch.object(DocumentImport, "submit") as submit, patch("next_reads.read_ahead") as reads:
             self.run_parent()
             self.assert_reserved()
             self.assertEqual(self.decision()["status"], "stopping")
@@ -324,7 +324,7 @@ class RecoveryTests(WorkerStopFixture):
         self.create(sync="current")
         self.assign("status")
         self.stop()
-        with patch.object(Trial, "request", side_effect=TrialError("HTTP500")) as poll:
+        with patch.object(DocumentImport, "request", side_effect=ImportFailure("HTTP500")) as poll:
             self.deliver("status")
             journal = self.packages[0].data
             self.run_parent()
@@ -346,14 +346,14 @@ class RecoveryTests(WorkerStopFixture):
         local["package"]["import"].update(phase="verified", cleaned="yes")
         service = local["outcomes"]["0"]["import"]
         service.update(phase="verified", destinationetag="verified")
-        Trial(service, self.blobs, self.credential).report("intent.json", dict(target=dict(fileId=str(uuid4()))))
+        DocumentImport(service, self.blobs, self.credential).report("intent.json", dict(target=dict(fileId=str(uuid4()))))
         self.update_stage(step="staged", local=local)
         self.stop()
         source = Mock(pressure=None)
         source.metadata.return_value = {"eTag": "source-tag"}
         with patch.object(LibraryJob, "source", return_value=source), \
                 patch.object(LibraryJob, "optional_item", return_value=dict(id="previous", eTag="edited")), \
-                patch.object(Trial, "request") as mutation:
+                patch.object(DocumentImport, "request") as mutation:
             self.run_parent()
             self.run_parent()
             mutation.assert_not_called()
@@ -377,7 +377,7 @@ class RecoveryTests(WorkerStopFixture):
                 self.job.checkpoint(self.progress)
                 self.stop()
                 with patch.object(LibraryJob, "optional_item", return_value={"id": "other"} if occupied else None), \
-                        patch.object(Trial, "request") as move:
+                        patch.object(DocumentImport, "request") as move:
                     self.run_parent()
                     self.run_parent()
                 if occupied:

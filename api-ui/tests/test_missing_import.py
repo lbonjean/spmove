@@ -7,7 +7,7 @@ import pipeline_parent as parent
 import pipeline_store as store
 import pipeline_worker as worker
 from test_library_copy import Blobs
-from trial_import import Trial,TrialError
+from document_import import DocumentImport,ImportFailure
 
 
 class MissingImportTests(TestCase):
@@ -19,7 +19,7 @@ class MissingImportTests(TestCase):
         self.job=Mock(job=uid,state=state,site=site,blobs=Blobs(),pipeline_enabled=True)
         self.job.optional_item.return_value=None
         self.job.source.return_value.metadata.return_value=dict(id="file",eTag="tag",file={})
-        self.job.request.side_effect=TrialError("HTTP404")
+        self.job.request.side_effect=ImportFailure("HTTP404")
         self.row=dict(id="file",workid="5/file",etag="tag",path="folder/a.jpg",versions=[dict(bytes=3)])
         child=str(uuid5(UUID(uid),self.row["workid"]))
         package=str(uuid4())
@@ -38,7 +38,7 @@ class MissingImportTests(TestCase):
 
     def schedule(self):
         self.blob.upload_blob(store.encoded(self.record),overwrite=True)
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]):
             return missing_import.schedule(self.job,self.progress)
 
     def test_one_missing_member_gets_a_new_durable_singleton_only_once(self):
@@ -61,15 +61,15 @@ class MissingImportTests(TestCase):
         self.job.optional_item.return_value={"id":"existing"}
         self.assertFalse(self.schedule())
         self.setUp()
-        for response in ([{}],[TrialError("HTTP404"),{}],[TrialError("HTTP403")]):
+        for response in ([{}],[ImportFailure("HTTP404"),{}],[ImportFailure("HTTP403")]):
             self.setUp()
             self.job.request.side_effect=response
             self.assertFalse(self.schedule())
         self.setUp()
-        self.job.request.side_effect=TrialError("HTTP429")
-        with self.assertRaises(TrialError):
+        self.job.request.side_effect=ImportFailure("HTTP429")
+        with self.assertRaises(ImportFailure):
             self.schedule()
-        self.job.request.side_effect=TrialError("HTTP404")
+        self.job.request.side_effect=ImportFailure("HTTP404")
         self.job.optional_item.side_effect=[None,{"id":"racing"}]
         self.assertFalse(self.schedule())
         self.assertNotIn("pipeline",self.progress)

@@ -15,7 +15,7 @@ import pipeline_steps
 import job_control
 import job_gate
 from transfer_limits import MAXIMUM
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 MULTIPLE_IMPORTS=tuple(str(n) for n in range(2,MAXIMUM["upload"]+1))
@@ -99,7 +99,7 @@ def bound(job,data,key):
     import selection_scope
     try:
         selection_scope.assignment(job,data)
-    except TrialError:
+    except ImportFailure:
         return False
     local=data["local"]
     work=local["package"]
@@ -124,7 +124,7 @@ def bound(job,data,key):
 
 def retry(job,data,error,pressure):
     phase=data["local"]["package"].get("import",{}).get("phase","preparing")
-    code=error.code if isinstance(error,TrialError) else type(error).__name__
+    code=error.code if isinstance(error,ImportFailure) else type(error).__name__
     delay=getattr(error,"retry_after","")
     if isinstance(error,HTTPError):
         code="HTTP"+str(error.code)
@@ -148,7 +148,7 @@ def retry(job,data,error,pressure):
             "ServiceResponseTimeoutError","HttpResponseError","ResourceNotFoundError",
             "ConnectionResetError","ServiceRequestError","ServiceResponseError") else "Other"
     data["error"]=code if code in ("HTTP429","HTTP503","HTTP403","HTTP404","HTTP409","TimeoutError",
-        "ValueError","SourceChangedSincePreview","TrialError","ResourceNotFoundError","KeyError",
+        "ValueError","SourceChangedSincePreview","ImportFailure","ResourceNotFoundError","KeyError",
         "AttributeError","TypeError","JobEvidenceChanged","MissingImportId","MetadataConnectionLost",
         "URLError","IncompleteRead","ConnectionResetError","ServiceRequestError","ServiceResponseError") else "StageError"
     data["attempts"]=data.get("attempts",0)+1
@@ -445,7 +445,7 @@ def _consume(stage,body):
             elif selection_scope.paused(blobs,state):
                 return
             if selection_scope.selected(state) and state["versionmode"]!=data["local"]["sync"]["mode"]:
-                raise TrialError("InvalidSelection")
+                raise ImportFailure("InvalidSelection")
             def guard():
                 lease_guard()
                 if stage in ("download","package"):
@@ -455,7 +455,7 @@ def _consume(stage,body):
             job=LibraryJob(state,blobs,credential)
             selection_scope.load(job)
             if not bound(job,data,key):
-                raise TrialError("PackageIdentityMismatch")
+                raise ImportFailure("PackageIdentityMismatch")
             if gate.settling:
                 from job_stop import current_assignment
                 if not current_assignment(job,data,job.progress()):

@@ -6,7 +6,7 @@ from uuid import UUID, uuid5
 from library_package import volume
 import job_gate
 from staging_names import notebook
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 MIN_BYTES=500_000_000
@@ -102,7 +102,7 @@ def plan(job,progress,pending):
     row=max(choices,key=volume)
     try:
         existing=job.optional_item(row["path"]) is not None
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code not in ("HTTP400","HTTP403","DestinationParentMismatch"):
             raise
         existing=True
@@ -137,7 +137,7 @@ def bind(job,progress,data,guard):
                         "destsite","sourcetenant","desttenant","submitter","sync"))
             or state.get("phase")!="preparing" or state.get("importid") or state.get("partial")
             or not bound(job,data,data["key"]) or not candidate(rows[0],progress["sync"])):
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     row=rows[0]
     original=next((r for r in progress["batch"]["documents"] if r["id"]==row["id"]),None)
     result=local["outcomes"][row["id"]]
@@ -145,7 +145,7 @@ def bind(job,progress,data,guard):
             or any(original.get(k)!=row.get(k) for k in ("path","etag","workid","versions","deltaparent"))
             or row["id"] in progress["outcomes"] or result.get("publishing") or result.get("outcome")
             or result["import"].get("phase")!="preparing" or local["folders"]):
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     guard()
     job.guard()
     parent=row["path"].rpartition("/")[0]
@@ -160,7 +160,7 @@ def bind(job,progress,data,guard):
         try:
             if job.optional_item(row["path"]) is not None:
                 conflict="DestinationChangedBeforePublish"
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code not in ("HTTP400","HTTP403","DestinationParentMismatch"):
                 raise
             conflict="DestinationFolderConflict"

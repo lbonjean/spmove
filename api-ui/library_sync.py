@@ -28,7 +28,7 @@ import selection_pages
 from library_inventory import component, compatible, revision_metadata, revisions
 from library_job import DestinationReader, claim_destination
 from source_inventory import GRAPH, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 MODES = ("current", "changes", "history")
 COUNTS = ("created", "updated", "skipped", "conflicted", "failed")
@@ -36,7 +36,7 @@ COUNTS = ("created", "updated", "skipped", "conflicted", "failed")
 
 def cursor_blob(job):
     if selection_scope.selected(job.state):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     pair = [job.state[k] for k in ("sourcetenant","sourcesite","sourcedrive","desttenant","destsite","destdrive")]
     key = sha256(json.dumps(pair).encode()).hexdigest()
     return job.blobs.get_blob_client("jobs", "library-delta/" + key + ".json")
@@ -44,19 +44,19 @@ def cursor_blob(job):
 
 def checked_link(drive, link):
     if not isinstance(link, str) or not link.startswith(GRAPH + "/") or "#" in link:
-        raise TrialError("InvalidDeltaLink")
+        raise ImportFailure("InvalidDeltaLink")
     path = unquote(urlsplit(link).path)
     prefix = "/v1.0/drives/" + drive + "/"
     route = path.removeprefix(prefix).split("(", 1)[0].lower()
     if not path.startswith(prefix) or route not in ("root/delta", "root/microsoft.graph.delta") or "/../" in path:
-        raise TrialError("InvalidDeltaLink")
+        raise ImportFailure("InvalidDeltaLink")
     return link
 
 
 def start(job):
     state = job.state
     if state["sync"] not in MODES:
-        raise TrialError("InvalidSyncMode")
+        raise ImportFailure("InvalidSyncMode")
     if selection_scope.selected(state):
         return dict(link=selection_pages.start(job),mode=state["versionmode"],scopedigest=state["scopedigest"],
                     page=0,deleted=0,folders=0,warnings=0,closedIds={},writtenbytes=0,**dict.fromkeys(COUNTS,0))
@@ -69,14 +69,14 @@ def start(job):
         checkpoint, etag = {}, None
     if state["sync"] == "changes":
         if not checkpoint:
-            raise TrialError("FullSyncRequired")
+            raise ImportFailure("FullSyncRequired")
         link = checked_link(drive, checkpoint["link"])
         mode = checkpoint["mode"]
     else:
         mode = state["sync"]
         link = GRAPH + "/drives/" + segment(drive) + "/root/delta"
     if mode not in ("current","history"):
-        raise TrialError("InvalidSyncMode")
+        raise ImportFailure("InvalidSyncMode")
     return dict(link=link, mode=mode, prior=etag, page=0, deleted=0, folders=0, warnings=0,closedIds={},
                 writtenbytes=0, **dict.fromkeys(COUNTS, 0))
 
@@ -95,10 +95,10 @@ def promote(job, cursor):
         if json.loads(current.readall()) == value:
             return True
         if current.properties.etag != cursor["prior"]:
-            raise TrialError("DeltaCheckpointChanged")
+            raise ImportFailure("DeltaCheckpointChanged")
     except ResourceNotFoundError:
         if cursor["prior"] is not None:
-            raise TrialError("DeltaCheckpointChanged") from None
+            raise ImportFailure("DeltaCheckpointChanged") from None
     if gate := job_gate.of(job):
         gate.completing("completed", promote=True)
     kwargs = (dict(overwrite=True,etag=cursor["prior"],match_condition=MatchConditions.IfNotModified)
@@ -112,7 +112,7 @@ def promote(job, cursor):
                 return True
         except ResourceNotFoundError:
             pass
-        raise TrialError("DeltaCheckpointChanged") from None
+        raise ImportFailure("DeltaCheckpointChanged") from None
     return True
 
 
@@ -123,19 +123,19 @@ def read_delta(source, drive, cursor, *, files=None):
         if error.code != 410:
             raise
         error.close()
-        raise TrialError("DeltaExpiredFullSyncRequired") from None
+        raise ImportFailure("DeltaExpiredFullSyncRequired") from None
     keys = [k for k in ("@odata.nextLink","@odata.deltaLink") if k in page]
     if len(keys) != 1 or not isinstance(page.get("value"),list):
-        raise TrialError("IncompleteDelta")
+        raise ImportFailure("IncompleteDelta")
     link = checked_link(drive,page[keys[0]])
     if keys[0] == "@odata.nextLink" and link == cursor["link"]:
-        raise TrialError("IncompleteDelta")
+        raise ImportFailure("IncompleteDelta")
     # Only the last event per ID can supply an observation. Never persist
     # arbitrary delta fields such as preauthenticated download URLs.
     events = {}
     for item in page["value"]:
         if not item.get("id"):
-            raise TrialError("IncompleteDelta")
+            raise ImportFailure("IncompleteDelta")
         events[item["id"]] = "deleted" in item
         if files is not None:
             files.pop(item["id"],None)
@@ -176,7 +176,7 @@ def resolve_page(job, cursor, progress):
         item = reader.metadata(base + segment(identity) + "?$select=id,name,parentReference,eTag,file,folder,remoteItem,root,size")
         if (item.get("id") != identity or item.get("remoteItem") or
                 item.get("parentReference",{}).get("driveId",drive) != drive):
-            raise TrialError("UnexpectedSourceIdentity")
+            raise ImportFailure("UnexpectedSourceIdentity")
         return item
 
     def parent_count(reader, identity):
@@ -198,11 +198,11 @@ def resolve_page(job, cursor, progress):
 
     def parent_path(identity, seen):
         if not identity or identity in seen:
-            raise TrialError("InvalidSourceParent")
+            raise ImportFailure("InvalidSourceParent")
         if identity not in parents:
             folder = observed_parent.pop(identity,None) or fetch(source,identity)
             if "folder" not in folder:
-                raise TrialError("InvalidSourceParent")
+                raise ImportFailure("InvalidSourceParent")
             count = (folder["folder"] or {}).get("childCount")
             if type(count) is int and count>=0:
                 child_counts[identity]=count
@@ -255,7 +255,7 @@ def resolve_page(job, cursor, progress):
                             row["parentcount"]=child_counts[parent]
                     documents.append(row)
                 else:
-                    raise TrialError("UnsupportedLibraryItem")
+                    raise ImportFailure("UnsupportedLibraryItem")
         if cursor["mode"] == "history":
             # Use the same bounded readers and retain delta order. No partial
             # page can be checkpointed if a version list or final ETag fails.
@@ -283,8 +283,8 @@ def ensure_folder(job, progress, path):
         if progress["folders"][parent].get("blocked"):
             progress["folders"][path] = {"blocked":True}
         elif not job.prepare_folder(progress,path):
-            raise TrialError("HTTP503")
-    except TrialError as error:
+            raise ImportFailure("HTTP503")
+    except ImportFailure as error:
         if error.code not in ("HTTP403","HTTP400","DestinationParentMismatch"):
             raise
         progress["folders"][path] = {"blocked":True}
@@ -310,7 +310,7 @@ def apply_folders(job, progress, deadline, save):
     for graph, side in ((source,"source"),(DestinationReader(job),"dest")):
         try:
             schemas.append(folder_metadata.schema(graph,job.state[side+"site"],job.state[side+"drive"]))
-        except (TrialError, ValueError, OSError):
+        except (ImportFailure, ValueError, OSError):
             schemas.append({})
             folder_metadata.warning(progress["warnings"], "", "*", side, "FolderSchemaUnavailable")
     last_report = time.monotonic()
@@ -444,7 +444,7 @@ def run(job, save):
     if "sync" not in progress:
         root = job.optional_item("")
         if not root or "folder" not in root:
-            raise TrialError("DestinationRootUnavailable")
+            raise ImportFailure("DestinationRootUnavailable")
         progress.update(sync=start(job), inline=True, outcomes={}, folders={"":{"id":root["id"],"created":False}})
         if job.state["sync"]=="history":
             index=history_exclusions.latest(job)
@@ -454,7 +454,7 @@ def run(job, save):
     cursor = progress["sync"]
     if (cursor.get("scopedigest")!=job.state.get("scopedigest")
             or selection_scope.selected(job.state) and cursor["mode"]!=job.state["versionmode"]):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     if selection_scope.selected(job.state) and "batch" in progress:
         for row in progress["batch"]["documents"]:
             selection_scope.member(job,row)
@@ -496,7 +496,7 @@ def run(job, save):
         job.checkpoint(progress)
     settings = job.settings()
     if not compatible([],settings,cursor["mode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
-        raise TrialError("DestinationSettingsInvalid")
+        raise ImportFailure("DestinationSettingsInvalid")
     deadline = time.monotonic()+100
     job.read_deadline = deadline
     last_report = time.monotonic()
@@ -601,7 +601,7 @@ def finish(job, progress, save):
     """Replay only the final conditional checkpoint after an interrupted completion."""
     cursor = progress["sync"]
     if "end" not in cursor or any(key in progress for key in ("pipeline", "batch", "package")):
-        raise TrialError("IncompleteDelta")
+        raise ImportFailure("IncompleteDelta")
     gate = job_gate.of(job)
     if gate and gate.value["status"] != "completing":
         gate.check(force=True)
@@ -617,7 +617,7 @@ def finish(job, progress, save):
             return
     try:
         advanced = promote(job,cursor)
-    except TrialError as error:
+    except ImportFailure as error:
         if not gate or gate.value["status"] != "completing" or error.code != "DeltaCheckpointChanged":
             raise
         gate.rejected_checkpoint()

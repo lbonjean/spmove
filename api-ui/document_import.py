@@ -30,7 +30,7 @@ from source_inventory import GRAPH, SourceGraph, inventory, segment, transfer_op
 from version_comparison import compare_selected
 
 
-class TrialError(Exception):
+class ImportFailure(Exception):
     def __init__(self, code, retry_after=""):
         self.code = code
         self.retry_after = retry_after
@@ -48,7 +48,7 @@ def status_error_category(response):
         return "Internal"
 
 
-class Trial:
+class DocumentImport:
     def __init__(self, state, blobs, credential):
         self.job = str(UUID(state["job"]))
         self.state = dict(state)
@@ -60,7 +60,7 @@ class Trial:
         parsed = urllib.parse.urlsplit(self.site)
         if (parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".sharepoint.com")
                 or parsed.netloc != parsed.hostname or parsed.query or parsed.fragment):
-            raise TrialError("InvalidTarget")
+            raise ImportFailure("InvalidTarget")
         self.origin = "https://" + parsed.hostname
         self.web_path = parsed.path
         self.operation = "preflight"
@@ -76,13 +76,13 @@ class Trial:
         for field, setting in (("sourcetenant", "SOURCE_TENANT_ID"), ("desttenant", "DESTINATION_TENANT_ID"),
                                ("sourceclient", "SOURCE_CLIENT_ID"), ("destclient", "AZURE_CLIENT_ID")):
             if self.state.get(field) and self.state[field].casefold() != os.environ[setting].casefold():
-                raise TrialError("JobIdentityConfigurationChanged")
+                raise ImportFailure("JobIdentityConfigurationChanged")
         if url.startswith(GRAPH + "/"):
             resource = "https://graph.microsoft.com"
         elif url.startswith(self.site + "/_api/"):
             resource = self.origin
         else:
-            raise TrialError("InvalidResource")
+            raise ImportFailure("InvalidResource")
         category = ("destination-sharepoint" if resource==self.origin else
                     "destination-write" if body is not None or method not in (None,"GET") else "destination-info")
         token = self.credential.get_token(resource + "/.default").token
@@ -99,7 +99,7 @@ class Trial:
         if operation=="create-migration-job" or dispatch is not None or url==create_url:
             if (operation!="create-migration-job" or url!=create_url
                     or not callable(dispatch) or not data or request.get_method()!="POST" or etag):
-                raise TrialError("InvalidDispatchState")
+                raise ImportFailure("InvalidDispatchState")
             # A local quota gate or token acquisition can stop this delivery
             # without a POST. Save the intent only at the transport boundary.
             if pressure:
@@ -153,7 +153,7 @@ class Trial:
                     category="destination-absent"
                 pressure.observe(error.code,error.headers,category)
             delay = (error.headers or {}).get("Retry-After", "")
-            failure=TrialError("HTTP" + str(error.code), delay)
+            failure=ImportFailure("HTTP" + str(error.code), delay)
             if operation=="migration-progress" and error.code==500:
                 failure.status_category=status_error_category(error)
             if operation=="publish-new-file" and error.code==423 and "section_delivery" in vars(self):
@@ -173,7 +173,7 @@ class Trial:
             blob.upload_blob(json.dumps(data).encode(), overwrite=False)
         except ResourceExistsError:
             if self.saved(name) != data:
-                raise TrialError("JobEvidenceChanged") from None
+                raise ImportFailure("JobEvidenceChanged") from None
 
     def saved(self, name):
         # The same immutable records are read during staging checks and final
@@ -195,14 +195,14 @@ class Trial:
     def destination_drive(self):
         graph_site = self.request("graph-site", GRAPH + "/sites/" + self.origin[8:] + ":" + self.web_path)
         if graph_site["webUrl"].rstrip("/") != self.site:
-            raise TrialError("SiteMismatch")
+            raise ImportFailure("SiteMismatch")
         if self.state.get("destsite") and graph_site["id"] != self.state["destsite"]:
-            raise TrialError("SiteMismatch")
+            raise ImportFailure("SiteMismatch")
         drive_url = GRAPH + "/sites/" + segment(graph_site["id"]) + "/drive"
         if self.state.get("destdrive"):
             available = self.request("destination-libraries", GRAPH + "/sites/" + segment(graph_site["id"]) + "/drives")
             if self.state["destdrive"] not in [d["id"] for d in available["value"]]:
-                raise TrialError("UnexpectedDestinationLibrary")
+                raise ImportFailure("UnexpectedDestinationLibrary")
             drive_url = GRAPH + "/drives/" + segment(self.state["destdrive"])
         return graph_site,drive_url
 
@@ -211,8 +211,8 @@ class Trial:
             return self.saved("folder.json")
         except ResourceNotFoundError:
             if not create:
-                raise TrialError("MissingStagingFolder") from None
-        created = self.request("create-trial-folder", GRAPH + "/drives/" + segment(drive_id) + "/root/children",
+                raise ImportFailure("MissingStagingFolder") from None
+        created = self.request("create-staging-folder", GRAPH + "/drives/" + segment(drive_id) + "/root/children",
                                {"name": "spmove-" + self.job, "folder": {}, "@microsoft.graph.conflictBehavior": "fail"})
         folder = {"id": created["id"], "webUrl": created["webUrl"]}
         self.report("folder.json", folder)
@@ -233,7 +233,7 @@ class Trial:
                 settings = self.request("library-settings", api + "/web/lists(guid'" + str(UUID(library["id"])) +
                                         "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit")
                 if not settings["EnableVersioning"]:
-                    raise TrialError("VersioningDisabled")
+                    raise ImportFailure("VersioningDisabled")
             self.operation = "source-inventory"
             with timed(stats,"sourceauth"):
                 source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"],
@@ -272,7 +272,7 @@ class Trial:
                 provision = provision["ProvisionMigrationContainers"]
             key = base64.b64decode(provision["EncryptionKey"], validate=True)
             if len(key) != 32:
-                raise TrialError("InvalidPackageKey")
+                raise ImportFailure("InvalidPackageKey")
             content = package_container(provision["DataContainerUri"])
             manifests = package_container(provision["MetadataContainerUri"])
         try:
@@ -302,7 +302,7 @@ class Trial:
                 early = getattr(self,"prepared_package",False) and self.progress["package"].get("folderReady") is True
                 folder = self.staging_folder(drive["id"],create=not early)
                 fields = "id,name,webUrl,sharepointIds,folder,parentReference,remoteItem" if early else "sharepointIds"
-                item = self.request("resolve-trial-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/items/" +
+                item = self.request("resolve-staging-folder", GRAPH + "/drives/" + segment(drive["id"]) + "/items/" +
                                    segment(folder["id"]) + "?$select=" + fields)
                 ids = item["sharepointIds"]
                 if early:
@@ -311,7 +311,7 @@ class Trial:
                 folder_path = urllib.parse.unquote(urllib.parse.urlsplit(folder["webUrl"]).path)
                 list_path = urllib.parse.unquote(urllib.parse.urlsplit(drive["webUrl"]).path)
                 if not folder_path.startswith(self.web_path + "/"):
-                    raise TrialError("DestinationPathMismatch")
+                    raise ImportFailure("DestinationPathMismatch")
                 try:
                     target = self.saved("target.json")
                 except ResourceNotFoundError:
@@ -379,7 +379,7 @@ class Trial:
                 target_map = mapping.setdefault(tenant, {})
                 for source_id, target_account in entries.items():
                     if source_id in target_map and target_map[source_id] != target_account:
-                        raise TrialError("ExistingMappingConflict")
+                        raise ImportFailure("ExistingMappingConflict")
                     target_map[source_id] = target_account
         return mapping
 
@@ -390,15 +390,15 @@ class Trial:
         drive_id = self.state.get("sourcedrive")
         item_id = self.state.get("sourceitem")
         if not site_id or not drive_id or not item_id:
-            raise TrialError("MissingSourceBinding")
+            raise ImportFailure("MissingSourceBinding")
         mode = self.state.get("versionmode", "history")
         if saved_maps is not None:
             # Only the queue stage consumes an immutable inventory written by download.
             if source_rows is not None:
-                raise TrialError("InvalidPackageMembers")
+                raise ImportFailure("InvalidPackageMembers")
             source_rows = self.saved("inventory.json")
             if (source_rows["siteId"], source_rows["driveId"], source_rows["itemId"]) != (site_id, drive_id, item_id):
-                raise TrialError("PackageIdentityMismatch")
+                raise ImportFailure("PackageIdentityMismatch")
         elif source_rows is None:
             with timed(getattr(self,"timing",None),"source"):
                 source_rows = inventory(source, site_id, drive_id, item_id, mode=mode,
@@ -409,7 +409,7 @@ class Trial:
              authorcount=str(len({r["authorId"] for r in rows})))
         if mode == "history" and (int(settings["MajorVersionLimit"]) < sum(r["label"].endswith(".0") for r in rows) or
                 (not settings["EnableMinorVersions"] and any(not r["label"].endswith(".0") for r in rows))):
-            raise TrialError("VersionSettingsIncompatible")
+            raise ImportFailure("VersionSettingsIncompatible")
         if saved_maps is None:
             self.report("inventory.json", source_rows)
         login = "i:0#.f|membership|" + self.state["upn"]
@@ -418,7 +418,7 @@ class Trial:
         if lookup not in submitters:
             user = self.request("resolve-submitter", api + "/web/ensureuser", {"logonName": login})
             if user["LoginName"].casefold() != login.casefold():
-                raise TrialError("SubmitterMismatch")
+                raise ImportFailure("SubmitterMismatch")
             submitters[lookup] = self.package_user(user, self.state["submitter"])
         if saved_maps is None:
             mapping = self.author_map()
@@ -439,7 +439,7 @@ class Trial:
     def stage_private(self,blob,source,url,row,site_id,drive_id,item_id,destination,package_id):
         job_gate.check(self)
         if (row.get("trustImport") is True) != (self.state.get("trustImport") is True):
-            raise TrialError("StagedRevisionMismatch")
+            raise ImportFailure("StagedRevisionMismatch")
         stage_revision(blob, source, url, row,
                 private_identity(self,row,site_id,drive_id,item_id,destination,package_id),
                 payload=getattr(self,"buffer",{}).get("payloads",{}).pop(url,None))
@@ -478,14 +478,14 @@ class Trial:
                 with timed(stats,"privatesnapshot"):
                     snapshot = blob.create_snapshot()["snapshot"]
             if snapshot_check and (not isinstance(snapshot,str) or not snapshot):
-                raise TrialError("StagedRevisionMismatch")
+                raise ImportFailure("StagedRevisionMismatch")
             data = self.blobs.get_blob_client("content", self.job + "/" + name, snapshot=snapshot)
             digest = None if row.get("trustImport") is True else hashlib.sha256()
             with timed(stats,"azuretransfer"):
                 with timed(stats,"privateinitial"):
                     download = data.download_blob()
                 if download.size != row["bytes"]:
-                    raise TrialError("StagedRevisionMismatch")
+                    raise ImportFailure("StagedRevisionMismatch")
                 if snapshot_check:
                     expected=private_identity(self,row,site_id,drive_id,item_id,drive["id"],package_id)
                     expected["verification"]="metadata"
@@ -493,7 +493,7 @@ class Trial:
                     if metadata==expected and getattr(data,"snapshot",None)==snapshot:
                         self.snapshot_check="direct" if direct else "matched"
                     elif direct or metadata:
-                        raise TrialError("StagedRevisionMismatch")
+                        raise ImportFailure("StagedRevisionMismatch")
                 stream = job_gate.guarded_chunks(self, download.chunks())
                 overlap = (digest is None and mode == "current" and self.state.get("sync") == "current"
                            and self.state.get("package") and download.size >= 96*1024*1024)
@@ -501,13 +501,13 @@ class Trial:
                     cost = upload_encrypted(content, name, chunks, key, digest, size=download.size)
             self.cipher_ns = getattr(self,"cipher_ns",0) + cost
             if digest is not None and digest.hexdigest() != row["sha256"]:
-                raise TrialError("StagedRevisionMismatch")
+                raise ImportFailure("StagedRevisionMismatch")
             staged[row["label"]] = dict(name=name, snapshot=snapshot, bytes=row["bytes"],
                 **(dict(trustImport=True) if digest is None else dict(sha256=digest.hexdigest())))
         # Frozen library files are ETag-checked immediately before dispatch.
         # Only the full and sample modes hash content during encrypted upload.
         if not self.state.get("sourceetag") and inventory(source, site_id, drive_id, item_id, mode=mode) != source_rows:
-            raise TrialError("SourceChanged")
+            raise ImportFailure("SourceChanged")
         return staged
 
     def resolve_mapping(self, entry):
@@ -517,7 +517,7 @@ class Trial:
             result = self.request("resolve-mapped-user", api + picker, {"queryParams": {
                 "QueryString": entry["login"], "AllowEmailAddresses": False,
                 "PrincipalSource": 15, "PrincipalType": 1, "MaximumEntitySuggestions": 1}})
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code in ("HTTP429", "HTTP500", "HTTP502", "HTTP503", "HTTP504"):
                 raise DirectoryUnavailable from None
             raise
@@ -525,16 +525,16 @@ class Trial:
         if entity.get("IsResolved") is False and not entity.get("MultipleMatches"):
             return None
         if not entity.get("IsResolved"):
-            raise TrialError("AmbiguousAccount")
+            raise ImportFailure("AmbiguousAccount")
         target_id = str(UUID(entry["id"]))
         found_id = entity.get("EntityData", {}).get("ObjectId")
         if not found_id:
-            raise TrialError("UnverifiedAccount")
+            raise ImportFailure("UnverifiedAccount")
         if str(UUID(found_id)) != target_id:
             return None
         site_user = self.request("ensure-mapped-user", api + "/web/ensureuser", {"logonName": entity["Key"]})
         if site_user["LoginName"].casefold() != entity["Key"].casefold():
-            raise TrialError("MappedLoginMismatch")
+            raise ImportFailure("MappedLoginMismatch")
         return self.package_user(site_user, target_id)
 
     def package_user(self, user, object_id):
@@ -544,7 +544,7 @@ class Trial:
             identity = self.request("read-user-system-id", url).get("UserId") or {}
         puid = str(identity.get("NameId", "")).strip().lower().removeprefix("0x")
         if not re.fullmatch(r"[a-f0-9]{16}", puid):
-            raise TrialError("InvalidUserSystemId")
+            raise ImportFailure("InvalidUserSystemId")
         return {"id": object_id, "login": user["LoginName"], "systemId": puid}
 
     def verify(self, save):
@@ -564,7 +564,7 @@ class Trial:
         events = [json.loads(e) if isinstance(e, str) else e for e in logs]
         events = [event for event in events if "JobId" not in event or str(UUID(str(event["JobId"]))) == job_id]
         if logs and not events:
-            raise TrialError("UnexpectedMigrationJob")
+            raise ImportFailure("UnexpectedMigrationJob")
         if "service_clock" in vars(self):
             from import_clock import observe
             observe(self.service_clock,job_id,events,report=vars(self).get("service_report"))
@@ -605,7 +605,7 @@ class Trial:
 
     def read_back(self, save, recovering=False):
         if recovering and self.state.get("trustImport") is True:
-            raise TrialError("ImportConfirmationRequired")
+            raise ImportFailure("ImportConfirmationRequired")
         intent = self.saved("intent.json")
         if recovering:
             settings = self.request("destination-version-settings", self.site + "/_api/web/lists(guid'" +
@@ -632,7 +632,7 @@ class Trial:
             save("failed", error="StagedIdentityMismatch")
             return
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
-            raise TrialError("DestinationIdentityMismatch")
+            raise ImportFailure("DestinationIdentityMismatch")
         if self.state.get("trustImport") is True:
             # Keep only safe evidence from this same metadata response. A missing
             # concurrency token is not evidence that SharePoint changed the size.
@@ -710,7 +710,7 @@ class Trial:
 def package_container(url):
     parsed = urllib.parse.urlsplit(url)
     if parsed.scheme != "https" or not parsed.hostname or not parsed.hostname.endswith(".blob.core.windows.net"):
-        raise TrialError("UnexpectedPackageContainer")
+        raise ImportFailure("UnexpectedPackageContainer")
     return ContainerClient.from_container_url(url)
 
 
@@ -728,10 +728,10 @@ def snapshot_stream(chunks,size,stats):
                     chunk=pending.result()
                 if chunk is end:
                     if remaining:
-                        raise TrialError("StagedRevisionMismatch")
+                        raise ImportFailure("StagedRevisionMismatch")
                     return
                 if not chunk or len(chunk)>remaining:
-                    raise TrialError("StagedRevisionMismatch")
+                    raise ImportFailure("StagedRevisionMismatch")
                 remaining-=len(chunk)
                 pending=reader.submit(next,source,end)
                 yield chunk
@@ -775,7 +775,7 @@ def upload_encrypted(container, name, chunks, key, digest=None, *, size=None):
         # A known small snapshot fits in one Put Blob including its ciphertext MD5.
         payload=b"".join(ciphertext())
         if len(payload)!=(size//16+1)*16:
-            raise TrialError("StagedRevisionMismatch")
+            raise ImportFailure("StagedRevisionMismatch")
         blob.upload_blob(payload, metadata=metadata, overwrite=False,
                          content_settings=ContentSettings(content_md5=transport_md5.digest()))
     else:
@@ -873,7 +873,7 @@ def stage_manifests(package,files,container,key,stats,*,parallel):
             blob.upload_blob(xml,overwrite=False)
         except ResourceExistsError:
             if blob.download_blob().readall()!=xml:
-                raise TrialError("ManifestCheckpointMismatch") from None
+                raise ImportFailure("ManifestCheckpointMismatch") from None
         blob.create_snapshot()
         job_gate.check(package)
         if parallel:
@@ -904,7 +904,7 @@ def save_intents(members,documents,drive,folder,site,*,parallel,workers=4):
     pairs=zip(members,documents,strict=True)
     if parallel and len(members)>=8:
         if len(set(child.job for child in members))!=len(members):
-            raise TrialError("InvalidPackageMembers")
+            raise ImportFailure("InvalidPackageMembers")
         with ThreadPoolExecutor(max_workers=workers) as pool:
             list(pool.map(save,pairs))
     else:
@@ -980,7 +980,7 @@ def stage_current(package,members,prepared,source,content,key,drive,*,workers=4)
         return rows,staged,resolved
 
     if len(set(child.job for child in members)) != len(members) or len(members) != len(prepared):
-        raise TrialError("InvalidPackageMembers")
+        raise ImportFailure("InvalidPackageMembers")
     # A single large file must not halve the throughput of every small file.
     from threading import BoundedSemaphore
     large_slots=BoundedSemaphore(2)
@@ -1033,7 +1033,7 @@ def verify_before_dispatch(source,members,progress=None):
         if member.state.get("sourceetag"):
             url = GRAPH + "/drives/" + segment(member.state["sourcedrive"]) + "/items/" + segment(member.state["sourceitem"])
             if reader.metadata(url + "?$select=eTag")["eTag"] != member.state["sourceetag"]:
-                error = TrialError("SourceChangedSincePreview")
+                error = ImportFailure("SourceChangedSincePreview")
                 error.member_index = index
                 raise error
     if len(members)==1:

@@ -18,7 +18,7 @@ from library_package import Package, initialize
 from pipeline_steps import download
 from source_inventory import SourceGraph
 from test_library_copy import Blobs
-from trial_import import TrialError, verify_before_dispatch
+from document_import import ImportFailure, verify_before_dispatch
 
 
 @patch.dict(os.environ, SOURCE_TENANT_ID="tenant")
@@ -287,7 +287,7 @@ class MailObservationTests(TestCase):
                              [dict(label="1.0", utc="2026-01-02T03:04:05+00:00", bytes=3,
                                    authorId="example-author", trustImport=True)])
         self.items[347]["eTag"] = "other"
-        with self.assertRaisesRegex(TrialError, "SourceChangedSincePreview"):
+        with self.assertRaisesRegex(ImportFailure, "SourceChangedSincePreview"):
             verify_before_dispatch(self.owner._source, package.members, package.progress)
 
     def test_missing_or_changed_live_projection_does_not_authorize_a_stale_revision(self):

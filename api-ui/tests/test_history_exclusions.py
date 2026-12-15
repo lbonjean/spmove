@@ -7,7 +7,7 @@ import history_exclusions as exclusions
 import library_sync as sync
 from library_job import LibraryJob
 from test_library_copy import Blobs,settings
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class HistoryExclusionTests(TestCase):
@@ -37,7 +37,7 @@ class HistoryExclusionTests(TestCase):
         self.assertEqual(exclusions.latest(history)["job"],prior.job)
         index=exclusions.latest(history)
         index["scopedigest"]="0"*64
-        with self.assertRaisesRegex(TrialError,"InvalidPriorCopy"):
+        with self.assertRaisesRegex(ImportFailure,"InvalidPriorCopy"):
             exclusions.load(history,dict(sync=dict(page=0,mode="history",exclusions=index)))
         history.process_document=Mock()
         with patch("folder_metadata.schema",return_value={}):
@@ -95,7 +95,7 @@ class HistoryExclusionTests(TestCase):
         self.assertEqual(set(saved["sync"]["exclusions"]["items"]),{"a","b"})
         self.job.source.assert_not_called()
         index["expected"]["failed"]=9
-        with self.assertRaisesRegex(TrialError,"InvalidPriorCopy"):
+        with self.assertRaisesRegex(ImportFailure,"InvalidPriorCopy"):
             exclusions.load(self.job,progress)
 
     def test_closed_only_successor_does_not_change_the_destination_parser(self):

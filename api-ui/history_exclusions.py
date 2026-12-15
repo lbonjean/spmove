@@ -4,7 +4,7 @@ from datetime import datetime
 from time import monotonic
 from uuid import UUID
 
-from trial_import import TrialError
+from document_import import ImportFailure
 import job_control
 import selection_scope
 
@@ -28,7 +28,7 @@ def latest(job):
         if state.get("phase")!="completed":
             continue
         if container.name!="spmove-job-"+str(UUID(state["job"])):
-            raise TrialError("InvalidPriorCopy")
+            raise ImportFailure("InvalidPriorCopy")
         ended=datetime.fromisoformat(state["ended"])
         if latest_end is None or ended>latest_end:
             latest_end,previous=ended,state
@@ -42,12 +42,12 @@ def latest(job):
     if ("end" not in cursor or "batch" in prior or "pipeline" in prior
             or cursor["mode"]!=previous["sync"] or type(cursor["page"]) is not int
             or any(int(previous[key])!=cursor[key] for key in CLOSED)):
-        raise TrialError("InvalidPriorCopy")
+        raise ImportFailure("InvalidPriorCopy")
     index=dict(job=previous["job"],pages=cursor["page"],next=0,items={},
                expected={key:cursor[key] for key in CLOSED})
     if selection_scope.selected(previous):
         if cursor.get("scopedigest")!=previous["scopedigest"]:
-            raise TrialError("InvalidPriorCopy")
+            raise ImportFailure("InvalidPriorCopy")
         index["scopedigest"]=previous["scopedigest"]
     return index
 
@@ -63,7 +63,7 @@ def collect(index,page):
         elif result in ("created","updated","skipped"):
             items.pop(key,None)
         else:
-            raise TrialError("InvalidPriorCopy")
+            raise ImportFailure("InvalidPriorCopy")
     index["next"]+=1
 
 
@@ -73,14 +73,14 @@ def load(job,progress):
     if not index or index.get("ready"):
         return True
     if job.state.get("sync")!="history" or cursor["page"] or "batch" in progress:
-        raise TrialError("InvalidPriorCopy")
+        raise ImportFailure("InvalidPriorCopy")
     from library_job import LibraryJob
     previous=LibraryJob(dict(job.state,job=str(UUID(index["job"]))),job.blobs,job.credential)
     if selection_scope.selected(job.state) or "scopedigest" in index:
         original=previous.saved("scope.json")
         if (not selection_scope.selected(job.state) or selection_scope.digest(original)!=index.get("scopedigest")
                 or original["binding"]["job"]!=previous.job or selection_scope.scope_key(original)!=job.state["scopekey"]):
-            raise TrialError("InvalidPriorCopy")
+            raise ImportFailure("InvalidPriorCopy")
         previous.state.update(original["binding"],scopedigest=index["scopedigest"],versionmode=original["mode"])
         selection_scope.load(previous)
     deadline=monotonic()+40
@@ -98,7 +98,7 @@ def load(job,progress):
             return False
     counts=Counter(result for result,path in index["items"].values())
     if any(counts[key]!=index["expected"][key] for key in CLOSED):
-        raise TrialError("InvalidPriorCopy")
+        raise ImportFailure("InvalidPriorCopy")
     index["ready"]=True
     job.checkpoint(progress)
     return True
@@ -109,7 +109,7 @@ def exclude(cursor,events,progress):
     if not index:
         return []
     if not index.get("ready") or cursor["mode"]!="history":
-        raise TrialError("InvalidPriorCopy")
+        raise ImportFailure("InvalidPriorCopy")
     closed=[]
     seen=index.setdefault("seen",{})
     for key in list(events):

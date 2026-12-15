@@ -12,7 +12,7 @@ from history_checks import skip_prefix, source_matches
 from staging_names import notebook
 import replacement
 import job_gate
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def plan(job,progress,rows,settings):
@@ -76,7 +76,7 @@ def plan(job,progress,rows,settings):
                 raise
             error.close()
             break
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code not in ("HTTP400","HTTP403","HTTP404","DestinationParentMismatch"):
                 raise
             break
@@ -128,7 +128,7 @@ def merge(job,progress,data):
             or state.get("phase")!="verified" or not state.get("importid") or state.get("partial")
             or state.get("job")!=group["child"] or state.get("parent")!=job.job
             or state.get("cleaned")!="yes"):
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     ready={}
     for row in local["batch"]["documents"]:
         key=row["id"]
@@ -140,10 +140,10 @@ def merge(job,progress,data):
                 or set(proof)!={"id","etag"} or child.get("phase") not in ("verified","failed","mismatch")
                 or (child.get("trustImport") is True)!=group["trustImport"]
                 or unquote(child["file"])!=row["path"].rsplit("/",1)[-1]):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         if child["phase"]=="verified":
             if not child.get("destinationetag"):
-                raise TrialError("IncompletePackageReadback")
+                raise ImportFailure("IncompletePackageReadback")
             ready[key]=dict(result,previous=dict(proof))
         else:
             ready[key]=dict(result,outcome="failed",reason=child.get("error") or child["phase"])

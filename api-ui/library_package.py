@@ -5,7 +5,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from uuid import UUID, uuid5
 
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 import library_document
 import selection_scope
 from copy_timing import timed
@@ -106,7 +106,7 @@ def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS):
     return accepted
 
 
-class Package(Trial):
+class Package(DocumentImport):
     def __init__(self, state, job, progress):
         super().__init__(state, job.blobs, job.credential)
         self.guard = getattr(job, "guard", None)
@@ -116,7 +116,7 @@ class Package(Trial):
         self.job_owner = job
         self.members = []
         for identity in progress["package"]["ids"]:
-            child = Trial(progress["outcomes"][identity]["import"], job.blobs, job.credential)
+            child = DocumentImport(progress["outcomes"][identity]["import"], job.blobs, job.credential)
             child.guard = self.guard
             if (state["phase"] == "preparing" and state.get("versionmode") == "current"
                     and getattr(job,"next_files",None)):
@@ -203,7 +203,7 @@ def verify_member(child):
         child.read_back(record,recovering=False)
         if vars(child).get("used_listing") is True:
             result["listed"]=True
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code != "HTTP404" or child.operation != "destination-item":
             raise
         if getattr(child,"partial_import",False) is True:
@@ -223,7 +223,7 @@ def verify_member(child):
             raise
         record("failed",error="UnstableStagingRead")
     if result.get("phase") not in ("verified","mismatch","failed"):
-        raise TrialError("IncompletePackageReadback")
+        raise ImportFailure("IncompletePackageReadback")
     return result
 
 
@@ -252,7 +252,7 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
                 return False
             if not job.optional_item(row["path"]):
                 return True
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code not in ("HTTP400","HTTP403","DestinationParentMismatch"):
                 raise
         if skip_existing:
@@ -315,7 +315,7 @@ def advance(job, progress, *, reviewed=None):
         with timed(progress.get("sync",{}).get("timing"),"package"):
             state = library_document.advance(job, progress, package, initial,
                 factory=lambda state:Package(state,job,progress))
-    except (ValueError, HTTPError, TrialError) as error:
+    except (ValueError, HTTPError, ImportFailure) as error:
         # Split only before durable dispatch. Keep the old evidence and never
         # reuse member identities or staging folders for a different manifest.
         if (package.get("import",{}).get("phase") != "preparing" or "batch" not in progress
@@ -323,7 +323,7 @@ def advance(job, progress, *, reviewed=None):
             raise
         if isinstance(error,HTTPError) and error.code in (403,404,409):
             error.close()
-        elif isinstance(error,TrialError) and error.code == "SourceChangedSincePreview":
+        elif isinstance(error,ImportFailure) and error.code == "SourceChangedSincePreview":
             pass
         elif str(error) not in ("Revision size changed or transfer was incomplete","Source file changed during inventory"):
             raise
@@ -438,7 +438,7 @@ def publish_ready(job,progress,rows,*,source_window=None):
             worker.scope = job.scope
         worker.publication_times = metrics[identity]
         worker.publication_index = vars(job).get("publication_index")
-        worker.version_probe = vars(job).get("version_probe")
+        worker.version_checks = vars(job).get("version_checks")
         worker._source = source.independent_reader()
         worker.source_publication=observations.get(identity)
         if source_window is not None and state.get("trustImport") is True:

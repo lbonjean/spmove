@@ -9,7 +9,7 @@ from urllib.error import HTTPError
 
 from selection_rules import Drive, Rules
 from selection_fixtures import item
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 CASES = json.loads((Path(__file__).parents[2]/"frontend/tests/selection-cases.json").read_text())
@@ -81,23 +81,23 @@ class RuleTests(TestCase):
                        dict(parentReference=dict(id="keep",driveId="src"))):
             with self.subTest(change=change):
                 self.items["archive"]=dict(fixture_items()["archive"],**change)
-                with self.assertRaisesRegex(TrialError,"SelectionReviewRequired"):
+                with self.assertRaisesRegex(ImportFailure,"SelectionReviewRequired"):
                     rules.verify(Drive("src",self.source.read))
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             rules.matches(dict(entry("archive"),id="new-archive"))
         self.items["archive"] = fixture_items()["archive"]
         self.items["projects"]["name"]="Renamed"
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             rules.verify(self.source)
 
     def test_cycle_foreign_drive_and_missing_implicit_parent(self):
         rules=Rules("src",[choice("keep")])
         for parent in ("missing","keep","archive"):
             self.items["projects"]["parentReference"]["id"]=parent
-            with self.subTest(parent=parent),self.assertRaises(TrialError):
+            with self.subTest(parent=parent),self.assertRaises(ImportFailure):
                 rules.verify(Drive("src",self.source.read))
         self.items["projects"]["parentReference"]=dict(id="root",driveId="other")
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             rules.verify(Drive("src",self.source.read))
 
     def test_large_validation_uses_bounded_independent_gets_and_shares_actual_parents(self):

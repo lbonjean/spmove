@@ -2,7 +2,7 @@
 from uuid import UUID
 
 from source_inventory import GRAPH, children_page, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 MEDIA=(".jpg",".jpeg",".png",".avi",".mp4",".mov",".mts",".m2ts")
@@ -27,10 +27,10 @@ def current_media(job,child,intent,row):
             or item["parentReference"].get("driveId")!=intent["driveId"]
             or not isinstance(item.get("sharepointIds"),dict) or item.get("remoteItem") is not None
             or "folder" in item or item.get("size")!=row["versions"][0]["bytes"]):
-        raise TrialError("StagedIdentityMismatch")
+        raise ImportFailure("StagedIdentityMismatch")
     child.staged_observation=item
     if take_observation(child,intent) is None:
-        raise TrialError("StagedIdentityMismatch")
+        raise ImportFailure("StagedIdentityMismatch")
     return item
 
 
@@ -50,7 +50,7 @@ def move_observation(job,staged,intent):
         if item.get("size")!=staged.get("size") or item["cTag"]!=staged["cTag"]:
             return "content"
         return "metadata" if item["eTag"]!=staged["eTag"] else "unchanged"
-    except (TrialError,URLError,TimeoutError,ConnectionError,ValueError,TypeError,KeyError,AttributeError):
+    except (ImportFailure,URLError,TimeoutError,ConnectionError,ValueError,TypeError,KeyError,AttributeError):
         return "unavailable"
 
 
@@ -97,7 +97,7 @@ def staged_by_name(child,intent):
     child.staged_observation=items.get(name)
     item=take_observation(child,intent)
     if item and child.state.get("stagedid") and item["id"]!=child.state["stagedid"]:
-        raise TrialError("StagedIdentityMismatch")
+        raise ImportFailure("StagedIdentityMismatch")
     return item
 
 
@@ -111,7 +111,7 @@ def attach(package, pending):
         return
     try:
         index = listing(package)
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code not in ("HTTP400","HTTP403","HTTP404","HTTP410"):
             raise
         return
@@ -155,7 +155,7 @@ def publication_index(package, progress):
         return {}
     try:
         return listing(package)
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code not in ("HTTP400","HTTP403","HTTP404","HTTP410"):
             raise
         return {}

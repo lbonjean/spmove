@@ -7,7 +7,7 @@ from uuid import uuid4
 import library_package
 from planning_index import absence_probe, mail_budget
 from source_inventory import GRAPH
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class PlanningIndexTests(TestCase):
@@ -46,8 +46,8 @@ class PlanningIndexTests(TestCase):
         self.assertFalse(probe("folder/0.txt"))
         self.assertTrue(probe("folder/1.txt"))
         self.assertEqual(self.job.request.call_count,2)
-        self.job.request.side_effect=TrialError("HTTP429")
-        with self.assertRaises(TrialError):
+        self.job.request.side_effect=ImportFailure("HTTP429")
+        with self.assertRaises(ImportFailure):
             absence_probe(self.job,self.rows,self.folders)("folder/1.txt")
 
     def test_dense_folder_can_finish_more_pages_without_assuming_partial_absence(self):
@@ -122,8 +122,8 @@ class PlanningIndexTests(TestCase):
         for next_page in (self.url+"4",None,"https://other.invalid/private",self.url.replace("dst","other")):
             self.job.request.side_effect=first+[{"value":[],"@odata.nextLink":next_page}]
             self.assertFalse(absence_probe(self.job,self.rows,self.folders)("folder/3.eml"))
-        self.job.request.side_effect=first+[TrialError("HTTP503")]
-        with self.assertRaisesRegex(TrialError,"HTTP503"):
+        self.job.request.side_effect=first+[ImportFailure("HTTP503")]
+        with self.assertRaisesRegex(ImportFailure,"HTTP503"):
             absence_probe(self.job,self.rows,self.folders)("folder/3.eml")
 
     def test_no_extension_for_history_small_or_untrusted_groups(self):
@@ -146,9 +146,9 @@ class PlanningIndexTests(TestCase):
     def test_destination_gzip_keeps_pressure_identity_and_falls_back_on_invalid_data(self,connect):
         from copy_pressure import CoordinatorPressure
         from graph_metadata import DestinationReads
-        from trial_import import Trial
+        from document_import import DocumentImport
         self.mail()
-        worker=Trial(dict(self.job.state,job=self.job.job,site="https://target.sharepoint.com/sites/test"),None,Mock())
+        worker=DocumentImport(dict(self.job.state,job=self.job.job,site="https://target.sharepoint.com/sites/test"),None,Mock())
         worker.guard=Mock()
         pressure=worker.guard.pressure=CoordinatorPressure(worker)
         pressure.destination_reads=DestinationReads()
@@ -175,7 +175,7 @@ class PlanningIndexTests(TestCase):
         conn.close.assert_called_once()
         response.status=429
         response.headers={"Retry-After":"42"}
-        with self.assertRaisesRegex(TrialError,"HTTP429"):
+        with self.assertRaisesRegex(ImportFailure,"HTTP429"):
             absence_probe(worker,self.rows,self.folders)("folder/1.eml")
         self.assertEqual(pressure.delay,42)
         self.assertNotIn("Accept-Encoding",conn.request.call_args.kwargs["headers"])

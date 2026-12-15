@@ -13,7 +13,7 @@ from azure.storage.blob import BlobClient
 
 from copy_pressure import Pressure
 from job_control import Stopping
-from trial_import import Trial, TrialError, stage_current, snapshot_group
+from document_import import DocumentImport, ImportFailure, stage_current, snapshot_group
 
 
 class SnapshotTests(TestCase):
@@ -38,7 +38,7 @@ class SnapshotTests(TestCase):
         for i in range(228):
             job=str(uuid4())
             item=str(i)
-            member=Trial.__new__(Trial)
+            member=DocumentImport.__new__(DocumentImport)
             member.job=job
             member.guard=lambda:None
             member.blobs=self
@@ -86,7 +86,7 @@ class SnapshotTests(TestCase):
         return 0
 
     def stage(self):
-        with patch.dict("os.environ",SOURCE_TENANT_ID="tenant"),patch("trial_import.upload_encrypted",self.upload):
+        with patch.dict("os.environ",SOURCE_TENANT_ID="tenant"),patch("document_import.upload_encrypted",self.upload):
             return stage_current(self.group,self.members,self.prepared,self.source,Mock(),b"",dict(id="target"),workers=8)
 
     def test_three_controls_then_use_unchanged_immutable_snapshot_in_order(self):
@@ -132,26 +132,26 @@ class SnapshotTests(TestCase):
 
     def test_snapshot_identity_change_blocks_upload_even_when_original_head_passed(self):
         self.changes[0]=dict(destinationfolder="other")
-        with self.assertRaisesRegex(TrialError,"StagedRevisionMismatch"):
+        with self.assertRaisesRegex(ImportFailure,"StagedRevisionMismatch"):
             self.stage()
         self.assertLess(self.calls["upload"],3)
 
     def test_changed_metadata_after_controls_never_counts_as_a_match(self):
         self.changes[3]=dict(sourcetenant="other")
-        with self.assertRaisesRegex(TrialError,"StagedRevisionMismatch"):
+        with self.assertRaisesRegex(ImportFailure,"StagedRevisionMismatch"):
             self.stage()
         self.assertLess(self.calls["upload"],228)
         self.assertNotIn("snapshotReadsSaved",self.work)
 
     def test_no_metadata_on_a_direct_observation_cannot_authorize_upload(self):
         self.omit.add(3)
-        with self.assertRaisesRegex(TrialError,"StagedRevisionMismatch"):
+        with self.assertRaisesRegex(ImportFailure,"StagedRevisionMismatch"):
             self.stage()
         self.assertLess(self.calls["upload"],228)
 
     def test_wrong_snapshot_length_after_controls_prevents_upload(self):
         self.size[3]=4
-        with self.assertRaisesRegex(TrialError,"StagedRevisionMismatch"):
+        with self.assertRaisesRegex(ImportFailure,"StagedRevisionMismatch"):
             self.stage()
         self.assertLess(self.calls["upload"],228)
 

@@ -4,7 +4,7 @@ from urllib.parse import unquote, urlsplit
 from uuid import UUID
 
 from source_inventory import GRAPH, segment
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 def validate_folder(key,drive,folder,item):
@@ -20,7 +20,7 @@ def validate_folder(key,drive,folder,item):
             or root.scheme!="https" or location.scheme!="https" or location.netloc!=root.netloc
             or location.query or location.fragment
             or unquote(location.path)!=unquote(root.path).rstrip("/")+"/"+name):
-        raise TrialError("StagedIdentityMismatch")
+        raise ImportFailure("StagedIdentityMismatch")
 
 
 def waiting_for_numbers(job,active):
@@ -294,8 +294,8 @@ class Admission:
                 or state.get("job")!=data["key"] or state.get("importid")
                 or any(state.get(field)!=job.state.get(field) for field in ("site","destdrive","destsite","submitter"))
                 or not bound(job,data,data["key"])):
-            raise TrialError("PackageIdentityMismatch")
-        owner=Trial(state,job.blobs,job.credential)
+            raise ImportFailure("PackageIdentityMismatch")
+        owner=DocumentImport(state,job.blobs,job.credential)
         owner.guard=job.guard
         return owner
 
@@ -349,7 +349,7 @@ class Admission:
                 protect,save=lock
                 current=store.read(blob)
                 if current["key"]!=peer["key"]:
-                    raise TrialError("PackageIdentityMismatch")
+                    raise ImportFailure("PackageIdentityMismatch")
                 if current["step"]!=peer["step"] or not staged_peer(current,ready=ready):
                     continue
                 work=current["local"]["package"]
@@ -358,7 +358,7 @@ class Admission:
                     continue
                 if (work["ids"]!=peer["local"]["package"]["ids"]
                         or set(work["ids"]).intersection(leader["local"]["outcomes"])):
-                    raise TrialError("PackageIdentityMismatch")
+                    raise ImportFailure("PackageIdentityMismatch")
                 owner=self.owner(current)
                 guard()
                 protect()
@@ -368,11 +368,11 @@ class Admission:
                 # the lower bound in the normal CAS before *either* upload.
                 drive=segment(job.state["destdrive"])
                 url=GRAPH+"/drives/"+drive+"/items/"+segment(folder["id"])
-                item=owner.request("resolve-trial-folder",url+"?$select=id,sharepointIds")
+                item=owner.request("resolve-staging-folder",url+"?$select=id,sharepointIds")
                 value=(item.get("sharepointIds") or {}).get("listItemId")
                 if (not folder["id"] or item.get("id")!=folder["id"] or not str(value).isascii()
                         or not str(value).isdigit() or len(str(value))>10 or not 0<int(value)<2147483647):
-                    raise TrialError("StagedIdentityMismatch")
+                    raise ImportFailure("StagedIdentityMismatch")
                 guard()
                 protect()
                 job.guard()
@@ -426,7 +426,7 @@ class Admission:
 
     def open(self,data,guard,progress=None):
         if data["step"]!="prepared":
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         if not self.batch and not data.get("reservedFor"):
             return True
         if self.blocked and not self.can_use_reserved(data):
@@ -437,7 +437,7 @@ class Admission:
         if not self.checked:
             job.destination_drive()
             if not job.settings()["EnableVersioning"]:
-                raise TrialError("VersioningDisabled")
+                raise ImportFailure("VersioningDisabled")
             # Prepare the ordinary parent before any new number range exists.
             if ((progress is not None or self.backlog is not None)
                     and self.blocked is False and not vars(job).get("defer_folders")
@@ -480,7 +480,7 @@ class Admission:
         if data.get("reservedFor"):
             folder=owner.staging_folder(job.state["destdrive"],create=False)
             if not folder.get("id") or folder["id"]!=data.get("reservedFolder"):
-                raise TrialError("StagedIdentityMismatch")
+                raise ImportFailure("StagedIdentityMismatch")
         else:
             owner.staging_folder(job.state["destdrive"])
         work["folderReady"]=True

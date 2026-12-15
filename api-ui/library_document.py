@@ -3,7 +3,7 @@ import time
 from uuid import UUID
 
 from azure.core.exceptions import ResourceModifiedError
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 from copy_timing import timed
 import job_gate
 import selection_scope
@@ -29,10 +29,10 @@ def advance(job, progress, outcome, initial, factory=None):
         state.update(fields, phase=phase)
         job.checkpoint(progress)
 
-    def trial():
+    def importer():
         if factory:
             return factory(state)
-        child = Trial(state, job.blobs, job.credential)
+        child = DocumentImport(state, job.blobs, job.credential)
         child.guard = getattr(job, "guard", None)
         child.timing = progress.get("sync",{}).get("solo")
         return child
@@ -47,10 +47,10 @@ def advance(job, progress, outcome, initial, factory=None):
             selection_scope.current_members(job,states)
             if factory and (state["job"]!=outcome["child"] or any(
                     state.get(k)!=initial.get(k) for k in (*selection_scope.MARKERS,"scopeitem","parent","versionmode"))):
-                raise TrialError("InvalidSelection")
+                raise ImportFailure("InvalidSelection")
         save("preparing")
         try:
-            trial().submit(save)
+            importer().submit(save)
         except ResourceModifiedError:
             raise
         except Exception:
@@ -60,8 +60,8 @@ def advance(job, progress, outcome, initial, factory=None):
             return state
     elif phase == "dispatching":
         try:
-            trial().read_back(save, recovering=True)
-        except TrialError as error:
+            importer().read_back(save, recovering=True)
+        except ImportFailure as error:
             if error.code in ("HTTP429", "HTTP503"):
                 raise
             checks = state.get("checks", 0) + 1
@@ -84,8 +84,8 @@ def advance(job, progress, outcome, initial, factory=None):
                     with timed(progress.get("sync",{}).get("timing" if factory else "solo"),"wait"):
                         time.sleep(delay)
             try:
-                trial().verify(save)
-            except TrialError as error:
+                importer().verify(save)
+            except ImportFailure as error:
                 if (gate := job_gate.of(job)) and gate.settling:
                     raise
                 if error.code in ("HTTP429", "HTTP503"):

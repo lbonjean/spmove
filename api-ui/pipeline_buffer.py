@@ -3,7 +3,7 @@ from copy import copy
 from hashlib import sha256
 import json
 from math import ceil
-from trial_import import TrialError
+from document_import import ImportFailure
 from time import time
 
 from copy_pressure import RECOVERY_SECONDS
@@ -426,16 +426,16 @@ def complete_results(job,outcomes):
     result=dict(outcomes)
     for fingerprint in {r["evidence"] for r in outcomes.values() if "evidence" in r}:
         if not isinstance(fingerprint,str) or len(fingerprint)!=64 or any(c not in "0123456789abcdef" for c in fingerprint):
-            raise TrialError("JobEvidenceChanged")
+            raise ImportFailure("JobEvidenceChanged")
         records=job.saved("sync/completed/"+fingerprint+".json")
         if digest(records)!=fingerprint:
-            raise TrialError("JobEvidenceChanged")
+            raise ImportFailure("JobEvidenceChanged")
         for key,value in records.items():
             if result.get(key)!=stub(value,fingerprint):
-                raise TrialError("JobEvidenceChanged")
+                raise ImportFailure("JobEvidenceChanged")
             result[key]=value
     if any("evidence" in r for r in result.values()):
-        raise TrialError("JobEvidenceChanged")
+        raise ImportFailure("JobEvidenceChanged")
     return result
 
 
@@ -475,7 +475,7 @@ def seal_creations(job,progress):
     if any(v.get("outcome")!="created" or v.get("previous") or v.get("import",{}).get("phase")!="verified"
            or v["import"].get("cleaned")!="yes" or type(v.get("written")) is not int or v["written"]<0
            for v in records.values()):
-        raise TrialError("JobEvidenceChanged")
+        raise ImportFailure("JobEvidenceChanged")
     page=cursor["page"]
     job.guard()
     job.report(f"sync/results/{page}.json",dict(outcomes=records,documents=rows,folders=[],removed=[],warnings={}))
@@ -732,7 +732,7 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             if stage != "readback":
                 check(job, force=True)
             if stage=="prepared" and current["key"]!=data["key"]:
-                raise TrialError("PackageIdentityMismatch")
+                raise ImportFailure("PackageIdentityMismatch")
             if stage=="readback":
                 if not readback_ready(current,now):
                     continue
@@ -748,7 +748,7 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             else:
                 work=current["local"]["package"]
                 if bool(work.get("parentPending"))!=bool(data["local"]["package"].get("parentPending")):
-                    raise TrialError("PackageIdentityMismatch")
+                    raise ImportFailure("PackageIdentityMismatch")
                 if work.get("parentPending"):
                     if (parent_progress is None or allocation.older or vars(job).get("defer_folders")
                             or vars(job).get("destination_paused") or job.state.get("limited")

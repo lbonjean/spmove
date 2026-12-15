@@ -1,8 +1,8 @@
-param trial string
+param resourceStem string
 param location string = resourceGroup().location
 
 resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
-  name: 'log-${trial}'
+  name: 'log-${resourceStem}'
   location: location
   properties: {
     sku: { name: 'PerGB2018' }
@@ -10,7 +10,7 @@ resource workspace 'Microsoft.OperationalInsights/workspaces@2023-09-01' = {
   }
 }
 resource insights 'Microsoft.Insights/components@2020-02-02' = {
-  name: 'appi-${trial}'
+  name: 'appi-${resourceStem}'
   location: location
   kind: 'web'
   properties: {

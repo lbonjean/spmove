@@ -83,7 +83,7 @@ class ManifestTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             package_manifests([first,(other,second[1],self.staged,users)])
 
-    def test_trial_changes_only_the_order_of_complete_file_and_item_pairs(self):
+    def test_legacy_order_changes_only_the_order_of_complete_file_and_item_pairs(self):
         from migration_manifest import package_manifests
         documents=[]
         for i in range(249):

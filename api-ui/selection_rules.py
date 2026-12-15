@@ -8,7 +8,7 @@ import graph_metadata
 from library_inventory import component
 from selection_browse import identity, item_kind
 from source_inventory import GRAPH, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 FIELDS = "id,name,file,folder,parentReference,remoteItem,deleted,eTag,size,root"
 CHOICE = {"drive", "id", "kind", "path", "ancestors", "include"}
@@ -71,7 +71,7 @@ class Rules:
             path = "/".join(entry["path"][:depth])
             location = (path, entry["kind"] if depth==len(entry["ancestors"]) else "folder")
             if self.locations.get(key, location) != location or self.paths.get(path.casefold(), key) != key:
-                raise TrialError("SelectionReviewRequired")
+                raise ImportFailure("SelectionReviewRequired")
             if remember:
                 self.locations[key], self.paths[path.casefold()] = location, key
 
@@ -86,7 +86,7 @@ class Rules:
         for expected in expected_rules:
             actual = source.resolve(expected["id"])
             if any(expected[k] != actual[k] for k in CHOICE - {"include"}):
-                raise TrialError("SelectionReviewRequired")
+                raise ImportFailure("SelectionReviewRequired")
 
 
 class Drive:
@@ -113,7 +113,7 @@ class Drive:
             if error.code not in (400,403,404):
                 raise
             error.close()
-            raise TrialError("SelectionReviewRequired") from None
+            raise ImportFailure("SelectionReviewRequired") from None
 
     def prime(self, keys) -> None:
         """Bound independent GETs to one wave at a time. Resolve parents serially
@@ -145,7 +145,7 @@ class Drive:
                 if item_kind(item, self.drive) != "folder":
                     raise PermissionError
             except (TypeError, KeyError, ValueError, PermissionError):
-                raise TrialError("SelectionReviewRequired") from None
+                raise ImportFailure("SelectionReviewRequired") from None
             self.root_id = key
             self.cache[key] = dict(drive=self.drive,id=key,kind="folder",ancestors=[],path=[],etag=item.get("eTag"))
         return self.cache[self.root_id]
@@ -162,7 +162,7 @@ class Drive:
                 entry["size"] = item.get("size")
             return entry
         except (AttributeError, TypeError, KeyError, ValueError, PermissionError):
-            raise TrialError("SelectionReviewRequired") from None
+            raise ImportFailure("SelectionReviewRequired") from None
 
     def resolve(self, key: str, visiting=frozenset()) -> dict:
         self.root()
@@ -178,4 +178,4 @@ class Drive:
                 self.cache[key] = self.child(parent, item)
             return self.cache[key]
         except (TypeError, ValueError, KeyError):
-            raise TrialError("SelectionReviewRequired") from None
+            raise ImportFailure("SelectionReviewRequired") from None

@@ -4,7 +4,7 @@ from uuid import uuid4,uuid5,UUID
 
 import staging_recheck
 import library_sync
-from trial_import import TrialError,Trial
+from document_import import ImportFailure,DocumentImport
 
 
 class RecheckTests(TestCase):
@@ -35,17 +35,17 @@ class RecheckTests(TestCase):
     def test_alias_readback_keeps_original_guid_and_rejects_another_child(self):
         from staging_names import alias
         self.intent["name"]=alias(str(uuid4()),"a.jpg")
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]):
             self.assertEqual(staging_recheck.inspect(self.job,self.row,self.record),"identity")
         self.job.request.assert_not_called()
         self.intent["name"]=alias(self.record["child"],"a.jpg")
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]):
             self.assertEqual(staging_recheck.inspect(self.job,self.row,self.record),"verified")
         self.assertIn(self.intent["name"],self.job.request.call_args.args[1])
         self.job.optional_item.assert_called_with("folder/a.jpg")
 
     def test_only_exact_verified_staged_identity_can_be_reconsidered(self):
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]),patch.object(Trial,"submit") as submit:
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]),patch.object(DocumentImport,"submit") as submit:
             staging_recheck.backfill(self.job,self.progress)
             staging_recheck.backfill(self.job,self.progress)
             submit.assert_not_called()
@@ -74,7 +74,7 @@ class RecheckTests(TestCase):
 
     def test_changing_etag_or_bad_hash_stays_failed(self):
         self.job.request.side_effect=[self.item,dict(self.item,eTag="new")]
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]*2):
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]*2):
             self.assertEqual(staging_recheck.inspect(self.job,self.row,self.record),"unstable")
             self.job.request.side_effect=None
             self.job.revalidate.return_value=False
@@ -86,8 +86,8 @@ class RecheckTests(TestCase):
         staging_recheck.backfill(self.job,self.progress)
         self.job.saved.assert_not_called()
         del self.progress["package"]
-        self.job.optional_item.side_effect=TrialError("HTTP429","120")
-        with self.assertRaisesRegex(TrialError,"HTTP429"):
+        self.job.optional_item.side_effect=ImportFailure("HTTP429","120")
+        with self.assertRaisesRegex(ImportFailure,"HTTP429"):
             staging_recheck.backfill(self.job,self.progress)
         self.assertNotIn("inspected",self.progress["sync"])
 
@@ -108,7 +108,7 @@ class RecheckTests(TestCase):
         self.record.update(outcome="conflicted",reason="DestinationChangedBeforePublish",publishing=True)
         self.record["import"].update(phase="verified")
         self.progress["sync"].update(conflicted=1,failed=0)
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]):
             self.assertTrue(staging_recheck.revisit(self.job,self.progress,0))
         save=Mock()
         library_sync.report(save,self.progress)
@@ -134,7 +134,7 @@ class RecheckTests(TestCase):
             self.assertEqual(self.record["retrying"],"failed")
             self.record["outcome"]="created"
         self.job.process_document.side_effect=publish
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]),patch.object(Trial,"submit") as submit:
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]),patch.object(DocumentImport,"submit") as submit:
             self.assertEqual(staging_recheck.recover_idle(self.job,self.progress),"file")
             self.assertIsNone(staging_recheck.recover_idle(self.job,self.progress))
             submit.assert_not_called()
@@ -145,7 +145,7 @@ class RecheckTests(TestCase):
     def test_idle_mismatch_keeps_normal_retry_and_does_not_repeat(self):
         self.prepare_idle()
         self.job.revalidate.return_value=False
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]*2):
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]*2):
             for _ in range(2):
                 staging_recheck.recover_idle(self.job,self.progress)
             self.job.revalidate.assert_called_once()
@@ -171,7 +171,7 @@ class RecheckTests(TestCase):
         state.pop("error")
         self.record["reason"]="ImportErrors"
         self.progress["outcomes"]["peer"]=dict(reason="ImportErrors",**{"import":dict(package="pkg")})
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]),patch.object(Trial,"submit") as submit:
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]),patch.object(DocumentImport,"submit") as submit:
             self.assertEqual(staging_recheck.recover_idle(self.job,self.progress),"file")
             submit.assert_not_called()
         self.job.revalidate.assert_called_once()
@@ -194,7 +194,7 @@ class RecheckTests(TestCase):
             self.assertFalse(staging_recheck.eligible(self.row,self.record))
         state["phase"]="failed"
         self.job.revalidate.return_value=False
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]):
             staging_recheck.recover_idle(self.job,self.progress)
         self.job.process_document.assert_not_called()
         self.assertEqual(self.record["outcome"],"failed")
@@ -205,5 +205,5 @@ class RecheckTests(TestCase):
         self.record["import"]["sampled"]=True
         self.progress["batch"]["documents"].insert(0,dict(self.row,id="earlier"))
         self.progress["outcomes"]["earlier"]=dict(self.record,**{"import":dict(self.record["import"],sampled=False)})
-        with patch.object(Trial,"saved",side_effect=[self.intent,self.inventory]):
+        with patch.object(DocumentImport,"saved",side_effect=[self.intent,self.inventory]):
             self.assertEqual(staging_recheck.recover_idle(self.job,self.progress),"file")

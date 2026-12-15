@@ -5,7 +5,7 @@ from uuid import UUID, uuid5
 from azure.core.exceptions import ResourceNotFoundError
 from source_inventory import GRAPH, segment
 import staging_names
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 def eligible(row, result):
@@ -43,7 +43,7 @@ def inspect(job, row, result, *, missing_only=False):
     if (live.get("id") != row["id"] or live.get("eTag") != row["etag"]
             or "file" not in live or live.get("remoteItem") is not None):
         return "changed"
-    child = Trial(state,job.blobs,job.credential)
+    child = DocumentImport(state,job.blobs,job.credential)
     intent = child.saved("intent.json")
     source = child.saved("inventory.json")
     name = row["path"].rsplit("/",1)[-1]
@@ -64,7 +64,7 @@ def inspect(job, row, result, *, missing_only=False):
         for missing_url in (url,job.site+"/_api/web/GetFileById('"+expected+"')?$select=UniqueId"):
             try:
                 job.request("missing-import",missing_url)
-            except TrialError as error:
+            except ImportFailure as error:
                 if error.code!="HTTP404":
                     raise
             else:
@@ -115,7 +115,7 @@ def revisit(job, progress, page=None):
                 raise
             error.close()
             check = "unavailable"
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code in ("HTTP429","HTTP503"):
                 raise
             check = "unavailable"
@@ -133,7 +133,7 @@ def revisit(job, progress, page=None):
         # publication intent only after both absence and content are rechecked.
         if prior:
             if cursor[old] <= 0:
-                raise TrialError("InvalidFailureCount")
+                raise ImportFailure("InvalidFailureCount")
             cursor[old] -= 1
             rows.insert(0,dict(row,priorpage=page))
             outcomes[key] = result

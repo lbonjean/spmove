@@ -16,7 +16,7 @@ import selection_scope as scope
 import job_control
 from test_library_copy import settings
 from test_selection_rules import choice
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class FeedTests(OperatorFixture):
@@ -195,7 +195,7 @@ class FeedTests(OperatorFixture):
         first = read(baseline,"members",saved["members"])["pages"][0]
         self.blobs.get_blob_client("jobs",baseline.job+"/scope/member-page/"+first+".json").data = None
         job = self.submit("changes")
-        with self.assertRaisesRegex(TrialError,"SelectionBaselineRequired"):
+        with self.assertRaisesRegex(ImportFailure,"SelectionBaselineRequired"):
             job.step(Mock())
         self.assertEqual(self.copies,[])
         self.assertFalse(self.reopen()["eligible"])
@@ -204,12 +204,12 @@ class FeedTests(OperatorFixture):
     def test_incomplete_or_looping_baseline_is_never_eligible(self):
         self.graph.pages[self.base] = self.delta(["doc","projects","other"])
         job = self.submit()
-        with self.assertRaisesRegex(TrialError,"SelectionBaselineRequired"):
+        with self.assertRaisesRegex(ImportFailure,"SelectionBaselineRequired"):
             job.step(Mock())
         self.assertFalse(self.reopen()["eligible"])
         self.graph.pages[self.base] = self.delta(["other"],self.next,following=True)
         self.graph.pages[self.next] = self.delta(["other"],self.next,following=True)
-        with self.assertRaisesRegex(TrialError,"IncompleteDelta"):
+        with self.assertRaisesRegex(ImportFailure,"IncompleteDelta"):
             job.step(Mock())
         self.assertFalse(self.reopen()["eligible"])
         self.assertEqual(self.copies,[])
@@ -242,7 +242,7 @@ class FeedTests(OperatorFixture):
                      self.delta([],self.point.replace("/src/","/other/")),
                      self.delta([],self.base+"(token='valid')/children?page=2")):
             self.graph.pages[self.latest] = data
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 job.step(Mock())
         self.assertFalse(self.reopen()["eligible"])
         self.assertEqual(self.copies,[])
@@ -284,7 +284,7 @@ class FeedTests(OperatorFixture):
             self.graph.pages[self.point] = self.delta([first],self.next,following=True)
             self.graph.pages[self.next] = self.delta([last])
             job = self.submit("changes")
-            with self.subTest(first=first),self.assertRaisesRegex(TrialError,"SelectionReviewRequired"):
+            with self.subTest(first=first),self.assertRaisesRegex(ImportFailure,"SelectionReviewRequired"):
                 job.step(Mock())
             self.assertEqual(self.checkpoint(baseline),saved)
             release_destination(job.blobs,job.state)
@@ -341,11 +341,11 @@ class FeedTests(OperatorFixture):
         before = self.checkpoint(baseline)
         job = self.submit("changes")
         with patch.dict(self.graph.items["archive"],name="Moved"):
-            with self.assertRaisesRegex(TrialError,"SelectionReviewRequired"):
+            with self.assertRaisesRegex(ImportFailure,"SelectionReviewRequired"):
                 job.step(Mock())
         self.graph.items["orphan"] = item("orphan","missing")
         self.graph.pages[self.point] = self.delta(["orphan"])
-        with self.assertRaisesRegex(TrialError,"SelectionReviewRequired"):
+        with self.assertRaisesRegex(ImportFailure,"SelectionReviewRequired"):
             job.step(Mock())
         self.assertEqual(self.copies,[])
         self.assertEqual(before,self.checkpoint(baseline))
@@ -407,7 +407,7 @@ class FeedTests(OperatorFixture):
         state = read(job,"cursor",cursor["end"])
         first = read(job,"members",state["members"])["pages"][0]
         self.blobs.get_blob_client("jobs",job.job+"/scope/member-page/"+first+".json").data = b"[]"
-        with self.assertRaisesRegex(TrialError,"SelectionBaselineRequired"):
+        with self.assertRaisesRegex(ImportFailure,"SelectionBaselineRequired"):
             sync.promote(job,cursor)
         self.assertEqual(self.checkpoint(baseline),saved)
 
@@ -457,14 +457,14 @@ class FeedTests(OperatorFixture):
         cursor = job.progress()["sync"]
         blob = profiles.checkpoint_blob(job.blobs,job.state,job.scope_profile,"current")
         with patch.object(blob,"upload_blob",side_effect=ResourceModifiedError("race")) as upload:
-            with self.assertRaisesRegex(TrialError,"DeltaCheckpointChanged"):
+            with self.assertRaisesRegex(ImportFailure,"DeltaCheckpointChanged"):
                 sync.promote(job,cursor)
             self.assertEqual(upload.call_args.kwargs["etag"],blob.etag)
             self.assertEqual(upload.call_args.kwargs["match_condition"],MatchConditions.IfNotModified)
         self.assertEqual(self.checkpoint(baseline),saved)
         other = dict(saved,link=self.base+"?token=concurrent")
         profiles.write(blob,other,blob.etag,"DeltaCheckpointChanged")
-        with self.assertRaisesRegex(TrialError,"DeltaCheckpointChanged"):
+        with self.assertRaisesRegex(ImportFailure,"DeltaCheckpointChanged"):
             sync.promote(job,cursor)
         self.assertEqual(self.checkpoint(baseline),other)
 

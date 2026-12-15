@@ -13,7 +13,7 @@ import pipeline_steps
 import pipeline_worker
 import test_mail_observations
 from library_package import Package
-from trial_import import Trial, TrialError, verify_before_dispatch
+from document_import import DocumentImport, ImportFailure, verify_before_dispatch
 
 
 class FirstDownloadTests(TestCase):
@@ -27,13 +27,13 @@ class FirstDownloadTests(TestCase):
         self.data = self.assignment()
         self.saves = []
         self.probes = []
-        original = Trial.saved
+        original = DocumentImport.saved
 
         def observe(child, name):
             if name == "inventory.json":
                 self.probes.append(child.state["sourceitem"])
             return original(child, name)
-        self.enterContext(patch.object(Trial, "saved", observe))
+        self.enterContext(patch.object(DocumentImport, "saved", observe))
 
     def assignment(self, count=249):
         progress = self.fixture.package(228, count).progress
@@ -77,7 +77,7 @@ class FirstDownloadTests(TestCase):
         self.data, = self.saves
         self.probes.clear()
         self.fixture.bodies.clear()
-        with patch.object(Trial, "stage_private") as stage:
+        with patch.object(DocumentImport, "stage_private") as stage:
             work = self.run_download()
         self.assertNotIn("inventoryProbesAvoided", work)
         self.assertEqual(stage.call_count, 249)
@@ -89,7 +89,7 @@ class FirstDownloadTests(TestCase):
         blob = self.fixture.blobs.get_blob_client("jobs", key + "/inventory.json")
         before = b'{"itemId":"another"}'
         blob.upload_blob(before)
-        with self.assertRaises(TrialError) as error:
+        with self.assertRaises(ImportFailure) as error:
             self.run_download()
         self.assertEqual(error.exception.code, "JobEvidenceChanged")
         self.assertEqual(blob.data, before)
@@ -165,7 +165,7 @@ class FirstDownloadTests(TestCase):
                          revisions=[dict(label="1.0", bytes=3, trustImport=True)])
         self.fixture.blobs.get_blob_client("jobs", peer["child"] + "/inventory.json").upload_blob(
             json.dumps(inventory).encode())
-        with patch.object(Trial, "stage_private"):
+        with patch.object(DocumentImport, "stage_private"):
             work = self.run_download()
         self.assertIn("240", self.probes)
         self.assertEqual(len(self.probes), 4)

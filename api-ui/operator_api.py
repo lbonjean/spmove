@@ -23,7 +23,7 @@ import selection_scope
 import selection_profiles
 from selection_rules import Drive
 from source_inventory import GRAPH, SourceGraph, segment
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 from library_inventory import options
 from library_job import LibraryJob, claim_destination
 from azure.core import MatchConditions
@@ -84,12 +84,12 @@ def library_counts(source, site, drive):
 
 
 class DestinationGraph:
-    def __init__(self, trial):
-        self.trial = trial
+    def __init__(self, importer):
+        self.importer = importer
 
     def collection(self, url):
         while url:
-            page = self.trial.request("destination-libraries", url)
+            page = self.importer.request("destination-libraries", url)
             yield from page["value"]
             url = page.get("@odata.nextLink")
 
@@ -111,19 +111,19 @@ def confirm_library(blobs, credential, account, policy, data):
         selective = selection_scope.selected(state)
         if (("scopeformat" in data)!=selective or selective and
                 (data["scopeformat"]!="1" or not selection_scope.capability(policy))):
-            raise TrialError("UnsupportedSelection")
-        trial = LibraryJob(state, blobs, credential)
-        selection = trial.saved("selection.json")
+            raise ImportFailure("UnsupportedSelection")
+        importer = LibraryJob(state, blobs, credential)
+        selection = importer.saved("selection.json")
         delegated_source, delegated_destination, sites = verified_sites(blobs, account, policy, selection)
         if [site["id"] for site in sites] != [state["sourcesite"], state["destsite"]]:
             raise PermissionError
         if selective:
-            for side, index, delegated, runtime in (("source",0,delegated_source,trial.source()),
-                                                    ("destination",1,delegated_destination,DestinationGraph(trial))):
+            for side, index, delegated, runtime in (("source",0,delegated_source,importer.source()),
+                                                    ("destination",1,delegated_destination,DestinationGraph(importer))):
                 drive = state["sourcedrive" if side=="source" else "destdrive"]
                 for graph in (delegated,runtime):
                     selected(libraries(graph,sites[index]["id"]),sites[index]["webUrl"],selection[side],drive)
-            rules = selection_scope.load(trial, verify=True)
+            rules = selection_scope.load(importer, verify=True)
             rules.verify(Drive(rules.drive,lambda url:delegated_source.request("selection",url)))
         if not all(row["ready"] for row in grant_plans(delegated_source, delegated_destination, sites)):
             raise ValueError("Controleer eerst de sitetoegang.")
@@ -147,15 +147,15 @@ def confirm_library(blobs, credential, account, policy, data):
                 state["confirmedmode"] = mode
         if state.get("compatible") != "yes":
             raise ValueError("De doelbibliotheek kan de geselecteerde versies niet bewaren.")
-        frozen = trial.saved("library-inventory.json")
-        selection_scope.inventory(trial,frozen)
+        frozen = importer.saved("library-inventory.json")
+        selection_scope.inventory(importer,frozen)
         if mode == "current" and "currentbytes" in state:
             expected = (frozen["currentbytes"] if "pageSize" in frozen else
                         sum(row["versions"][0]["bytes"] for row in frozen["documents"]))
             if str(expected) != state["selectedbytes"]:
                 raise ValueError("Onvolledige selectie.")
         from library_batches import accepts
-        if not accepts(frozen, trial.settings(), state["versionmode"]):
+        if not accepts(frozen, importer.settings(), state["versionmode"]):
             raise ValueError("De versie-instellingen zijn gewijzigd. Maak een nieuwe preview.")
         job_control.confirm(blobs, state)
         claim_destination(blobs, state)
@@ -231,10 +231,10 @@ def operator_route(req: func.HttpRequest):
             if "scope" in data:
                 if (action not in ("preview","sync") or not capability
                         or action=="sync" and capability=="preview"):
-                    raise TrialError("UnsupportedSelection")
+                    raise ImportFailure("UnsupportedSelection")
                 scope = data.pop("scope")
                 if not isinstance(scope,dict):
-                    raise TrialError("InvalidSelection")
+                    raise ImportFailure("InvalidSelection")
             if action in ("stop", "archive", "cancel", "pause", "resume"):
                 return manage_job(blobs, account, policy, action, data)
             if action in ("continue", "limits", "file-log", "confirm"):
@@ -250,7 +250,7 @@ def operator_route(req: func.HttpRequest):
                     result = package_continuation.continue_remaining(blobs,credential,account,data)
                     job_overview.refresh_job(blobs, state["job"])
                     return response(result, 202)
-                except (TrialError,ResourceModifiedError,ResourceNotFoundError,ValueError,KeyError):
+                except (ImportFailure,ResourceModifiedError,ResourceNotFoundError,ValueError,KeyError):
                     return response({"message":"De pakketstatus kon niet veilig worden bevestigd. Vernieuw de opdracht."},409)
             if action == "limits":
                 try:
@@ -290,7 +290,7 @@ def operator_route(req: func.HttpRequest):
                     raise ValueError("Bron- en doelbibliotheek moeten verschillen.")
             rules = selection_scope.parse(scope,data["sourcedrive"],profiles=capability=="profiles") if scope is not None else None
             if rules and data.get("sync")=="changes" and "profile" not in scope:
-                raise TrialError("SelectionBaselineRequired")
+                raise ImportFailure("SelectionBaselineRequired")
             delegated_source, delegated_destination, sites = verified_sites(blobs, account, policy, data)
             source_site, destination_site = sites
             if action == "grants":
@@ -311,7 +311,7 @@ def operator_route(req: func.HttpRequest):
                      "sourceclient":os.environ["SOURCE_CLIENT_ID"], "destclient":os.environ["AZURE_CLIENT_ID"],
                      "job": str(uuid4()), "upn": account["upn"],
                      "submitter": account["id"], "instance":account["instance"], "phase": "requested"}
-            trial = Trial(state, blobs, credential)
+            importer = DocumentImport(state, blobs, credential)
             # Delegated ownership does not prove either unattended identity can read the selected library.
             try:
                 source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
@@ -325,8 +325,8 @@ def operator_route(req: func.HttpRequest):
                 error.site, error.principal = source_site["webUrl"], state["sourceclient"]
                 raise error from None
             try:
-                selected(libraries(DestinationGraph(trial), destination_site["id"]), destination_site["webUrl"], data["destination"], data["destdrive"])
-            except TrialError as cause:
+                selected(libraries(DestinationGraph(importer), destination_site["id"]), destination_site["webUrl"], data["destination"], data["destdrive"])
+            except ImportFailure as cause:
                 error = AccessError("destination", "runtime-read", cause.code)
                 error.site, error.principal = destination_site["webUrl"], state["destclient"]
                 raise error from None
@@ -355,7 +355,7 @@ def operator_route(req: func.HttpRequest):
                         raise ValueError("De doelbibliotheek moet versiebeheer en volledige toegang toestaan.")
                 if rules:
                     state.update(selection_scope.freeze(LibraryJob(state,blobs,credential),rules,profile))
-                trial.report("selection.json", {key:data[key] for key in ("source", "destination")})
+                importer.report("selection.json", {key:data[key] for key in ("source", "destination")})
                 if action == "sync":
                     if limits is not None:
                         transfer_limits.save(blobs,state["job"],limits)
@@ -371,9 +371,9 @@ def operator_route(req: func.HttpRequest):
             if "file" not in item:
                 raise ValueError("De bron moet een bestand zijn.")
             versions = list(source.collection(GRAPH + "/drives/" + segment(data["sourcedrive"]) + "/items/" + segment(item["id"]) + "/versions?$select=id"))
-            listing = trial.request("destination-list", GRAPH + "/drives/" + segment(data["destdrive"]) + "/list?$select=id")
-            api = trial.site + "/_api/web"
-            settings = trial.request("destination-versioning", api + "/lists(guid'" + str(UUID(listing["id"])) + "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit,EffectiveBasePermissions")
+            listing = importer.request("destination-list", GRAPH + "/drives/" + segment(data["destdrive"]) + "/list?$select=id")
+            api = importer.site + "/_api/web"
+            settings = importer.request("destination-versioning", api + "/lists(guid'" + str(UUID(listing["id"])) + "')?$select=EnableVersioning,EnableMinorVersions,MajorVersionLimit,EffectiveBasePermissions")
             perm = settings["EffectiveBasePermissions"]
             if not int(perm["Low"]) & (1 << 30):
                 raise PermissionError
@@ -381,10 +381,10 @@ def operator_route(req: func.HttpRequest):
                     or (any(not v["id"].endswith(".0") for v in versions) and not settings["EnableMinorVersions"])):
                 raise ValueError("De doelbibliotheek kan deze versiegeschiedenis niet bewaren.")
             login = "i:0#.f|membership|" + account["upn"]
-            user = trial.request("resolve-submitter", api + "/ensureuser", {"logonName":login})
+            user = importer.request("resolve-submitter", api + "/ensureuser", {"logonName":login})
             if user["LoginName"].casefold() != login.casefold():
                 raise PermissionError
-            trial.package_user(user, account["id"])
+            importer.package_user(user, account["id"])
             state.update({k:data[k] for k in ("sourcedrive","destdrive")}, file=quote(item["name"], safe=""), sourceitem=item["id"], encodedfile="yes")
             for name, drive, choices in (("sourcename","sourcedrive",source_libs), ("destname","destdrive",dest_libs)):
                 label = next((row.get("name") for row in choices if row["id"] == data[drive]), None)
@@ -421,7 +421,7 @@ def operator_route(req: func.HttpRequest):
         return response({"message":"De configuratie of koppeling ontbreekt."}, 503)
     except AzureError:
         return response({"message":"De opslag is tijdelijk niet beschikbaar. Vernieuw het overzicht."}, 503)
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code=="ProfileUnavailable":
             return response({"message":"Dit profiel is niet beschikbaar voor deze bibliotheken."},404)
         if error.code=="ProfileChanged":

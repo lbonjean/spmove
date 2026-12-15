@@ -8,7 +8,7 @@ from source_inventory import utc_instant
 
 
 def file_manifests(target, inventory, staged, resolutions, mode="history"):
-    """Use a stable file ID and an existing trial folder from the import intent."""
+    """Use a stable file ID and an existing staging folder from the import intent."""
     return package_manifests([(target, inventory, staged, resolutions)], mode)
 
 
@@ -93,7 +93,7 @@ def _append_document(objects, entries, references, target, inventory, staged, re
     name = target["name"]
     if (folder.is_absolute() or ".." in folder.parts or not name or name in (".", "..")
             or "/" in name or "\\" in name):
-        raise ValueError("Invalid trial destination path")
+        raise ValueError("Invalid staging destination path")
     web, library, parent, file_id = (str(UUID(target[key])) for key in
                                       ("webId", "listId", "folderId", "fileId"))
     item_number = str(int(target["itemNumber"]))

@@ -9,7 +9,7 @@ from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, Re
 from selection_browse import identity
 from selection_rules import Drive, Rules, digest
 import selection_scope as scope
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 ACTIONS = ("profiles","profile","save-profile")
@@ -53,7 +53,7 @@ def download(blob):
     try:
         return json.loads(result.readall()),result.properties.etag
     except (ValueError,TypeError):
-        raise TrialError("InvalidSelection") from None
+        raise ImportFailure("InvalidSelection") from None
 
 
 def write(blob, value, etag, conflict: str) -> None:
@@ -61,7 +61,7 @@ def write(blob, value, etag, conflict: str) -> None:
     try:
         blob.upload_blob(json.dumps(value,separators=(",",":")).encode(),**options)
     except (ResourceModifiedError,ResourceExistsError):
-        raise TrialError(conflict) from None
+        raise ImportFailure(conflict) from None
 
 
 def catalog(blobs, state):
@@ -72,18 +72,18 @@ def catalog(blobs, state):
         data = dict(format=1,pair=owner,profiles={})
     if (not isinstance(data,dict) or set(data)!={"format","pair","profiles"} or type(data["format"]) is not int
             or data["format"]!=1 or data["pair"]!=owner or not isinstance(data["profiles"],dict)):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     for key,record in data["profiles"].items():
         if (not uuid(key) or not isinstance(record,dict) or set(record)!={"name","edit","revision","digest"}
                 or not named(record["name"]) or not uuid(record["edit"]) or not hashed(record["digest"])
                 or type(record["revision"]) is not int or record["revision"]<1):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
     return blob,data,etag
 
 
 def record_for(data: dict, key: str) -> dict:
     if not uuid(key) or key not in data["profiles"]:
-        raise TrialError("ProfileUnavailable")
+        raise ImportFailure("ProfileUnavailable")
     return data["profiles"][key]
 
 
@@ -96,16 +96,16 @@ def authorize(blobs, state, rules: Rules, request: dict) -> tuple[dict,str]:
     changes = state.get("sync")=="changes"
     if (not isinstance(request,dict) or set(request)!=({"id","revision","mode"} if changes else {"id","revision"})
             or type(request["revision"]) is not int or changes and request["mode"] not in POLICIES):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     _,data,_ = catalog(blobs,state)
     key = request["id"]
     record = record_for(data,key)
     if record["revision"]!=request["revision"] or digest(rules.rules)!=record["digest"]:
-        raise TrialError("ProfileChanged")
+        raise ImportFailure("ProfileChanged")
     ref = reference(key,record)
     mode = request["mode"] if changes else state["versionmode"]
     if changes and not eligible(blobs,state,ref,mode):
-        raise TrialError("SelectionBaselineRequired")
+        raise ImportFailure("SelectionBaselineRequired")
     return ref,mode
 
 
@@ -124,10 +124,10 @@ def handle(action: str, blobs, state: dict, source, data: dict) -> dict:
         record = record_for(index,key)
         choices,_ = download(blobs.get_blob_client("jobs",path+record["digest"]+".json"))
         if digest(choices)!=record["digest"]:
-            raise TrialError("SelectionUnavailable")
+            raise ImportFailure("SelectionUnavailable")
         rules = Rules(drive,choices)
         if rules.rules!=choices:
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         rules.verify(reader)
     else:
         rules = scope.parse(data["scope"],drive)
@@ -139,7 +139,7 @@ def handle(action: str, blobs, state: dict, source, data: dict) -> dict:
             key = data["id"]
             original = record_for(index,key)
             if data.get("edit")!=original["edit"]:
-                raise TrialError("ProfileChanged")
+                raise ImportFailure("ProfileChanged")
             revision = original["revision"] + int(signature!=original["digest"])
         else:
             key,revision = str(uuid4()),1
@@ -150,7 +150,7 @@ def handle(action: str, blobs, state: dict, source, data: dict) -> dict:
             evidence.upload_blob(json.dumps(rules.rules).encode(),overwrite=False)
         except ResourceExistsError:
             if download(evidence)[0]!=rules.rules:
-                raise TrialError("InvalidSelection") from None
+                raise ImportFailure("InvalidSelection") from None
         record = dict(name=name,edit=str(uuid4()),revision=revision,digest=signature)
         records[key] = record
         write(blob,index,etag,"ProfileChanged")
@@ -161,7 +161,7 @@ def handle(action: str, blobs, state: dict, source, data: dict) -> dict:
 
 def checkpoint_binding(state, profile, mode):
     if mode not in POLICIES or not profile:
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     return dict(pair=scope.pair(state),profile=profile,mode=mode)
 
 
@@ -181,15 +181,15 @@ def checkpoint(blobs, state, profile, mode):
             or type(record["format"]) is not int or record["format"]!=1
             or record["binding"]!=checkpoint_binding(state,profile,mode) or not uuid(record["job"])
             or any(not hashed(record[k]) for k in ("scopedigest","members"))):
-        raise TrialError("SelectionBaselineRequired")
+        raise ImportFailure("SelectionBaselineRequired")
     from selection_feed import checked_link
     checked_link(state["sourcedrive"],record["link"])
     if download(expiry(blobs,record))[1] is not None:
-        raise TrialError("SelectionBaselineRequired")
+        raise ImportFailure("SelectionBaselineRequired")
     path = record["job"]+"/scope/members/"+record["members"]+".json"
     manifest,_ = download(blobs.get_blob_client("jobs",path))
     if not isinstance(manifest,dict) or digest([record["scopedigest"],"members",manifest])!=record["members"]:
-        raise TrialError("SelectionBaselineRequired")
+        raise ImportFailure("SelectionBaselineRequired")
     return record,etag
 
 
@@ -197,5 +197,5 @@ def eligible(blobs, state, profile, mode) -> bool:
     try:
         checkpoint(blobs,state,profile,mode)
         return True
-    except TrialError:
+    except ImportFailure:
         return False

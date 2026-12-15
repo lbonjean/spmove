@@ -2,7 +2,7 @@
 import urllib.error
 from source_inventory import GRAPH, segment
 from library_inventory import pages
-from trial_import import TrialError
+from document_import import ImportFailure
 
 TYPES = ("text", "number", "currency", "boolean", "dateTime", "choice")
 
@@ -29,7 +29,7 @@ def schema(graph, site, drive):
         if error.code not in (400,403,404):
             raise
         error.close()
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code not in ("HTTP400","HTTP403","HTTP404"):
             raise
     return columns
@@ -39,7 +39,7 @@ def snapshot(graph, drive, folder, columns, warnings):
     url = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(folder["id"]) + "/listItem/fields"
     try:
         fields = graph.metadata(url)
-    except (urllib.error.URLError, TrialError, ValueError):
+    except (urllib.error.URLError, ImportFailure, ValueError):
         warning(warnings, folder["path"], "*", "read", "FolderFieldsUnavailable")
         return {}
     # Hidden folder color is not reliably returned with the default field set.
@@ -48,7 +48,7 @@ def snapshot(graph, drive, folder, columns, warnings):
         if "_ColorHex" not in color:
             raise ValueError
         fields["_ColorHex"] = color["_ColorHex"]
-    except (urllib.error.URLError, TrialError, ValueError):
+    except (urllib.error.URLError, ImportFailure, ValueError):
         warning(warnings, folder["path"], "_ColorHex", "read", "FolderColorUnavailable")
     values = {}
     for name, value in fields.items():
@@ -72,7 +72,7 @@ def snapshot(graph, drive, folder, columns, warnings):
     return values
 
 
-def apply(trial, drive, folder, target, columns, warnings):
+def apply(importer, drive, folder, target, columns, warnings):
     url = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(target["id"]) + "/listItem"
     item = None
     for name, attribute in folder.get("attributes", {}).items():
@@ -86,12 +86,12 @@ def apply(trial, drive, folder, target, columns, warnings):
             continue
         try:
             if item is None:
-                item = trial.request("folder-field-read", url + "?$expand=fields")
+                item = importer.request("folder-field-read", url + "?$expand=fields")
             fields = item.get("fields", {})
             if name not in fields:
-                fields = trial.request("folder-field-value", url + "/fields?$select=" + segment(name))
+                fields = importer.request("folder-field-value", url + "/fields?$select=" + segment(name))
             if name not in fields:
-                raise TrialError("FolderFieldValueUnavailable")
+                raise ImportFailure("FolderFieldValueUnavailable")
             if fields[name] == attribute["value"]:
                 continue
             if not target["created"] or (name=="_ColorHex" and fields[name] not in (None,"")):
@@ -99,11 +99,11 @@ def apply(trial, drive, folder, target, columns, warnings):
                 continue
             etag = item.get("eTag") or item.get("@odata.etag")
             if not etag:
-                raise TrialError("FolderETagUnavailable")
+                raise ImportFailure("FolderETagUnavailable")
             item = None  # The next field must use a fresh ETag after a write attempt.
-            trial.request("folder-field-write", url + "/fields", {name:attribute["value"]}, method="PATCH", etag=etag)
-            found = trial.request("folder-field-readback", url + "/fields?$select=" + segment(name))
+            importer.request("folder-field-write", url + "/fields", {name:attribute["value"]}, method="PATCH", etag=etag)
+            found = importer.request("folder-field-readback", url + "/fields?$select=" + segment(name))
             if name not in found or found[name] != attribute["value"]:
-                raise TrialError("FolderFieldVerificationMismatch")
-        except TrialError as error:
+                raise ImportFailure("FolderFieldVerificationMismatch")
+        except ImportFailure as error:
             warning(warnings, folder["path"], name, "write-or-verify", error.code)

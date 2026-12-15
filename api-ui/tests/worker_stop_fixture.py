@@ -15,7 +15,7 @@ import pipeline_parent
 import pipeline_steps
 import pipeline_store as store
 import pipeline_worker
-from trial_import import Trial
+from document_import import DocumentImport
 
 
 DELTA = "https://graph.microsoft.com/v1.0/drives/source/root/delta"
@@ -122,19 +122,19 @@ class WorkerStopFixture(TestCase):
         if send:
             self.http.open.side_effect = lambda *args, **kwargs: send() or response
 
-        def submit(trial, save):
-            trial.http = self.http
+        def submit(importer, save):
+            importer.http = self.http
 
             def persist(phase, **changes):
                 save(phase, **changes)
                 if phase == "dispatching" and before:
                     before()
 
-            trial.request("create-migration-job", trial.site + "/_api/site/CreateMigrationJobEncrypted",
+            importer.request("create-migration-job", importer.site + "/_api/site/CreateMigrationJobEncrypted",
                           {"gWebId": "fixture"}, dispatch=persist)
             save("submitted", importid=self.import_id)
 
-        return patch.object(Trial, "submit", submit)
+        return patch.object(DocumentImport, "submit", submit)
 
     def update_stage(self, n=0, **changes):
         blob = self.packages[n]
@@ -163,7 +163,7 @@ class WorkerStopFixture(TestCase):
         data = self.update_stage(n, due=0)
         imported = data["local"]["package"]["import"]["importid"]
         reply = dict(Logs=[dict(Event=event, JobId=imported, **fields)], NextToken="87")
-        with patch.object(Trial, "request", return_value=reply) as request:
+        with patch.object(DocumentImport, "request", return_value=reply) as request:
             self.deliver("status", n)
             self.deliver("status", n)
         request.assert_called_once()
@@ -175,7 +175,7 @@ class WorkerStopFixture(TestCase):
         package = store.read(self.packages[n])
         item = package["local"]["outcomes"][str(n)]
         wanted = str(uuid4())
-        child = Trial(item["import"], self.blobs, self.credential)
+        child = DocumentImport(item["import"], self.blobs, self.credential)
         child.report("intent.json", dict(name="staged", folderId="folder", target=dict(fileId=wanted)))
         staged = dict(id="original", eTag="verified-etag", cTag="content", size=3, file={},
                       sharepointIds=dict(listItemUniqueId=wanted))
@@ -184,9 +184,9 @@ class WorkerStopFixture(TestCase):
             None, target, target]
         mutations = []
 
-        def verify(trial, save, recovering=False):
+        def verify(importer, save, recovering=False):
             self.assertFalse(recovering)
-            for result in trial.progress["outcomes"].values():
+            for result in importer.progress["outcomes"].values():
                 result["import"].update(phase="verified", destinationetag="verified-etag", cleaned="yes")
             save("verified")
 

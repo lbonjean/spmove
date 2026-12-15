@@ -11,7 +11,7 @@ import library_sync as sync
 import pipeline_steps
 import pipeline_store as store
 from test_library_copy import settings
-from trial_import import Trial
+from document_import import DocumentImport
 from worker_stop_fixture import DELTA, WorkerStopFixture
 
 
@@ -206,8 +206,8 @@ class WorkerPauseTests(WorkerStopFixture):
 
         def coordinate():
             with patch.object(LibraryJob, "settings", return_value=settings()), \
-                    patch.object(LibraryJob, "source") as source, patch.object(Trial, "request") as service, \
-                    patch.object(Trial, "submit") as submit:
+                    patch.object(LibraryJob, "source") as source, patch.object(DocumentImport, "request") as service, \
+                    patch.object(DocumentImport, "submit") as submit:
                 self.run_parent()
                 source.assert_not_called()
                 service.assert_not_called()
@@ -302,7 +302,7 @@ class WorkerPauseTests(WorkerStopFixture):
         self.legacy_child("requested")
         self.decide()
         self.assertEqual(self.document.metadata["phase"], "control-v1/requested")
-        with patch.object(Trial, "submit") as submit:
+        with patch.object(DocumentImport, "submit") as submit:
             for _ in range(2):
                 self.assertFalse(job_worker.should_dispatch(self.blobs, self.document.metadata))
                 job_worker.run_job(self.child)

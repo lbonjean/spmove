@@ -6,7 +6,7 @@ from uuid import UUID
 
 import pipeline_store as store
 from source_inventory import GRAPH, segment, revision_author, utc_instant
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def stop(job):
@@ -35,7 +35,7 @@ def review_recovery(job,progress):
     draws=[(key,v) for key,v in results.items() if v.get("import",{}).get("sampled")]
     if (marker.readall()!=b"{}" or progress["sync"].get("sampledstopped")!="yes"
             or progress["sync"].get("sampled",0) or len(draws)!=1):
-        raise TrialError("AmbiguousSampleStop")
+        raise ImportFailure("AmbiguousSampleStop")
     key,result=draws[0]
     state=result["import"]
     group=str(UUID(state["package"]))
@@ -53,7 +53,7 @@ def review_recovery(job,progress):
                    or results[k]["import"].get("package")!=group
                    or results[k]["import"]["job"]!=work["outcomes"][k]["import"]["job"]
                    or (k!=key and work["outcomes"][k]["import"]["phase"]!="verified") for k in ids)):
-        raise TrialError("IncompleteSampleProof")
+        raise ImportFailure("IncompleteSampleProof")
     review=dict(job=job.job,etag=marker.properties.etag,verified=True,package=group,child=state["job"])
     store.shared(job,"sample-review").upload_blob(json.dumps(review).encode(),overwrite=False)
 
@@ -131,7 +131,7 @@ def metadata(child, intent, item, source, resolved):
                 or observed["utc"]!=expected["utc"]):
             return None
         return observed
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code not in ("HTTP400","HTTP404"):
             raise
     except (ValueError,TypeError,KeyError):

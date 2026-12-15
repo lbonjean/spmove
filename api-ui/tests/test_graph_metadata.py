@@ -132,10 +132,10 @@ class DestinationTests(unittest.TestCase):
     def test_scoped_destination_reads_reuse_after_absence_and_honor_throttle(self, connect):
         from graph_metadata import DestinationReads
         from copy_pressure import Pressure
-        from trial_import import Trial, TrialError
+        from document_import import DocumentImport, ImportFailure
         from unittest.mock import Mock
         from uuid import uuid4
-        worker=Trial(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test"),None,Mock())
+        worker=DocumentImport(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test"),None,Mock())
         worker.guard=Mock()
         pressure=worker.guard.pressure=Pressure()
         reads=pressure.destination_reads=DestinationReads()
@@ -150,7 +150,7 @@ class DestinationTests(unittest.TestCase):
             reads.get("https://example.org/drives/b","fixture",pressure)
         connect.assert_not_called()
         response.status=404
-        with self.assertRaises(TrialError) as err:
+        with self.assertRaises(ImportFailure) as err:
             worker.request("destination-path",url)
         self.assertEqual(err.exception.code,"HTTP404")
         response.status=200
@@ -162,7 +162,7 @@ class DestinationTests(unittest.TestCase):
         worker.request("destination-item",url,{"name":"new"},method="PATCH",etag="original")
         worker.http.open.assert_called_once()
         response.status=429
-        with self.assertRaises(TrialError) as err:
+        with self.assertRaises(ImportFailure) as err:
             worker.request("sample-versions",url)
         self.assertEqual(err.exception.retry_after,"42")
         self.assertEqual(pressure.signals,{"destination-info-429":1})
@@ -231,7 +231,7 @@ class DestinationTests(unittest.TestCase):
         left.close.assert_called_once()
         right.close.assert_called_once()
 
-    @patch("trial_import.Trial.request")
+    @patch("document_import.DocumentImport.request")
     def test_publication_timing_keeps_only_fixed_operation_categories(self,request):
         from library_job import LibraryJob
         worker=LibraryJob.__new__(LibraryJob)

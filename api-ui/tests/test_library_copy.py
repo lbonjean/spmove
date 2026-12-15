@@ -9,7 +9,7 @@ from control_fixture import enroll
 from job_control import control_state
 from library_inventory import tree, revisions, options, compatible
 from library_job import LibraryJob, claim_destination, release_destination
-from trial_import import TrialError
+from document_import import ImportFailure
 import folder_metadata
 
 
@@ -149,11 +149,11 @@ class InventoryTests(unittest.TestCase):
         for bad in (dict(original,eTag="different"),dict(original,id="replacement"),
                     dict(original,name="else"),item("cross","wrong"),item("archive2","projects","Archive",True)):
             source.pages[link] = {"value":[bad]}
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 selected_page(job.scope_source,scan,rules)
             self.assertEqual(json.dumps(scan),before)
         source.pages[link] = {"value":[original],"@odata.nextLink":link}
-        with self.assertRaisesRegex(TrialError,"IncompleteEnumeration"):
+        with self.assertRaisesRegex(ImportFailure,"IncompleteEnumeration"):
             selected_page(job.scope_source,scan,rules)
         source.pages[link] = {"value":[original]}
         self.assertEqual(selected_page(job.scope_source,scan,rules),[])
@@ -186,14 +186,14 @@ class InventoryTests(unittest.TestCase):
         job.step(save)
         job.state.update(save.call_args.kwargs,phase="requested")
         job.source().items["other"]["eTag"] = "new"
-        with patch.object(job,"process_document") as copy, self.assertRaisesRegex(TrialError,"SourceChanged"):
+        with patch.object(job,"process_document") as copy, self.assertRaisesRegex(ImportFailure,"SourceChanged"):
             job.step(save)
         copy.assert_not_called()
         evidence = job.blobs.get_blob_client("jobs",job.job+"/library-inventory.json")
         tampered = json.loads(evidence.data)
         tampered["documents"][0]["id"] = "another"
         evidence.data = json.dumps(tampered).encode()
-        with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+        with self.assertRaisesRegex(ImportFailure,"InvalidSelection"):
             job.step(save)
 
     def test_cancelled_selection_does_not_read_children_or_versions(self):
@@ -489,7 +489,7 @@ class JobTests(unittest.TestCase):
             self.assertEqual(kwargs["method"],"PATCH")
             self.assertEqual(kwargs["etag"],"verified-stage-etag")
             self.assertIn("conflictBehavior=fail",args[0])
-            raise TrialError("HTTP409")
+            raise ImportFailure("HTTP409")
         progress = {"outcomes":{"doc":{}},"folders":{"":{"id":"root"}}}
         with patch.object(LibraryJob,"request") as request:
             job.publish(row,progress,child,{"sharepointIds":{"listItemUniqueId":str(uuid4())}})
@@ -503,13 +503,13 @@ class JobTests(unittest.TestCase):
         progress["outcomes"]["doc"]={}
         with patch.object(LibraryJob,"request",side_effect=[
                 {"id":"stage","eTag":"verified-stage-etag","sharepointIds":{"listItemUniqueId":file_id}},
-                TrialError("HTTP400")]) as request:
-            with self.assertRaisesRegex(TrialError,"HTTP400"):
+                ImportFailure("HTTP400")]) as request:
+            with self.assertRaisesRegex(ImportFailure,"HTTP400"):
                 job.publish(row,progress,child,None)
             self.assertEqual(request.call_count,2)
             self.assertEqual(progress["outcomes"]["doc"],dict(failureStage="publish-new-file"))
         with patch.object(LibraryJob,"request",return_value={"id":"stage","eTag":"externally-edited","sharepointIds":{"listItemUniqueId":file_id}}) as request:
-            with self.assertRaisesRegex(TrialError,"VerifiedStagingChanged"):
+            with self.assertRaisesRegex(ImportFailure,"VerifiedStagingChanged"):
                 job.publish(row,progress,child,None)
             self.assertEqual(request.call_count,1)
 
@@ -578,8 +578,8 @@ class JobTests(unittest.TestCase):
         @contextmanager
         def clients():
             yield self.blobs,self.credential
-        with patch("job_worker.clients",clients),patch("job_worker.Trial.verify",side_effect=TrialError("HTTP403")) as verify, patch(
-                "job_worker.Trial.submit") as submit:
+        with patch("job_worker.clients",clients),patch("job_worker.DocumentImport.verify",side_effect=ImportFailure("HTTP403")) as verify, patch(
+                "job_worker.DocumentImport.submit") as submit:
             for attempt in range(10):
                 run_job(state["job"])
                 phase = control_state(self.blobs.get_container_client("spmove-job-"+state["job"]).metadata)["phase"]
@@ -611,13 +611,13 @@ class JobTests(unittest.TestCase):
                 "operator_api.clients",clients),patch("operator_api.verified_sites",return_value=(Mock(),Mock(),[
                     {"id":"src-site","webUrl":source},{"id":"dst-site","webUrl":destination}])),patch(
                 "operator_api.grant_plans",return_value=[{"ready":True},{"ready":True}]),patch(
-                "operator_api.libraries",side_effect=libs+libs),patch("operator_api.SourceGraph"),patch("operator_api.Trial") as trial:
+                "operator_api.libraries",side_effect=libs+libs),patch("operator_api.SourceGraph"),patch("operator_api.DocumentImport") as importer:
             response = operator_route.build().get_user_function()(request(payload))
             self.assertEqual(response.status_code,202)
             state = blobs.create_container.call_args.kwargs["metadata"]
             self.assertEqual(state["kind"],"library")
             self.assertEqual(control_state(state)["phase"],"inventory-requested")
-            trial.return_value.request.assert_not_called()
+            importer.return_value.request.assert_not_called()
             self.assertNotIn(b"private-fixture",response.get_body())
             response = operator_route.build().get_user_function()(request(dict(payload,file="other.md")))
             self.assertEqual(response.status_code,400)
@@ -638,11 +638,11 @@ class FolderTests(unittest.TestCase):
         values=folder_metadata.snapshot(graph,"drive",dict(path="A",id="a"),columns,warnings)
         self.assertEqual(values["_ColorHex"]["value"],"#ff0000")
         self.assertFalse(warnings)
-        for extra in ({"value":[dict(color,readOnly=True)]},TrialError("HTTP403")):
+        for extra in ({"value":[dict(color,readOnly=True)]},ImportFailure("HTTP403")):
             graph.metadata.side_effect=[{"id":"list"},regular,extra]
             self.assertEqual(set(folder_metadata.schema(graph,"site","drive")),{"Title"})
-        graph.metadata.side_effect=[{"id":"list"},regular,TrialError("HTTP429")]
-        with self.assertRaises(TrialError):
+        graph.metadata.side_effect=[{"id":"list"},regular,ImportFailure("HTTP429")]
+        with self.assertRaises(ImportFailure):
             folder_metadata.schema(graph,"site","drive")
 
     def test_folder_leaf_is_verified_during_path_resolution_and_never_patched(self):
@@ -672,46 +672,46 @@ class FolderTests(unittest.TestCase):
         self.assertEqual(next(iter(warnings.values()))["reason"],"SourceFolderNameMismatch")
 
     def test_omitted_hidden_color_is_not_assumed_to_be_the_default_color(self):
-        trial, warnings = Mock(), {}
-        trial.request.return_value = {"eTag":"etag","fields":{}}
-        folder_metadata.apply(trial,"dst",{"path":"A","attributes":{"_ColorHex":{"type":"text","value":None}}},
+        importer, warnings = Mock(), {}
+        importer.request.return_value = {"eTag":"etag","fields":{}}
+        folder_metadata.apply(importer,"dst",{"path":"A","attributes":{"_ColorHex":{"type":"text","value":None}}},
                               {"id":"folder","created":True},{"_ColorHex":{"text":{}}},warnings)
         self.assertEqual(len(warnings),1)
-        self.assertFalse(any(call.args[0]=="folder-field-write" for call in trial.request.call_args_list))
+        self.assertFalse(any(call.args[0]=="folder-field-write" for call in importer.request.call_args_list))
 
     def test_explicit_folder_color_is_preserved_even_if_created_earlier_in_the_pass(self):
-        trial,warnings=Mock(),{}
-        trial.request.return_value={"eTag":"new","fields":{"_ColorHex":"#123456"}}
-        folder_metadata.apply(trial,"dst",dict(path="A",attributes={"_ColorHex":dict(type="text",value="#abcdef")}),
+        importer,warnings=Mock(),{}
+        importer.request.return_value={"eTag":"new","fields":{"_ColorHex":"#123456"}}
+        folder_metadata.apply(importer,"dst",dict(path="A",attributes={"_ColorHex":dict(type="text",value="#abcdef")}),
                               dict(id="folder",created=True),{"_ColorHex":{"text":{}}},warnings)
         self.assertEqual(next(iter(warnings.values()))["reason"],"ExistingFolderAttributeConflict")
-        trial.request.assert_called_once()
+        importer.request.assert_called_once()
 
     def test_unreadable_color_and_field_metadata_warn_without_blocking_contents(self):
         warnings, graph = {}, Mock()
-        graph.metadata.side_effect = [{"Title":"Folder"},TrialError("HTTP403")]
+        graph.metadata.side_effect = [{"Title":"Folder"},ImportFailure("HTTP403")]
         result = folder_metadata.snapshot(graph,"src",{"id":"folder","path":"A"},{"Title":{"text":{},"id":"schema"}},warnings)
         self.assertEqual(result["Title"]["value"],"Folder")
         self.assertEqual(len(warnings),1)
-        graph.metadata.side_effect = TrialError("HTTP403")
+        graph.metadata.side_effect = ImportFailure("HTTP403")
         self.assertEqual(folder_metadata.snapshot(graph,"src",{"id":"folder","path":"B"},{},warnings),{})
         self.assertEqual(len(warnings),2)
 
     def test_unavailable_attribute_warns_and_other_fields_continue_without_overwriting_existing_folders(self):
-        warnings, trial = {}, Mock()
+        warnings, importer = {}, Mock()
         folder = {"path":"A","attributes":{"_ColorHex":{"type":"text","value":"#ff0000"},"Title":{"type":"text","value":"Folder"}}}
         columns = {name:{"text":{}} for name in ("_ColorHex","Title")}
         def request(op,url,body=None,**kwargs):
             if op=="folder-field-read":
                 return {"eTag":"etag","fields":{"_ColorHex":None,"Title":"Old"}}
             if op=="folder-field-write" and "_ColorHex" in body:
-                raise TrialError("HTTP400")
+                raise ImportFailure("HTTP400")
             return {"Title":"Folder"}
-        trial.request.side_effect = request
-        folder_metadata.apply(trial,"dst",folder,{"id":"folder","created":True},columns,warnings)
+        importer.request.side_effect = request
+        folder_metadata.apply(importer,"dst",folder,{"id":"folder","created":True},columns,warnings)
         self.assertEqual(len(warnings),1)
         self.assertEqual(next(iter(warnings.values()))["reason"],"HTTP400")
-        self.assertTrue(any(call.args[0]=="folder-field-write" and call.args[2]=={"Title":"Folder"} for call in trial.request.call_args_list))
-        trial.request.reset_mock()
-        folder_metadata.apply(trial,"dst",folder,{"id":"folder","created":False},columns,warnings)
-        self.assertFalse(any(call.args[0]=="folder-field-write" for call in trial.request.call_args_list))
+        self.assertTrue(any(call.args[0]=="folder-field-write" and call.args[2]=={"Title":"Folder"} for call in importer.request.call_args_list))
+        importer.request.reset_mock()
+        folder_metadata.apply(importer,"dst",folder,{"id":"folder","created":False},columns,warnings)
+        self.assertFalse(any(call.args[0]=="folder-field-write" for call in importer.request.call_args_list))

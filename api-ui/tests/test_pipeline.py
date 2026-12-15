@@ -15,7 +15,7 @@ from library_job import LibraryJob,claim_destination
 from library_package import Package
 from library_sync import start
 from test_library_copy import Blobs
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 from selection_fixtures import direct_job
 
 
@@ -69,7 +69,7 @@ class SelectionPipelineTests(TestCase):
             fresh=job.progress()
             fresh["pipeline"].clear()
             job.checkpoint(fresh)
-            with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+            with self.assertRaisesRegex(ImportFailure,"InvalidSelection"):
                 worker.consume("package",message)
             advance.assert_called_once()
 
@@ -84,27 +84,27 @@ class SelectionPipelineTests(TestCase):
         row=data["local"]["batch"]["documents"][0]
         with patch.dict(row,path="Projects/Archive/Omit.pdf"),patch.object(steps,"download") as download:
             self.assertFalse(worker.bound(self.job,data,data["key"]))
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 steps.advance(self.job,data,Mock())
             download.assert_not_called()
         changed=deepcopy(data)
         changed["local"]["batch"]["documents"][0]["versions"][0]["bytes"]=3000
         store.record(self.job.blobs,self.job.job,data["key"]).upload_blob(store.encoded(changed))
-        with self.assertRaisesRegex(TrialError,"InvalidSelection"),patch.object(store,"send") as send:
+        with self.assertRaisesRegex(ImportFailure,"InvalidSelection"),patch.object(store,"send") as send:
             parent.reconcile(self.job,self.progress,Mock())
         send.assert_not_called()
 
     def test_drift_blocks_download_import_and_publication_even_if_file_etag_is_the_same(self):
         data=self.group()
-        child=Trial(data["local"]["outcomes"]["doc"]["import"],self.job.blobs,self.job.credential)
+        child=DocumentImport(data["local"]["outcomes"]["doc"]["import"],self.job.blobs,self.job.credential)
         self.graph.items["doc"]["parentReference"]["id"]="archive"
         with patch.object(steps,"download") as download,patch.object(Package,"submit") as submit, \
                 patch.object(child,"saved") as intent:
             for stage in ("download","import"):
                 data["step"]=stage
-                with self.assertRaisesRegex(TrialError,"SelectionReviewRequired"):
+                with self.assertRaisesRegex(ImportFailure,"SelectionReviewRequired"):
                     steps.advance(self.job,data,Mock())
-            with self.assertRaisesRegex(TrialError,"SelectionReviewRequired"):
+            with self.assertRaisesRegex(ImportFailure,"SelectionReviewRequired"):
                 self.job.publish(self.rows[0],self.progress,child,None)
             download.assert_not_called()
             submit.assert_not_called()
@@ -174,11 +174,11 @@ class PipelineTests(TestCase):
         return parent.initial(self.job,self.progress,self.progress["pipeline"][0])
 
     def test_parallel_intents_preserve_order_and_block_a_changed_record(self):
-        from trial_import import save_intents
+        from document_import import save_intents
         from threading import Barrier
         data=self.group()
         local=data["local"]
-        members=[Trial(o["import"],self.blobs,self.job.credential) for o in local["outcomes"].values()]
+        members=[DocumentImport(o["import"],self.blobs,self.job.credential) for o in local["outcomes"].values()]
         documents=[(dict(itemNumber=i+1,name=child.state["file"]),) for i,child in enumerate(members)]
         barrier=Barrier(4,timeout=5)
         for child in members[:4]:
@@ -191,10 +191,10 @@ class PipelineTests(TestCase):
             child.guard=None
         save_intents(members,documents,"drive","folder","site",parallel=False)
         documents[7][0]["itemNumber"]=9000
-        with self.assertRaisesRegex(TrialError,"JobEvidenceChanged"):
+        with self.assertRaisesRegex(ImportFailure,"JobEvidenceChanged"):
             save_intents(members,documents,"drive","folder","site",parallel=True)
         self.assertEqual(members[7].saved("intent.json")["target"]["itemNumber"],8)
-        with self.assertRaisesRegex(TrialError,"InvalidPackageMembers"):
+        with self.assertRaisesRegex(ImportFailure,"InvalidPackageMembers"):
             save_intents([members[1],*members[1:]],documents,"drive","folder","site",parallel=True)
 
     def test_new_package_inherits_identity_and_mapping_without_coordinator_reports(self):
@@ -389,7 +389,7 @@ class PipelineTests(TestCase):
     def test_preparation_failure_is_retained_and_never_redispatched(self):
         data=self.group()
         self.progress["pipeline"]=self.progress["pipeline"][:1]
-        worker.retry(self.job,data,TrialError("HTTP403"),Pressure())
+        worker.retry(self.job,data,ImportFailure("HTTP403"),Pressure())
         self.assertEqual(data["step"],"fallback")
         store.record(self.blobs,self.uid,data["key"]).upload_blob(store.encoded(data))
         self.assertFalse(parent.reconcile(self.job,self.progress,self.save))
@@ -566,7 +566,7 @@ class PipelineTests(TestCase):
         self.assertEqual(store.reserve(self.job,100,1),100)
         data=self.group()
         with patch("pipeline_store.time",return_value=100):
-            worker.retry(self.job,data,TrialError("HTTP429","120"),Pressure())
+            worker.retry(self.job,data,ImportFailure("HTTP429","120"),Pressure())
             self.assertEqual(store.deadline(self.job),220)
             self.assertEqual(store.throttle(self.job,60),220)
         self.assertEqual(data["due"],220)
@@ -871,13 +871,13 @@ class PipelineTests(TestCase):
         local=data["local"]
         login="i:0#.f|membership|test@example.invalid"
         for key,result in local["outcomes"].items():
-            trial=Trial(result["import"],self.blobs,self.job.credential)
-            trial.report("inventory.json",dict(siteId="srcsite",driveId="src",itemId=key,
+            importer=DocumentImport(result["import"],self.blobs,self.job.credential)
+            importer.report("inventory.json",dict(siteId="srcsite",driveId="src",itemId=key,
                          revisions=[dict(label="1.0",authorId="author")]))
         author_map=self.blobs.get_blob_client("jobs","author-map.json")
-        inventory=self.blobs.get_blob_client("jobs",trial.job+"/inventory.json")
+        inventory=self.blobs.get_blob_client("jobs",importer.job+"/inventory.json")
         with patch.dict("os.environ",SOURCE_TENANT_ID=str(uuid4())),patch.object(
-                Trial,"request",side_effect=[dict(LoginName=login,Id=1),dict(UserId=dict(NameId="0"*16))]) as request,patch.object(
+                DocumentImport,"request",side_effect=[dict(LoginName=login,Id=1),dict(UserId=dict(NameId="0"*16))]) as request,patch.object(
                 author_map,"download_blob",wraps=author_map.download_blob) as read,patch.object(
                 inventory,"download_blob",wraps=inventory.download_blob) as fetch,patch.object(inventory,"upload_blob") as write:
             self.assertEqual(steps.advance(self.job,data,Mock()),("prepared",0))
@@ -885,11 +885,11 @@ class PipelineTests(TestCase):
             fetch.assert_called_once()
             write.assert_not_called()
             self.assertEqual(request.call_count,2)
-            self.assertEqual(trial.saved("resolutions.json")["1.0"]["substitution"],"unmapped")
+            self.assertEqual(importer.saved("resolutions.json")["1.0"]["substitution"],"unmapped")
             self.assertIn("prepare",local["sync"]["timing"])
         inventory.upload_blob(b'{"siteId":"foreign","driveId":"src","itemId":"x"}',overwrite=True)
-        with self.assertRaisesRegex(TrialError,"PackageIdentityMismatch"):
-            trial.prepare_source(None,"api",{},Mock(),saved_maps={})
+        with self.assertRaisesRegex(ImportFailure,"PackageIdentityMismatch"):
+            importer.prepare_source(None,"api",{},Mock(),saved_maps={})
 
     def test_early_advisory_only_defers_new_downloads_once_per_window(self):
         pressure=worker.SharedPressure(self.job)
@@ -1082,11 +1082,11 @@ class PipelineTests(TestCase):
         guard=Mock()
         probes=[]
         for result in local["outcomes"].values():
-            trial=Trial(result["import"],self.blobs,self.job.credential)
-            for name,value in (("intent.json",dict(driveId="dst",folderId="f",name="doc",target=dict(fileId=trial.job))),
+            importer=DocumentImport(result["import"],self.blobs,self.job.credential)
+            for name,value in (("intent.json",dict(driveId="dst",folderId="f",name="doc",target=dict(fileId=importer.job))),
                                ("inventory.json",dict(revisions=[dict(bytes=3)]))):
-                trial.report(name,value)
-                record=self.blobs.get_blob_client("jobs",trial.job+"/"+name)
+                importer.report(name,value)
+                record=self.blobs.get_blob_client("jobs",importer.job+"/"+name)
                 record.download_blob=Mock(wraps=record.download_blob)
                 probes.append(record.download_blob)
         @contextmanager
@@ -1107,7 +1107,7 @@ class PipelineTests(TestCase):
                 package.read_back(Mock())
             self.assertEqual(job.checkpoint.call_count,11)
             for result in current["local"]["outcomes"].values():
-                child=Trial(result["import"],job.blobs,job.credential)
+                child=DocumentImport(result["import"],job.blobs,job.credential)
                 child.guard=job.guard
                 self.assertEqual(child.state["phase"],"verified")
                 self.assertEqual(child.saved("intent.json")["target"]["fileId"],child.job)
@@ -1122,8 +1122,8 @@ class PipelineTests(TestCase):
             stage.assert_called_once()
             self.assertEqual(stage.call_args.args[1]["step"],"done")
         self.assertNotIn("publication_evidence",vars(guard))
-        trial.guard=guard
-        trial.saved("inventory.json")
+        importer.guard=guard
+        importer.saved("inventory.json")
         self.assertEqual(sum(p.call_count for p in probes),499)
 
     def test_metadata_checkpoints_flush_slow_and_interrupted_reads(self):
@@ -1138,9 +1138,9 @@ class PipelineTests(TestCase):
         self.job.checkpoint=Mock()
         for child in package.members:
             child.read_back=Mock(side_effect=lambda record,recovering:record("verified"))
-        package.members[3].read_back.side_effect=TrialError("HTTP429")
+        package.members[3].read_back.side_effect=ImportFailure("HTTP429")
         with patch("staging_index.attach"),patch("library_package.monotonic",side_effect=[0,5,11,11,12,13]),self.assertRaisesRegex(
-                TrialError,"HTTP429"):
+                ImportFailure,"HTTP429"):
             package.read_back(self.save)
         self.assertEqual(self.job.checkpoint.call_count,2)
         self.save.assert_not_called()
@@ -1168,7 +1168,7 @@ class PipelineTests(TestCase):
         uid=str(uuid4())
         work["import"]=dict(self.progress["outcomes"]["0"]["import"],phase="submitted",
                             job=work["child"],importid=uid,cursor="15")
-        with patch("trial_import.Trial.saved",return_value=dict(itemNumber=100)):
+        with patch("document_import.DocumentImport.saved",return_value=dict(itemNumber=100)):
             parent.adopt(self.job,self.progress)
         self.assertNotIn("package",self.progress)
         with patch.object(store,"send") as send:
@@ -1255,7 +1255,7 @@ class PipelineTests(TestCase):
         data=parent.initial(self.job,self.progress,group)
         self.assertTrue(worker.bound(self.job,data,group["child"]))
         local=data["local"]
-        members=[Trial(local["outcomes"][k]["import"],self.blobs,self.job.credential) for k in group["ids"]]
+        members=[DocumentImport(local["outcomes"][k]["import"],self.blobs,self.job.credential) for k in group["ids"]]
         names=list(assign(members))
         self.assertEqual(len(set(n.casefold() for n in names)),60)
         self.assertEqual(names,list(assign(members)))
@@ -1541,7 +1541,7 @@ class PipelineTests(TestCase):
         pressure.refresh=0
         self.job.document=Mock(side_effect=lambda *_: pressure.check())
         with patch.object(store,"deadline",return_value=220),patch("pipeline_worker.time",return_value=105):
-            with self.assertRaises((HTTPError,TrialError)) as raised:
+            with self.assertRaises((HTTPError,ImportFailure)) as raised:
                 self.job.process_document(self.rows[0],self.progress)
         with patch.object(store,"throttle") as throttle:
             worker.retry(self.job,data,raised.exception,pressure)
@@ -1586,7 +1586,7 @@ class PipelineTests(TestCase):
         self.job.source.return_value.collection.return_value=[{"id":"src"}]
         def read(reader,site,drive,item,**kwargs):
             return dict(siteId=site,driveId=drive,itemId=item,revisions=[dict(label="1.0",bytes=3)])
-        with patch.object(steps,"inventory",side_effect=read),patch.object(Trial,"stage_private"):
+        with patch.object(steps,"inventory",side_effect=read),patch.object(DocumentImport,"stage_private"):
             self.assertEqual(steps.advance(self.job,data,Mock()),("package",0))
         self.assertTrue(work["singleRevisionBlobs"])
         state=work["import"]
@@ -1968,26 +1968,26 @@ class PipelineTests(TestCase):
     def test_partial_readback_only_isolates_missing_staged_member(self):
         from library_package import verify_member
         child=Mock(operation="destination-item",partial_import=True)
-        child.read_back.side_effect=TrialError("HTTP404")
+        child.read_back.side_effect=ImportFailure("HTTP404")
         self.assertEqual(verify_member(child),dict(phase="failed",error="ImportErrors"))
         for operation,code,partial in [("destination-readback","HTTP404",True),
                                        ("destination-item","HTTP429",True),("destination-item","HTTP404",False)]:
             child.operation=operation
             child.partial_import=partial
-            child.read_back.side_effect=TrialError(code)
-            with self.assertRaises(TrialError):
+            child.read_back.side_effect=ImportFailure(code)
+            with self.assertRaises(ImportFailure):
                 verify_member(child)
 
     def test_completed_current_import_only_isolates_a_missing_staged_item(self):
         from library_package import verify_member
         child=Mock(operation="destination-item",confirmed_current_import=True,partial_import=False)
-        child.read_back.side_effect=TrialError("HTTP404")
+        child.read_back.side_effect=ImportFailure("HTTP404")
         self.assertEqual(verify_member(child),dict(phase="failed",error="StagedItemNotFound"))
         for operation,code in (("destination-readback","HTTP404"),("destination-item","HTTP403"),
                                ("destination-item","HTTP429"),("destination-item","HTTP503")):
             child.operation=operation
-            child.read_back.side_effect=TrialError(code)
-            with self.assertRaises(TrialError):
+            child.read_back.side_effect=ImportFailure(code)
+            with self.assertRaises(ImportFailure):
                 verify_member(child)
 
     @patch("pipeline_buffer.time",return_value=1000)
@@ -2337,10 +2337,10 @@ class PipelineTests(TestCase):
         self.assertEqual(outcomes["1900"],dict(outcome="failed"))
         self.assertEqual(buffer.complete_results(self.job,outcomes),original)
         with patch.object(self.job,"saved",return_value={}):
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 buffer.complete_results(self.job,outcomes)
         outcomes["0"]["written"]=11
-        with self.assertRaises(TrialError):
+        with self.assertRaises(ImportFailure):
             buffer.complete_results(self.job,outcomes)
 
     def test_seal_clean_evidence_survives_interrupted_checkpoint_and_preserves_every_total(self):
@@ -2507,12 +2507,12 @@ class PipelineTests(TestCase):
             if item==first:
                 raise steps.RevisionSizeMismatch(before_content=True)
             return dict(siteId=site,driveId=drive,itemId=item,revisions=[dict(label="1.0",bytes=3)])
-        with patch.object(steps,"inventory",side_effect=read),patch.object(Trial,"stage_private"),patch.object(Trial,"submit") as submit:
+        with patch.object(steps,"inventory",side_effect=read),patch.object(DocumentImport,"stage_private"),patch.object(DocumentImport,"submit") as submit:
             self.assertEqual(steps.advance(self.job,data,Mock()),("package",0))
             submit.assert_not_called()
         self.assertEqual(local["package"]["ids"],assigned[1:])
         self.assertEqual(local["package"]["import"]["sourceitem"],assigned[1])
-        with self.assertRaisesRegex(TrialError,"InvalidPackageStage"):
+        with self.assertRaisesRegex(ImportFailure,"InvalidPackageStage"):
             steps.advance(self.job,data,Mock())
         self.assertTrue(worker.bound(self.job,data,data["key"]))
         data["step"]="package"
@@ -2554,7 +2554,7 @@ class PipelineTests(TestCase):
         def document(job,row,progress):
             key=row["id"]
             if key=="1":
-                raise TrialError("HTTP403")
+                raise ImportFailure("HTTP403")
             if key in ("2","5"):
                 raise HTTPError("https://example.invalid",404,"missing",{},None)
             progress["outcomes"][key].update(outcome="created",written=3)
@@ -2607,7 +2607,7 @@ class PipelineTests(TestCase):
                 raise steps.RevisionSizeMismatch(before_content=False,observation=dict(
                     reason="range",received=0,complete=0,expected=8_300_000))
             return dict(siteId=site,driveId=drive,itemId=item,revisions=[dict(label="1.0",bytes=8_300_000)])
-        with patch.object(steps,"inventory",side_effect=read),patch.object(Trial,"stage_private"),patch.object(
+        with patch.object(steps,"inventory",side_effect=read),patch.object(DocumentImport,"stage_private"),patch.object(
                 Package,"submit") as submit:
             self.assertEqual(steps.advance(self.job,data,Mock()),("download",30))
             self.assertEqual(set(work["pausedReads"]),set(keys[:2]))
@@ -2643,7 +2643,7 @@ class PipelineTests(TestCase):
                                       "RateLimit-Reset":"13"},"source-info")
             return dict(siteId=site,driveId=drive,itemId=item,revisions=[dict(label="1.0",bytes=3)])
         with patch.object(store,"time",return_value=100),patch.object(steps,"time",return_value=100) as now,patch.object(
-                steps,"inventory",side_effect=read),patch.object(Trial,"stage_private"),patch.object(Package,"submit") as submit:
+                steps,"inventory",side_effect=read),patch.object(DocumentImport,"stage_private"),patch.object(Package,"submit") as submit:
             self.assertEqual(steps.advance(self.job,data,Mock()),("download",14))
             self.assertEqual(seen,keys[:2])
             self.assertEqual(work["ids"],keys)
@@ -3186,7 +3186,7 @@ class PipelineTests(TestCase):
             self.assertEqual(store.read(blob)["error"],"")
             self.assertEqual(store.read(blob)["attempts"],1)
             job.guard.pressure.observe(429,{"Retry-After":"240"},"source-content")
-            raise TrialError("HTTP429")
+            raise ImportFailure("HTTP429")
         with patch("job_worker.clients",clients),patch.object(store,"locked",lock),patch.object(store,"send"),patch.object(store,"download_pause",return_value=0),patch.object(
                 steps,"advance",side_effect=advance) as stage,patch("pipeline_worker.time",return_value=180),patch.object(
                 store,"deadline",side_effect=[200,200]),patch.object(store,"throttle",return_value=440) as throttle:
@@ -3466,8 +3466,8 @@ class PipelineTests(TestCase):
             self.assertEqual(steps.publish(self.job,local),20)
             pressure.publish_until=0
             pressure.status=429
-            with patch.object(steps,"publish_ready",side_effect=TrialError("HTTP429")):
-                with self.assertRaisesRegex(TrialError,"HTTP429"):
+            with patch.object(steps,"publish_ready",side_effect=ImportFailure("HTTP429")):
+                with self.assertRaisesRegex(ImportFailure,"HTTP429"):
                     steps.publish(self.job,local)
 
     def test_only_a_recent_expired_source_advisory_uses_paired_readers(self):

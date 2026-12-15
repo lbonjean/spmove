@@ -17,7 +17,7 @@ import pipeline_parent
 import pipeline_steps
 import pipeline_store as store
 from test_library_copy import settings
-from trial_import import Trial
+from document_import import DocumentImport
 from worker_stop_fixture import DELTA, WorkerStopFixture
 
 
@@ -54,13 +54,13 @@ class WorkerStopTests(WorkerStopFixture):
         replies = [dict(Logs=[dict(Event="JobProgress", JobId=self.import_id)], NextToken="123"),
                    dict(Logs=[dict(Event="JobEnd", JobId=self.import_id, TotalErrors=0)])]
 
-        def verify(trial, save):
-            self.assertEqual(trial.state["file"], "A B")
+        def verify(importer, save):
+            self.assertEqual(importer.state["file"], "A B")
             save("verified", differences="0")
 
-        with patch.object(Trial, "request", side_effect=replies) as progress, \
-                patch.object(Trial, "read_back", autospec=True, side_effect=verify) as read, \
-                patch.object(Trial, "submit") as submit, patch.dict("os.environ", SPMOVE_JOB_ACTIONS="false"):
+        with patch.object(DocumentImport, "request", side_effect=replies) as progress, \
+                patch.object(DocumentImport, "read_back", autospec=True, side_effect=verify) as read, \
+                patch.object(DocumentImport, "submit") as submit, patch.dict("os.environ", SPMOVE_JOB_ACTIONS="false"):
             self.run_parent()
             self.assertEqual(self.state["cursor"], "123")
             self.assertEqual(self.decision()["status"], "stopping")
@@ -86,8 +86,8 @@ class WorkerStopTests(WorkerStopFixture):
                 self.create(kind="document", phase="submitted", importid=acknowledged)
                 self.stop()
                 event = dict(Event="JobEnd", JobId=acknowledged if matching else str(uuid4()), TotalErrors=1)
-                with patch.object(Trial, "request", return_value=dict(Logs=[event])), \
-                        patch.object(Trial, "read_back") as read:
+                with patch.object(DocumentImport, "request", return_value=dict(Logs=[event])), \
+                        patch.object(DocumentImport, "read_back") as read:
                     self.run_parent()
                 read.assert_not_called()
                 if matching:
@@ -113,7 +113,7 @@ class WorkerStopTests(WorkerStopFixture):
                     self.stop()
                     raise TimeoutError
 
-                with self.transport(send=lose_response), patch.object(Trial, "read_back") as recover:
+                with self.transport(send=lose_response), patch.object(DocumentImport, "read_back") as recover:
                     if single:
                         self.run_parent()
                         self.assertEqual(self.state["phase"], "dispatching")

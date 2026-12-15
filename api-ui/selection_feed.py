@@ -13,7 +13,7 @@ import selection_profiles as profiles
 from selection_rules import Drive, digest
 import selection_scope as scope
 from source_inventory import GRAPH, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 BATCH = 100
@@ -24,21 +24,21 @@ def checked_link(drive, link):
     from library_sync import checked_link as checked
     checked(drive,link)
     if len(link)>16384 or any(ord(c)<33 or ord(c)==127 or c=="\\" for c in link):
-        raise TrialError("InvalidDeltaLink")
+        raise ImportFailure("InvalidDeltaLink")
     parsed = urlsplit(link)
     prefix = "/v1.0/drives/"+drive+"/"
     path = parsed.path.replace("%21","!")
     route = path.removeprefix(prefix)
     match = re.fullmatch(r"root/(?:microsoft\.graph\.)?delta(?:\(token='([^'()/]+)'\))?",route,re.I)
     if not path.startswith(prefix) or not match or not parsed.query and not match[1]:
-        raise TrialError("InvalidDeltaLink")
+        raise ImportFailure("InvalidDeltaLink")
     # Only the explicit pre-baseline request may ask Graph to skip all prior changes.
     tokens = [value for key,value in parse_qsl(parsed.query,keep_blank_values=True)
               if key.lstrip("$").casefold()=="token"]
     if match[1]:
         tokens.append(unquote(match[1]))
     if len(tokens)>1 or any(value.strip().casefold() in ("","latest") for value in tokens):
-        raise TrialError("InvalidDeltaLink")
+        raise ImportFailure("InvalidDeltaLink")
     return link
 
 
@@ -47,7 +47,7 @@ def start(job):
     changes = job.state["sync"]=="changes"
     if (not profile or job.state.get("limit") or mode not in profiles.POLICIES
             or not changes and job.state["sync"]!=mode):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     origin = None
     if changes:
         origin,prior = profiles.checkpoint(job.blobs,job.state,profile,mode)
@@ -73,11 +73,11 @@ def delta(job, state, link, *, files=None):
     from library_sync import read_delta
     try:
         events,field,following = read_delta(job.source(),job.scope.drive,dict(link=link),files=files)
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code!="DeltaExpiredFullSyncRequired":
             raise
         invalidate(job,state)
-        raise TrialError("SelectionBaselineRequired") from None
+        raise ImportFailure("SelectionBaselineRequired") from None
     return events,field,checked_link(job.scope.drive,following)
 
 
@@ -89,13 +89,13 @@ def read_events(job, state):
         # This earlier change point covers edits made while the baseline is running.
         empty,field,point = delta(job,state,url+"?token=latest")
         if empty or field!="end":
-            raise TrialError("IncompleteDelta")
+            raise ImportFailure("IncompleteDelta")
         state["publish"] = point
     files = {} if not changes else None
     events,field,following = delta(job,state,url,files=files)
     state["visited"].append(digest(url))
     if field=="next" and digest(following) in state["visited"]:
-        raise TrialError("IncompleteDelta")
+        raise ImportFailure("IncompleteDelta")
     state["graph"] = following if field=="next" else None
     if changes and field=="end":
         state["publish"] = following
@@ -105,7 +105,7 @@ def read_events(job, state):
         pairs = [[identity(key),deleted,identity(files[key]["parentReference"]["id"]) if files and key in files else None]
                  for key,deleted in events.items()]
     except ValueError:
-        raise TrialError("IncompleteDelta") from None
+        raise ImportFailure("IncompleteDelta") from None
     # Consume the next chunk in memory. Persist only deferred chunks so an
     # ordinary baseline page needs no event-blob write and immediate reread.
     chunks = [pairs[offset:offset+BATCH] for offset in range(0,len(pairs),BATCH)]
@@ -135,7 +135,7 @@ def visit(job, index, state):
     # promotion. A fresh reader checks the actual ancestry of this page.
     source = Drive.runtime(job.scope.drive,job.source(),lambda:job_gate.check(job))
     if source.root()["id"]!=state["root"]:
-        raise TrialError("SelectionReviewRequired")
+        raise ImportFailure("SelectionReviewRequired")
 
     def admit(entry, *, walking=False, observed=False):
         if not entry["path"]:
@@ -145,10 +145,10 @@ def visit(job, index, state):
         shell = not job.scope.matches(entry)
         first = key not in index.emitted
         if not entry["etag"]:
-            raise TrialError("SelectionReviewRequired")
+            raise ImportFailure("SelectionReviewRequired")
         if shell:
             if not folder or not any(r["include"] and key in r["ancestors"] for r in job.scope.rules):
-                raise TrialError("SelectionReviewRequired")
+                raise ImportFailure("SelectionReviewRequired")
             if first:
                 index.change("shell",key)
         else:
@@ -156,7 +156,7 @@ def visit(job, index, state):
             old = index.rows.get(key)
             if changes and (key in index.events and not old or not first and index.emitted[key]!=digest(row)):
                 # The last observations could not be reconciled in this pass.
-                raise TrialError("SelectionReviewRequired")
+                raise ImportFailure("SelectionReviewRequired")
             if folder:
                 moved = not old or old["path"]!=row["path"] or old["ancestors"]!=row["ancestors"]
                 if moved and old:
@@ -202,7 +202,7 @@ def visit(job, index, state):
     for key,deleted in candidates:
         if deleted:
             if key==state["root"] or key in job.scope.locations:
-                raise TrialError("SelectionReviewRequired")
+                raise ImportFailure("SelectionReviewRequired")
             if key in index.rows:
                 index.change("drop",key)
         else:
@@ -226,7 +226,7 @@ def visit(job, index, state):
 def page(job, state, token):
     if (state["format"]!=1 or state["profile"]!=job.scope_profile or state["mode"]!=job.state["versionmode"]
             or bool(state["origin"])!=(job.state["sync"]=="changes")):
-        raise TrialError("InvalidSelection")
+        raise ImportFailure("InvalidSelection")
     if "members" in state:
         return departures(job,state,[])
     cache = vars(job).setdefault("_feed_index",{})
@@ -234,7 +234,7 @@ def page(job, state, token):
     if index is None:
         try:
             index = Index(job,state)
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code=="SelectionBaselineRequired":
                 invalidate(job,state)
             raise
@@ -296,7 +296,7 @@ def promote(job, cursor):
     # metadata before losing the response to the conditional claim release.
     # A terminal parent can only recognize its exact prior promotion.
     if closed or etag!=state["prior"]:
-        raise TrialError("DeltaCheckpointChanged")
+        raise ImportFailure("DeltaCheckpointChanged")
     scope.load(job,verify=True)
     pages(job,job,state["members"],job.scope_source.root()["id"])
     _,catalog,_ = profiles.catalog(job.blobs,job.state)
@@ -307,7 +307,7 @@ def promote(job, cursor):
         gate.completing("completed", promote=True)
     try:
         profiles.write(blob,value,etag,"DeltaCheckpointChanged")
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code!="DeltaCheckpointChanged" or profiles.download(blob)[0]!=value:
             raise
     return True

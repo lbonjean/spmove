@@ -1,4 +1,4 @@
-"""Read one trial file using app-only Graph access. Output only version metadata."""
+"""Read one source file using app-only Graph access. Output only version metadata."""
 import argparse
 import hashlib
 from functools import cache

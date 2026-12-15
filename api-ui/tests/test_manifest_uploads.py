@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from copy_pressure import LocalBackoff, Pressure
 from job_control import Stopping
-from trial_import import TrialError, parallel_manifests, stage_manifests
+from document_import import ImportFailure, parallel_manifests, stage_manifests
 
 
 class XmlUploads(TestCase):
@@ -117,7 +117,7 @@ class XmlUploads(TestCase):
 
     def test_foreign_checkpoint_cannot_be_encrypted(self):
         self.stage["2.xml"]=b"different"
-        with self.assertRaisesRegex(TrialError,"ManifestCheckpointMismatch"):
+        with self.assertRaisesRegex(ImportFailure,"ManifestCheckpointMismatch"):
             self.stage_files()
         self.assertNotIn("2.xml",self.remote)
         self.assertEqual(self.stage["2.xml"],b"different")

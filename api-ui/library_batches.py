@@ -12,7 +12,7 @@ import selection_scope
 from selection_rules import digest
 from library_inventory import revisions, revision_metadata, compatible
 from source_inventory import GRAPH, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 SIZE = 64
 KINDS = ("documents", "folders")
@@ -201,7 +201,7 @@ def read_page(job, source, index, kind, offset, columns, pool, progress):
                 grouped = group_count - len(missing)
                 progress["groupverified"] = progress.get("groupverified", 0) + grouped
                 progress["groupdirect"] = progress.get("groupdirect", 0) + len(missing)
-        except (OSError, TrialError):
+        except (OSError, ImportFailure):
             if running:
                 wait(running)
             if kind == "documents":
@@ -211,7 +211,7 @@ def read_page(job, source, index, kind, offset, columns, pool, progress):
         page = {"rows": rows, "warnings": warnings}
         job.report(name, page)
     if len(page["rows"]) != min(index["pageSize"], index[kind] - offset):
-        raise TrialError("IncompleteEnumeration")
+        raise ImportFailure("IncompleteEnumeration")
     progress.pop("partial", None)
     return page
 
@@ -245,7 +245,7 @@ def preview(job, source, index, progress, save):
                 if kind == "folders" and columns is None:
                     try:
                         columns = folder_metadata.schema(source, job.state["sourcesite"], job.state["sourcedrive"])
-                    except (TrialError, ValueError, OSError):
+                    except (ImportFailure, ValueError, OSError):
                         columns = {}
                         folder_metadata.warning(progress["warnings"], "", "*", "schema", "SourceFolderSchemaUnavailable")
                 page = read_page(job, metadata, index, kind, totals[kind], columns, pool, progress)
@@ -271,7 +271,7 @@ def preview(job, source, index, progress, save):
                      currentbytes=str(totals["currentbytes"]), selectedbytes=str(totals["bytes"]), retries="0", retryafter="")
     settings = job.settings()
     if not int(settings["EffectiveBasePermissions"]["Low"]) & (1 << 30):
-        raise TrialError("DestinationFullControlRequired")
+        raise ImportFailure("DestinationFullControlRequired")
     frozen = dict(index, **totals)
     job.report("library-inventory.json", frozen)
     save("preview", stage="preview", **selection_scope.inventory_marker(job,frozen),
@@ -298,10 +298,10 @@ def parent_target(job, progress, path):
 def inventory_rows(job, frozen, kind, offset):
     rows = job.saved(f"inventory/{kind}/{offset}.json")["rows"]
     if len(rows) != min(frozen["pageSize"], frozen[kind] - offset):
-        raise TrialError("IncompleteEnumeration")
+        raise ImportFailure("IncompleteEnumeration")
     if selection_scope.selected(job.state):
         if frozen.get("inventorypages",{}).get(f"{kind}/{offset}")!=digest(rows):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         for row in rows:
             selection_scope.member(job,row,folder=kind=="folders")
     return rows
@@ -314,7 +314,7 @@ def prepare_folders(job, frozen, progress, save, deadline, reader):
     if "" not in progress["folders"]:
         root = job.optional_item("")
         if not root or "folder" not in root:
-            raise TrialError("DestinationRootUnavailable")
+            raise ImportFailure("DestinationRootUnavailable")
         progress["folders"][""] = {"id": root["id"], "created": False}
         job.checkpoint(progress)
     if cursor["folders"] == frozen["folders"]:
@@ -322,7 +322,7 @@ def prepare_folders(job, frozen, progress, save, deadline, reader):
     source = job.source()
     try:
         columns = folder_metadata.schema(reader, job.state["destsite"], job.state["destdrive"])
-    except (TrialError, ValueError):
+    except (ImportFailure, ValueError):
         columns = {}
         folder_metadata.warning(progress["warnings"], "", "*", "schema", "DestinationFolderSchemaUnavailable")
     while cursor["folders"] < frozen["folders"]:
@@ -340,7 +340,7 @@ def prepare_folders(job, frozen, progress, save, deadline, reader):
             found = source.metadata(GRAPH + "/drives/" + segment(job.state["sourcedrive"]) +
                                     "/items/" + segment(folder["id"]) + "?$select=eTag")
             if found["eTag"] != folder["etag"]:
-                raise TrialError("SourceFolderChangedSincePreview")
+                raise ImportFailure("SourceFolderChangedSincePreview")
             if path not in progress["folders"]:
                 if not job.prepare_folder(progress, path):
                     return False

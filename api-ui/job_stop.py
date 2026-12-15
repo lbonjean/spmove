@@ -13,7 +13,7 @@ import library_document
 import library_package
 import pipeline_store as store
 import selection_scope
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 COUNTS = ("created", "updated", "skipped", "conflicted", "failed")
@@ -65,15 +65,15 @@ def single_result(phase: str, values: dict) -> tuple[str, dict]:
                            failed="0" if phase == "verified" else "1", remaining="0", retryafter="")
 
 
-def _single(trial, state, gate, save):
+def _single(importer, state, gate, save):
     if state["phase"] in ("requested", "preparing") and not state.get("importid"):
         # This lease owns the only journal. No transport can precede dispatching.
         gate.abandon_unsent(state)
         if not gate.value["pending"]:
             save("stopped", remaining="1", created="0", failed="0", retryafter="")
             return
-    elif state["phase"] == "submitted" and _acknowledged(state) and job_control._claimed(trial.blobs, state):
-        trial.verify(save)
+    elif state["phase"] == "submitted" and _acknowledged(state) and job_control._claimed(importer.blobs, state):
+        importer.verify(save)
         return
     # A missing POST response proves neither rejection nor completion.
     save("review", remaining="unknown", error="ImportConfirmationRequired")
@@ -119,13 +119,13 @@ def _read_assignment(job, progress, group, busy):
         # immediately before its first status record could be written.
         if not (bound(job, data, key) and data["step"] == "status"
                 and admitted_stage("status", data["local"]["package"]["import"], job.job, key)):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         try:
             blob.upload_blob(store.encoded(data), overwrite=False)
         except ResourceExistsError:
             data = store.read(blob, busy=busy)
     if not bound(job, data, key) or not current_assignment(job, data, progress):
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     return data
 
 
@@ -141,7 +141,7 @@ def _pipeline(job, progress, gate, result):
     from pipeline_buffer import MAX_PACKAGES, readback_ready
     groups = progress.get("pipeline", [])
     if len(groups) > MAX_PACKAGES or len({g["child"] for g in groups}) != len(groups):
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     busy = set()
     records = [(group, _read_assignment(job, progress, group, busy)) for group in groups]
     verifying = any(data and data["step"] == "verify" for _, data in records)
@@ -151,7 +151,7 @@ def _pipeline(job, progress, gate, result):
     for group, data in records:
         key = group["child"]
         if seen.intersection(group["ids"]):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         seen.update(group["ids"])
         if not data:
             # A checkpoint can assign members before a first queue send.
@@ -168,7 +168,7 @@ def _pipeline(job, progress, gate, result):
         if _acknowledged(service):
             identity = UUID(service["importid"])
             if identity in confirmed:
-                raise TrialError("PackageIdentityMismatch")
+                raise ImportFailure("PackageIdentityMismatch")
             confirmed.add(identity)
             for identity in work["ids"]:
                 item = local["outcomes"][identity]
@@ -340,7 +340,7 @@ def _inline(job, progress, gate, result):
         service = item.get("import")
         legacy = key and not service and not progress.get("inline")
         if legacy and selection_scope.selected(job.state):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         if (outcome in COUNTS and not _restore_needed(item)
                 and (service or {}).get("phase") not in ("dispatching", "submitted", "indeterminate")
                 and not (legacy and outcome == "failed")):
@@ -367,7 +367,7 @@ def _inline(job, progress, gate, result):
         if (key != str(uuid5(UUID(job.job), row.get("workid", identity)))
                 or service.get("sourceitem") != identity or service.get("sourceetag") != row["etag"]
                 or service.get("versionmode") != job.state.get("versionmode")):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         if legacy and phase in ("requested", "preparing", "dispatching", "stopped"):
             _abandon_child(job, service, gate, result)
             continue
@@ -415,7 +415,7 @@ def summary(state: dict, progress: dict, result: Settlement) -> dict:
     elif str(state.get("selected", "")).isdecimal():
         remaining = int(state["selected"]) - sum(counts.values())
     if isinstance(remaining, int) and remaining < 0:
-        raise TrialError("IncompleteEnumeration")
+        raise ImportFailure("IncompleteEnumeration")
     fields = {key: str(value) for key, value in counts.items()}
     fields.update(writtenbytes=str(written), remaining=str(remaining), retryafter="", packagephase="",
                   pipelinestages=",".join(result.waiting), importactive=str(result.waiting.count("status")),
@@ -446,7 +446,7 @@ def _library(job, state, gate, save):
     if cursor:
         if selection_scope.selected(job.state) and (cursor.get("mode") != job.state["versionmode"]
                 or cursor.get("scopedigest") != job.state["scopedigest"]):
-            raise TrialError("InvalidSelection")
+            raise ImportFailure("InvalidSelection")
         job.state["versionmode"] = cursor["mode"]
     if pausing:
         try:
@@ -499,17 +499,17 @@ def _library(job, state, gate, save):
         save("stopped", **fields)
 
 
-def settle_parent(trial, state: dict, gate, save) -> None:
+def settle_parent(importer, state: dict, gate, save) -> None:
     """The parent lease serializes settlement and the final partial outcome."""
     if state["phase"] in (*job_control.INVENTORY, "preview"):
         save("cancelled", retryafter="")
         return
     try:
         if state.get("kind") == "library":
-            _library(trial, state, gate, save)
+            _library(importer, state, gate, save)
         else:
-            _single(trial, state, gate, save)
-    except (TrialError, ResourceNotFoundError, KeyError, ValueError, TypeError, OSError) as error:
+            _single(importer, state, gate, save)
+    except (ImportFailure, ResourceNotFoundError, KeyError, ValueError, TypeError, OSError) as error:
         if gate.value["status"] == "completing":
             raise
         if gate.value["status"] in job_control.PAUSES and gate.refresh()["status"] != "pausing":

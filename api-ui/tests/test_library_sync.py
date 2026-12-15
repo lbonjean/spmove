@@ -8,7 +8,7 @@ import library_sync as sync
 import replacement
 from library_job import LibraryJob
 from test_library_copy import Blobs, settings
-from trial_import import TrialError
+from document_import import ImportFailure
 from selection_fixtures import direct_job
 
 
@@ -58,7 +58,7 @@ class SelectedSyncTests(TestCase):
                 self.assertEqual([summary[k] for k in ("created","failed","skipped","checkpoint")],["3","0","0",""])
                 self.assertNotIn("graph.microsoft",str(job.progress()))
                 self.assertFalse(any("/delta" in url for url in graph.reads))
-                with self.assertRaisesRegex(TrialError,"InvalidSelection"):
+                with self.assertRaisesRegex(ImportFailure,"InvalidSelection"):
                     sync.cursor_blob(job)
 
     def test_selected_cursor_restarts_and_rejects_missing_or_foreign_evidence(self):
@@ -81,7 +81,7 @@ class SelectedSyncTests(TestCase):
         self.assertEqual([r["id"] for r in saved["batch"]["documents"]],["late"])
         self.assertIn("end",saved["batch"])
         for change in (dict(link="0"*64),dict(link="https://invalid"),dict(mode="history"),dict(scopedigest="1"*64)):
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 sync.resolve_page(second,dict(cursor,**change),saved)
 
 
@@ -139,7 +139,7 @@ class SyncTests(TestCase):
         self.job.state["sync"]="history"
         self.assertEqual(sync.start(self.job)["link"],self.url)
         self.job.state.update(sync="changes",destdrive="other")
-        with self.assertRaisesRegex(TrialError,"FullSyncRequired"):
+        with self.assertRaisesRegex(ImportFailure,"FullSyncRequired"):
             sync.start(self.job)
 
     def test_protect_cursor_on_conflict_expiration_and_foreign_link(self):
@@ -153,10 +153,10 @@ class SyncTests(TestCase):
             self.assertFalse(sync.promote(self.job,dict(cursor,**{key:1})))
             self.assertEqual(sync.start(self.job)["link"],state["end"])
         self.source.metadata.side_effect=HTTPError(self.url,410,"",{},None)
-        with self.assertRaisesRegex(TrialError,"DeltaExpired"):
+        with self.assertRaisesRegex(ImportFailure,"DeltaExpired"):
             sync.read_delta(self.source,"src",cursor)
         for url in ("https://other.invalid",self.url.replace("src","other"),self.url+"/../../delta"):
-            with self.assertRaisesRegex(TrialError,"InvalidDeltaLink"):
+            with self.assertRaisesRegex(ImportFailure,"InvalidDeltaLink"):
                 sync.checked_link("src",url)
         self.assertEqual(sync.start(self.job)["link"],state["end"])
 
@@ -303,7 +303,7 @@ class SyncTests(TestCase):
 
     def test_precondition_failure_when_parking_is_a_conflict(self):
         progress,child=self.publish_setup()
-        self.job.request.side_effect=[self.new,TrialError("HTTP412")]
+        self.job.request.side_effect=[self.new,ImportFailure("HTTP412")]
         self.job.publish(self.row,progress,child,self.old)
         self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
         self.assertEqual(progress["outcomes"]["doc"]["conflictStage"],"parkHTTP412")
@@ -312,7 +312,7 @@ class SyncTests(TestCase):
     def test_failed_publication_restores_an_empty_path_conditionally(self):
         progress,child=self.publish_setup()
         self.job.request.side_effect=[self.new,dict(id="old",eTag="saved",parentReference={"id":"staging"},
-            name="previous-child.docx"),TrialError("HTTP412"),{}]
+            name="previous-child.docx"),ImportFailure("HTTP412"),{}]
         self.job.optional_item.return_value=None
         self.job.publish(self.row,progress,child,self.old)
         self.assertEqual(self.job.request.call_args.args[0],"restore-verified-copy")
@@ -328,7 +328,7 @@ class SyncTests(TestCase):
         self.job.state["sync"]="changes"
         self.assertEqual(sync.start(self.job)["mode"],"history")
         self.source.metadata.return_value={"value":[],"@odata.nextLink":self.url}
-        with self.assertRaisesRegex(TrialError,"IncompleteDelta"):
+        with self.assertRaisesRegex(ImportFailure,"IncompleteDelta"):
             sync.read_delta(self.source,"src",initial)
 
     def test_api_checks_operator_origin_grants_and_checkpoint_before_queueing(self):
@@ -393,18 +393,18 @@ class SyncTests(TestCase):
         self.job = LibraryJob(self.state,self.blobs,Mock())
         parent={"id":"p","folder":{}}
         child={"id":"child","parentReference":{"id":"p"}}
-        self.job.request=Mock(side_effect=[TrialError("HTTP403"),parent,child])
+        self.job.request=Mock(side_effect=[ImportFailure("HTTP403"),parent,child])
         self.assertEqual(self.job.optional_item("folder/a #"),child)
         self.assertIn("/items/p:/a%20%23?",self.job.request.call_args.args[1])
-        self.job.request.side_effect=[TrialError("HTTP403"),parent,TrialError("HTTP403")]
-        with self.assertRaisesRegex(TrialError,"HTTP403"):
+        self.job.request.side_effect=[ImportFailure("HTTP403"),parent,ImportFailure("HTTP403")]
+        with self.assertRaisesRegex(ImportFailure,"HTTP403"):
             self.job.optional_item("folder/a #")
-        self.job.request.side_effect=[TrialError("HTTP403"),parent,TrialError("HTTP404")]
+        self.job.request.side_effect=[ImportFailure("HTTP403"),parent,ImportFailure("HTTP404")]
         self.assertIsNone(self.job.optional_item("folder/a #"))
 
     def test_denied_branch_is_recorded_and_blocks_checkpoint_only(self):
         progress=dict(sync=sync.start(self.job),folders={"":self.root},warnings={})
-        self.job.prepare_folder=Mock(side_effect=TrialError("HTTP403"))
+        self.job.prepare_folder=Mock(side_effect=ImportFailure("HTTP403"))
         sync.ensure_folder(self.job,progress,"denied/sub")
         self.job.prepare_folder.assert_called_once()
         self.assertTrue(progress["folders"]["denied/sub"]["blocked"])
@@ -586,7 +586,7 @@ class SyncTests(TestCase):
         self.new.update(sharepointIds=dict(listItemUniqueId=guid))
         item=dict(self.new,name="file.docx",file={},parentReference=dict(id="staging",driveId="dst"))
         self.job.publication_index={"file.docx":item}
-        self.job.request.side_effect=TrialError("HTTP412")
+        self.job.request.side_effect=ImportFailure("HTTP412")
         self.job.publish(dict(self.row,versions=[dict(bytes=3)]),progress,child,None)
         self.job.request.assert_called_once()
         call=self.job.request.call_args
@@ -834,7 +834,7 @@ class DirectDeltaTests(TestCase):
     def test_foreign_folder_is_never_reused_as_a_parent(self):
         self.source.metadata.side_effect=[self.page([dict(id="dir"),self.item]),
             dict(id="dir",name="wrong",folder={},parentReference=dict(id="base",driveId="elsewhere"))]
-        with self.assertRaisesRegex(sync.TrialError,"UnexpectedSourceIdentity"):
+        with self.assertRaisesRegex(sync.ImportFailure,"UnexpectedSourceIdentity"):
             sync.resolve_page(self.job,self.cursor,{})
         self.job.checkpoint.assert_not_called()
 

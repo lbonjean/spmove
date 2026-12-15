@@ -6,7 +6,7 @@ from azure.core.exceptions import ResourceNotFoundError
 
 import pipeline_store as store
 from staging_recheck import inspect
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def closed(job,progress,row,result):
@@ -63,7 +63,7 @@ def schedule(job,progress):
                 result["omissionchecked"]=status
                 job.checkpoint(progress)
                 continue
-        except (TrialError,HTTPError) as error:
+        except (ImportFailure,HTTPError) as error:
             if error.code in ("HTTP429","HTTP503",429,503):
                 raise
             if isinstance(error,HTTPError):
