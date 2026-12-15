@@ -115,6 +115,28 @@ class Receipts(TestCase):
             self.assertEqual(request.call_args.kwargs["etag"],"new")
             self.assertEqual(progress["outcomes"]["item"]["outcome"],"conflicted")
 
+    def test_clean_receipt_never_authorizes_a_foreign_or_flagged_staging_member(self):
+        self.poll(self.end)
+        for size in (177, 200):
+            for change in (dict(parentReference=dict(id="foreign",driveId="drive")),
+                           dict(parentReference=dict(id="private",driveId="other")),
+                           dict(sharepointIds={}),dict(name="another.one"), dict(malware={}),
+                           dict(publication=dict(level="checkout")),dict(package={}), dict(file=None)):
+                with self.subTest(size=size,change=change),patch.dict(self.staged,change,size=size),patch.dict(self.state):
+                    self.stage()
+                    self.assertEqual(self.state["phase"], "failed")
+                    self.assertEqual(self.state["error"], "StagedIdentityMismatch")
+                    self.assertNotIn("serviceConfirmed", self.state)
+
+    def test_location_is_rechecked_immediately_before_the_conditional_move(self):
+        self.staged["size"]=200
+        self.poll(self.end)
+        self.stage()
+        for change in (dict(parentReference=dict(id="other",driveId="drive")),dict(malware={}),dict(cTag="changed")):
+            with self.subTest(change=change),patch.dict(self.staged,change),self.assertRaisesRegex(TrialError,"VerifiedStagingChanged"):
+                self.publish()
+            self.assertEqual(self.job.request.call_count,1)
+
     def test_matching_metadata_is_not_a_log_row(self):
         self.staged["size"]=200
         self.poll(self.end)

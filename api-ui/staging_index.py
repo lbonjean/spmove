@@ -20,7 +20,7 @@ def current_media(job,child,intent,row):
             or intent["driveId"]!=state.get("destdrive") or intent["driveId"]!=job.state.get("destdrive")):
         return None
     item=job.request("read-staged-file",GRAPH+"/drives/"+segment(intent["driveId"])+"/items/"+
-                     segment(state["stagedid"])+"?$select=id,name,eTag,cTag,size,file,parentReference,sharepointIds,remoteItem,folder")
+                     segment(state["stagedid"])+"?$select=id,name,eTag,cTag,size,file,parentReference,sharepointIds,remoteItem,folder,package,deleted,malware,publication")
     if (not isinstance(item,dict) or item.get("id")!=state["stagedid"] or item.get("name")!=name
             or not isinstance(item.get("parentReference"),dict)
             or item["parentReference"].get("id")!=intent["folderId"]
@@ -62,7 +62,7 @@ def listing(package):
 
 def folder_listing(package,drive,folder):
     root = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(folder) + "/children"
-    url = root + "?$select=id,name,parentReference,eTag,cTag,size,sharepointIds,file,remoteItem,folder&$top=249"
+    url = root + "?$select=id,name,parentReference,eTag,cTag,size,sharepointIds,file,remoteItem,folder,package,deleted,malware,publication&$top=249"
     index, seen, ids = {}, set(), set()
     for _ in range(3):
         if not children_page(root,url) or url in seen:

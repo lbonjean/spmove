@@ -696,7 +696,7 @@ class LibraryJob(Trial):
             if staged is None:
                 fields="id,eTag,cTag,size,file,sharepointIds"
                 if "section_delivery" in vars(self) or child.state.get("serviceConfirmed"):
-                    fields+=",publication,malware,remoteItem,folder,package,deleted"
+                    fields+=",name,parentReference,publication,malware,remoteItem,folder,package,deleted"
                 staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
                                       "?$select="+fields)
             elif not outcome.get("mediaById"):
@@ -704,8 +704,8 @@ class LibraryJob(Trial):
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
                 raise TrialError("StagedIdentityMismatch")
             parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
-            if child.state.get("serviceConfirmed") and child.state.get("fields"):
-                if (previous or not import_receipt.safe_file(staged) or staged["id"] != child.state.get("stagedid")
+            if child.state.get("serviceConfirmed"):
+                if (previous or not import_receipt.staging_file(staged, intent) or staged["id"] != child.state.get("stagedid")
                         or staged["eTag"] != child.state.get("destinationetag")
                         or staged["cTag"] != child.state.get("stagedctag")
                         or staged["size"] != import_receipt.stage_size(child.state, row["versions"][0]["bytes"])):

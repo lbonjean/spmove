@@ -43,6 +43,14 @@ def safe_file(item):
             and type(item.get("size")) is int and 0 <= item["size"] < 2**63)
 
 
+def staging_file(item, intent):
+    """Match the named staging location as well as the immutable SharePoint ID."""
+    location = item.get("parentReference")
+    return (safe_file(item) and isinstance(location, dict) and location.get("id") == intent["folderId"]
+            and location.get("driveId") == intent["driveId"] and item.get("name") == intent["name"]
+            and (item.get("sharepointIds") or {}).get("listItemUniqueId") == intent["target"]["fileId"])
+
+
 def stage_size(state, expected):
     if enabled(state) and state.get("serviceConfirmed") is True and state.get("fields") == "bytes":
         size = state.get("stagedbytes")
@@ -71,7 +79,7 @@ def observation(job, child, row, intent, progress, staged, existing, after, veri
             or state.get("sourceetag") != row["etag"] or job.state.get("filelog") != "1"
             or intent.get("driveId") != job.state["destdrive"] or not existing or not after):
         return
-    if staged is not None and (not safe_file(staged) or staged["id"] != state.get("stagedid")
+    if staged is not None and (not staging_file(staged, intent) or staged["id"] != state.get("stagedid")
             or staged["eTag"] != state.get("destinationetag") or staged["cTag"] != state.get("stagedctag")
             or staged["size"] != stage_size(state, row["versions"][0]["bytes"])):
         return

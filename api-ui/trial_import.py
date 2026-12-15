@@ -671,8 +671,13 @@ class Trial:
                    segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
                    "?$select=id,eTag,cTag,size,sharepointIds,file")
             if receipt:
-                url += ",parentReference,remoteItem,folder,package,deleted,malware,publication"
+                url += ",name,parentReference,remoteItem,folder,package,deleted,malware,publication"
             item = self.request("destination-item", url)
+        if receipt and not import_receipt.staging_file(item, intent):
+            # A malformed or foreign staging member cannot be moved on a clean
+            # package receipt. Settle this member independently of its peers.
+            save("failed", error="StagedIdentityMismatch")
+            return
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
             raise TrialError("DestinationIdentityMismatch")
         if self.state.get("trustImport") is True:
@@ -684,7 +689,7 @@ class Trial:
             valid_tag = isinstance(tag, str) and bool(tag.strip())
             expected = source["revisions"][0]["bytes"]
             proof = {}
-            if receipt and import_receipt.safe_file(item):
+            if receipt:
                 proof.update(serviceConfirmed=True, stagedctag=item["cTag"])
             if not valid_tag or not valid_size or actual != expected:
                 fields = []
