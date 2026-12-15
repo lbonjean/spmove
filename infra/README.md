@@ -2,14 +2,14 @@
 
 Use PowerShell 7 from the repository root. Directory work requires Microsoft.Graph.Authentication in the intended tenant. Resource deployment and publication reuse the destination Azure CLI session. Use an approved change window with the current installation backed up. Wait for active copies and prior Worker versions to drain before changing incompatible consumers or restarting the host.
 
-The Function, storage and private endpoints use the existing resource group's region. The Standard Static Web App uses West Europe because Static Web Apps is unavailable in Belgium Central. The static site, storage and four private endpoints incur charges. The trial VNet uses `10.46.0.0/24`.
+The Function, storage and private endpoints use the existing resource group's region. The Standard Static Web App uses West Europe because Static Web Apps is unavailable in Belgium Central. The static site, storage and four private endpoints incur charges. The installation VNet uses `10.46.0.0/24`.
 
 ## Upgrade an existing browser installation
 
 Use the [administrator handoff](delegated-app-handoff.md) for copyable commands and the exact devtestspmove IDs. Keep phases separate and exchange the reviewed non-secret files under `infra/instances/<instance>/` through version control. The upgrade reuses the destination registration and requires no new SharePoint grants.
 
 1. **Destination PreDeploy.** In the destination Graph session run `./infra/scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Destination`. Verify the app object, delegated permission declarations and enabled user roles `Operator` and `Administrator`. The `predeploy.json` record binds the instance, source and destination tenant IDs, source site and registration IDs, and destination delegated application client and object IDs. Consent is a separate administrator decision.
-2. **Resource deployment.** In the destination Azure context run `./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -NoGhContext`. The script validates the existing subscription, resource group and tenant pair. It deploys the separate SWA identity and keeps the existing Function identity. It rechecks each host's single identity before replacing `deployment.json`. Check the optional [warm-capacity setting](#worker-performance) before redeployment.
+2. **Resource deployment.** Wait for an approved maintenance window after the active copy. Follow the [identity-only preparation](delegated-app-handoff.md) if the previous Worker must keep running. In the destination Azure context, preserve its credential reference during the first full deployment with `./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext -KeepLegacyDestinationReference`. The script validates the existing subscription, resource group and tenant pair. It deploys the separate SWA identity and keeps the existing Function identity. It rechecks each host's single identity before replacing `deployment.json`. Check the optional [warm-capacity setting](#worker-performance) before redeployment.
 3. **Destination PostDeploy.** Use the updated handoff in the destination Graph session with `./infra/scripts/entra.ps1 -Phase PostDeploy -Instance devtestspmove -Side Destination`. The script verifies both principals and merges both Web callbacks and federated trusts on the recorded app. Repeating the phase preserves unrelated callbacks, permissions and trust entries. Resolve any conflict with the application owner.
 4. **Administrator assignment.** In **Enterprise applications → Users and groups** assign `Operator` or `Administrator` to approved users or groups on the destination app. Administrator includes personal operator capability. SWA invitations and directory administrator status grant no job access. The setup scripts leave role assignments, consent, PIM and existing credentials to the administrator.
 5. **Application owner.** Follow [browser cutover and acceptance](#browser-cutover-and-acceptance) before activating job controls.
@@ -110,6 +110,16 @@ Use the existing subscription and the reviewed deployment record. The Worker pac
 $d = Get-Content -Raw -LiteralPath ./infra/instances/devtestspmove/deployment.json | ConvertFrom-Json
 ./infra/scripts/publish.ps1 -Instance devtestspmove -ResourceGroup $d.resourceGroup -FunctionName $d.functionName -Component Worker -SubscriptionId $d.subscriptionId
 ```
+
+### Switch to federated settings
+
+On an existing installation, wait for the compatible Worker to replace every previous instance. Run the following deployment in the maintenance window. It removes the previous destination reference from the Function settings and keeps job actions disabled. The credential and its vault entry stay intact. The policy migration and publication can interrupt access, so keep users signed out through the frontend upgrade.
+
+```powershell
+./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext
+```
+
+Check the new handoff and linked backend authentication. A preparation record with `keepLegacyDestinationReference` set to `true` prevents both frontend publication and selection activation. If the federation tests fail, keep job actions disabled and troubleshoot the identity bindings. Do not remove any credentials.
 
 ### Publish the frontend
 
