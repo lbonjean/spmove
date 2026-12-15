@@ -33,17 +33,17 @@ Keep the existing Function identity. Attach a dedicated user-assigned identity e
 
 Defer the full deployment, policy migration and publication. If the Azure owner separately prepares the SWA identity, limit that operation to the identity and its attachment. Verify both host identities against Azure and record their resource, client and principal IDs in the instance handoff. Set `keepLegacyDestinationReference` to `true` in this preparation record. The administrator can then perform PostDeploy and role assignment. The Worker, existing SWA settings, sign-in flow and backend link stay unchanged.
 
-### First full deployment in the approved cutover window
+### First application deployment in the approved cutover window
 
-For an existing installation with the previous Worker, run this step once the copy is idle. This step is still required if only the SWA identity was prepared earlier. Review the planned resource changes before applying them. Check the existing SWA deployment authentication policy, provider, inbound address, traffic splitting, hostname, application settings and backend link. Resolve unintended changes before deployment. Review [warm capacity](README.md#worker-performance) separately.
+For the [prepared test installation](README.md#application-only-upgrade), run this step once the copy is idle. Both identities and the log table must already be in place. The scoped update preserves networking and capacity. For a new installation or missing infrastructure, review the complete resource deployment and omit the scoped switch. Check the existing vault access, website provider, deployment policy, inbound address, traffic splitting, settings and backend link before a full deployment.
 
 ```powershell
-./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext -KeepLegacyDestinationReference
+./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext -ApplicationOnly -KeepLegacyDestinationReference
 Get-Content -Raw -LiteralPath ./infra/instances/devtestspmove/deployment.json | ConvertFrom-Json |
     Select-Object instance, destinationTenantId, subscriptionId, siteHostname, workerClientId, workerPrincipalId, swaClientId, swaPrincipalId, keepLegacyDestinationReference
 ```
 
-The switch preserves the previous Worker's versionless destination reference during preparation. It leaves job actions disabled. Keep `-DeploySecrets` off throughout this upgrade. A fresh installation without the old Worker can omit `-KeepLegacyDestinationReference`.
+`-KeepLegacyDestinationReference` preserves the previous Worker's versionless destination reference during preparation. During this check only, the script accepts the original sign-in redirect and enabled built-in providers with empty registrations. The deployed backend must reject anonymous requests with HTTP 401 and disable all providers except the linked website. It leaves job actions disabled. Keep `-DeploySecrets` off throughout this upgrade. A fresh installation without the old Worker omits both `-ApplicationOnly` and `-KeepLegacyDestinationReference`.
 
 Wait for host identity readback and verification of the [production backend link](https://learn.microsoft.com/en-us/rest/api/appservice/static-sites/get-linked-backends?view=rest-appservice-2025-03-01). The Function must require the linked SWA provider, with HTTPS, no anonymous paths and `Return401`. Review the regenerated `deployment.json` with the administrator. If PostDeploy was performed against a separately prepared handoff, compare the registration, identities and hostname again. A mismatch requires another administrator review before publication.
 
@@ -76,11 +76,11 @@ Keep a roleless test user for rejection checks. Remove assignments through the s
 
 ## 5. Application owner switches to federated sign-in
 
-1. Complete the first full deployment and PostDeploy checks. Keep users signed out while upgrading the private policy and publishing the compatible Worker through the [cutover runbook](README.md#browser-cutover-and-acceptance). The preparation handoff allows Worker publication. It blocks frontend publication and activation of library selection. Leave new job actions disabled.
-2. Verify all instances running the previous code have drained. Apply the ordinary deployment below with both legacy and job-action switches omitted. This replaces the [Function app settings collection](https://learn.microsoft.com/en-us/azure/azure-functions/functions-rollback-deployments). The new code uses the Function identity to prove the client for both authorization code redemption and silent renewal. It never falls back to a destination password.
+1. Complete the first deployment and PostDeploy checks. Keep users signed out while upgrading the private policy and publishing the compatible Worker through the [cutover runbook](README.md#browser-cutover-and-acceptance). The preparation handoff allows Worker publication. It blocks frontend publication and activation of library selection. Leave new job actions disabled.
+2. Verify all instances running the previous code have drained. Apply the scoped deployment below with both legacy and job-action switches omitted. This replaces the [Function app settings collection](https://learn.microsoft.com/en-us/azure/azure-functions/functions-rollback-deployments). The new code uses the Function identity to prove the client for both authorization code redemption and silent renewal. It never falls back to a destination password.
 
 ```powershell
-./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext
+./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext -ApplicationOnly
 ```
 
 3. Wait for the settings rollout to finish. Confirm the preparation marker has gone from the handoff. Check the Function setting **names** and [Key Vault reference metadata](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/get-app-settings-key-vault-references?view=rest-appservice-2025-03-01). Expect `SOURCE_CLIENT_SECRET` to remain available and `DESTINATION_DELEGATED_CLIENT_SECRET` to be absent. Leave the existing vault secret and Entra credential untouched. Never print setting values or raw provider output.

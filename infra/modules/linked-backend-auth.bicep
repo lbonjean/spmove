@@ -27,6 +27,7 @@ resource authentication 'Microsoft.Web/sites/config@2025-03-01' = {
       facebook: { enabled: false }
       gitHub: { enabled: false }
       google: { enabled: false }
+      legacyMicrosoftAccount: { enabled: false }
       twitter: { enabled: false }
       customOpenIdConnectProviders: {}
     }

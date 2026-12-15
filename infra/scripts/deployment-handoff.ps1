@@ -43,9 +43,69 @@ function Assert-DestinationDeployment {
     }
 }
 
-function Assert-LinkedBackendAuthentication {
+function Assert-HostIdentities {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Deployment)
+    # Check the real identity attachment on each host before handing IDs to the Graph administrator.
+    foreach ($workload in 'worker','swa') {
+        $type = if ($workload -eq 'worker') { 'Microsoft.Web/sites' } else { 'Microsoft.Web/staticSites' }
+        $hostName = if ($workload -eq 'worker') { $Deployment.functionName } else { $Deployment.staticSite }
+        $attached = az resource show --subscription $Deployment.subscriptionId --resource-group $Deployment.resourceGroup --resource-type $type --name $hostName --api-version 2024-04-01 --query identity --only-show-errors --output json | ConvertFrom-Json -AsHashtable
+        if ($LASTEXITCODE -or $attached.type -ne 'UserAssigned' -or $attached.userAssignedIdentities.Count -ne 1) {
+            throw "Expected one user-assigned managed identity on $workload."
+        }
+        $resourceId = @($attached.userAssignedIdentities.Keys)[0]
+        $actual = $attached.userAssignedIdentities[$resourceId]
+        if ($resourceId -ne $Deployment.($workload + 'IdentityResourceId') -or
+            $actual.clientId -ne $Deployment.($workload + 'ClientId') -or $actual.principalId -ne $Deployment.($workload + 'PrincipalId')) {
+            throw "Managed identity readback mismatch for $workload."
+        }
+    }
+}
+
+function Assert-ApplicationSettings {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Deployment,
+        [switch]$Verify,
+        [switch]$KeepLegacy
+    )
+    # ARM replaces each collection. Read names only and fail before overwriting
+    # a setting owned by another deployment or using an incomplete installation.
+    $scope = "https://management.azure.com/subscriptions/$($Deployment.subscriptionId)/resourceGroups/$($Deployment.resourceGroup)/providers/Microsoft.Web"
+    $workerKeys = @('APPLICATIONINSIGHTS_CONNECTION_STRING','AzureWebJobsStorage__accountName',
+        'AzureWebJobsStorage__credential','AzureWebJobsStorage__clientId','AZURE_CLIENT_ID',
+        'SOURCE_TENANT_ID','SOURCE_CLIENT_ID','SOURCE_SITE_ID','SOURCE_CLIENT_SECRET',
+        'DESTINATION_TENANT_ID','DESTINATION_DELEGATED_CLIENT_ID')
+    $websiteKeys = @('DESTINATION_DELEGATED_CLIENT_ID','OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID')
+    $upgradeKeys = @('SPMOVE_INSTANCE','SPMOVE_JOB_ACTIONS')
+    $legacy = @('DESTINATION_DELEGATED_CLIENT_SECRET')
+    foreach ($side in 'Worker','Website') {
+        if ($side -eq 'Worker') {
+            $url = "$scope/sites/$($Deployment.functionName)/config/appsettings/list?api-version=2025-03-01"
+            $required = $workerKeys
+            if ($KeepLegacy) { $required += $legacy }
+            if ($Verify) { $required += $upgradeKeys }
+            $allowed = $workerKeys + $upgradeKeys
+            if ($KeepLegacy -or !$Verify) { $allowed += $legacy }
+        } else {
+            $url = "$scope/staticSites/$($Deployment.staticSite)/listAppSettings?api-version=2025-03-01"
+            $allowed = $websiteKeys
+            $required = @()
+            if ($Verify) { $required = $websiteKeys }
+        }
+        $keys = az rest --method post --url $url --subscription $Deployment.subscriptionId --query 'keys(properties)' --only-show-errors --output json |
+            ConvertFrom-Json -NoEnumerate
+        if ($LASTEXITCODE -or $keys -isnot [array] -or @($keys | Where-Object { $_ -cnotin $allowed }).Count -or
+            @($required | Where-Object { $_ -cnotin $keys }).Count) {
+            throw "Unexpected $side application settings. Review the installation before continuing."
+        }
+    }
+}
+
+function Assert-LinkedBackendAuthentication {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Deployment, [switch]$PreparingLegacyWorker)
 
     # A linked provider can outlive an unlinked site. Check the actual SWA
     # production backend as well as the Function's non-secret settings.
@@ -67,13 +127,20 @@ function Assert-LinkedBackendAuthentication {
     $providers = $settings.identityProviders
     $linked = $providers.azureStaticWebApps
     if ($LASTEXITCODE -or !$true.Equals($settings.platform.enabled) -or !$true.Equals($settings.httpSettings.requireHttps) -or
-        !$true.Equals($validation.requireAuthentication) -or $validation.unauthenticatedClientAction -cne 'Return401' -or
+        !$true.Equals($validation.requireAuthentication) -or ($validation.unauthenticatedClientAction -cne 'Return401' -and
+            (!$PreparingLegacyWorker -or $validation.unauthenticatedClientAction -cne 'RedirectToLoginPage')) -or
         $validation.excludedPaths.Count -or !$true.Equals($linked.enabled) -or [string]::IsNullOrWhiteSpace($linked.registration.clientId) -or
         $providers.customOpenIdConnectProviders.Count) {
         throw 'Linked backend authentication is missing or incomplete. Verify the SWA link and Function authentication settings.'
     }
     foreach ($name in $providers.Keys) {
-        if ($name -ne 'azureStaticWebApps' -and $providers[$name].enabled) {
+        if ($name -in 'azureStaticWebApps','customOpenIdConnectProviders') { continue }
+        $provider = $providers[$name]
+        # The platform may report enabled defaults with empty registrations on
+        # first link. Only the pre-upgrade check can accept those exact defaults.
+        $emptyDefault = $PreparingLegacyWorker -and !$provider.registration.Count -and
+            $name -in 'azureActiveDirectory','apple','facebook','gitHub','google','legacyMicrosoftAccount','twitter'
+        if (($provider.enabled -and !$emptyDefault) -or $provider.registration.Count) {
             throw 'Unexpected authentication provider on the linked backend.'
         }
     }
