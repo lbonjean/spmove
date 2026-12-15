@@ -511,13 +511,12 @@ class Trial:
         job_gate.check(self)
         if (row.get("trustImport") is True) != (self.state.get("trustImport") is True):
             raise TrialError("StagedRevisionMismatch")
-        stage_revision(blob, source, url, row, {
-                "job": self.job, "revision": row["label"], "item": item_id, "library": drive_id,
-                "sourcetenant": os.environ["SOURCE_TENANT_ID"], "sourcesite": site_id,
-                "destinationlibrary": destination, "destinationfolder": "spmove-" + package_id},
+        stage_revision(blob, source, url, row,
+                private_identity(self,row,site_id,drive_id,item_id,destination,package_id),
                 payload=getattr(self,"buffer",{}).get("payloads",{}).pop(url,None))
 
-    def stage_content(self, source, source_rows, content, key, drive, package_id, prefix, *, private_slots=None):
+    def stage_content(self, source, source_rows, content, key, drive, package_id, prefix, *,
+                      private_slots=None, snapshot_check=None):
         site_id, drive_id, item_id = (source_rows[k] for k in ("siteId", "driveId", "itemId"))
         mode = self.state.get("versionmode", "history")
         rows = source_rows["revisions"]
@@ -530,14 +529,27 @@ class Trial:
             name = prefix + f"revision-{i}.dat"
             blob = self.blobs.get_blob_client("content", self.job + "/" + name)
             stats = getattr(self,"timing",None)
-            started = time.perf_counter_ns()
-            # A missing private blob can still need a source read. Preserve
-            # its original concurrency cap even on the wider Azure path.
-            with (private_slots if private_slots is not None else nullcontext()):
-                self.stage_private(blob,source,item+path,row,site_id,drive_id,item_id,drive["id"],package_id)
-            add(stats,"restage",time.perf_counter_ns()-started)
-            with timed(stats,"privatesnapshot"):
-                snapshot = blob.create_snapshot()["snapshot"]
+            snapshot=None
+            if snapshot_check:
+                self.guard()
+                source.pressure.check()
+            if snapshot_check=="direct" and not source.pressure.low:
+                # Read the immutable snapshot's own metadata, not a separate
+                # HEAD on the base blob before the snapshot is created.
+                try:
+                    with timed(stats,"privatesnapshot"):
+                        snapshot=blob.create_snapshot()["snapshot"]
+                except ResourceNotFoundError:
+                    pass
+            direct=snapshot is not None
+            if not direct:
+                # Only this path can need a source read. Preserve its cap.
+                with timed(stats,"restage"), (private_slots if private_slots is not None else nullcontext()):
+                    self.stage_private(blob,source,item+path,row,site_id,drive_id,item_id,drive["id"],package_id)
+                with timed(stats,"privatesnapshot"):
+                    snapshot = blob.create_snapshot()["snapshot"]
+            if snapshot_check and (not isinstance(snapshot,str) or not snapshot):
+                raise TrialError("StagedRevisionMismatch")
             data = self.blobs.get_blob_client("content", self.job + "/" + name, snapshot=snapshot)
             digest = None if row.get("trustImport") is True else hashlib.sha256()
             with timed(stats,"azuretransfer"):
@@ -545,6 +557,14 @@ class Trial:
                     download = data.download_blob()
                 if download.size != row["bytes"]:
                     raise TrialError("StagedRevisionMismatch")
+                if snapshot_check:
+                    expected=private_identity(self,row,site_id,drive_id,item_id,drive["id"],package_id)
+                    expected["verification"]="metadata"
+                    metadata=getattr(getattr(download,"properties",None),"metadata",None)
+                    if metadata==expected and getattr(data,"snapshot",None)==snapshot:
+                        self.snapshot_check="direct" if direct else "matched"
+                    elif direct or metadata:
+                        raise TrialError("StagedRevisionMismatch")
                 stream = job_gate.guarded_chunks(self, download.chunks())
                 overlap = (digest is None and mode == "current" and self.state.get("sync") == "current"
                            and self.state.get("package") and download.size >= 96*1024*1024)
@@ -902,6 +922,12 @@ def prepare_current(members, source, api, settings, stats=None):
 SMALL_BLOB=512*1024
 
 
+def private_identity(child,row,site,drive,item,destination,package):
+    return dict(job=child.job,revision=row["label"],item=item,library=drive,
+                sourcetenant=os.environ["SOURCE_TENANT_ID"],sourcesite=site,
+                destinationlibrary=destination,destinationfolder="spmove-"+package)
+
+
 def azure_width(package,pressure,prepared=None):
     """Recheck the live pressure and the immutable revisions before widening Azure transfers."""
     width=vars(package).get("blob_lanes")
@@ -1016,7 +1042,38 @@ def stage_current(package,members,prepared,source,content,key,drive,*,workers=4)
                 return stage(index)
         return stage(index)
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(bounded,range(len(members))))
+        if (workers<=4 or vars(package).get("prepared_package") is not True
+                or not snapshot_group(package,members,prepared,source,drive,workers)):
+            return list(pool.map(bounded,range(len(members))))
+        work=package.progress["package"]
+        options["snapshot_check"]="compare"
+        result=list(pool.map(bounded,range(3)))
+        if (all(vars(c).get("snapshot_check")=="matched" for c in members[:3])
+                and not source.pressure.low and not source.pressure.status):
+            options["snapshot_check"]="direct"
+        result.extend(pool.map(bounded,range(3,len(members))))
+        work["snapshotMatches"]=sum(vars(c).get("snapshot_check") in ("direct","matched") for c in members)
+        work["snapshotReadsSaved"]=sum(vars(c).get("snapshot_check")=="direct" for c in members)
+        return result
+
+
+def snapshot_group(package,members,prepared,source,drive,workers):
+    """Only on the widened, first, current-only mail upload, prior to dispatch."""
+    if (workers not in (6,8) or not 228<=len(members)<=249 or workers!=azure_width(package,source.pressure,prepared)
+            or package.state.get("phase")!="preparing" or package.state.get("importid")
+            or package.progress["package"].get("singleRevisionBlobs") is not True):
+        return False
+    for child,(rows,_) in zip(members,prepared,strict=True):
+        state=child.state
+        if (state.get("package")!=package.job or state.get("trustImport") is not True
+                or state.get("versionmode")!="current" or state.get("sync")!="current"
+                or type(rows["revisions"][0].get("bytes")) is not int
+                or not state.get("sourceetag") or state.get("destdrive")!=drive["id"]
+                or not all(state.get(key) and state[key]==rows.get(field)
+                           for key,field in (("sourcesite","siteId"),("sourcedrive","driveId"),("sourceitem","itemId")))
+                or "snapshot_check" in vars(child)):
+            return False
+    return True
 
 
 def verify_before_dispatch(source,members,progress=None):
