@@ -361,18 +361,9 @@ class Trial:
                         self.progress["package"]["highestFirst"]=True
                         if target.get("numberGap"):
                             self.progress["package"]["numberGap"]=target["numberGap"]
-                for name, xml in package_manifests(documents, mode=mode).items():
-                    job_gate.check(self)
-                    blob = self.blobs.get_blob_client("manifest", self.job + "/" + name)
-                    try:
-                        blob.upload_blob(xml, overwrite=False)
-                    except ResourceExistsError:
-                        if blob.download_blob().readall() != xml:
-                            raise TrialError("ManifestCheckpointMismatch") from None
-                    blob.create_snapshot()
-                    cost = upload_encrypted(manifests, name, [xml], key, size=len(xml))
-                    if isinstance(cost,int):
-                        add(stats,"crypto",cost)
+                files = package_manifests(documents, mode=mode)
+                compare = queued_current and manifest_trial(self, source.pressure, len(members), files)
+                stage_manifests(self, files, manifests, key, stats, compare=compare)
             with timed(stats,"sourcetag"):
                 job_gate.check(self, force=True)
                 progress = None
@@ -942,6 +933,55 @@ def azure_width(package,pressure,prepared=None):
                     or not 0<=versions[0]["bytes"]<=SMALL_BLOB):
                 return 4
     return width
+
+
+def manifest_trial(package,pressure,count,files):
+    """Only compare independent XML uploads after all direct snapshot reads matched."""
+    if (azure_width(package,pressure)<=4 or not 228<=count<=249
+            or package.state.get("phase")!="preparing" or package.state.get("importid")
+            or getattr(getattr(package,"guard",None),"pressure",None) is not pressure or len(files)!=8
+            or any(len(xml)>4*1024*1024 for xml in files.values())):
+        return False
+    work=package.progress["package"]
+    return (work.get("child")==package.job and work.get("snapshotMatches")==count
+            and work.get("snapshotReadsSaved")==count-3)
+
+
+def stage_manifests(package,files,container,key,stats,*,compare):
+    """Each file has its own conditional checkpoint, IV and encrypted snapshot."""
+    # Independent of the low bit used for the third transfer lane comparison.
+    parallel=compare and bool(UUID(package.job).int & 16)
+    def upload(pair):
+        name,xml=pair
+        job_gate.check(package)
+        if parallel:
+            package.guard()
+            package.guard.pressure.check()
+        blob=package.blobs.get_blob_client("manifest",package.job+"/"+name)
+        try:
+            blob.upload_blob(xml,overwrite=False)
+        except ResourceExistsError:
+            if blob.download_blob().readall()!=xml:
+                raise TrialError("ManifestCheckpointMismatch") from None
+        blob.create_snapshot()
+        job_gate.check(package)
+        if parallel:
+            package.guard()
+            package.guard.pressure.check()
+        return upload_encrypted(container,name,[xml],key,size=len(xml))
+
+    timer=timed(stats,"xmlparallel" if parallel else "xmlserial") if compare else nullcontext()
+    with timer:
+        if parallel:
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                costs=list(pool.map(upload,files.items()))
+            package.guard()
+            package.guard.pressure.check()
+        else:
+            costs=list(map(upload,files.items()))
+    for cost in costs:
+        if isinstance(cost,int):
+            add(stats,"crypto",cost)
 
 
 def save_intents(members,documents,drive,folder,site,*,parallel,workers=4):
