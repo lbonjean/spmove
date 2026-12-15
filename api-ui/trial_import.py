@@ -112,7 +112,8 @@ class Trial:
                 if operation=="plan-folder" and page_totals is not None:
                     return reads.get(url,token,pressure,page_totals=page_totals)
                 return reads.get(url, token, pressure)
-            with self.http.open(request, timeout=60) as response:
+            timeout=5 if operation=="observe-section-size" else 60
+            with self.http.open(request, timeout=timeout) as response:
                 if pressure:
                     pressure.observe(response.status,response.headers,category)
                 return {} if response.status == 204 else json.load(response)
