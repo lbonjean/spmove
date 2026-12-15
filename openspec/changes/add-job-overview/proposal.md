@@ -11,7 +11,7 @@ Several operators can already submit migrations, but the current invitation and 
 - Keep **Mijn opdrachten** for both roles. Give administrators **Alle opdrachten** with operator, status, source and destination filters. Let administrators see all user-facing job details, including individual document names and the file log for another owner's library job. Across owners they can stop work and change shared archive visibility.
 - Let a submitter pause and resume a queued or running library copy from **Mijn opdrachten**. Stop admitting work during a pause, settle accepted imports and retain the selection, destination reservation and checkpoint.
 - Allow operators to stop their own active jobs and administrators to stop any active job in this installation. Stop new work, settle already submitted imports, preserve copied content and report uncertain outcomes explicitly.
-- Archive or unarchive finished jobs within the same ownership boundaries. Archiving hides a job for everyone by default. **Gearchiveerde opdrachten tonen** changes only the current viewer's filter.
+- Archive or unarchive finished jobs, idle library previews and completed library reviews with historical warnings within the same ownership boundaries. Archiving hides a job for everyone by default. **Gearchiveerde opdrachten tonen** changes only the current viewer's filter.
 - Record who paused, resumed, stopped, archived or unarchived a job and when. Keep delegated sessions and reusable selection profiles private. Never expose raw provider diagnostics, credentials or authorization data in job details or logs.
 
 ## Capabilities

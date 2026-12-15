@@ -218,8 +218,39 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(self.listing(self.b)["total"], 0)
         self.assertEqual((target.metadata, marker.etag, marker.data), (before, 1, b"opaque"))
 
+    def test_archive_idle_library_records_keeps_review_and_blocks_preview_confirmation(self):
+        preview = self.store.add(phase="preview", versionmode="current")
+        review = self.store.add(phase="completed", ended="2026-12-15T14:57:55+00:00", unconfirmed="4",
+                                withheldslots="2", destdrive="protected", importactive="0", importwaiting="0")
+        claim_destination(self.store, review.metadata)
+        self.index()
+        for parent, status in ((preview, "open"), (review, "review")):
+            before = deepcopy(parent.metadata)
+            projection = self.store.get_blob_client("jobs", job_index.path(self.policy, OWNER, before["job"]))
+            projection.metadata.pop("archivepolicy")
+            self.index()
+            self.assertEqual(projection.metadata["archivepolicy"], "2")
+            self.assertEqual(self.change(self.b, "archive", parent, archived=True)[0], 403)
+            self.assertEqual(self.change(self.c, "archive", parent, archived=True)[0], 200)
+            self.assertEqual(self.listing(self.a)["total"], 1)
+            item = next(j for j in self.listing(self.a, archived="true")["jobs"] if j["archived"])
+            self.assertEqual(item["phase"], "preview" if parent is preview else "review")
+            self.assertTrue(item["canArchive"])
+            self.assertFalse(item["canStop"])
+            if parent is preview:
+                with self.assertRaises(job_control.Conflict):
+                    job_control.confirm(self.store, before)
+            self.assertEqual(self.change(self.a, "archive", parent, 1, archived=False)[0], 200)
+            self.assertEqual(parent.metadata, before)
+            self.assertEqual(projection.metadata["status"], status)
+        self.assertTrue(job_control._claimed(self.store, review.metadata))
+        job_control.confirm(self.store, preview.metadata)
+        self.assertEqual(self.change(self.a, "archive", preview, 2, archived=True)[0], 409)
+
     def test_neither_role_can_use_stale_summaries_to_mutate_unsafe_work(self):
-        for fields in (dict(phase="requested"), dict(phase="preview"),
+        for fields in (dict(phase="requested"), dict(phase="preview", importwaiting="1"),
+                       dict(phase="completed", ended="1", unconfirmed="4", importactive="1"),
+                       dict(phase="completed", ended="1", unconfirmed="4", parserrestore="pending"),
                        dict(phase="failed", pipelinestages="status"), dict(phase="submitted"),
                        dict(phase="indeterminate"), dict(phase="failed", withheldslots="1")):
             job = self.store.add(**fields)

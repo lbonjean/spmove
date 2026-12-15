@@ -185,6 +185,15 @@ def _valid_result(value: dict) -> bool:
             and not immutable.intersection(k.casefold() for k in result["changes"]))
 
 
+def _valid_archive(value: dict) -> bool:
+    if "archivePhase" not in value:
+        return not value["archived"] or value["status"] in (*STOPPED, "final")
+    if not value["archived"] or value["pending"] or value["stop"]:
+        return False
+    return ((value["archivePhase"] == "preview" and value["status"] == "open" and not value.get("confirmed"))
+            or (value["archivePhase"] == "completed" and value["status"] == "review"))
+
+
 def _validate(binding: dict, value: dict) -> None:
     try:
         status = value["status"]
@@ -194,7 +203,7 @@ def _validate(binding: dict, value: dict) -> None:
                 or ("location" in value) != ("location" in binding)
                 or status not in STATUSES or type(value["revision"]) is not int or value["revision"] < 0
                 or type(value["archived"]) is not bool or not isinstance(value["pending"], dict)
-                or (value["archived"] and status not in (*STOPPED, "final"))
+                or not _valid_archive(value)
                 or (status in ("final", "paused", *STOPPED) and value["pending"])
                 or not _valid_pause(value) or not _valid_result(value)
                 or ("confirmed" in value and value["confirmed"] not in ("history", "current"))
@@ -405,7 +414,25 @@ def can_resume(state: dict, control: dict) -> bool:
             and not control["pending"] and not control["archived"] and not unresolved(state))
 
 
+def _idle_archive_phase(state: dict, control: dict) -> str | None:
+    """Allow hiding idle library records without settling or releasing them."""
+    if (state.get("kind") != "library" or state.get("parent") or control["pending"] or control.get("stop")
+            or state.get("packagephase") or state.get("pipelinestages") or state.get("importid")
+            or state.get("importwaiting") not in (None, "", "0", 0)):
+        return None
+    if (state.get("phase") == "preview" and control["status"] == "open"
+            and not control.get("confirmed") and not unresolved(state)):
+        return "preview"
+    if (state.get("phase") == "completed" and control["status"] == "review" and state.get("ended")
+            and str(state.get("unconfirmed", "")).isdecimal() and int(state["unconfirmed"]) > 0
+            and not unresolved(dict(state, unconfirmed="0", withheldslots="0"))):
+        return "completed"
+    return None
+
+
 def can_archive(state: dict, control: dict) -> bool:
+    if control["status"] in ("open", "review"):
+        return _idle_archive_phase(state, control) is not None
     if control["pending"] or unresolved(state):
         return False
     if control["status"] == "cancelled" and state.get("phase") == "preview":
@@ -527,7 +554,7 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
                 raise Conflict
             pause_claim(blobs, state, value)
         else:
-            if not can_archive(state, value) or _claimed(blobs, state):
+            if not can_archive(state, value) or (value["status"] != "review" and _claimed(blobs, state)):
                 raise Conflict
             if value["archived"] == (action == "archive"):
                 return flushed
@@ -552,6 +579,10 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
             value["status"] = "open"
         else:
             value["archived"] = action == "archive"
+            if value["archived"] and (phase := _idle_archive_phase(state, value)):
+                value["archivePhase"] = phase
+            else:
+                value.pop("archivePhase", None)
         return True
 
     value = _change(blobs, state, apply)

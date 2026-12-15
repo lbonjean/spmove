@@ -170,7 +170,7 @@ def persist(blobs, props, state, control, *, progress=False):
                     and time() - int(saved.get("published", 0)) < 15):
                 return False
         item = job_summary.snapshot(blobs, state, changed, control)
-        metadata = dict(payload=_encode(item), changed=str(int(changed.timestamp())), published=str(int(time())),
+        metadata = dict(archivepolicy="2", payload=_encode(item), changed=str(int(changed.timestamp())), published=str(int(time())),
                         revision=str(control["revision"]), status=control["status"], phase=state["phase"],
                         parentetag=str(props.etag).strip('"'), outstanding=str(len(control["pending"])))
         # Share the existing conditional write. The log timer can skip unchanged

@@ -45,6 +45,8 @@
 - [x] 5.3 Add **Archiveren**, **Uit archief halen**, an archive indicator and **Gearchiveerde opdrachten tonen**. Test the default unchecked state, independent preferences on a shared browser, retained filters and synchronized visibility after another user changes a job.
 - [x] 5.4 Document the difference between filtering, restoring visibility and restarting a job in `process.md`. Walk through the examples with two users and verify that no archive action submits work or deletes content.
 
+- [x] 5.5 Support reversible archival of idle previews and completed library reviews. Verify legacy projections, confirmation exclusion, retained claims and active job denial.
+
 ## 6. Verify cutover and retire the destination secret dependency
 
 - [x] 6.1 Rehearse the upgrade and rollback against existing job fixtures with old and new consumers. Prove that accepted stops, archive decisions, owner bindings and outstanding imports survive and that incompatible consumers cannot restart work.

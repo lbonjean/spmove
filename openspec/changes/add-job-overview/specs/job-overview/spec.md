@@ -57,7 +57,15 @@ The service SHALL provide **Overzicht** and **Bestandslogboek** on eligible libr
 - **THEN** its existing details remain available without a new log tab or historical projection
 
 ### Requirement: Shared archive state
-Operators SHALL be able to archive and unarchive their own settled jobs. Administrators SHALL be able to do the same for any settled job in the installation. The archive state SHALL be shared by all viewers. Pending work, unconfirmed previews, jobs being stopped and uncertain imports MUST remain visible for follow-up.
+Operators SHALL be able to archive and restore their own eligible jobs. Administrators SHALL have the same actions for all owners. Shared visibility SHALL cover settled jobs, idle unconfirmed library previews and completed library reviews with historical unconfirmed files. Active work, pending imports, recovery and stopping MUST remain visible.
+
+#### Scenario: Archive an idle preview
+- **WHEN** an authorized viewer archives a preview before confirmation
+- **THEN** confirmation is blocked until restoration and neither action submits work
+
+#### Scenario: Archive a completed review
+- **WHEN** a completed library has historical unconfirmed files but no outstanding work
+- **THEN** archiving preserves its review status, evidence, counters and destination reservation
 
 #### Scenario: Archive a completed job
 - **WHEN** the owner archives a completed job
@@ -72,7 +80,7 @@ Operators SHALL be able to archive and unarchive their own settled jobs. Adminis
 - **THEN** its final status remains available when viewing the archive
 
 #### Scenario: Invalid archive request
-- **WHEN** an operator targets a different owner's job or an authorized user tries to archive a job still requiring reconciliation
+- **WHEN** an operator targets a different owner's job or an authorized user tries to archive a job with an outstanding import
 - **THEN** the service rejects the change and leaves the job visible under its previous access rules
 
 ### Requirement: Personal archive filter

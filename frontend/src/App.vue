@@ -338,6 +338,7 @@ function confirmMode(j:Job){
  return choices.value[j.job] || j.versionmode || 'history'
 }
 function allowed(j:Job){
+ if(j.archived)return false
  if(j.scopeformat && (j.scopeformat!=='1' || !capability.value))return false
  return (confirmMode(j)===j.versionmode?j.compatible:j.currentcompatible)==='yes'
 }
@@ -514,8 +515,8 @@ onUnmounted(()=>{
    <summary>{{j.warnings}} waarschuwingen<span v-if="Number(j.fieldwarnings)"> · {{j.fieldwarnings}} over mapvelden</span></summary>
    <p>Een map kan meerdere waarschuwingen geven. Mislukte documenten worden apart geteld. Details staan in het private opdrachtlog.</p>
   </details>
-  <p v-if="j.phase==='preview' && listing.view==='all-jobs'">{{j.selected}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
-  <template v-if="j.phase==='preview' && listing.view==='jobs'">
+  <p v-if="j.phase==='preview' && (listing.view==='all-jobs' || j.archived)">{{j.selected}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
+  <template v-if="j.phase==='preview' && !j.archived && listing.view==='jobs'">
    <p>{{j.selected}} documenten · {{j.foldercount}} mappen</p>
    <fieldset v-if="j.versionmode==='history' && j.currentbytes!=null" :disabled="busy">
     <legend>Welke versies wil je kopiëren?</legend>

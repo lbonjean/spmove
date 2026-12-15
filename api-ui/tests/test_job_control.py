@@ -170,7 +170,7 @@ class ControlTests(TestCase):
         self.assertEqual(self.decide(key=str(uuid4())), restored)
 
     def test_partial_or_uncertain_work_is_never_archivable(self):
-        for changes in (dict(phase="preparing"), dict(phase="preview"), dict(phase="indeterminate"),
+        for changes in (dict(phase="preparing"), dict(phase="preview", importactive="1"), dict(phase="indeterminate"),
                         dict(phase="failed", parserrestore="pending"), dict(phase="failed", importactive="1"),
                         dict(phase="failed", importid=str(uuid4())), dict(phase="failed", pipelinestages="prepared"),
                         dict(phase="failed", packagephase="preparing"),
