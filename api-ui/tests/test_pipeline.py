@@ -456,7 +456,7 @@ class PipelineTests(TestCase):
         state.update(phase="submitted",importid=uid)
         start=dict(JobId=uid,Time="12/13/2026 10:11:30.123",Event="JobStart")
         with patch.object(Package,"request",return_value=dict(Logs=[start],NextToken=7)),patch.object(
-                steps,"time",return_value=990),patch.object(steps,"diagnose_wait",return_value="JobStart"):
+                steps,"time",return_value=990):
             self.assertEqual(steps.advance(self.job,active,Mock()),("status",60))
         def capacity(items=groups,**extra):
             cursor=dict(importwindow=dict(limit=1,success=0),largesuccess=1,probeafter=999)
@@ -1179,98 +1179,41 @@ class PipelineTests(TestCase):
         self.assertEqual(saved["local"]["package"]["import"]["cursor"],"15")
         self.assertEqual(store.reserve(self.job,45,2),130)
 
-    def test_wait_diagnostics_include_counts_without_names_or_urls(self):
-        package=Mock(site="https://target.sharepoint.com/sites/test",state=dict(importid=str(uuid4()),destdrive="dst"))
-        package.members=[]
-        package.saved.return_value={"id":"folder"}
-        package.request.side_effect=[{"Logs":[dict(Event="JobWarning",JobId=package.state["importid"],
-                                                  Message="user confidential@private.invalid https://example.com") ]},
-                                     {"value":[]}]
-        self.assertEqual(steps.diagnose_wait(package),"JobWarning+present0of0+user")
-        for call in package.request.call_args_list:
-            self.assertEqual(len(call.args),2)
-
-    def test_wait_observation_counts_only_complete_matching_pages_and_events(self):
-        from uuid import UUID,uuid5
-        job_id=str(uuid4())
-        package=Mock(site=self.job.state["site"],state=dict(importid=job_id,destdrive="dst"))
-        package.saved.return_value={"id":"folder"}
-        package.members=[Mock(job=str(uuid4()),state=dict(file="x")) for _ in range(249)]
-        items=[dict(id=str(n),parentReference=dict(id="folder",driveId="dst"),
-                    sharepointIds=dict(listItemUniqueId=str(uuid5(UUID(child.job),"x")).upper()))
-               for n,child in enumerate(package.members)]
-        root="https://graph.microsoft.com/v1.0/drives/dst/items/folder/children"
-        link=root+"?$skipToken=next"
-        event=dict(Logs=[dict(Event="JobProgress",JobId=job_id)])
-        head={"value":items[:200],"@odata.nextLink":link}
-        package.request.side_effect=[event,head,dict(value=items[200:])]
-        self.assertEqual(steps.diagnose_wait(package),"JobProgress+present249of249")
-        self.assertIn("$top=249",package.request.call_args_list[1].args[1])
-        self.assertEqual(package.request.call_args.args[1],link)
-        for value in (items[0],dict(items[200],parentReference={"driveId":"elsewhere","id":"folder"}),
-                      dict(items[200],sharepointIds=dict(listItemUniqueId=str(uuid4()))),{}):
-            package.request.side_effect=[event,head,dict(value=[value])]
-            self.assertEqual(steps.diagnose_wait(package),"JobProgress+unknown")
-        package.request.side_effect=[event,head,{"value":[],"@odata.nextLink":link}]
-        self.assertEqual(steps.diagnose_wait(package),"JobProgress+unknown")
-        package.request.reset_mock()
-        package.request.side_effect=[event,{"value":items[:1],"@odata.nextLink":"https://other.invalid/private"}]
-        self.assertEqual(steps.diagnose_wait(package),"JobProgress+unknown")
-        self.assertEqual(package.request.call_count,2)
-        for wrong in (None,str(uuid4())):
-            package.request.side_effect=[dict(Logs=[dict(Event="JobProgress",JobId=wrong)])]
-            self.assertEqual(steps.diagnose_wait(package),"unknown")
-        package.request.side_effect=[dict(Logs=[dict(Event="JobPostponed",JobId=job_id)]),dict(value=[])]
-        self.assertEqual(steps.diagnose_wait(package),"JobPostponed+present0of249")
-
-    def test_long_wait_uses_one_poll_for_comparison_without_accepting_its_job_end(self):
+    def test_late_poll_honors_the_cursor_once_and_accepts_a_terminal_receipt_immediately(self):
         self.rows[:]=self.rows[:1]
         self.job.transfer_limits=dict(download=2,upload=10,trustImport=True)
         data=self.group()
-        data.update(step="status",submittedAt=100,polls=14,diagnosis="JobQueued+present0of1")
+        data.update(step="status",submittedAt=100,polls=14)
         work=data["local"]["package"]
         uid=str(uuid4())
         state=work["import"]=dict(data["local"]["outcomes"]["0"]["import"],job=work["child"],
             phase="submitted",importid=uid,lastevent="JobQueued",cursor="18")
-        replies=[dict(Logs=[dict(Event="JobEnd",JobId=uid,TotalErrors=0)],NextToken=22),
-                 dict(value=[]),dict(Logs=[],NextToken=18)]
-        with patch.object(Package,"request",side_effect=replies) as request,patch.object(
-                Package,"saved",return_value=dict(id="folder")),patch.object(steps,"time",return_value=1000),patch.object(
-                Package,"submit") as submit:
-            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
-            self.assertEqual(data["statusReview"],"JobEnd+present0of1")
-            self.assertEqual(data["lastPollAt"],1000)
-            self.assertEqual(state["cursor"],"18")
-            self.assertEqual(state["phase"],"submitted")
-            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
-            self.assertEqual([x.args[0] for x in request.call_args_list],
-                             ["migration-progress","import-members","migration-progress"])
-            self.assertTrue(request.call_args_list[0].args[1].endswith("nextToken=0)"))
-            self.assertTrue(request.call_args_list[2].args[1].endswith("nextToken=18)"))
+        reply=dict(Logs=[dict(Event="JobEnd",JobId=uid,TotalErrors=0)],NextToken=22)
+        with patch.object(Package,"request",return_value=reply) as request,patch.object(
+                steps,"time",return_value=1000),patch.object(Package,"submit") as submit:
+            step,_=steps.advance(self.job,data,Mock())
+            self.assertEqual(step,"readback")
+            self.assertEqual(state["phase"],"imported")
+            request.assert_called_once()
+            self.assertTrue(request.call_args.args[1].endswith("nextToken=18)"))
             submit.assert_not_called()
 
-    @patch.object(steps,"time",return_value=1000)
-    def test_long_wait_comparison_excludes_early_faulted_and_uncertain_imports(self,clock):
-        data=dict(submittedAt=100,polls=15,diagnosis="JobProgress+present2of5")
-        state=dict(trustImport=True,versionmode="current",importid=str(uuid4()),cursor="8",lastevent="JobProgress")
-        self.assertTrue(steps.review_due(self.job,data,state))
-        for change in (dict(submittedAt=101),dict(polls=14),dict(diagnosis="unknown"),dict(diagnosis="unavailable"),
-                       dict(statusReview="JobQueued"),dict(error="StageError"),dict(pollFault="HTTP500")):
-            self.assertFalse(steps.review_due(self.job,dict(data,**change),state))
-        for change in (dict(trustImport=False),dict(versionmode="all"),dict(importid=""),dict(cursor="0"),
-                       dict(lastevent="JobError"),dict(partial=True),dict(error="ImportErrors")):
-            self.assertFalse(steps.review_due(self.job,data,dict(state,**change)))
-
-    def test_wait_diagnostics_propagate_progress_500_and_throttles(self):
-        package=Mock(site=self.job.state["site"],state=dict(importid=str(uuid4()),destdrive="dst"))
-        package.saved.return_value={"id":"folder"}
-        for code in ("HTTP500","HTTP429","HTTP503"):
-            package.request.side_effect=TrialError(code)
-            with self.assertRaisesRegex(TrialError,code):
-                steps.diagnose_wait(package)
-        package.request.side_effect=[dict(Logs=[dict(Event="JobQueued",JobId=package.state["importid"])]),TrialError("HTTP500")]
-        package.members=[]
-        self.assertEqual(steps.diagnose_wait(package),"JobQueued+unavailable")
+    def test_pending_poll_never_scans_staging_or_replays_the_first_event_page(self):
+        self.rows[:]=self.rows[:1]
+        self.job.transfer_limits=dict(download=2,upload=10,trustImport=True)
+        data=self.group()
+        data.update(step="status",submittedAt=100,polls=3)
+        work=data["local"]["package"]
+        state=work["import"]=dict(data["local"]["outcomes"]["0"]["import"],job=work["child"],
+            phase="submitted",importid=str(uuid4()),lastevent="JobQueued",cursor="18")
+        with patch.object(Package,"request",side_effect=[dict(Logs=[],NextToken=19),dict(Logs=[],NextToken=20)]) as request:
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            data["polls"]=14
+            self.assertEqual(steps.advance(self.job,data,Mock()),("status",60))
+            self.assertEqual(state["cursor"],"20")
+            self.assertEqual([x.args[0] for x in request.call_args_list],["migration-progress"]*2)
+            self.assertTrue(request.call_args_list[0].args[1].endswith("nextToken=18)"))
+            self.assertTrue(request.call_args_list[1].args[1].endswith("nextToken=19)"))
 
     def test_completed_slot_refills_without_advancing_or_reissuing_peer(self):
         self.group()
@@ -3747,11 +3690,11 @@ class AdmissionOrderTests(TestCase):
         active=[self.work("status",1),self.work("status",5),self.work("status",1)]
         for i,data in enumerate(active):
             service=dict(JobQueued="queued")
-            label="JobQueued+present0of1"
+            report=dict(event="JobQueued",received=100,stamp="queued")
             if i==1:
                 service.update(JobStart="started",issue=True,notices={"warning+none":1})
-                label="JobProgress+JobQueued+JobStart+JobWarning+present2of5"
-            data.update(submittedAt=100,polls=15,lastPollAt=950,diagnosis=label,statusReview=label,
+                report.update(event="JobProgress",stamp="progress",created=2)
+            data.update(submittedAt=100,polls=15,lastPollAt=950,serviceReport=report,
                         serviceClock=service)
             data["local"]["package"]["import"].update(phase="submitted",importid=str(uuid4()),
                 trustImport=True,versionmode="current",lastevent="JobProgress" if i==1 else "JobQueued")
@@ -3776,6 +3719,10 @@ class AdmissionOrderTests(TestCase):
                             (active[0],[dict(lastPollAt=910),dict(submittedAt=101),dict(polls=14),
                                         dict(statusReview="JobEnd"),dict(pollFault="HTTP500"),
                                         dict(limited="HTTP429"),dict(error="SharedBackoff")]),
+                            (active[0]["serviceReport"],[dict(stamp="wrong"),dict(received=101),
+                                                        dict(received=99),dict(event="JobStart")]),
+                            (active[1]["serviceReport"],[dict(created=5),dict(created=None),dict(created=-1),
+                                                        dict(retries=1),dict(sqlWaitMs=10),dict(created=False)]),
                             (active[1]["serviceClock"],[dict(ambiguous=True),dict(JobEnd="ended"),
                                                        dict(notices={"error":1})]),
                             (active[1]["local"]["package"]["import"],[dict(lastevent="JobError"),

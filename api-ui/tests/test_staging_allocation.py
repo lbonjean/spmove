@@ -386,9 +386,9 @@ class AllocationTests(unittest.TestCase):
 
     def test_generic_notice_requires_recent_repeated_evidence_before_a_reserved_admission(self):
         first,peer=self.open_pair()
-        label="JobProgress+JobQueued+JobStart+JobWarning+present34of64"
+        report=dict(event="JobProgress",received=time()-950,stamp="t",created=34)
         first.update(serviceClock=dict(JobQueued="queued",JobStart="started",issue=True,notices={"warning+none":1}),
-                     submittedAt=time()-1000,polls=15,lastPollAt=time()-10,diagnosis=label,statusReview=label)
+                     submittedAt=time()-1000,polls=15,lastPollAt=time()-10,serviceReport=report)
         first["local"]["package"]["import"]["lastevent"]="JobProgress"
         with patch.object(Trial,"request") as request:
             for change in (dict(polls=14),dict(statusReview="changed"),dict(lastPollAt=time()-100),

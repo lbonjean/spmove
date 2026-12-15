@@ -13,7 +13,6 @@ import job_gate
 from copy_pressure import RECOVERY_SECONDS
 from copy_timing import add,timed
 from graph_metadata import readers
-from import_clock import LONG_WAIT_SECONDS
 from library_package import CURRENT_ITEMS, Package, first_publication, publish_ready
 from source_inventory import GRAPH,RevisionSizeMismatch,inventory,segment,validate_drive
 from trial_import import SMALL_BLOB, TrialError
@@ -589,19 +588,6 @@ def first_status_delay(job,data,progress):
     return 15
 
 
-def review_due(job,data,state):
-    """Spend one scheduled poll on a comparison with the first event page."""
-    submitted=data.get("submittedAt")
-    diagnosis=data.get("diagnosis") or ""
-    return (data["polls"]>=15 and type(submitted) in (float,int) and 0<submitted<=time()-LONG_WAIT_SECONDS
-            and bool(diagnosis) and "unavailable" not in diagnosis and "unknown" not in diagnosis
-            and "statusReview" not in data and not data.get("error") and not data.get("pollFault")
-            and job.state.get("sync")=="current" and state.get("trustImport") is True
-            and state.get("versionmode")=="current" and not state.get("partial") and not state.get("error")
-            and bool(state.get("importid")) and state.get("cursor") not in (0,"0","",None)
-            and state.get("lastevent") in ("JobQueued","JobStart","JobProgress","JobWarning"))
-
-
 def blob_lanes(job,data,progress):
     """Bound Azure concurrency separately from the source read cap."""
     from import_clock import mail_group
@@ -704,17 +690,10 @@ def advance(job,data,save):
             package.service_clock=data.setdefault("serviceClock",{})
             package.service_report=data.setdefault("serviceReport",{})
             data["polls"]=data.get("polls",0)+1
-            if review_due(job,data,state):
-                # Do not advance the real cursor or interpret this as an acknowledgement.
-                data["statusReview"]=diagnose_wait(package)
-                data["lastPollAt"]=time()
-                return "status",60
             package.verify(update)
             if state["phase"]=="submitted":
                 data["lastPollAt"]=time()
         if state["phase"]=="submitted":
-            if data["polls"]>=4 and not data.get("diagnosis"):
-                data["diagnosis"]=diagnose_wait(package)
             return "status",60
         if state["phase"]=="failed":
             # SharePoint reports package totals. Only JobEnd with a positive
@@ -810,83 +789,3 @@ def advance(job,data,save):
     if any(not data["local"]["outcomes"][key].get("outcome") for key in work["ids"]):
         return "uncertain",0
     return "done",0
-
-
-def observed_members(package):
-    """Bound the diagnostic to one package, rejecting incomplete or foreign pages."""
-    from uuid import UUID,uuid5
-    from source_inventory import children_page
-    drive=package.state["destdrive"]
-    folder=package.saved("folder.json")["id"]
-    root=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(folder)+"/children"
-    url=root+"?$select=id,parentReference,sharepointIds&$top=249"
-    expected={str(uuid5(UUID(child.job),child.state["file"])) for child in package.members}
-    if len(expected)!=len(package.members) or len(expected)>CURRENT_ITEMS:
-        raise ValueError("InvalidPackageMembers")
-    seen,found,items=set(),set(),set()
-    for _ in range(3):
-        if not children_page(root,url) or url in seen:
-            break
-        seen.add(url)
-        page=package.request("import-members",url)
-        if not isinstance(page.get("value"),list):
-            break
-        for item in page["value"]:
-            ref=item.get("parentReference") or {}
-            identity=str(UUID(item["sharepointIds"]["listItemUniqueId"]))
-            if (ref.get("driveId")!=drive or ref.get("id")!=folder
-                    or not item.get("id") or item["id"] in items or identity in found
-                    or identity not in expected):
-                raise ValueError("UnexpectedStagingMember")
-            found.add(identity)
-            items.add(item["id"])
-        if "@odata.nextLink" not in page:
-            return f"present{len(found)}of{len(expected)}"
-        url=page["@odata.nextLink"]
-    raise ValueError("IncompleteStagingObservation")
-
-
-def diagnose_wait(package):
-    """Classify a long-running import. Never publish from observations alone."""
-    import json
-    from uuid import UUID
-    import re
-    job_id=str(UUID(package.state["importid"]))
-    flags=set()
-    reading_events=True
-    try:
-        result=package.request("migration-progress",package.site+
-            f"/_api/site/GetMigrationJobProgress(jobId='{job_id}',nextToken=0)")
-        reading_events=False
-        payload=result.get("GetMigrationJobProgress",result)
-        logs=payload["Logs"]
-        if isinstance(logs,dict):
-            logs=logs["results"]
-        for raw in logs:
-            event=json.loads(raw) if isinstance(raw,str) else raw
-            kind=event.get("Event")
-            if str(UUID(str(event.get("JobId"))))!=job_id:
-                raise ValueError("UnexpectedMigrationJob")
-            if kind in ("JobQueued","JobStart","JobProgress","JobEnd","JobWarning","JobError","JobFatalError","JobPostponed"):
-                flags.add(kind)
-            if kind in ("JobWarning","JobError","JobFatalError"):
-                message=str(event.get("Message") or event.get("ErrorMessage") or "").lower()
-                message=re.sub(r"https?://\S+|\S+@\S+"," ",message)
-                for word in ("version","author","permission","duplicate","already exists","throttl",
-                             "timeout","retry","content type","user","field","onenote","locked","checkout",
-                             "schema","conflict","not found","size","metadata","virus","invalid","mapping"):
-                    if word in message:
-                        flags.add(word.replace(" ","-"))
-                code=str(event.get("ErrorCode",""))
-                if re.fullmatch(r"-?\d{1,10}",code):
-                    flags.add("code"+code)
-        flags.add(observed_members(package))
-    except (TrialError,HTTPError) as error:
-        if error.code in (429,503,"HTTP429","HTTP503") or (reading_events and error.code in (500,"HTTP500")):
-            raise
-        if isinstance(error,HTTPError):
-            error.close()
-        flags.add("unavailable")
-    except (ValueError,TypeError,KeyError,AttributeError,OSError,ResourceNotFoundError):
-        flags.add("unknown")
-    return "+".join(sorted(flags))[:240]

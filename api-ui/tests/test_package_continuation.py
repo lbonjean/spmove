@@ -181,8 +181,7 @@ class ContinuationTests(TestCase):
             self.assertEqual(data["local"]["package"]["import"],service)
             self.assertEqual(data["statusReview"]["attempts"],4)
             self.assertEqual(store.read(self.record),data)
-            with patch.object(pipeline_steps,"diagnose_wait",return_value="pending"):
-                self.assertEqual(pipeline_steps.advance(self.job,data,Mock()),("status",60))
+            self.assertEqual(pipeline_steps.advance(self.job,data,Mock()),("status",60))
             verify.assert_called_once()
             submit.assert_not_called()
             data["step"]="uncertain"

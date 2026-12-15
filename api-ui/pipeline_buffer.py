@@ -231,7 +231,9 @@ def long_wait_only(job,states,now):
         work=data["local"]["package"]
         state=work.get("import",{})
         clock=data.get("serviceClock",{})
-        diagnosis=data.get("diagnosis","")
+        report=data.get("serviceReport",{})
+        received=report.get("received")
+        event=report.get("event")
         key=state.get("importid")
         if (state.get("phase")!="submitted" or not key or key in seen
                 or state.get("trustImport") is not True or state.get("versionmode")!="current"
@@ -242,15 +244,19 @@ def long_wait_only(job,states,now):
                 or not now-90<data.get("lastPollAt",0)<=now or data.get("terminalObservedAt")
                 or not clock.get("JobQueued") or clock.get("JobEnd") or clock.get("ambiguous")
                 or (clock.get("issue") and clock.get("notices")!={"warning+none":1})
-                or not isinstance(diagnosis,str) or not diagnosis or data.get("statusReview")!=diagnosis):
+                or data.get("statusReview") or state.get("serviceerror") or report.get("retries") or report.get("sqlWaitMs")
+                or type(received) not in (int,float) or not data["submittedAt"]<=received<=now-LONG_WAIT_SECONDS
+                or not report.get("stamp") or event!=state.get("lastevent")
+                or event not in ("JobQueued","JobStart","JobProgress")):
             return False
-        events,_,count=diagnosis.rpartition("+present")
-        have,_,total=count.partition("of")
-        labels=set(events.split("+"))
-        if (not have.isdecimal() or total!=str(len(work["ids"])) or int(have)>=len(work["ids"])
-                or not labels.issubset({"JobQueued","JobStart","JobProgress","JobWarning"})
-                or "JobQueued" not in labels or state.get("lastevent") not in labels
-                or state.get("lastevent") not in ("JobQueued","JobStart","JobProgress")):
+        # The existing poll records a new receipt time whenever SharePoint
+        # reports progress. Only a stable, incomplete service receipt qualifies.
+        # Never replay the event stream or enumerate a live staging folder.
+        if event=="JobProgress":
+            created=report.get("created")
+            if type(created) is not int or not 0<=created<len(work["ids"]):
+                return False
+        elif report["stamp"]!=clock.get(event) or event=="JobQueued" and clock.get("JobStart"):
             return False
         seen.add(key)
     return bool(seen) and len(seen)==occupied(states)

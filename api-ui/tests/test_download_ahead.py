@@ -33,12 +33,12 @@ class PrivateDownloadTests(unittest.TestCase):
                         versions=[dict(bytes=size*1_000_000)]) for n,size in enumerate((700,8600,2000,3100,950))]
         self.progress=dict(sync=dict(start(job),largesuccess=3),batch=dict(documents=self.rows,folders=[],removed=[]),
                            folders={"":{"id":"root"}},warnings={},outcomes={},pipeline=[])
-        text="JobProgress+JobQueued+JobStart+JobWarning+present146of249"
+        report=dict(event="JobProgress",received=time()-995,stamp="t",created=146)
         package=dict(ids=list(range(249)),firstNumber=900,
                      **{"import":dict(phase="submitted",importid=str(uuid4()),versionmode="current",
                                       lastevent="JobProgress",trustImport=True)})
         self.waiting=dict(key=str(uuid4()),step="status",protectNumbers=True,stagingOpened=True,attempts=0,
-                          submittedAt=time()-1200,lastPollAt=time()-11,polls=17,statusReview=text,diagnosis=text,
+                          submittedAt=time()-1200,lastPollAt=time()-11,polls=17,serviceReport=report,
                           pressurecounts={"download-source-info-low":2,"download-source-content-low":2},
                           serviceClock=dict(JobQueued="queued",JobStart="started",issue=True,notices={"warning+none":1}),
                           local=dict(package=package))

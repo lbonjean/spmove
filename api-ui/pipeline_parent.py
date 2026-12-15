@@ -646,7 +646,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         progress["sync"]["importwindow"]=dict(limit=1,success=0)
         progress.pop("refillblocked",None)
     details=dict(pipelineerrors=",".join(d.get("error","") or "-" for d in states))
-    details["pipelinecheck"]=",".join(d.get("diagnosis","-") for d in states)[:500]
     details["packagepolls"]=",".join(str(d.get("polls",0)) for d in states)
     details["importevent"]=",".join(d["local"]["package"].get("import",{}).get("lastevent","-") for d in states)
     if until:
