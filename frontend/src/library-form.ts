@@ -108,6 +108,12 @@ export function libraryProgress(job: ProgressJob) {
   const terminal = phase === 'completed' || phase === 'preview'
   const inventory = phase === 'inventorying' || phase === 'inventory-requested'
   const active = inventory || phase === 'requested' || phase === 'preparing'
+  if (phase==='paused' || phase==='pausing') {
+    const done=[job.created, job.updated, job.skipped, job.conflicted, job.failed].reduce<number>((n,v)=>n+Number(v||0),0)
+    return {heading:phase==='paused'?'Voortgang bij pauze':'Lopende imports afronden',
+      detail:number.format(done)+(total>=done && total>0?' van '+number.format(total):'')+' documenten verwerkt',
+      percent:total>0?Math.min(100,Math.floor(100*done/total)):null, active:false}
+  }
   if (!terminal && !active) return null
   if (inventory && job.stage === 'folders' || phase === 'preparing' && job.stage === 'folders') {
     const folders = Number(job.foldercount || 0)

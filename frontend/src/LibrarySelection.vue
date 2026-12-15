@@ -2,24 +2,25 @@
 import {computed, onBeforeUnmount, onMounted, reactive, ref} from 'vue'
 import Tree from 'primevue/tree'
 import type {TreeNode} from 'primevue/treenode'
-import {FolderBrowser, PageError, key, choose, selectionIndex, type Entry, type Folder, type Selection} from './selection-tree'
+import {FolderBrowser, PageError, apiError, key, choose, selectionIndex,
+  type Entry, type Folder, type Selection, type SelectionApi} from './selection-tree'
 
-const props = defineProps<{source:string,destination:string,sourcedrive:string,name:string,disabled:boolean}>()
+const props = defineProps<{api:SelectionApi,source:string,destination:string,sourcedrive:string,name:string,disabled:boolean}>()
 const selection = defineModel<Selection>({required:true})
 const emit = defineEmits<{denied:[message:string, signInSide?:string, operation?:string]}>()
 const now = ref(Date.now())
 let timer:ReturnType<typeof setInterval> | undefined
 const browser = reactive(new FolderBrowser(props.sourcedrive, async(parent,page,signal)=>{
   const {source,destination,sourcedrive} = props
-  const response = await fetch('/api/operator/children',{method:'POST',headers:{'Content-Type':'application/json'},
-    signal,body:JSON.stringify({source,destination,sourcedrive,parent,page})})
-  const data = await response.json().catch(()=>({}))
-  if (!response.ok) {
-    const message = data.message || 'De map laden is mislukt.'
-    if (!signal.aborted && [401,403].includes(response.status)) emit('denied',message,data.signInSide,data.operation)
-    throw new PageError(message,data.retryAfter,data.expired)
+  try {
+    return await props.api('children',{source,destination,sourcedrive,parent,page},signal)
+  } catch (error) {
+    const data = apiError(error)
+    if (!data || signal.aborted) throw error
+    if ([401,403].includes(data.status) && (data.signInSide || data.operation))
+      emit('denied',data.message,data.signInSide,data.operation)
+    throw new PageError(data.message,data.retryAfter,data.expired)
   }
-  return data
 }))
 const root = computed(()=>browser.folders.get('root'))
 const rules = computed(()=>selectionIndex(selection.value.rules))
@@ -93,7 +94,7 @@ onBeforeUnmount(()=>{clearInterval(timer);browser.clear()})
             :disabled="disabled" @change="toggle($event,node)"/>
           <span>{{node.label}}</span>
         </label>
-        <button type="button" v-if="node.checked==='mixed'" @click.stop="change(node.data,false)"
+        <button type="button" v-if="node.checked==='mixed'" :disabled="disabled" @click.stop="change(node.data,false)"
           :aria-label="'Alles uitsluiten in '+name(node.data)">Alles uitsluiten</button>
       </template>
       <template #page="{node}">

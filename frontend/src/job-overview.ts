@@ -23,6 +23,10 @@ export type JobRow = ProgressJob & {
   revision:number
   archived:boolean
   canStop:boolean
+  canPause?:boolean
+  canResume?:boolean
+  fileLog?:boolean
+  reported?:string
   canArchive:boolean
   previewClosed?:boolean
   remaining?:string
@@ -46,7 +50,7 @@ type Page<T> = {
 }
 export type ReadPage<T> = (endpoint:string)=>Promise<Page<T>>
 type StorageChoice = Pick<Storage,'getItem'|'setItem'>
-type JobChange = 'stop' | 'archive'
+export type JobChange = 'stop' | 'archive' | 'pause' | 'resume'
 type Decision = {job:string, key:string, revision:number, archived?:boolean}
 
 export const phaseLabels: Record<string,string> = {
@@ -55,7 +59,7 @@ export const phaseLabels: Record<string,string> = {
   preview:'Preview gereed', completed:'Afgerond', requested:'Aangevraagd', preparing:'In uitvoering',
   dispatching:'Import wordt gecontroleerd', submitted:'In verwerking', verified:'Gecontroleerd',
   mismatch:'Afwijkingen gevonden', failed:'Mislukt', indeterminate:'Handmatige controle nodig',
-  stopping:'Wordt gestopt', stopped:'Gestopt', review:'Handmatige controle nodig'
+  pausing:'Wordt gepauzeerd', paused:'Gepauzeerd', stopping:'Wordt gestopt', stopped:'Gestopt', review:'Handmatige controle nodig'
 }
 
 export function phaseLabel(job:JobRow){
@@ -88,7 +92,7 @@ function sameViewer(left:Viewer, right:Viewer){
 }
 
 function rank(row:JobRow){
-  if(['inventory-requested','inventorying','requested','preparing','submitted','dispatching','cancelling','stopping'].includes(row.phase))return 0
+  if(['inventory-requested','inventorying','requested','preparing','submitted','dispatching','cancelling','stopping','pausing','paused'].includes(row.phase))return 0
   return ['preview','review','indeterminate'].includes(row.phase)?1:2
 }
 
@@ -247,6 +251,8 @@ export class Jobs<T extends JobRow> {
     if(this.pending || !this.viewer || !this.rows.includes(job))return
     if(action==='stop' && (!job.canStop || !confirm(stopPrompt(job))))return
     if(action==='archive' && !job.canArchive)return
+    if((action==='pause'||action==='resume') && (this.view!=='jobs'||job.submitter!==this.viewer.id||
+        !(action==='pause'?job.canPause:job.canResume)))return
     const session=this.session
     const old=this.retry
     const body=old && old.action===action && old.body.job===job.job && old.body.revision===job.revision
@@ -260,6 +266,8 @@ export class Jobs<T extends JobRow> {
       if(session!==this.session)return
       this.retry=null
       if(action==='archive')return body.archived?'Opdracht gearchiveerd.':'De opdracht is weer zichtbaar.'
+      if(action==='pause' && result.phase==='pausing')return 'Pauze aangevraagd. De lopende imports worden nog afgerond.'
+      if(action==='resume' && ['requested','preparing'].includes(result.phase))return 'De kopie gaat verder vanaf de opgeslagen voortgang.'
       if(result.phase==='stopping')return 'Stopverzoek ontvangen. Reeds ingediende imports kunnen nog afronden.'
       return 'Huidige status van de opdracht · '+(phaseLabels[result.phase] || 'Onbekend')
     }finally{

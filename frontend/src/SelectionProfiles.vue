@@ -3,10 +3,9 @@ import {computed, onBeforeUnmount, onMounted, ref} from 'vue'
 import InputText from 'primevue/inputtext'
 import Button from 'primevue/button'
 import Select from 'primevue/select'
-import {dirty, type Profile, type Selection} from './selection-tree'
+import {apiError, dirty, profileList, readProfile, type Summary, type Selection, type SelectionApi} from './selection-tree'
 
-type Summary = Pick<Profile,'id'|'revision'|'name'>
-const props = defineProps<{source:string,destination:string,sourcedrive:string,destdrive:string,disabled:boolean}>()
+const props = defineProps<{api:SelectionApi,source:string,destination:string,sourcedrive:string,destdrive:string,disabled:boolean}>()
 const selection = defineModel<Selection>({required:true})
 const emit = defineEmits<{denied:[message:string, signInSide?:string, operation?:string], pending:[busy:boolean]}>()
 const profiles = ref<Summary[]>([])
@@ -22,7 +21,7 @@ const canSave = computed(()=>!blocked.value && !!name.value.trim() && selection.
   && (!active.value || changed.value || name.value.trim()!==active.value.name))
 let pending:AbortController|undefined
 
-async function request(action:string, fields:object={}) {
+async function request(action:'profiles'|'profile'|'save-profile', fields:{id?:string,name?:string,edit?:string,scope?:object}={}) {
   if (pending) return
   const {source,destination,sourcedrive,destdrive} = props
   const controller = new AbortController()
@@ -31,33 +30,30 @@ async function request(action:string, fields:object={}) {
   error.value = notice.value = ''
   if (action!=='profiles') emit('pending',true)
   try {
-    const response = await fetch('/api/operator/'+action,{method:'POST',headers:{'Content-Type':'application/json'},
-      signal:controller.signal,body:JSON.stringify({source,destination,sourcedrive,destdrive,...fields})})
-    const data = await response.json().catch(()=>({}))
+    const data = await props.api(action,{source,destination,sourcedrive,destdrive,...fields},controller.signal)
     if (pending!==controller) return
-    if (!response.ok) {
-      error.value = data.message || 'Selectieprofiel niet beschikbaar.'
-      if ([401,403].includes(response.status)) emit('denied',error.value,data.signInSide,data.operation)
-      return
-    }
     if (action==='profiles') {
-      profiles.value = data.profiles
+      profiles.value = profileList(data)
       return
     }
-    const saved:Profile = data
+    const saved = readProfile(data,sourcedrive,fields.id)
     const {id,revision} = saved
     profiles.value = [...profiles.value.filter(row=>row.id!==id),{id,revision,name:saved.name}]
     selection.value = {profile:saved,rules:[...saved.rules]}
     picked.value = id
     name.value = saved.name
     notice.value = action==='profile'?'Profiel geopend.':'Profiel opgeslagen.'
-  } catch {
-    if (pending===controller) error.value = 'Profielen laden of opslaan is mislukt. Probeer het opnieuw.'
+  } catch (cause) {
+    if (pending!==controller) return
+    const data = apiError(cause)
+    error.value = data?.message || 'Profielen laden of opslaan is mislukt. Probeer het opnieuw.'
+    if (data && [401,403].includes(data.status) && (data.signInSide || data.operation))
+      emit('denied',error.value,data.signInSide,data.operation)
   } finally {
     if (pending===controller) {
       pending = undefined
       loading.value = false
-      emit('pending',false)
+      if (action!=='profiles') emit('pending',false)
     }
   }
 }

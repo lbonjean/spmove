@@ -41,7 +41,7 @@ async function run(){
     if(route==='/'||/^\/assets\/[\w.-]+$/.test(route))return r.fulfill({path:root+'/frontend/dist'+(route==='/'?'/index.html':route)})
     if(route.startsWith("/api/operator/")){
       const obj={action:route.slice(14),user:user.name,query:Object.fromEntries(u.searchParams.entries())}
-      if(r.request().method()==='POST'){obj.data=r.request().postDataJSON();actions.push(obj.action)}
+      if(r.request().method()==='POST'){obj.data=r.request().postDataJSON();obj.viewer=r.request().headers()['x-spmove-viewer'];actions.push(obj.action)}
       const [status,data]=await call(obj)
       return r.fulfill({status,json:data})
     }
@@ -59,7 +59,33 @@ async function run(){
  await admin.locator('article').nth(2).waitFor()
  assert.equal(await get(owner,'Alle opdrachten').count(),0)
  assert.equal(await owner.locator('article').count(),2)
- assert.equal(await admin.getByText('individueel-prive.docx').count(),0)
+ assert.equal(await admin.getByText('individueel-prive.docx').count(),1)
+ assert.equal(await get(admin,'Pauzeren').count(),0)
+ for(const ui of [owner,admin]){
+   const log=ui.getByRole('tab',{name:'Bestandslogboek'})
+   await log.click()
+   await ui.getByText('Gekopieerd met afwijking').waitFor()
+   await ui.getByText('Notities Project/Sectie.one').waitFor()
+   await ui.getByText('Doel · 170 B').waitFor()
+   assert.equal(await ui.getByRole('row').count(),4)
+   assert.ok(await ui.evaluate(()=>document.documentElement.clientWidth>=document.documentElement.scrollWidth))
+   await log.press('Home')
+   await ui.getByRole('tab',{name:'Overzicht',selected:true}).waitFor()
+   assert.equal(await ui.getByRole('row').count(),0)
+ }
+ assert.deepEqual(actions,['file-log','file-log'])
+ await get(owner,'Pauzeren').click()
+ await owner.getByText('Wordt gepauzeerd',{exact:true}).waitFor()
+ const [,paused]=await call({action:'settle'})
+ assert.equal(paused.phase,'paused')
+ await get(owner,'Vernieuwen').click()
+ await owner.getByText('Gepauzeerd',{exact:true}).waitFor()
+ await get(owner,'Hervatten').click()
+ await get(owner,'Pauzeren').waitFor()
+ assert.deepEqual(actions.slice(2),['pause','resume'])
+ actions.length=0
+ await get(admin,'Vernieuwen').click()
+ await get(admin,'Vernieuwen').waitFor()
  await filter.selectOption({label:'Berichten'})
  await get(admin,'Stoppen').waitFor()
  assert.equal(await admin.locator('article').count(),1)
@@ -134,7 +160,7 @@ async function run(){
  await admin.getByRole('link',{name:'Afmelden of account wisselen'}).waitFor()
  assert.equal(await admin.locator('article').count(),0)
  assert.deepEqual(errors,[])
- console.log('Verified personal, admin, blocked user, profile isolation, switch, three decisions, two browser contexts and 375px layout')
+ console.log('Verified personal and admin access, logs, pause, resume, stop, archive, selection profiles, account change, denial and 375px layout')
  }finally{await browser.close()}
 }
 

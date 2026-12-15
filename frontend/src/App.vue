@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import {computed, defineAsyncComponent, ref, reactive, onMounted, onUnmounted, watch} from 'vue'
-import {Jobs, type JobRow, type View, type Filter} from './job-overview'
+import {Jobs, type JobRow, type JobChange, type View, type Filter} from './job-overview'
+import JobDetails from './JobDetails.vue'
 import JobHeading from './JobHeading.vue'
 import JobToolbar from './JobToolbar.vue'
 import Button from 'primevue/button'
@@ -43,19 +44,17 @@ watch(sourceDrive, async (id, _, invalidate) => {
  invalidate(()=>{valid=false})
  sourceCount.value='Aantal ophalen…'
  try{
-  const response=await fetch('/api/operator/counts',{method:'POST',headers:{'Content-Type':'application/json'},
-    body:JSON.stringify({source:source.value,destination:destination.value,sourcedrive:id})})
-  const data=await response.json().catch(()=>({}))
+  const data=await api('counts',{source:source.value,destination:destination.value,sourcedrive:id})
   if(!valid)return
-  if([401,403].includes(response.status)){
-   denied(data.message || 'Toegang controleren is mislukt.',data.signInSide,data.operation)
-   return
-  }
-  if(!response.ok)throw Error()
   hints.value={itemhint:data.itemhint}
   const format=(value:string)=>Number(value).toLocaleString('nl-BE')
   sourceCount.value=data.itemhint!=null?'SharePoint meldt '+format(data.itemhint)+' items inclusief mappen.':'Geen snelle telling beschikbaar.'
- }catch{if(valid)sourceCount.value='Geen snelle telling beschikbaar.'}
+ }catch(e){
+  if(!valid)return
+  const reason=e as {status:number,message:string,signInSide?:string,operation?:string}
+  if([401,403].includes(reason.status))denied(reason.message,reason.signInSide,reason.operation)
+  else sourceCount.value='Geen snelle telling beschikbaar.'
+ }
 })
 const copyType=ref('library'),versionMode=ref('history'),documentLimit=ref('')
 const capability=ref('')
@@ -89,7 +88,7 @@ const syncLabels: Record<string,string>={
  changes:'Wijzigingen sinds de vorige kopie',
  history:'Volledige historie in dezelfde bibliotheek'
 }
-const copyTypes=[...Object.entries(syncLabels).map(([value,label])=>({label,value})),{label:'Bibliotheek met preview',value:'library'},{label:'Eén bestand (PoC)',value:'file'}]
+const copyTypes=[...Object.entries(syncLabels).map(([value,label])=>({label,value})),{label:'Bibliotheek met preview',value:'library'},{label:'Eén bestand',value:'file'}]
 const revisionModes=[{label:'Alle versies',value:'history'},{label:'Alleen de huidige versie',value:'current'}]
 function identityChanged(){
  identityVersion++
@@ -104,17 +103,22 @@ function identityChanged(){
  busy.value=false
  useInitialLinks=false
 }
-async function api(action:string, data?:object) {
+async function api(action:string, data?:object, signal?:AbortSignal) {
  const version=identityVersion
- const r=await fetch('/api/operator/'+action,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{cache:'no-store'})
+ const viewer=listing.viewer?.id
+ if(data && !viewer)throw Error('Meld je opnieuw aan.')
+ const r=await fetch('/api/operator/'+action,data?{method:'POST',signal,cache:'no-store',
+  headers:{'Content-Type':'application/json','X-SPMove-Viewer':viewer!},body:JSON.stringify(data)}:{cache:'no-store',signal})
  const result=await r.json().catch(()=>({}))
+ if(signal?.aborted)throw new DOMException('Afgebroken','AbortError')
  if(data && version!==identityVersion)throw Error('Je account is gewijzigd.')
  if(!r.ok){
   if(data){
    signInSide.value=result.signInSide || ''
    if(r.status===401 || (r.status===403 && !result.operation && !result.signInSide && !action.startsWith('session/')))accessChanged()
   }
-  throw Object.assign(Error(result.message || 'De aanvraag is mislukt.'),{status:r.status})
+  throw Object.assign(Error(result.message || 'De aanvraag is mislukt.'),{status:r.status,
+    operation:result.operation,signInSide:result.signInSide,retryAfter:result.retryAfter,expired:result.expired})
  }
  return result
 }
@@ -149,7 +153,7 @@ function switchView(view:View){
 function filter(key:Filter,value:string){listing.filter(key,value);void refresh()}
 function showArchive(enabled:boolean){listing.archiveFilter(enabled);void refresh()}
 function movePage(next:boolean){if(listing.page(next))void refresh()}
-async function decide(job:Job, action:'stop'|'archive'){
+async function decide(job:Job, action:JobChange){
  const version=identityVersion
  try{
   const result=await listing.decide(job,action,api,text=>window.confirm(text),()=>crypto.randomUUID())
@@ -302,13 +306,13 @@ onUnmounted(()=>{
   <label class="mode"><input type="radio" name="scope" :checked="!selection" @change="selection=null"/>Hele bibliotheek</label>
   <label class="mode"><input type="radio" name="scope" :checked="!!selection" :disabled="!selectionSupported"
     @change="selection={rules:[]}"/>Bestanden en mappen selecteren</label>
-  <SelectionProfiles v-if="selection && capability==='profiles' && destDrive"
+  <SelectionProfiles :api="api" v-if="selection && capability==='profiles' && destDrive"
     :key="JSON.stringify([user,source,destination,sourceDrive,destDrive])"
     v-model="selection" :source="source" :destination="destination" :sourcedrive="sourceDrive" :destdrive="destDrive"
     :disabled="busy" @pending="profileBusy=$event" @denied="denied"/>
   <small v-else-if="selection && capability==='profiles'">Kies een doelbibliotheek om profielen te gebruiken.</small>
   <p v-else-if="selection?.profile" role="alert">Profielen zijn momenteel niet beschikbaar.</p>
-  <LibrarySelection v-if="selection && selectionSupported" :key="JSON.stringify([user,source,destination,sourceDrive])"
+  <LibrarySelection :api="api" v-if="selection && selectionSupported" :key="JSON.stringify([user,source,destination,sourceDrive])"
     v-model="selection" :source="source" :destination="destination" :sourcedrive="sourceDrive"
     :name="sources.find(l=>l.id===sourceDrive)?.name || 'Bronbibliotheek'" :disabled="busy || profileBusy" @denied="denied"/>
   <p v-else-if="selection" role="alert">Deze kopie kan je selectie nu niet gebruiken. Kies een andere kopieermethode.</p>
@@ -351,7 +355,7 @@ onUnmounted(()=>{
 <article v-for="j in listing.rows" :key="j.job">
  <JobHeading :job="j" :administrative="listing.view==='all-jobs'" :busy="busy" :checked="listing.checked"
    @decide="action=>run(()=>decide(j,action))"/>
- <template v-if="listing.view==='jobs'">
+ <JobDetails :key="[listing.viewer?.id,listing.view,j.job].join('/')" :job="j" :api="api">
  <template v-if="j.kind==='library'">
   <strong v-if="j.scopeformat">Geselecteerde bestanden en mappen</strong>
   <p v-if="j.sync">{{syncLabels[j.sync]}} · {{j.scannedfolders || 0}} mappen · {{j.deleted || 0}} {{j.scopeformat?'verwijderd of buiten de selectie geplaatst':'verwijderingen aan de bron'}}</p>
@@ -378,11 +382,11 @@ onUnmounted(()=>{
   <p v-if="!j.limits && downloadDetail(j)">{{downloadDetail(j)}}</p>
   <template v-if="j.limits">
    <TransferOverview :job="j" :limits="j.limits"/>
-   <TransferLimits :allowSampling="j.sync==='current' && j.sampledstopped!=='yes'" :value="j.limits"  :save="values=>changeLimits(j.job,values)"/>
+   <TransferLimits v-if="listing.view==='jobs'" :allowSampling="j.sync==='current' && j.sampledstopped!=='yes'" :value="j.limits"  :save="values=>changeLimits(j.job,values)"/>
   </template>
   <p v-if="j.sampledstopped==='yes' && j.limits && !j.limits.trustImport" role="alert">Steekproef gestopt na een afwijking. Nieuwe pakketten krijgen volledige controle.</p>
-  <p v-if="j.limits?.trustImport">Nieuwe pakketten vertrouwen op de import en metadata.</p>
-  <p v-if="j.limits?.trustImport || j.limits?.sampling || Number(j.metadataonly) || Number(j.sampled)">Gekopieerd · SHA-256 gecontroleerd {{Number(j.created||0)+Number(j.updated||0)-Number(j.metadataonly||0)}} (waarvan {{j.sampled||0}} steekproeven) · alleen metadata gecontroleerd {{j.metadataonly||0}} ({{volume(j.metadatabytes)}})</p>
+  <p v-if="j.limits?.trustImport">SharePoint bevestigt de import.<template v-if="j.fileLog"> Afwijkingen in de metadata staan in het bestandslogboek.</template></p>
+  <p v-if="j.limits?.trustImport || j.limits?.sampling || Number(j.metadataonly) || Number(j.sampled) || Number(j.reported)">Gekopieerd · SHA-256 gecontroleerd {{Number(j.created||0)+Number(j.updated||0)-Number(j.metadataonly||0)-Number(j.reported||0)}} (waarvan {{j.sampled||0}} steekproeven) · alleen metadata gecontroleerd {{j.metadataonly||0}} ({{volume(j.metadatabytes)}})<template v-if="Number(j.reported)"> · bevestigd met afwijking {{j.reported}}</template></p>
   <details v-if="reportedCauses(j).length">
    <summary>Laatst gemelde oorzaken van fouten en conflicten</summary>
    <ul><li v-for="reason in reportedCauses(j)" :key="reason">{{reason}}</li></ul>
@@ -394,7 +398,8 @@ onUnmounted(()=>{
    <summary>{{j.warnings}} waarschuwingen<span v-if="Number(j.fieldwarnings)"> · {{j.fieldwarnings}} over mapvelden</span></summary>
    <p>Een map kan meerdere waarschuwingen geven. Mislukte documenten worden apart geteld. Details staan in het private opdrachtlog.</p>
   </details>
-  <template v-if="j.phase==='preview'">
+  <p v-if="j.phase==='preview' && listing.view==='all-jobs'">{{j.selected}} documenten · {{j.foldercount}} mappen · {{j.versioncount}} versies · geselecteerd {{volume(j.selectedbytes)}}</p>
+  <template v-if="j.phase==='preview' && listing.view==='jobs'">
    <p>{{j.selected}} documenten · {{j.foldercount}} mappen</p>
    <fieldset v-if="j.versionmode==='history' && j.currentbytes!=null" :disabled="busy">
     <legend>Welke versies wil je kopiëren?</legend>
@@ -410,11 +415,11 @@ onUnmounted(()=>{
    <p v-else>Deze preview wijzigt niets in SharePoint. Controleer de bibliotheken en selectie voordat je start.</p>
    <Button label="Deze bibliotheekkopie starten" :disabled="busy || !allowed(j)" @click="run(()=>confirm(j))"/>
   </template>
-  <p v-if="['completed','failed','indeterminate'].includes(j.phase)">Tijdelijke opslag: {{j.cleaned==='yes'?'opgeruimd':'opruiming wordt verwerkt; bij fouten geldt zeven dagen bewaartijd'}}.</p>
+  <p v-if="['completed','failed','indeterminate'].includes(j.phase)">Tijdelijke opslag · {{j.cleaned==='yes'?'opgeruimd':'opruiming gepland. Bij fouten geldt zeven dagen bewaartijd'}}.</p>
  </template>
- <template v-else><p v-if="j.revisions">{{j.revisions}} versies gecontroleerd · {{j.differences}} afwijkingen</p><p v-if="j.mapped">Gemapte auteur: {{j.mapped}}</p><p v-if="j.fallback">Indiener als auteur: {{j.fallback}}</p></template>
+ <template v-else><p v-if="j.revisions">{{j.revisions}} versies gecontroleerd · {{j.differences}} afwijkingen</p><p v-if="j.mapped">Gemapte auteur · {{j.mapped}}</p><p v-if="j.fallback">Indiener als auteur · {{j.fallback}}</p></template>
  <p v-if="j.error">{{j.error}}</p>
- </template>
+ </JobDetails>
 </article></section>
 </template></main></template>
 <style>

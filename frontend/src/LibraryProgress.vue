@@ -17,7 +17,7 @@ const formatted = (timestamp:string) => new Date(timestamp).toLocaleString('nl-B
       <strong>{{progress.heading}}</strong>
       <b v-if="progress.percent!==null">{{progress.percent}}%</b>
     </div>
-    <ProgressBar :aria-label="progress.heading" :showValue="false"
+    <ProgressBar v-if="progress.active || progress.percent!==null" :aria-label="progress.heading" :showValue="false"
       :mode="progress.percent===null?'indeterminate':'determinate'" :value="progress.percent ?? undefined" />
     <div class="line">
       <span>{{progress.detail}}</span>
