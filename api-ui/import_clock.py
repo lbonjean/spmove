@@ -42,11 +42,15 @@ def observe(clock, job_id, events, *, report=None, section=False):
             report.pop("created",None)
             report.pop("sectionBytes",None)
             report.pop("sectionFiles",None)
+            report.pop("sectionErrors",None)
+            report.pop("sectionWarnings",None)
             if section and name=="JobEnd":
                 # The service total is diagnostic only. It cannot certify
                 # the size of the section during the later staging check.
                 for source,field,limit in (("BytesProcessed","sectionBytes",9_999_999_999),
-                                           ("FilesCreated","sectionFiles",249)):
+                                           ("FilesCreated","sectionFiles",249),
+                                           ("TotalErrors","sectionErrors",9999),
+                                           ("TotalWarnings","sectionWarnings",9999)):
                     value=_counter(event.get(source),limit)
                     if value is not None:
                         report[field]=value

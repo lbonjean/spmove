@@ -255,6 +255,26 @@ class SectionTests(TestCase):
         observe({},uid,[dict(end,BytesProcessed="0",FilesCreated=0),end],report=report,section=True)
         self.assertEqual((report["sectionBytes"],report["sectionFiles"]),(0,0))
 
+    def test_explicit_error_and_warning_totals_distinguish_zero_from_absence(self):
+        from import_clock import observe
+        uid=str(uuid4())
+        end=dict(Event="JobEnd",JobId=uid,Time="12/14/2026 10:11:12.123",TotalErrors="0",TotalWarnings=1,
+                 Message="secret")
+        for enabled,event in ((False,end),(True,dict(end,JobId=str(uuid4()))),(True,dict(end,Event="JobProgress")),
+                (True,dict(end,TotalErrors=False,TotalWarnings="secret")),
+                (True,dict(end,TotalErrors=10_000,TotalWarnings=-1))):
+            report={}
+            observe({},uid,[event],report=report,section=enabled)
+            self.assertNotIn("sectionErrors",report)
+            self.assertNotIn("sectionWarnings",report)
+        report={}
+        observe({},uid,[end,dict(end,TotalErrors=3,TotalWarnings=6)],report=report,section=True)
+        self.assertEqual((report["sectionErrors"],report["sectionWarnings"]),(0,1))
+        self.assertNotIn("secret",repr(report))
+        observe({},uid,[dict(Event="JobEnd",JobId=uid,Time="12/14/2026 10:11:14.123")],report=report,section=True)
+        self.assertNotIn("sectionErrors",report)
+        self.assertNotIn("sectionWarnings",report)
+
     def test_initial_wait_is_anchored_to_the_original_terminal_observation(self):
         self.imported()
         self.assertEqual(self.deliver(40),("readback",320))

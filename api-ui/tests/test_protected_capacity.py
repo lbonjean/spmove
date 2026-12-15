@@ -21,7 +21,8 @@ class SectionCapacityTests(TestCase):
         self.state=dict(binding,job="group",phase="verified",cleaned="yes",importid="accepted")
         self.work=dict(ids=["x"],child="group",**{"import":self.state})
         self.report=dict(event="JobEnd",stamp="finished",firstSectionSeconds=0,sectionBytes=200,
-                         sectionFiles=1,firstSectionBytes=200,firstSectionV1Bytes=200)
+                         sectionFiles=1,firstSectionBytes=200,firstSectionV1Bytes=200,
+                         sectionErrors=0,sectionWarnings=1)
         self.clock=dict(JobEnd="finished",issue=True,notices={"warning+none":1})
         self.data=dict(step="done",key="group",submittedAt=520,terminalObservedAt=600,sectionReadyAt=930,
                        serviceClock=self.clock,serviceReport=self.report,
@@ -63,6 +64,9 @@ class SectionCapacityTests(TestCase):
                 (self.report,dict(firstSectionV1Bytes=None)),(self.report,dict(firstSectionV1Bytes=199)),
                 (self.report,dict(firstSectionSeconds=30)),(self.report,dict(firstSectionBytes=170)),
                 (self.report,dict(sectionFiles=True)),(self.report,dict(sectionBytes=170)),(self.report,dict(retries=1)),
+                (self.report,dict(sectionErrors=None)),(self.report,dict(sectionErrors=False)),
+                (self.report,dict(sectionErrors=1)),(self.report,dict(sectionWarnings=2)),
+                (self.report,dict(sectionWarnings=None)),(self.report,dict(sectionWarnings=0)),
                 (self.report,dict(stamp="other")),(self.child,dict(sourceetag="other")),(self.child,dict(fields="missingETag")),
                 (self.child,dict(sectionversions="2")),(self.child,dict(stagedbytes="0",sectioninitialbytes="0")),
                 (self.child,dict(stagedbytes="200",sectioninitialbytes="200")),(self.child,dict(sectioninitialbytes="169")),

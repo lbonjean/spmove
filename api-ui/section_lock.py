@@ -158,6 +158,9 @@ def changed_after_import(data,outcomes,now):
             or not observed+330<=now or not clock.get("JobEnd") or clock.get("ambiguous")
             or (clock.get("issue") and clock.get("notices")!={"warning+none":1})
             or service.get("event")!="JobEnd" or service.get("stamp")!=clock["JobEnd"]
+            or type(service.get("sectionErrors")) is not int or service["sectionErrors"]!=0
+            or type(service.get("sectionWarnings")) is not int
+            or service["sectionWarnings"]!=int(bool(clock.get("issue")))
             or service.get("retries") or service.get("sqlWaitMs")
             or type(service.get("sectionFiles")) is not int or service["sectionFiles"]!=1
             or type(service.get("firstSectionSeconds")) is not int or not 0<=service["firstSectionSeconds"]<30):
