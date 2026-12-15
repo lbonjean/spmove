@@ -208,6 +208,47 @@ def allows_waiting_parent(data):
             and not state.get("partial") and state.get("phase") not in ("dispatching","indeterminate"))
 
 
+def mail_review(job,pending,limit,verify_limit,now,previous):
+    """Suggest one coordinator wake-up for a partially filled mail range, never an admission."""
+    observed=vars(job).get("observed_list_id")
+    limits=vars(job).get("transfer_limits",{})
+    if (type(observed) is not int or not vars(job).get("defer_folders")
+            or job.state.get("sync")!="current" or job.state.get("limited")
+            or limits.get("trustImport") is not True or vars(job).get("destination_paused")
+            or vars(job).get("download_paused") or type(previous) not in (int,float)
+            or sum(d["step"]=="readback" for d in pending)>=verify_limit
+            or not all(allows_waiting_parent(d) for d in pending)):
+        return
+    active=[d for d in pending if d["step"]=="status"]
+    if (not 1<=len(active)<=3 or len(active)>=min(limit,limits.get("upload",0))
+            or not any(d["step"]=="prepared" and d.get("local",{}).get("package")
+                       and ordinary_mail(d) and staged_peer(d,ready=True)
+                       and not d["local"]["package"].get("parentPending") for d in pending)):
+        return
+    latest=0
+    due=[]
+    partial=False
+    for data in active:
+        work=data.get("local",{}).get("package",{})
+        state=work.get("import",{})
+        first=work.get("firstNumber")
+        accepted=data.get("submittedAt")
+        if (type(first) is not int or first<=0 or type(accepted) not in (int,float)
+                or not 0<accepted<=now or data.get("polls") or data.get("serviceClock")
+                or data.get("overlapProbe") or data.get("rangeReview") or not ordinary_mail(data)
+                or state.get("phase")!="submitted" or not state.get("importid")
+                or not work.get("folderReady") or data.get("firstStatusDelay") not in (74,82,95)
+                or type(data.get("due")) not in (int,float)):
+            return
+        latest=max(latest,accepted)
+        due.append(data["due"])
+        partial |= first<=observed<first+len(work["ids"])-1
+    # Only use a list observation already made in this lease. The next
+    # delivery must read it again, including all newer reservations.
+    if partial and latest>previous and 20<=now-latest<=65 and min(due)>=latest+74:
+        return latest
+
+
 class Admission:
     """One leased coordinator pass. All new folder writes precede queue notifications."""
 
