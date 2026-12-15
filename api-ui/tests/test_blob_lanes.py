@@ -21,7 +21,7 @@ class BlobLaneTests(TestCase):
         def lanes():
             return blob_lanes(self.job,self.data,self.local)
         self.rows[0]["versions"][0]["bytes"]=SMALL_BLOB
-        self.assertEqual(lanes(),6)
+        self.assertEqual(lanes(),8)
         with patch.dict(self.work,child=self.work["child"][:-1]+"2"):
             self.assertEqual(lanes(),8)
         for obj,change in ((self.job.state,dict(sync="history")),(self.job.state,dict(limited="quota")),
@@ -42,7 +42,7 @@ class BlobLaneTests(TestCase):
         self.assertEqual(lanes(),4)
 
     def test_first_five_azure_transfers_use_stable_groups_without_increasing_graph_capacity(self):
-        for last,expected in (("2",[8,8,6,6,6,4]),("d",[6,6,6,6,6,4])):
+        for last,expected in (("2",[8,8,8,6,6,4]),("d",[8,8,6,6,6,4])):
             with patch.dict(self.work,child=self.work["child"][:-1]+last):
                 for position,desired in enumerate(expected,1):
                     with patch.dict(self.data,admitted=position):

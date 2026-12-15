@@ -617,8 +617,8 @@ def blob_lanes(job,data,progress):
                    for row in progress["batch"]["documents"])):
         return 4
     # The package UUID is bound to the immutable assignment in the queue
-    # consumer. Keep a six-lane control for the first two admissions.
-    if data["admitted"]<=2 and work["child"][-1] in "02468ace":
+    # consumer. Compare six and eight transfers only at position three.
+    if data["admitted"]<=2 or (data["admitted"]==3 and work["child"][-1] in "02468ace"):
         return 8
     return 6
 
