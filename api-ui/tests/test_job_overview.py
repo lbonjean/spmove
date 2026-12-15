@@ -116,7 +116,9 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(all_jobs["jobs"][0]["sourcename"], "Onbekend")
         self.assertEqual(all_jobs["jobs"][0]["kind"], "document")
         self.assertEqual(len(result["filters"]["submitter"]), 2)
-        for text in ("private", "personal.docx", "sourcedrive", "error", "operation", "continue", "selection"):
+        self.assertEqual(all_jobs["jobs"][0]["file"], "personal.docx")
+        self.assertEqual(result["jobs"][0]["error"], "Other")
+        for text in ("private", "sourcedrive", "operation", "continue", "selection"):
             self.assertNotIn(text, json.dumps(all_jobs))
 
     def test_same_cost_with_half_a_million_children_and_paged_personal_index(self):

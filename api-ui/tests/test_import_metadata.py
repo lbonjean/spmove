@@ -251,78 +251,6 @@ class TrustTests(TestCase):
                 self.child.request.assert_called_once()
                 self.assertEqual(self.child.request.call_args.args[0],"destination-item")
 
-    def section_observation(self):
-        self.child.saved("intent.json")["name"]="private.ONE"
-        self.child.confirmed_current_import=True
-        self.child.section_versions=True
-        return dict(self.item,size=7,file={},parentReference=dict(id="folder",driveId="dst"),versions=[
-            dict(self.version,id="2.0",size=7,**{"@microsoft.graph.downloadUrl":"signed"}),
-            dict(self.version,private="secret")])
-
-    def test_isolated_section_observes_numeric_version_evidence_without_approving_a_mismatch(self):
-        item=self.section_observation()
-        self.child.request=Mock(return_value=item)
-        save=Mock()
-        self.child.read_back(save)
-        self.child.request.assert_called_once()
-        self.assertIn("$expand=versions",self.child.request.call_args.args[1])
-        save.assert_called_once_with("mismatch",fields="bytes",differences="1",stagedbytes="7",
-                                     sectionversions="2",sectioninitialbytes="5")
-        for change in (dict(parentReference=dict(id="other",driveId="dst")),dict(remoteItem={}),
-                       dict(parentReference=dict(id="folder",driveId="other")),dict(folder={}),dict(file=None)):
-            with self.subTest(change=change):
-                save.reset_mock()
-                self.child.request.return_value=dict(item,**change)
-                self.child.read_back(save)
-                save.assert_called_once_with("mismatch",fields="bytes",differences="1",stagedbytes="7")
-        # A foreign file identity can never supply diagnostic evidence.
-        save.reset_mock()
-        self.child.request.return_value=dict(item,sharepointIds=dict(listItemUniqueId=str(uuid4())))
-        with self.assertRaisesRegex(TrialError,"DestinationIdentityMismatch"):
-            self.child.read_back(save)
-        save.assert_not_called()
-
-    def test_untrusted_or_incomplete_section_versions_supply_no_evidence(self):
-        from section_lock import initial_revision_sizes
-        item=self.section_observation()
-        for change in ({"versions@odata.nextLink":"private"},{"versions@odata.count":3},
-                       dict(versions=[]),dict(versions="secret"),dict(versions=[self.version]*2),
-                       dict(versions=[dict(self.version,size=True)]),dict(versions=[dict(self.version,size=-1)]),
-                       dict(versions=[dict(self.version,size=2**63)]),dict(versions=[None]),
-                       dict(versions=[dict(id=str(n),size=n) for n in range(17)])):
-            self.assertEqual(initial_revision_sizes(dict(item,**change)),{})
-        self.assertEqual(initial_revision_sizes(dict(versions=[dict(id="other",size=1)])),dict(sectionversions="1"))
-
-    def test_unsupported_section_expansion_uses_the_same_unexpanded_check_and_keeps_backoff(self):
-        item=self.section_observation()
-        self.child.request=Mock(side_effect=[TrialError("HTTP400"),item])
-        save=Mock()
-        self.child.read_back(save)
-        urls=[call.args[1] for call in self.child.request.call_args_list]
-        self.assertEqual(urls[0],urls[1]+",parentReference,remoteItem,folder,package,deleted&$expand=versions")
-        self.assertNotIn("/content",urls[0])
-        save.assert_called_once_with("mismatch",fields="bytes",differences="1",stagedbytes="7")
-        for code in ("HTTP429","HTTP503","HTTP404"):
-            self.child.request=Mock(side_effect=TrialError(code))
-            save=Mock()
-            with self.assertRaises(TrialError):
-                self.child.read_back(save)
-            self.child.request.assert_called_once()
-            save.assert_not_called()
-
-    def test_unrelated_or_successful_readback_never_keeps_expanded_section_records(self):
-        item=self.section_observation()
-        self.child.request=Mock(return_value=dict(item,size=5))
-        for scope,change in ((self.child.state,dict(sync="history")),(vars(self.child),dict(section_versions=False)),
-                             (vars(self.child),dict(confirmed_current_import=False)),
-                             (self.child.saved("intent.json"),dict(name="book.onetoc2")),({},{})):
-            with patch.dict(scope,change):
-                save=Mock()
-                self.child.read_back(save)
-                self.assertEqual("$expand=versions" in self.child.request.call_args.args[1],not change)
-                save.assert_called_once_with("verified",assurance="metadata",stagedid="id",
-                                             destinationetag="etag",differences="0")
-
     def test_author_fallback_is_bound_to_the_same_revision_and_time(self):
         job=LibraryJob(self.state,Mock(),Mock())
         missing=dict(self.version,lastModifiedBy={})
@@ -409,79 +337,8 @@ class TrustTests(TestCase):
         with self.assertRaisesRegex(TrialError,"HTTP429"):
             anchored_item(job,"dir/file~1.cab","id","p","guid")
 
-    def test_diagnosing_a_tilde_path_by_id_never_reclassifies_a_failure(self):
-        from publication_audit import inspect_metadata
-        from uuid import uuid5,UUID
-        job=LibraryJob(self.state,Mock(),Mock())
-        job.guard=Mock()
-        job.checkpoint=Mock()
-        key=str(uuid5(UUID(job.job),"work"))
-        row=dict(id="source",path="folder/file~1.cab",workid="work")
-        guid=str(uuid5(UUID(key),"file~1.cab"))
-        self.child.saved=Mock(return_value=dict(target=dict(fileId=guid)))
-        job.optional_item=Mock(return_value=dict(id="p",folder={}))
-        job.request=Mock(return_value=dict(self.item,cTag="new",name="file~1.cab",
-                         sharepointIds=dict(listItemUniqueId=guid),parentReference=dict(id="p",driveId="dst")))
-        state=dict(self.state,parent=job.job,job=key,stagedid="id",sourceitem="source",
-                   phase="verified",fields="identity")
-        result=dict(outcome="failed",reason="PublishedVerificationMismatch",moveobserved=True,
-                    metadataAudit="path-missing",child=key,**{"import":state})
-        progress=dict(batch=dict(documents=[row]),folders={"folder":dict(id="p")},outcomes={"source":result})
-        with patch("publication_audit.Trial",return_value=self.child):
-            inspect_metadata(job,progress)
-            inspect_metadata(job,progress)
-        job.request.assert_called_once()
-        self.assertEqual(result["pathAudit"],"bound")
-        self.assertEqual(result["metadataAudit"],"path-missing")
-        self.assertEqual(result["outcome"],"failed")
-        self.assertNotIn("written",result)
 
-    def test_identity_diagnosis_is_bounded_per_page_and_never_promotes_a_failure(self):
-        from publication_audit import inspect_metadata
-        from uuid import uuid5,UUID
-        job=LibraryJob(self.state,Mock(),Mock())
-        job.guard=Mock()
-        job.checkpoint=Mock()
-        job.optional_item=Mock(side_effect=[None,self.item])
-        rows=[dict(id=str(n),path="file"+str(n),workid=str(n)) for n in range(10)]
-        outcomes={}
-        for row in rows:
-            key=str(uuid5(UUID(job.job),row["workid"]))
-            state=dict(self.state,parent=job.job,job=key,stagedid="id",sourceitem=row["id"],
-                       phase="verified",fields="identity")
-            outcomes[row["id"]]=dict(outcome="failed",reason="PublishedVerificationMismatch",
-                                     moveobserved=True,child=key,**{"import":state})
-        progress=dict(batch=dict(documents=rows),outcomes=outcomes)
-        with patch("publication_audit.Trial",return_value=self.child):
-            self.child.request=Mock(return_value={"value":[self.version]})
-            inspect_metadata(job,progress)
-            inspect_metadata(job,progress)
-        self.assertEqual(job.optional_item.call_count,2)
-        self.assertEqual(outcomes["0"]["metadataAudit"],"path-missing")
-        self.assertEqual(outcomes["1"]["metadataAudit"],"matches-later")
-        self.assertTrue(all(o["outcome"]=="failed" and "written" not in o for o in outcomes.values()))
 
-    def test_read_only_diagnosis_keeps_failed_outcome(self):
-        from publication_audit import inspect_metadata
-        from uuid import uuid5,UUID
-        job=LibraryJob(self.state,Mock(),Mock())
-        job.guard=Mock()
-        job.checkpoint=Mock()
-        job.optional_item=Mock(return_value=self.item)
-        key=str(uuid5(UUID(job.job),"work"))
-        state=dict(self.state,parent=job.job,job=key,stagedid="id",sourceitem="src",phase="verified")
-        result=dict(outcome="failed",reason="PublishedVerificationMismatch",moveobserved=True,
-                    child=key,**{"import":state})
-        progress=dict(batch=dict(documents=[dict(id="src",path="file",workid="work")]),outcomes={"src":result})
-        changed=dict(self.version,lastModifiedDateTime="2026-02-01T00:00:00Z")
-        with patch("publication_audit.Trial",return_value=self.child):
-            self.child.request=Mock(return_value={"value":[changed]})
-            inspect_metadata(job,progress)
-            inspect_metadata(job,progress)
-        self.child.request.assert_called_once()
-        job.checkpoint.assert_called_once()
-        self.assertEqual(result["metadataAudit"],"utc")
-        self.assertEqual(result["outcome"],"failed")
 
     def test_history_requires_all_labels_and_rejects_foreign_next_link(self):
         job=LibraryJob(self.state,Mock(),Mock())

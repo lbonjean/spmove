@@ -14,7 +14,10 @@ INVENTORY = ("inventory-requested", "inventorying")
 ACTIVE = ("requested", "preparing", "dispatching", "submitted", *INVENTORY)
 FINAL = ("completed", "verified", "mismatch", "failed")
 STOPPED = ("stopped", "cancelled")
-STATUSES = ("open", "stopping", *STOPPED, "review", "completing", "final")
+PAUSES = ("pausing", "paused")
+DRAINING = ("stopping", "pausing")
+STATUSES = ("open", "stopping", *PAUSES, *STOPPED, "review", "completing", "final")
+ACTIONS = ("stop", "cancel", "archive", "unarchive", "pause", "resume")
 
 
 class Unavailable(Exception):
@@ -26,7 +29,7 @@ class Conflict(Exception):
 
 
 class Stopping(Exception):
-    """Yield to the parent settlement path without retrying a fresh operation."""
+    """Yield to the parent's pause or stop decision before admitting new work."""
 
 
 def enabled() -> bool:
@@ -120,11 +123,22 @@ def _json(download) -> dict:
 
 def _valid_event(value: dict, event: dict) -> bool:
     return (isinstance(event, dict) and event.get("job") == value["job"]
-            and event.get("action") in ("stop", "cancel", "archive", "unarchive")
+            and event.get("action") in ACTIONS
             and event.get("actor") == _id(event["actor"])
+            and (event["action"] not in ("pause", "resume") or event["actor"] == value["submitter"])
             and event.get("key") == str(UUID(event["key"]))
             and datetime.fromisoformat(event["at"]).tzinfo is not None
             and type(event.get("revision")) is int and 0 < event["revision"] <= value["revision"])
+
+
+def _valid_pause(value: dict) -> bool:
+    if value["status"] not in PAUSES:
+        return "pause" not in value
+    pause = value["pause"]
+    event = pause["event"]
+    return (type(pause["queued"]) is bool and _valid_event(value, event) and event["action"] == "pause"
+            and event["revision"] == value["revision"] - int(value["status"] == "paused")
+            and value["audit"] in (None, event))
 
 
 def _valid_result(value: dict) -> bool:
@@ -154,12 +168,12 @@ def _validate(binding: dict, value: dict) -> None:
                 or status not in STATUSES or type(value["revision"]) is not int or value["revision"] < 0
                 or type(value["archived"]) is not bool or not isinstance(value["pending"], dict)
                 or (value["archived"] and status not in (*STOPPED, "final"))
-                or (status in ("final", *STOPPED) and value["pending"])
-                or not _valid_result(value)
+                or (status in ("final", "paused", *STOPPED) and value["pending"])
+                or not _valid_pause(value) or not _valid_result(value)
                 or ("confirmed" in value and value["confirmed"] not in ("history", "current"))
                 or (status == "stopping" and not stop)
                 or (stop is not None and (not _valid_event(value, stop) or stop["action"] not in ("stop", "cancel")
-                                          or status in ("open", "final")))
+                                          or status in ("open", "final", *PAUSES)))
                 or (audit is not None and (not _valid_event(value, audit)
                                            or audit["action"] in ("stop", "cancel") and audit != stop
                                            or audit["action"] == "archive" and not value["archived"]
@@ -232,22 +246,38 @@ def flush(blobs, state: dict) -> dict:
     return _change(blobs, state, lambda value: _flush(blobs, value))
 
 
-def _claimed(blobs, state: dict) -> bool:
+def _claim_owner(blobs, state: dict) -> str | None:
     if not state.get("destdrive"):
-        return False
+        return None
     if not state.get("desttenant"):
         state = dict(state, desttenant=_binding(state)["tenant"])
     from library_job import claim_key
     try:
         owner = _json(blobs.get_blob_client("jobs", claim_key(state)).download_blob())
     except ResourceNotFoundError:
-        return False
+        return None
     try:
         if str(UUID(owner["job"])) != owner["job"]:
             raise Unavailable
     except (ValueError, KeyError, TypeError, AttributeError):
         raise Unavailable from None
-    return owner["job"] == state["job"]
+    return owner["job"]
+
+
+def _claimed(blobs, state: dict) -> bool:
+    return _claim_owner(blobs, state) == state["job"]
+
+
+def pause_claim(blobs, state: dict, control: dict) -> bool:
+    """Only a genuinely queued copy may have reached its pause before acquiring the destination."""
+    if not state.get("destdrive"):
+        raise Conflict
+    owner = _claim_owner(blobs, state)
+    if owner == state["job"]:
+        return True
+    if owner is None and state["phase"] == "requested" and control["pause"]["queued"]:
+        return False
+    raise Conflict
 
 
 def unresolved(state: dict) -> bool:
@@ -263,14 +293,13 @@ def unresolved(state: dict) -> bool:
 
 
 def _initial_status(blobs, state: dict) -> str:
-    from job_worker import recheck_inventory
     from package_continuation import eligible, status_eligible
     phase = state.get("phase")
     if phase == "preview":
         from inventory_cancel import requested
         if requested(blobs, state["job"]):
             return "cancelled"
-    if phase in (*ACTIVE, "preview") or recheck_inventory(state):
+    if phase in (*ACTIVE, "preview"):
         return "open"
     if phase in (*FINAL, *STOPPED) and not (unresolved(state) or eligible(state) or status_eligible(state)
                                              or _claimed(blobs, state)):
@@ -324,14 +353,29 @@ def initialize(blobs, state: dict) -> dict:
 def phase(state: dict, control: dict) -> str:
     if control["status"] == "completing" and control["stop"]:
         return "stopping"
-    if control["status"] in ("stopping", *STOPPED, "review"):
+    if control["status"] in ("stopping", *PAUSES, *STOPPED, "review"):
         return control["status"]
     return state["phase"]
 
 
 def can_stop(state: dict, control: dict) -> bool:
-    return (control["status"] == "open" and not control["archived"]
-            and state.get("phase") in (*ACTIVE, "preview"))
+    return (not control["archived"] and (
+        control["status"] == "open" and state.get("phase") in (*ACTIVE, "preview")
+        or control["status"] in PAUSES and active_copy(state)))
+
+
+def active_copy(state: dict) -> bool:
+    return (state.get("kind") == "library" and not state.get("parent")
+            and state.get("phase") in ("requested", "preparing"))
+
+
+def can_pause(state: dict, control: dict) -> bool:
+    return active_copy(state) and control["status"] == "open" and not control["stop"] and not control["archived"]
+
+
+def can_resume(state: dict, control: dict) -> bool:
+    return (active_copy(state) and control["status"] == "paused" and not control["stop"]
+            and not control["pending"] and not control["archived"] and not unresolved(state))
 
 
 def can_archive(state: dict, control: dict) -> bool:
@@ -344,7 +388,7 @@ def can_archive(state: dict, control: dict) -> bool:
 
 
 def _protect(blobs, state: dict) -> None:
-    """An old Worker holding the lease must yield before we can accept a first stop."""
+    """An incompatible Worker must yield its lease before accepting a pause or stop."""
     if state.get("controlformat") == "1":
         return
     parent = blobs.get_container_client("spmove-job-" + state["job"])
@@ -409,7 +453,7 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
     """The API supplies an authorized actor and the actual, freshly read parent."""
     if not enabled():
         raise Unavailable
-    if action not in ("stop", "cancel", "archive", "unarchive") or type(revision) is not int or revision < 0:
+    if action not in ACTIONS or type(revision) is not int or revision < 0:
         raise Conflict
     actor = _id(actor)
     try:
@@ -417,7 +461,8 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
     except (TypeError, ValueError, AttributeError):
         raise Conflict from None
     stopping = action in ("stop", "cancel")
-    if action == "cancel" and (state.get("kind") != "library" or _id(state.get("submitter")) != actor):
+    if action in ("cancel", "pause", "resume") and (
+            state.get("kind") != "library" or _id(state.get("submitter")) != actor):
         raise PermissionError
 
     def apply(value):
@@ -437,7 +482,9 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
                 raise Unavailable from None
             if (previous.get("action") != action or previous.get("actor") != actor
                     or previous.get("job") != value["job"]
-                    or (not stopping and value["archived"] != (action == "archive"))):
+                    or (action in ("archive", "unarchive") and value["archived"] != (action == "archive"))
+                    or (action == "pause" and value.get("pause", {}).get("event") != previous)
+                    or (action == "resume" and value["revision"] != previous["revision"])):
                 raise Conflict
             return flushed
         if stopping:
@@ -445,6 +492,13 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
                 return flushed
             if not can_stop(state, value) or (action == "cancel" and state.get("phase") not in INVENTORY):
                 raise Conflict
+        elif action == "pause":
+            if not can_pause(state, value):
+                raise Conflict
+        elif action == "resume":
+            if not can_resume(state, value):
+                raise Conflict
+            pause_claim(blobs, state, value)
         else:
             if not can_archive(state, value) or _claimed(blobs, state):
                 raise Conflict
@@ -455,12 +509,20 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
         event = dict(job=value["job"], action=action, actor=actor, key=key,
                      at=datetime.now(timezone.utc).isoformat(), revision=revision + 1)
         value.update(revision=event["revision"], audit=event)
-        if stopping:
+        if stopping or action == "pause":
             _protect(blobs, state)
             _protect_legacy_children(blobs, state)
+        if stopping:
+            value.pop("pause", None)
             closed = (state["phase"] == "preview" and not value.get("confirmed")
                       and not value["pending"] and not _claimed(blobs, state))
             value.update(stop=event, status="cancelled" if closed else "stopping")
+        elif action == "pause":
+            queued = state["phase"] == "requested" and _claim_owner(blobs, state) is None
+            value.update(status="pausing", pause=dict(event=event, queued=queued))
+        elif action == "resume":
+            del value["pause"]
+            value["status"] = "open"
         else:
             value["archived"] = action == "archive"
         return True

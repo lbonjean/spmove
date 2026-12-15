@@ -49,13 +49,6 @@ def latest(job):
         if cursor.get("scopedigest")!=previous["scopedigest"]:
             raise TrialError("InvalidPriorCopy")
         index["scopedigest"]=previous["scopedigest"]
-    # Only the immediate successor of the dedicated parser trial can use
-    # that session. Never infer permission from a library name or a failure.
-    if (previous["sync"]=="current" and previous.get("sealedpackage")
-            and previous.get("parserretry")=="done" and previous.get("parserrestore")=="done"
-            and previous.get("parsercontinuation")=="active"
-            and previous.get("destname") and previous["destname"]==job.state.get("destname")):
-        index["parserOrigin"]=previous["job"]
     return index
 
 

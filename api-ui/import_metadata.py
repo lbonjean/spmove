@@ -4,12 +4,14 @@ from version_comparison import compare_selected
 
 
 def matches(child, item, drive):
+    child.metadata_observed=False
     child.metadata_fields="identity"
     if not item or not item.get("id") or not item.get("eTag") or item.get("remoteItem"):
         return False
     source = child.saved("inventory.json")["revisions"]
     child.metadata_fields="bytes"
     if not source or item.get("size") != source[0]["bytes"]:
+        child.metadata_observed=bool(source) and type(item.get("size")) is int
         return False
     url = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(item["id"]) + "/versions"
 
@@ -22,6 +24,7 @@ def matches(child, item, drive):
     try:
         for version in version_pages(Reader(), url):
             if len(observed) >= len(source):
+                child.metadata_observed=True
                 child.metadata_fields="count"
                 return False
             child.metadata_fields="version-label"
@@ -64,6 +67,7 @@ def compare_observed(child,source,observed):
         result=compare_selected(source,observed,child.saved("resolutions.json"),mode,metadata_only=True)
     except (ValueError, KeyError, TypeError, AttributeError):
         return False
+    child.metadata_observed=True
     child.metadata_fields=",".join(sorted({d["field"] for d in result["differences"]}))
     if result["verified"] and mode == "current" and len(observed)==1:
         child.verified_label = observed[0]["label"]

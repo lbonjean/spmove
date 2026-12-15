@@ -1,53 +1,14 @@
 """Observe new OneNote sections and defer publication without blocking a worker."""
 from email.utils import parsedate_to_datetime
-from http.client import HTTPException
 from math import ceil
-from uuid import UUID, uuid5
 
-from azure.core.exceptions import AzureError, ResourceModifiedError
-
-from copy_pressure import LocalBackoff
 from graph_refusal import category
-from source_inventory import GRAPH, segment
+from import_receipt import stage_size
 from trial_import import TrialError
 
 
 class LockedMove(Exception):
     """Return control to the queue without a terminal result or another import."""
-
-
-SECTION_FIELDS=",parentReference,remoteItem,folder,package,deleted&$expand=versions"
-
-
-def bound_section(item,drive,folder):
-    parent=item.get("parentReference")
-    return (isinstance(parent,dict) and parent.get("driveId")==drive and parent.get("id")==folder
-            and isinstance(item.get("file"),dict)
-            and all(item.get(k) is None for k in ("remoteItem","folder","package","deleted")))
-
-
-def initial_revision_sizes(item):
-    """Keep only numeric evidence of revisions visible on a rejected section."""
-    versions=item.get("versions")
-    if (not isinstance(versions,list) or not 1<=len(versions)<=16
-            or any(not isinstance(k,str) or "nextlink" in k.lower() for k in item)
-            or type(item.get("versions@odata.count",len(versions))) is not int
-            or item.get("versions@odata.count",len(versions))!=len(versions)):
-        return {}
-    sizes={}
-    for version in versions:
-        if not isinstance(version,dict):
-            return {}
-        label=version.get("id")
-        size=version.get("size")
-        if (not isinstance(label,str) or not label or label in sizes
-                or type(size) is not int or not 0<=size<2**63):
-            return {}
-        sizes[label]=size
-    result=dict(sectionversions=str(len(sizes)))
-    if "1.0" in sizes:
-        result["sectioninitialbytes"]=str(sizes["1.0"])
-    return result
 
 
 def initial_delay(job,data,local,now):
@@ -80,115 +41,6 @@ def initial_delay(job,data,local,now):
         data["sectionReadyAt"]=until
         return until-now
     return 0
-
-
-def observe_section(package,data,now):
-    """Take one optional size sample on the delivery that first saw JobEnd."""
-    from pipeline_store import deadline
-    job=package.job_owner
-    pressure=getattr(job.guard,"pressure",None)
-    report=data["serviceReport"]
-    row=package.progress["batch"]["documents"][0]
-    if (pressure is None or pressure.low or pressure.status or job.state.get("limited")
-            or any(data.get(k) for k in ("attempts","error","limited","pollFault","pressurestage"))
-            or report.get("event")!="JobEnd" or report.get("stamp")!=data["serviceClock"]["JobEnd"]
-            or report.get("retries") or report.get("sqlWaitMs") or "firstSectionBytes" in report
-            or report.get("sectionFiles")!=1 or report.get("sectionBytes")!=row["versions"][0]["bytes"]
-            or len(package.members)!=1):
-        return
-    child=package.members[0]
-    leaf=row["path"].split("/")[-1]
-    try:
-        # The status worker already checked the assignment and persisted
-        # the terminal phase. An interrupted observation is never replayed.
-        job.guard()
-        if deadline(job,"publication-pressure")>now():
-            return
-        intent=child.saved("intent.json")
-        target=intent["target"]
-        drive=job.state["destdrive"]
-        folder=intent["folderId"]
-        guid=uuid5(UUID(child.job),leaf)
-        if (not drive or not folder or not job.state.get("destsite") or intent["siteId"]!=job.state["destsite"]
-                or intent["driveId"]!=drive or child.state["file"]!=leaf or intent["name"]!=leaf
-                or target["name"]!=leaf or UUID(target["fileId"])!=guid or target["siteUrl"]!=child.site):
-            return
-        # Match the later staging projection. A difference between two Graph
-        # response shapes must not affect capacity for unrelated imports.
-        url=(GRAPH+"/drives/"+segment(drive)+"/items/"+segment(folder)+":/"+segment(leaf)
-             +"?$select=id,eTag,cTag,size,sharepointIds,file"+SECTION_FIELDS)
-        job.guard()
-        item=child.request("observe-section-size",url)
-        size=item["size"]
-        elapsed=now()-data["terminalObservedAt"]
-        if (bound_section(item,drive,folder) and UUID(item["sharepointIds"]["listItemUniqueId"])==guid
-                and isinstance(item["eTag"],str) and item["eTag"].strip()
-                and type(size) is int and 0<=size<2**63 and 0<=elapsed<330):
-            report.update(firstSectionBytes=size,firstSectionSeconds=int(elapsed))
-            if initial_revision_sizes(item)==dict(sectionversions="1",sectioninitialbytes=str(size)):
-                report["firstSectionV1Bytes"]=size
-    except (ResourceModifiedError,LocalBackoff):
-        raise
-    except TrialError as error:
-        # Preserve ordinary backoff on a real refusal. A redelivery will
-        # already see the saved terminal phase and skip this observation.
-        if error.code in ("HTTP429","HTTP503"):
-            raise
-    except (AzureError,HTTPException,OSError,ValueError,TypeError,AttributeError,KeyError):
-        # The later mandatory staging check is independent.
-        return
-
-
-def changed_after_import(data,outcomes,now):
-    """Only identify an isolated failure after a confirmed import. Never authorize publication."""
-    local=data["local"]
-    work=local.get("package",{})
-    rows=local.get("batch",{}).get("documents",[])
-    service=data.get("serviceReport",{})
-    clock=data.get("serviceClock",{})
-    observed=data.get("terminalObservedAt")
-    if (len(outcomes)!=1 or len(rows)!=1 or data.get("step")!="done"
-            or not local.get("inline") or local.get("sync",{}).get("mode")!="current"
-            or not data.get("key") or data["key"]!=work.get("child")
-            or any(work.get(k) for k in ("deferred","historyStaging","sampleFailure"))
-            or any(data.get(k) for k in ("attempts","error","limited","pressurestage","pressurecounts",
-                                         "pollFault","sectionLock","sectionRefusal"))
-            or type(observed) not in (int,float) or type(data.get("submittedAt")) not in (int,float)
-            or not 0<data["submittedAt"]<=observed or data.get("sectionReadyAt")!=observed+330
-            or not observed+330<=now or not clock.get("JobEnd") or clock.get("ambiguous")
-            or (clock.get("issue") and clock.get("notices")!={"warning+none":1})
-            or service.get("event")!="JobEnd" or service.get("stamp")!=clock["JobEnd"]
-            or type(service.get("sectionErrors")) is not int or service["sectionErrors"]!=0
-            or type(service.get("sectionWarnings")) is not int
-            or service["sectionWarnings"]!=int(bool(clock.get("issue")))
-            or service.get("retries") or service.get("sqlWaitMs")
-            or type(service.get("sectionFiles")) is not int or service["sectionFiles"]!=1
-            or type(service.get("firstSectionSeconds")) is not int or not 0<=service["firstSectionSeconds"]<30):
-        return False
-    row=rows[0]
-    key=row.get("id")
-    result=outcomes.get(key,{})
-    state=work.get("import",{})
-    child=result.get("import",{})
-    if (work.get("ids")!=[key] or not key or not row.get("etag") or row.get("omission")
-            or not row.get("path","").casefold().endswith(".one") or len(row.get("versions",[]))!=1
-            or state.get("job")!=data["key"] or child.get("package")!=data["key"]
-            or state.get("phase")!="verified" or not state.get("importid") or state.get("cleaned")!="yes"
-            or any(s.get("sourceitem")!=key or s.get("sourceetag")!=row["etag"] or s.get("partial")
-                   or s.get("error") or s.get("sync")!="current" or s.get("versionmode")!="current"
-                   or s.get("trustImport") is not True for s in (state,child))
-            or not result.get("child") or result["child"]!=child.get("job")
-            or result.get("outcome")!="failed" or result.get("reason")!="mismatch"
-            or any(k in result for k in ("previous","publishing","moveobserved","written","retrying"))
-            or child.get("phase")!="mismatch" or child.get("fields")!="bytes" or child.get("differences")!="1"
-            or child.get("sectionversions")!="1" or child.get("sectioninitialbytes")!=child.get("stagedbytes")):
-        return False
-    first=row["versions"][0].get("bytes")
-    last=child.get("stagedbytes")
-    return (type(first) is int and 0<first<2**63 and isinstance(last,str) and last.isascii()
-            and 0<len(last)<=19 and last.isdecimal() and 0<int(last)<2**63 and int(last)!=first
-            and all(type(service.get(k)) is int and service[k]==first
-                    for k in ("sectionBytes","firstSectionBytes","firstSectionV1Bytes")))
 
 
 def refusal(response):
@@ -230,7 +82,7 @@ def identity(job,row,child,intent,staged,parent):
     if (not parent or not intent.get("folderId") or not intent.get("target",{}).get("fileId")
             or intent.get("driveId")!=job.state["destdrive"] or intent.get("name")!=row["path"].split("/")[-1]
             or staged.get("id")!=child.state["stagedid"] or staged.get("eTag")!=child.state["destinationetag"]
-            or not staged.get("cTag") or staged.get("size")!=row["versions"][0]["bytes"]
+            or not staged.get("cTag") or staged.get("size")!=stage_size(child.state,row["versions"][0]["bytes"])
             or (staged.get("sharepointIds") or {}).get("listItemUniqueId")!=intent["target"]["fileId"]):
         return None
     return dict(item=staged["id"],etag=staged["eTag"],ctag=staged["cTag"],size=staged["size"],

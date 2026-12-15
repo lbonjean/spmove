@@ -82,7 +82,8 @@ def notebook_delta(documents,outcomes):
 
 
 def record(index,documents,outcomes):
-    if any(item.get("outcome") in ("failed","conflicted") for item in outcomes.values()):
+    if any(item.get("outcome") in ("failed","conflicted","indeterminate") or item.get("observation")
+           for item in outcomes.values()):
         index["pages"].append(index["next"])
     index["notes"] += notebook_delta(documents,outcomes)
     index["next"] += 1

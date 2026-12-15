@@ -1,4 +1,4 @@
-"""Authenticated UI endpoints for the two-site trial behind the linked SWA backend."""
+"""Authenticated operator endpoints for the linked SWA backend."""
 from time import time
 import json
 import os
@@ -49,7 +49,7 @@ def profile_request(action, blobs, account, policy, data):
     for graph,site,side,drive in ((source,sites[0],"source","sourcedrive"),
                                   (destination,sites[1],"destination","destdrive")):
         selected(libraries(graph,site["id"]),site["webUrl"],data[side],data[drive])
-    state = dict(submitter=account["id"],sourcetenant=os.environ["SOURCE_TENANT_ID"],
+    state = dict(submitter=account["id"],instance=account["instance"],sourcetenant=os.environ["SOURCE_TENANT_ID"],
                  desttenant=os.environ["DESTINATION_TENANT_ID"],sourcesite=sites[0]["id"],destsite=sites[1]["id"],
                  sourcedrive=data["sourcedrive"],destdrive=data["destdrive"])
     return selection_profiles.handle(action,blobs,state,source,data)
@@ -164,35 +164,20 @@ def confirm_library(blobs, credential, account, policy, data):
     return {"job":job}
 
 
-def pilot_issue(blobs, credential, account, job):
-    """Only the submitter can request a single mismatched pilot file."""
-    key = str(UUID(job))
-    state = job_control.control_state(blobs.get_container_client("spmove-job-" + key).get_container_properties().metadata)
-    if (state.get("job") != key or state.get("submitter") != account["id"] or state.get("kind") != "library"
-            or state.get("phase") != "completed" or state.get("failed") != "1"
-            or not state.get("limit","").isdecimal() or not 1 <= int(state["limit"]) <= 10):
+def check_viewer(req, account):
+    # This optional precondition only restricts an authenticated request. The
+    # caller's authority always comes from verified_operator and the job owner.
+    expected = req.headers.get("X-SPMove-Viewer")
+    if expected is not None and expected != account["id"]:
         raise PermissionError
-    job = LibraryJob(state,blobs,credential)
-    progress = job.progress()
-    ids = [i for i,o in progress.get("outcomes",{}).items() if o.get("outcome") == "failed"
-           and o.get("reason") == "mismatch"]
-    if len(ids) != 1:
-        raise PermissionError
-    row = progress["documents"][ids[0]]
-    info = job.source().metadata(GRAPH+"/drives/"+segment(state["sourcedrive"])+"/items/"+segment(ids[0])+
-                                  "?$select=id,eTag,file,package,createdBy,lastModifiedBy,sharepointIds")
-    return dict(path=row["path"],unchanged=info.get("eTag")==row["etag"],package=bool(info.get("package")),
-                applicationCreated=bool((info.get("createdBy") or {}).get("application")),
-                applicationModified=bool((info.get("lastModifiedBy") or {}).get("application")),
-                userCreated=bool((info.get("createdBy") or {}).get("user")),
-                userModified=bool((info.get("lastModifiedBy") or {}).get("user")))
 
 
 def manage_job(blobs, account, policy, action, data):
     """Authorize against the actual parent. Decisions are independent of its Worker lease."""
     if not job_control.enabled():
         raise job_index.Unavailable
-    state, decision = job_overview.authorize(blobs, account, policy, data.get("job"), supervision=True)
+    state, decision = job_overview.authorize(blobs, account, policy, data.get("job"),
+                                             supervision=action in ("stop", "cancel", "archive"))
     if action == "cancel" and set(data) == {"job"}:
         if state["submitter"].lower() != account["id"]:
             raise PermissionError
@@ -214,15 +199,17 @@ def manage_job(blobs, account, policy, action, data):
     job_overview.refresh_job(blobs, state["job"])
     phase = job_control.phase(state, value)
     return response(dict(job=state["job"], phase=phase, revision=value["revision"], archived=value["archived"]),
-                    202 if phase == "stopping" else 200)
+                    202 if phase in job_control.DRAINING else 200)
 
 
 @ui.route(route="operator/{action}", methods=["GET", "POST"], auth_level=func.AuthLevel.ANONYMOUS)
 def operator_route(req: func.HttpRequest):
+    """Handle a request in the currently authenticated SWA session."""
     try:
         with clients() as (blobs, credential):
             policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
             account = verified_operator(blobs, req, policy)
+            check_viewer(req, account)
             action = req.route_params["action"]
             capability = selection_scope.capability(policy)
             if req.method == "GET" and action in ("jobs", "all-jobs"):
@@ -235,7 +222,7 @@ def operator_route(req: func.HttpRequest):
                 return response(selection_browse.children(blobs, account, source, destination, sites, data))
             if req.method=="POST" and action in selection_profiles.ACTIONS and capability=="profiles":
                 return response(profile_request(action,blobs,account,policy,req.get_json()))
-            if req.method != "POST" or action not in ("continue", "limits", "sync", "pilot-issue", "cancel", "stop", "archive", "counts", "libraries", "grants", "submit", "preview", "confirm"):
+            if req.method != "POST" or action not in ("continue", "limits", "sync", "file-log", "pause", "resume", "cancel", "stop", "archive", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
             if not isinstance(data, dict):
@@ -248,11 +235,15 @@ def operator_route(req: func.HttpRequest):
                 scope = data.pop("scope")
                 if not isinstance(scope,dict):
                     raise TrialError("InvalidSelection")
-            if action in ("stop", "archive", "cancel"):
+            if action in ("stop", "archive", "cancel", "pause", "resume"):
                 return manage_job(blobs, account, policy, action, data)
-            if action in ("continue", "limits", "pilot-issue", "confirm"):
-                state, decision = job_overview.authorize(blobs, account, policy, data.get("job"))
-                if action != "pilot-issue" and (decision["stop"] or decision["archived"]):
+            if action in ("continue", "limits", "file-log", "confirm"):
+                state, decision = job_overview.authorize(blobs, account, policy, data.get("job"),
+                                                         supervision=action == "file-log")
+                if action == "file-log":
+                    from file_log import read_page
+                    return response(read_page(blobs, credential, dict(state, phase=job_control.phase(state, decision)), data))
+                if decision["stop"] or decision["archived"] or decision["status"] in job_control.PAUSES:
                     raise job_control.Conflict
             if action == "continue":
                 try:
@@ -268,8 +259,6 @@ def operator_route(req: func.HttpRequest):
                     return response(result)
                 except ResourceModifiedError:
                     return response({"message":"De instellingen zijn intussen gewijzigd. Vernieuw de opdracht."},409)
-            if action == "pilot-issue":
-                return response(pilot_issue(blobs, credential, account, data["job"]))
             if action == "confirm":
                 result = confirm_library(blobs, credential, account, policy, data)
                 job_overview.refresh_job(blobs, state["job"])
@@ -328,7 +317,7 @@ def operator_route(req: func.HttpRequest):
                 source = SourceGraph(os.environ["SOURCE_TENANT_ID"], os.environ["SOURCE_CLIENT_ID"], os.environ["SOURCE_CLIENT_SECRET"])
                 selected(libraries(source, source_site["id"]), source_site["webUrl"], data["source"], data["sourcedrive"])
                 if rules:
-                    rules.verify(Drive(rules.drive,source.metadata),scope["rules"])
+                    rules.verify(Drive.runtime(rules.drive,source),scope["rules"])
             except urllib.error.URLError as cause:
                 if isinstance(cause, urllib.error.HTTPError):
                     cause.close()
@@ -346,7 +335,7 @@ def operator_route(req: func.HttpRequest):
                     state.update(library_counts(delegated_source, source_site, data["sourcedrive"]))
                 elif action=="sync":
                     data = dict(data,mode="current",limit=None)
-                state.update(kind="library", phase="inventory-requested", versionmode=data["mode"],
+                state.update(kind="library", filelog="1", phase="inventory-requested", versionmode=data["mode"],
                     limit="" if data["limit"] is None else str(data["limit"]), sourcedrive=data["sourcedrive"], destdrive=data["destdrive"],
                     sourcename=quote(next(row["name"] for row in source_libs if row["id"] == data["sourcedrive"]), safe=""),
                     destname=quote(next(row["name"] for row in dest_libs if row["id"] == data["destdrive"]), safe=""))
@@ -425,7 +414,7 @@ def operator_route(req: func.HttpRequest):
                          "site":error.site, "principal":error.principal,
                          "signInSide":error.side if retry_sign_in else None}, 403)
     except PermissionError:
-        return response({"message":"Dit account heeft geen toegang tot deze proef."}, 403)
+        return response({"message":"Dit account heeft geen toegang tot deze opdracht."}, 403)
     except ValueError as error:
         return response({"message":str(error)[:160]}, 400)
     except (ResourceNotFoundError, KeyError):
@@ -454,6 +443,7 @@ def session_start(req: func.HttpRequest):
         with clients() as (blobs, _):
             policy = json.loads(blobs.get_container_client("spmove-ui").get_container_properties().metadata["policy"])
             account = verified_operator(blobs, req, policy)
+            check_viewer(req, account)
             data = req.get_json()
             if not isinstance(data, dict) or set(data) != {"source", "destination"}:
                 raise ValueError("Ongeldige sitekeuze.")

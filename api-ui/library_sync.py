@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 import time
-from urllib.error import HTTPError, URLError
+from urllib.error import HTTPError
 from urllib.parse import urlsplit, unquote
 
 from azure.core import MatchConditions
@@ -16,13 +16,11 @@ import failure_index
 import history_exclusions
 import history_packages
 import history_snapshot
-from parser_trial import prepare_history
 import import_clock
 import job_gate
 import graph_metadata
 import library_document
 import library_package
-import sync_recovery
 import pipeline_parent
 import pipeline_buffer
 import selection_scope
@@ -366,6 +364,7 @@ def report(save, progress, phase="preparing", **extra):
             totals["conflicted" if o["retrying"]=="conflicted" else "failed"] += 1
     written = cursor["writtenbytes"]+sum(o.get("written",0) for o in results if o.get("outcome") in ("created","updated"))
     metadata=[o for o in results if o.get("outcome") in ("created","updated") and o.get("contentverified")=="metadata"]
+    extra["reported"]=str(cursor.get("reported",0)+sum(bool(o.get("observation")) for o in results))
     extra.update(sampledstopped=cursor.get("sampledstopped",""),metadataonly=str(cursor.get("metadataonly",0)+len(metadata)),
                  metadatabytes=str(cursor.get("metadatabytes",0)+sum(o.get("written",0) for o in metadata)),
                  sampled=str(cursor.get("sampled",0)+sum(bool(o.get("sampled")) and o.get("outcome")=="created" for o in results)))
@@ -377,7 +376,6 @@ def report(save, progress, phase="preparing", **extra):
     if errors:
         if issue:=failure_index.package_summary(cursor,results):
             extra["packageissue"]=issue
-        cursor["difffields"] = sync_recovery.differences(progress)
         cursor["issue"] = ",".join(safe) or "Other"
     checks = ",".join(f"{key}={value}" for key,value in sorted(cursor.get("stagechecks",{}).items()))
     if cursor.get("lastimporterror"):
@@ -392,7 +390,7 @@ def report(save, progress, phase="preparing", **extra):
         extra["withheldslots"]=str(len(held))
     save(phase,stage="sync",notebookfailed=failure_index.count(progress,totals["failed"]),stagechecks=checks,timing=copy_timing.summary(cursor),solo=copy_timing.summary(cursor,"solo"),blockedfolders=str(cursor.get("blockedfolders",0)),syncpage=str(cursor["page"]),pagedocs=str(len(batch.get("documents",[]))),
          pagefolders=str(len(batch.get("folders",[]))), packagephase=package.get("import",{}).get("phase",""),
-         difffields=cursor.get("difffields",""),issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
+         issue=cursor.get("issue",""),versionmode=cursor["mode"], scanned=str(sum(totals.values())),
          fieldwarnings=str(cursor.get("fieldwarnings",0)+field_warnings(progress["warnings"])),
          writtenbytes=str(written),warnings=str(cursor["warnings"]+len(progress["warnings"])),
          deleted=str(cursor["deleted"]),scannedfolders=str(cursor["folders"]+processed),retries="0",retryafter="",
@@ -419,6 +417,8 @@ def close_results(job,cursor,batch,outcomes,warnings):
     for outcome in outcomes.values():
         cursor[outcome["outcome"]] += 1
         if outcome["outcome"] in ("created","updated"):
+            if outcome.get("observation"):
+                cursor["reported"]=cursor.get("reported",0)+1
             if outcome.get("contentverified")=="metadata":
                 cursor["metadataonly"]=cursor.get("metadataonly",0)+1
                 cursor["metadatabytes"]=cursor.get("metadatabytes",0)+outcome["written"]
@@ -437,9 +437,6 @@ def run(job, save):
     if selection_scope.selected(job.state) and not vars(job).get("scope"):
         selection_scope.load(job,verify=True)
     claim_destination(job.blobs,job.state)
-    if job.state.get("sealedpackage"):
-        from parser_trial import continue_parser
-        continue_parser(job,save)
     if getattr(job,"pipeline_enabled",False) is True:
         import transfer_limits
         job.transfer_limits=transfer_limits.load(job.blobs,job.job)[0]
@@ -467,9 +464,6 @@ def run(job, save):
     if not history_exclusions.load(job,progress):
         report(save,progress)
         return
-    if job.state.get("sync")=="history" and ("pipeline" in progress or "package" in progress
-            or job.state.get("parsercontinuation")=="starting"):
-        prepare_history(job,save,progress)
     if not failure_index.restore_closed(job,progress):
         return
     if (getattr(job,"pipeline_enabled",False) is True and "pipeline" not in progress
@@ -500,33 +494,6 @@ def run(job, save):
         if cursor["page"] == 1 and cursor["warnings"]:
             cursor["fieldwarnings"] = field_warnings(job.saved("sync/results/0.json")["warnings"])
         job.checkpoint(progress)
-    if job.state.get("parserrestore") == "pending" and job.state.get("sync")!="history":
-        from parser_trial import parser
-        parser(job, True)
-    if (not vars(job).get("transfer_limits",{}).get("trustImport") and not job.state.get("notebookroots") and "onetoc2=" in job.state.get("difffields","")
-            and job.state.get("sync") == "current"):
-        from notebook_check import check
-        try:
-            page = (job.saved("sync/results/0.json") if cursor["page"] else
-                    dict(documents=progress["batch"]["documents"],outcomes=progress["outcomes"]))
-            status = check(job,page)
-        except HTTPError as error:
-            if error.code in (429,503):
-                raise
-            error.close()
-            status = "unknown"
-        except (KeyError,ValueError,ResourceNotFoundError,TimeoutError,URLError):
-            status = "unknown"
-        save("preparing",notebookroots=status)
-    if (not vars(job).get("transfer_limits",{}).get("trustImport") and job.state.get("sync") == "current" and cursor["page"] and "package" not in progress
-            and "tagged=" in job.state.get("notebookroots","") and not job.state.get("notebookrest")):
-        from notebook_check import sample
-        try:
-            rest = bool(job.state.get("notebookreads"))
-            reads = sample(job,job.saved("sync/results/0.json"),rest=rest)
-        except (KeyError,ValueError,ResourceNotFoundError,TimeoutError,URLError):
-            reads = "unknown"
-        save("preparing",**{"notebookrest" if rest else "notebookreads":reads})
     settings = job.settings()
     if not compatible([],settings,cursor["mode"]) or not int(settings["EffectiveBasePermissions"]["Low"]) & (1<<30):
         raise TrialError("DestinationSettingsInvalid")
@@ -579,7 +546,6 @@ def run(job, save):
                 with copy_timing.timed(stats,"targetlookup"):
                     remaining = batch["documents"][position:]
                     if history_packages.plan(job,progress,remaining,settings):
-                        prepare_history(job,save,progress)
                         pipeline_parent.reconcile(job,progress,save)
                         return
                     if outcomes.get(identity,{}).get("outcome")=="skipped":
@@ -588,8 +554,6 @@ def run(job, save):
                             report(save,progress)
                             last_report=time.monotonic()
                         continue
-                    if job.state.get("sync")=="history":
-                        prepare_history(job,save,progress)
                     if pipeline_parent.plan(job,progress,remaining):
                         pipeline_parent.reconcile(job,progress,save)
                         return

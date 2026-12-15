@@ -435,7 +435,7 @@ def _consume(stage,body):
                 return
             gate=job_gate.Gate(blobs,state,pipeline=True)
             service=data["local"]["package"].get("import",{})
-            if gate.value["status"]=="stopping":
+            if gate.value["status"] in job_control.DRAINING:
                 from job_stop import admitted_stage
                 if not admitted_stage(stage,service,parent,key):
                     return

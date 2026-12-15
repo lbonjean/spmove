@@ -175,14 +175,19 @@ class ControlTests(TestCase):
                         dict(phase="failed", importid=str(uuid4())), dict(phase="failed", pipelinestages="prepared"),
                         dict(phase="failed", packagephase="preparing"),
                         dict(phase="failed", pipelinestages="uncertain,prepared"),
-                        dict(phase="completed", withheldslots="1"), dict(phase="failed", unconfirmed="1"),
-                        dict(phase="failed", operation="source-revisions", error="IncompleteRevisionInventory")):
+                        dict(phase="completed", withheldslots="1"), dict(phase="failed", unconfirmed="1")):
             self.parent = dict(job=str(uuid4()), submitter=str(uuid4()), kind="library")
             control = self.create(**changes)
             with self.subTest(changes=changes), self.assertRaises(controls.Conflict):
                 self.assertFalse(controls.can_archive(self.parent, control))
                 self.decide("archive")
         self.assertEqual(self.events(), [])
+
+    def test_closed_inventory_failure_can_be_archived_without_automatic_reprocessing(self):
+        value = self.create(phase="failed", operation="source-revisions", error="IncompleteRevisionInventory")
+        self.assertEqual(value["status"],"final")
+        self.assertTrue(controls.can_archive(self.parent, value))
+        self.assertTrue(self.decide("archive")["archived"])
 
     def test_destination_claim_is_rechecked_before_archiving_a_settled_failure(self):
         self.create(phase="failed")

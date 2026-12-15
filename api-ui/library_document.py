@@ -16,7 +16,7 @@ def import_context(state):
     fields = ("site", "sourcetenant", "desttenant", "sourceclient", "destclient",
               "sourcesite", "destsite", "sourcedrive", "destdrive", "submitter", "upn",
               "authormapjob", "mapalias", "mapobject", "maplogin", "sync", "versionmode", "parallel",
-              "scopeformat","scopekey","scopedigest")
+              "scopeformat","scopekey","scopedigest","filelog")
     return {key:state[key] for key in fields if key in state}
 
 

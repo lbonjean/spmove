@@ -1,16 +1,10 @@
-"""One-document operator trial. A private control container is the submission boundary."""
+"""SPMove operator, copy pipeline and independent file log projection."""
 import json
 import logging
-import os
 from typing import List
 
 import azure.functions as func
-from azure.core import MatchConditions
-from azure.core.exceptions import AzureError, ResourceModifiedError, ResourceNotFoundError
-from azure.identity import ManagedIdentityCredential
-from azure.storage.blob import BlobServiceClient
-
-from trial_import import Trial, TrialError
+from azure.core.exceptions import AzureError
 
 from operator_api import ui
 from operator_identity import assign_roles
@@ -40,49 +34,15 @@ def operator_roles(req: func.HttpRequest):
                              headers={"Cache-Control": "no-store"})
 
 
-@app.timer_trigger(schedule="0 */1 * * * *", arg_name="timer", use_monitor=True)
-def process_trial(timer: func.TimerRequest):
-    account = os.environ["AzureWebJobsStorage__accountName"]
-    credential = ManagedIdentityCredential(client_id=os.environ["AZURE_CLIENT_ID"])
-    blobs = BlobServiceClient(f"https://{account}.blob.core.windows.net", credential=credential)
-    control = blobs.get_container_client("spmove-trial")
+@app.timer_trigger(schedule="*/30 * * * * *", arg_name="timer", use_monitor=False)
+def project_file_logs(timer: func.TimerRequest):
+    from file_log import synchronize
+    from job_worker import clients
     try:
-        try:
-            properties = control.get_container_properties()
-        except ResourceNotFoundError:
-            return
-        state = properties.metadata
-        if state.get("phase") not in ("requested", "submitted"):
-            return
-
-        def save(phase, **details):
-            nonlocal properties, state
-            state = dict(state, phase=phase, **details)
-            control.set_container_metadata(state, etag=properties.etag,
-                                           match_condition=MatchConditions.IfNotModified)
-            properties = control.get_container_properties()
-
-        trial = Trial(state, blobs, credential)
-        try:
-            if state["phase"] == "requested":
-                save("preparing")
-                trial.submit(save)
-            else:
-                trial.verify(save)
-        except ResourceModifiedError:
-            return
-        except Exception as error:
-            operation = trial.operation
-            code = error.code if isinstance(error, TrialError) else type(error).__name__
-            # After dispatch, a lost response must never produce a second import.
-            phase = "indeterminate" if state["phase"] == "dispatching" else "failed"
-            save(phase, operation=operation, error=str(code))
-            logging.error("Trial %s stopped during %s (%s)", trial.job, operation, code)
-    except ResourceModifiedError:
-        return
-    finally:
-        blobs.close()
-        credential.close()
+        with clients() as (blobs, credential):
+            synchronize(blobs, credential)
+    except Exception:
+        logging.warning("The file log is temporarily unavailable.")
 
 
 @app.timer_trigger(schedule="0 */1 * * * *", arg_name="timer", use_monitor=True)

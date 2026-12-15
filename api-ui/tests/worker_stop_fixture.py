@@ -9,8 +9,10 @@ import job_control as controls
 import job_worker
 import library_sync as sync
 from library_job import LibraryJob, claim_destination, claim_key
+from library_package import Package
 from overview_fixture import Store, configure, login, request
 import pipeline_parent
+import pipeline_steps
 import pipeline_store as store
 import pipeline_worker
 from trial_import import Trial
@@ -140,6 +142,88 @@ class WorkerStopFixture(TestCase):
         data.update(changes)
         blob.upload_blob(store.encoded(data), overwrite=True)
         return data
+
+    def legacy_child(self, phase):
+        self.create(legacy=True, selected="1")
+        controls.initialize(self.blobs, self.state)
+        row = dict(id="item", etag="source-tag", path="test.txt", versions=[dict(bytes=3)])
+        self.child = str(uuid5(UUID(self.uid), row["id"]))
+        service = dict(self.state, job=self.child, kind="library-document", parent=self.uid, phase=phase,
+                       sourceitem=row["id"], sourceetag=row["etag"], file=row["path"])
+        if phase == "submitted":
+            service["importid"] = str(uuid4())
+        name = "spmove-job-" + self.child
+        self.blobs.create_container(name, service)
+        self.document = self.blobs.get_container_client(name)
+        self.job.report("library-inventory.json", dict(documents=[row]))
+        self.job.checkpoint(dict(folders={"": {"id": "root"}}, warnings={},
+                                 outcomes={"item": dict(child=self.child)}))
+
+    def poll(self, event, n=0, **fields):
+        data = self.update_stage(n, due=0)
+        imported = data["local"]["package"]["import"]["importid"]
+        reply = dict(Logs=[dict(Event=event, JobId=imported, **fields)], NextToken="87")
+        with patch.object(Trial, "request", return_value=reply) as request:
+            self.deliver("status", n)
+            self.deliver("status", n)
+        request.assert_called_once()
+        self.assertEqual(request.call_args.args[0], "migration-progress")
+        self.assertIn(imported, request.call_args.args[1])
+
+    def verify_publication(self, n=0, *, conflict=False):
+        """Use real conditional publication and a simulated destination with fresh observations."""
+        package = store.read(self.packages[n])
+        item = package["local"]["outcomes"][str(n)]
+        wanted = str(uuid4())
+        child = Trial(item["import"], self.blobs, self.credential)
+        child.report("intent.json", dict(name="staged", folderId="folder", target=dict(fileId=wanted)))
+        staged = dict(id="original", eTag="verified-etag", cTag="content", size=3, file={},
+                      sharepointIds=dict(listItemUniqueId=wanted))
+        target = dict(staged, eTag="published")
+        observed = [dict(id="external", sharepointIds=dict(listItemUniqueId=str(uuid4())))] if conflict else [
+            None, target, target]
+        mutations = []
+
+        def verify(trial, save, recovering=False):
+            self.assertFalse(recovering)
+            for result in trial.progress["outcomes"].values():
+                result["import"].update(phase="verified", destinationetag="verified-etag", cleaned="yes")
+            save("verified")
+
+        def destination(operation, url, body=None, **options):
+            if operation == "publish-new-file":
+                self.assert_reserved()
+                self.assertEqual(options, dict(method="PATCH", etag="verified-etag"))
+                self.assertIn("/items/original?@microsoft.graph.conflictBehavior=fail", url)
+                self.assertEqual(body["name"], f"file-{n}.txt")
+                mutations.append(operation)
+                return {}
+            self.assertIsNone(body)
+            self.assertNotIn("method", options)
+            return {"read-staged-file": staged, "staging-folder-etag": {"eTag": "folder-tag"},
+                    "staging-folder-contents": {"value": ["preserved"]}}[operation]
+
+        source = Mock(pressure=None)
+        source.metadata.return_value = {"eTag": "source-tag"}
+        with patch.object(Package, "read_back", autospec=True, side_effect=verify) as read, \
+                patch.object(pipeline_steps, "cleanup_current"), patch("staging_index.publication_index"), \
+                patch("staging_index.publication_item", return_value=None), \
+                patch("staging_index.current_media", return_value=None), \
+                patch("staging_index.staged_by_name", return_value=None), \
+                patch.object(LibraryJob, "source", return_value=source), \
+                patch.object(LibraryJob, "optional_item", side_effect=observed), \
+                patch.object(LibraryJob, "revalidate", return_value=True), \
+                patch.object(LibraryJob, "request", side_effect=destination):
+            self.deliver("verify", n)
+            self.deliver("verify", n)
+        read.assert_called_once()
+        record = store.read(self.packages[n])
+        self.assertEqual(record["step"], "done")
+        self.assertEqual(mutations, [] if conflict else ["publish-new-file"])
+        outcome = record["local"]["outcomes"][str(n)]
+        self.assertEqual(outcome["outcome"], "conflicted" if conflict else "created")
+        if conflict:
+            self.assertEqual(outcome["reason"], "DestinationChangedBeforePublish")
 
     def assert_reserved(self):
         self.assertEqual(json.loads(self.claim.data), {"job": self.uid})

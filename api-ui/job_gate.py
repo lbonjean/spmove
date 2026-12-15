@@ -33,6 +33,8 @@ class Gate:
         self.blobs = blobs
         self.state = parent_state(blobs, state)
         self.value = controls.load(blobs, self.state)
+        if self.value["status"] in controls.PAUSES and not controls.active_copy(self.state):
+            raise controls.Unavailable
         self.kind = ("pipeline" if pipeline else "child" if state.get("parent")
                      else "inline" if state.get("kind") == "library" else "single")
         self.lock = Lock()
@@ -114,8 +116,21 @@ class Gate:
         else:
             self.release(key)
 
+    def pause_ready(self, state: dict) -> None:
+        """Publish the quiet state after the leased parent has saved its latest observations."""
+        def finish(value):
+            if value["status"] == "stopping":
+                return False
+            if value["status"] != "pausing" or value["pending"] or controls.unresolved(state):
+                raise controls.Unavailable
+            # A queued job may acquire its first claim while the pause is being accepted.
+            value["pause"]["queued"] = not controls.pause_claim(self.blobs, state, value)
+            value.update(status="paused", revision=value["revision"] + 1)
+            return True
+        self.value = controls._change(self.blobs, self.state, finish)
+
     def completing(self, phase: str, *, changes=None, promote=False) -> None:
-        """Win against stop before publishing the terminal metadata or advancing delta."""
+        """Win against pause and stop before publishing a final result or advancing delta."""
         def begin(value):
             if value["status"] == "completing":
                 if value["result"]["phase"] != phase:
@@ -124,6 +139,10 @@ class Gate:
             if value["status"] == "stopping":
                 if phase not in (*controls.STOPPED, "review"):
                     raise controls.Stopping
+            elif value["status"] == "pausing":
+                if phase != "review":
+                    raise controls.Stopping
+                del value["pause"]
             elif (value["status"] == "review" and not value["stop"] and not value["pending"]
                   and phase in controls.FINAL and (changes or {}).get("parserrestore") == "done"):
                 # The last obligation of an otherwise terminal result was

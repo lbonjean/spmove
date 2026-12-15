@@ -1,6 +1,7 @@
 """Service intervals and bounded receipt details from the existing progress poll."""
 from datetime import datetime, timedelta
 import json
+import re
 from time import time
 from uuid import UUID
 from transfer_limits import MAXIMUM
@@ -12,6 +13,39 @@ OBSERVED = (*EVENTS[1:],"JobEnd")
 LONG_WAIT_SECONDS = 15*60
 
 
+TERMS = ("throttl", "timeout", "timed out", "duplicate", "already exists", "conflict", "locked",
+         "checked out", "permission", "access denied", "virus", "malware", "invalid", "corrupt",
+         "checksum", "hash", "decrypt", "size", "not found", "missing", "user", "author", "field",
+         "mapping", "metadata", "version", "list item", "unique", "url", "path", "length", "quota",
+         "blob", "storage", "internal", "unexpected", "retry", "temporary", "unavailable", "failed to download")
+
+
+def notice(clock,job_id,issues,ended):
+    """Keep only bounded categories from the already fetched service events."""
+    clock["issue"]=True
+    counts=clock.setdefault("notices",{})
+    if not ended:
+        clock["earlyIssue"]=True
+    for event in issues:
+        if str(event.get("JobId","")).lower()!=job_id:
+            label="unbound"
+        elif event.get("Event")!="JobWarning":
+            label="error"
+        else:
+            code=str(event.get("ErrorCode",event.get("WarningCode","")))
+            code=code if re.fullmatch(r"-?[0-9]{1,10}",code) else "none"
+            message=str(event.get("Message") or event.get("ErrorMessage") or "")[:1024].lower()
+            message=re.sub(r"https?://\S+|\S+@\S+"," ",message)
+            flags=[term.replace(" ","-") for term in TERMS+("schema","event receiver",
+                   "content type","listitem","principal","lookup","destination","file","folder","parser",
+                   "custom","ignored","default","not supported","skipped","manifest","timezone")
+                   if term in message][:5]
+            label="+".join(["warning",code,*flags])
+        if label not in counts and len(counts)>=4:
+            label="other"
+        counts[label]=min(9999,counts.get(label,0)+1)
+
+
 def _counter(value,maximum):
     if isinstance(value,str) and 0<len(value)<=10 and value.isascii() and value.isdigit():
         value=int(value)
@@ -19,7 +53,7 @@ def _counter(value,maximum):
         return value
 
 
-def observe(clock, job_id, events, *, report=None, section=False):
+def observe(clock, job_id, events, *, report=None):
     # SharePoint's documented Time field has no offset. Compare clocks from
     # this service only, never infer UTC or subtract the worker's local time.
     for event in events:
@@ -40,20 +74,6 @@ def observe(clock, job_id, events, *, report=None, section=False):
             # operator runs from receipt at this worker, even after empty polls.
             report.update(stamp=point,received=time(),event=name)
             report.pop("created",None)
-            report.pop("sectionBytes",None)
-            report.pop("sectionFiles",None)
-            report.pop("sectionErrors",None)
-            report.pop("sectionWarnings",None)
-            if section and name=="JobEnd":
-                # The service total is diagnostic only. It cannot certify
-                # the size of the section during the later staging check.
-                for source,field,limit in (("BytesProcessed","sectionBytes",9_999_999_999),
-                                           ("FilesCreated","sectionFiles",249),
-                                           ("TotalErrors","sectionErrors",9999),
-                                           ("TotalWarnings","sectionWarnings",9999)):
-                    value=_counter(event.get(source),limit)
-                    if value is not None:
-                        report[field]=value
             if name=="JobProgress":
                 created=_counter(event.get("FilesCreated"),249)
                 if created is not None:

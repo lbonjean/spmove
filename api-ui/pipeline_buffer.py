@@ -263,7 +263,6 @@ def withheld(cursor):
 
 def capacity(job,cursor,states,*,shared_until=0):
     """Probe acknowledged imports separately from verified publications."""
-    from section_lock import changed_after_import
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
     verify=cursor.setdefault("verifywindow",dict(limit=2,success=0))
     now=int(time())
@@ -302,8 +301,7 @@ def capacity(job,cursor,states,*,shared_until=0):
                 or local.get("package",{}).get("import",{}).get("partial")
                 or local.get("package",{}).get("sampleFailure")):
             if (outcomes and not vars(job).get("destination_paused") and not vars(job).get("download_paused")
-                    and (isolated_precondition(data,outcomes,now)
-                         or changed_after_import(data,outcomes,now))):
+                    and isolated_precondition(data,outcomes,now)):
                 hold=True
                 continue  # A stronger stop on another package still takes priority.
             # Do not cancel work already accepted by SharePoint.
@@ -392,7 +390,7 @@ def digest(records):
 
 
 def stub(value,fingerprint):
-    keys=("outcome","written","contentverified","sampled")
+    keys=("outcome","written","contentverified","sampled","observation")
     return dict({k:value[k] for k in keys if k in value},evidence=fingerprint)
 
 
@@ -477,7 +475,10 @@ def seal_creations(job,progress):
     job.report(f"sync/results/{page}.json",dict(outcomes=records,documents=rows,folders=[],removed=[],warnings={}))
     review=cursor.get("review",{})
     if not review.get("incomplete") and review.get("next")==page:
-        review["next"]+=1  # Only new successful creations, no prior failures.
+        if any(v.get("observation") for v in records.values()):
+            review["pages"].append(page)
+        review["next"]+=1
+    cursor["reported"]=cursor.get("reported",0)+sum(bool(v.get("observation")) for v in records.values())
     cursor["page"]+=1
     cursor["created"]+=len(records)
     cursor["writtenbytes"]+=sum(v["written"] for v in records.values())

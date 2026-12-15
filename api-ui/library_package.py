@@ -138,6 +138,12 @@ class Package(Trial):
         elif pending:
             from staging_index import attach
             attach(self,pending)
+            if (self.state.get("serviceConfirmed") is True or vars(self).get("service_confirmed") is True):
+                for _, member in pending:
+                    result = self.progress["outcomes"][member.state["sourceitem"]]
+                    if (not result.get("previous") and not self.state.get("partial")
+                            and self.state.get("importid") and member.state.get("package") == self.state["job"]):
+                        member.service_confirmed = True
             # Only after JobEnd. Each child has its own HTTP opener and evidence
             # prefix. The lease owner alone updates the durable checkpoint.
             lanes = vars(self).get("lanes",4)

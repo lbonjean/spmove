@@ -14,7 +14,7 @@ import failure_index
 import pipeline_buffer as buffer
 import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
-from revision_diagnostics import refresh_candidates
+from revision_preflight import record_drift, refresh_candidates
 from staging_names import notebook
 from trial_import import TrialError
 
@@ -747,6 +747,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         if local["package"].get("sampleFailure"):
             cursor["sampledstopped"]="yes"
         retain(job,local["package"])
+        if local["package"].get("deferred"):
+            record_drift(cursor, local["batch"]["documents"], local["package"]["deferred"])
         for key,reason in local["package"].get("deferred",{}).items():
             retain(job,local["outcomes"][key])
             progress["outcomes"][key]=dict(local["outcomes"][key],outcome="failed",reason=reason)
@@ -809,21 +811,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         if not cooling and len(remaining)==len(pending):
             schedule_probe(job,progress,pending)
             schedule_range_review(job,progress,pending,limit,verify_limit)
-        if first_pass and not cooling and not job.state.get("limited") and not vars(job).get("destination_paused"):
-            from import_diagnostics import review
-            from notebook_check import inspect_stopped_section
-            review(job,progress)
-            if not vars(job).get("transfer_limits",{}).get("trustImport"):
-                inspect_stopped_section(job,progress)
-            from publication_audit import audit, inspect_metadata
-            inspect_metadata(job,progress)
-            if not vars(job).get("transfer_limits",{}).get("trustImport"):
-                audit(job,progress)
-            if not download_paused:
-                from revision_diagnostics import inspect_closed,inspect_deferred
-                inspect_closed(job,progress)
-                if not vars(job).get("transfer_limits",{}).get("trustImport"):
-                    inspect_deferred(job,progress)
         if (not vars(job).get("download_paused") and not vars(job).get("destination_paused")
                 and len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
@@ -889,9 +876,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     progress.pop("adopted",None)
     del progress["pipeline"]
     job.queue_coordinator=False
-    if not cooling and not job.state.get("limited"):
-        from import_diagnostics import review
-        review(job,progress)
     job.checkpoint(progress)
     report(save,progress,pipelinestages="",**details)
     return False

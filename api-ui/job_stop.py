@@ -1,4 +1,4 @@
-"""Drain a stopped parent's existing import journals without scheduling fresh work."""
+"""Drain existing imports for a paused or stopped parent without scheduling fresh work."""
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from time import time
@@ -177,8 +177,10 @@ def _pipeline(job, progress, gate, result):
         if phase in (None, "requested", "preparing") and not service.get("importid") and not data.get("submittedAt"):
             if step not in ("download", "package", "ready", "prepared", "import", "fallback"):
                 result.uncertain = True
-            elif key in gate.value["pending"]:
-                if occupied or _another_delivery(job, data):
+            elif gate.value["status"] == "pausing" or key in gate.value["pending"]:
+                # A pause can be resumed immediately. Let every leased sender
+                # reach a durable boundary before a new delivery can take over.
+                if (occupied and gate.value["status"] != "pausing") or _another_delivery(job, data):
                     result.waiting.append(step)
                 else:
                     resolved.append(key)
@@ -287,7 +289,11 @@ def _abandon_child(job, service, gate, result):
         if service["phase"] == "dispatching" or service.get("importid"):
             result.uncertain = True
             return
-        if service["phase"] != "stopped":
+        if gate.value["status"] == "pausing":
+            if service["phase"] == "stopped":
+                result.uncertain = True
+                return
+        elif service["phase"] != "stopped":
             closed = dict(service, phase="stopped", ended=datetime.now(timezone.utc).isoformat())
             job.guard()
             container.set_container_metadata(job_control.control_record(closed), lease=lease, etag=props.etag,
@@ -416,12 +422,23 @@ def summary(state: dict, progress: dict, result: Settlement) -> dict:
                   importwaiting="0")
     if state.get("sync"):
         fields.update(checkpoint="retained", scanned=str(sum(counts.values())))
+        if state.get("filelog") == "1" and (cursor or outcomes):
+            fields["reported"] = str(int(cursor.get("reported", 0)) +
+                                     sum(bool(item.get("observation")) for item in outcomes.values()))
+            verified = [item for item in outcomes.values() if item.get("outcome") in ("created", "updated")]
+            metadata = [item for item in verified if item.get("contentverified") == "metadata"]
+            fields.update(metadataonly=str(int(cursor.get("metadataonly", 0)) + len(metadata)),
+                          metadatabytes=str(int(cursor.get("metadatabytes", 0)) +
+                                            sum(item["written"] for item in metadata)),
+                          sampled=str(int(cursor.get("sampled", 0)) +
+                                      sum(bool(item.get("sampled")) for item in verified)))
         if cursor.get("mode") in ("current", "history"):
             fields["versionmode"] = cursor["mode"]
     return fields
 
 
 def _library(job, state, gate, save):
+    pausing = gate.value["status"] == "pausing"
     selection_scope.load(job)
     progress = job.progress()
     result = Settlement()
@@ -431,8 +448,16 @@ def _library(job, state, gate, save):
                 or cursor.get("scopedigest") != job.state["scopedigest"]):
             raise TrialError("InvalidSelection")
         job.state["versionmode"] = cursor["mode"]
-    claimed = job_control._claimed(job.blobs, state)
+    if pausing:
+        try:
+            claimed = job_control.pause_claim(job.blobs, state, gate.value)
+        except job_control.Conflict:
+            save("review", error="ImportConfirmationRequired", remaining="unknown")
+            return
+    else:
+        claimed = job_control._claimed(job.blobs, state)
     if not claimed and (progress.get("pipeline") or progress.get("package") or gate.value["pending"]
+                        or pausing and (cursor or progress.get("copy") or progress.get("outcomes"))
                         or any(o.get("child") and (not o.get("outcome") or _restore_needed(o)
                                                    or o.get("outcome") == "failed" and "import" not in o)
                                for o in progress.get("outcomes", {}).values())):
@@ -441,6 +466,11 @@ def _library(job, state, gate, save):
         _pipeline(job, progress, gate, result)
         _inline(job, progress, gate, result)
     fields = summary(state, progress, result)
+    if pausing:
+        # Preserve the original retry deadline and synchronization checkpoint.
+        # The overlay is reversible, so terminal totals stay out of active metadata.
+        for field in ("retryafter", "checkpoint", "remaining"):
+            fields.pop(field, None)
     if result.waiting:
         save("preparing", **fields)
         return
@@ -451,14 +481,22 @@ def _library(job, state, gate, save):
                 and job_control.unresolved(dict(state, parserrestore="")))):
         save("review", error="ImportConfirmationRequired", **dict(fields, remaining="unknown"))
         return
+    if pausing and gate.value["status"] != "pausing":
+        # A stop overtook this pause. Recheck unsent legacy children on the next delivery.
+        return
     if state.get("parserrestore") == "pending":
         if not claimed:
             save("review", error="ParserSettingUnverified", **fields)
             return
-        from parser_trial import parser
-        parser(job, False)
+        from destination_settings import restore_parser
+        restore_parser(job)
         fields["parserrestore"] = "done"
-    save("stopped", **fields)
+    if pausing:
+        if state.get("stopchecks"):
+            fields["stopchecks"] = "0"
+        save(state["phase"], _paused=True, **fields)
+    else:
+        save("stopped", **fields)
 
 
 def settle_parent(trial, state: dict, gate, save) -> None:
@@ -474,6 +512,9 @@ def settle_parent(trial, state: dict, gate, save) -> None:
     except (TrialError, ResourceNotFoundError, KeyError, ValueError, TypeError, OSError) as error:
         if gate.value["status"] == "completing":
             raise
+        if gate.value["status"] in job_control.PAUSES and gate.refresh()["status"] != "pausing":
+            # The quiet-state write may have succeeded before its response was lost.
+            return
         # Persist only a bounded category. The original journals remain intact.
         count = int(state.get("stopchecks") or 0) + 1
         retry = (isinstance(error, OSError) or getattr(error, "code", "") in

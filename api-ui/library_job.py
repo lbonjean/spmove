@@ -24,6 +24,7 @@ import library_batches
 import library_document
 import job_control
 import job_gate
+import import_receipt
 import selection_scope
 import replacement
 
@@ -553,6 +554,8 @@ class LibraryJob(Trial):
         initial.pop("ratewindow",None)
         if vars(self).get("transfer_limits",{}).get("trustImport") is True:
             initial["trustImport"]=True
+            if outcome.get("previous"):
+                initial["replacement"]=True
         if progress.get("inline"):
             child_state = library_document.advance(self, progress, outcome, initial)
             if child_state["phase"] == "verified" and not already_verified:
@@ -692,8 +695,8 @@ class LibraryJob(Trial):
                 staged=staged_by_name(child,intent)
             if staged is None:
                 fields="id,eTag,cTag,size,file,sharepointIds"
-                if "section_delivery" in vars(self):
-                    fields+=",publication,malware"
+                if "section_delivery" in vars(self) or child.state.get("serviceConfirmed"):
+                    fields+=",publication,malware,remoteItem,folder,package,deleted"
                 staged = self.request("read-staged-file", base + "/items/" + segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
                                       "?$select="+fields)
             elif not outcome.get("mediaById"):
@@ -701,6 +704,12 @@ class LibraryJob(Trial):
             if staged.get("sharepointIds", {}).get("listItemUniqueId") != wanted:
                 raise TrialError("StagedIdentityMismatch")
             parent = progress["folders"][row["path"].rpartition("/")[0]]["id"]
+            if child.state.get("serviceConfirmed") and child.state.get("fields"):
+                if (previous or not import_receipt.safe_file(staged) or staged["id"] != child.state.get("stagedid")
+                        or staged["eTag"] != child.state.get("destinationetag")
+                        or staged["cTag"] != child.state.get("stagedctag")
+                        or staged["size"] != import_receipt.stage_size(child.state, row["versions"][0]["bytes"])):
+                    raise TrialError("VerifiedStagingChanged")
             if "section_delivery" in vars(self):
                 from section_lock import verify
                 verify(self,row,child,intent,staged,parent)
@@ -813,7 +822,10 @@ class LibraryJob(Trial):
                 outcome["fullcheck"]="refresh"
             verified = reused or self.revalidate(child, existing, publication=not previous and staged is not None)
             after = self.optional_item(row["path"])
-        if (not verified or not after or after["id"] != existing["id"] or after["eTag"] != existing["eTag"]
+        advisory = import_receipt.observation(self, child, row, intent, progress, staged, existing, after, verified)
+        needs_report = child.state.get("serviceConfirmed") and child.state.get("fields")
+        if ((not verified or needs_report) and not advisory or not after
+                or after["id"] != existing["id"] or after["eTag"] != existing["eTag"]
                 or after.get("sharepointIds",{}).get("listItemUniqueId")!=wanted):
             if child.state.get("trustImport") is True:
                 fields=vars(child).get("metadata_fields") or "identity"
@@ -848,7 +860,11 @@ class LibraryJob(Trial):
                 proof["trustImport"]=True
         if child.state.get("sampled") is True:
             outcome["sampled"]=True
-        self.baseline_blob(row).upload_blob(json.dumps(proof).encode(), overwrite=True)
+        if advisory:
+            # Never grant a later replacement permission on the strength of a discrepancy.
+            outcome.update(contentverified="service", observation=advisory)
+        else:
+            self.baseline_blob(row).upload_blob(json.dumps(proof).encode(), overwrite=True)
         outcome.update(written=sum(v["bytes"] for v in row["versions"]))
         if previous:
             replacement.finish(self, progress, row, existing)

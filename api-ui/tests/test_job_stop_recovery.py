@@ -3,7 +3,7 @@ import json
 from datetime import datetime, timedelta, timezone
 from io import BytesIO
 from unittest.mock import MagicMock, Mock, patch
-from uuid import UUID, uuid4, uuid5
+from uuid import uuid4
 
 from azure.core.exceptions import HttpResponseError, ResourceModifiedError
 
@@ -24,22 +24,6 @@ from worker_stop_fixture import DELTA, WorkerStopFixture
 
 
 class RecoveryTests(WorkerStopFixture):
-    def legacy_child(self, phase):
-        self.create(legacy=True, selected="1")
-        controls.initialize(self.blobs, self.state)
-        row = dict(id="item", etag="source-tag", path="test.txt", versions=[dict(bytes=3)])
-        self.child = str(uuid5(UUID(self.uid), row["id"]))
-        service = dict(self.state, job=self.child, kind="library-document", parent=self.uid, phase=phase,
-                       sourceitem=row["id"], sourceetag=row["etag"], file=row["path"])
-        if phase == "submitted":
-            service["importid"] = str(uuid4())
-        name = "spmove-job-" + self.child
-        self.blobs.create_container(name, service)
-        self.document = self.blobs.get_container_client(name)
-        self.job.report("library-inventory.json", dict(documents=[row]))
-        self.job.checkpoint(dict(folders={"": {"id": "root"}}, warnings={},
-                                 outcomes={"item": dict(child=self.child)}))
-
     def test_unprotected_legacy_child_must_yield_before_a_stop_can_be_accepted(self):
         self.legacy_child("requested")
         with patch.object(self.document, "set_container_metadata", side_effect=ResourceModifiedError()), \
@@ -228,10 +212,10 @@ class RecoveryTests(WorkerStopFixture):
         self.create(phase="completed", parserrestore="pending")
         self.assertEqual(self.decision()["status"], "review")
         self.assert_reserved()
-        with patch("parser_trial.parser") as restore, patch("library_document.cleanup_retained"):
+        with patch("destination_settings.restore_parser") as restore, patch("library_document.cleanup_retained"):
             self.run_parent()
             restore.assert_called_once()
-            self.assertIs(restore.call_args.args[1], False)
+            self.assertEqual(restore.call_args.args[0].job, self.uid)
         self.assertEqual(self.state["parserrestore"], "done")
         self.assertEqual(self.decision()["status"], "final")
         self.assertTrue(controls.can_archive(self.state, self.decision()))

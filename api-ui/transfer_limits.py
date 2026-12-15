@@ -52,7 +52,9 @@ def update(blobs, account, data):
     if (state.get("job") != key or state.get("submitter") != account["id"]
             or state.get("kind") != "library" or state.get("sync") not in ("current","changes","history")):
         raise PermissionError
-    if state.get("phase") not in ("requested","preparing") or not job_control.can_stop(state, job_control.load(blobs, state)):
+    decision = job_control.load(blobs, state)
+    if (state.get("phase") not in ("requested","preparing") or decision["status"] != "open"
+            or not job_control.can_stop(state, decision)):
         raise ValueError("Deze opdracht is niet meer actief.")
     if validate(data["limits"]).get("sampling") and state["sync"]!="current":
         raise ValueError("Steekproeven zijn alleen beschikbaar bij de eerste kopie van huidige versies.")

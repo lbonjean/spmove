@@ -499,7 +499,7 @@ class PipelineTests(TestCase):
             poll.assert_called_once()
         self.assertEqual(data["serviceClock"],dict(issue=True,earlyIssue=True,notices={"warning+-12345+user":2}))
         self.assertNotIn("detail",state)
-        from import_diagnostics import notice
+        from import_clock import notice
         clock={}
         notice(clock,key,[dict(issue,WarningCode=i) for i in range(50)],True)
         self.assertNotIn("earlyIssue",clock)
@@ -2091,67 +2091,8 @@ class PipelineTests(TestCase):
         self.assertEqual(self.progress["pipeline"][-1]["ids"],["3"])
         self.assertNotIn("2",[key for g in self.progress["pipeline"] for key in g["ids"]])
 
-    def test_error_diagnosis_is_bounded_redacted_and_once_per_closed_package(self):
-        from import_diagnostics import review
-        data=self.group()
-        key=data["key"]
-        data["step"]="done"
-        work=data["local"]["package"]
-        work["import"]=dict(self.job.state,job=key,phase="failed",error="ImportErrors",
-                            operation="migration-service",errors="2",files="28",importid=str(uuid4()))
-        store.record(self.blobs,self.uid,key).upload_blob(store.encoded(data))
-        self.progress["outcomes"]={"a":dict(priorreason="ImportErrors",**{"import":dict(package=key)})}
-        self.job.checkpoint=Mock()
-        self.job.request=Mock(side_effect=[
-            dict(Logs=[dict(Event="JobWarning",Message="invalid")],NextToken="12"),
-            dict(Logs=[dict(Event="JobError",ErrorCode="-24",Message="duplicate private.jpg a@host.example"),
-                       dict(Event="JobEnd")])])
-        for _ in range(2):
-            review(self.job,self.progress)
-        self.assertEqual(self.job.request.call_count,2)
-        self.assertIn("nextToken=12",self.job.request.call_args.args[1])
-        self.assertEqual(self.progress["sync"]["lastimporterror"],
-                         dict(checked=True,members=len(work["ids"]),errors=2,files=28,events="code-24+duplicate+error"))
-        self.job.checkpoint.assert_called_once()
 
-    def test_diagnosis_rejects_foreign_package(self):
-        from import_diagnostics import review
-        data=self.group()
-        key=data["key"]
-        data.update(parent=str(uuid4()),step="done")
-        data["local"]["package"]["import"]={}
-        store.record(self.blobs,self.uid,key).upload_blob(store.encoded(data))
-        self.progress["outcomes"]={"a":dict(reason="ImportErrors",**{"import":dict(package=key)})}
-        self.job.checkpoint=Mock()
-        self.job.request=Mock()
-        review(self.job,self.progress)
-        self.job.request.assert_not_called()
-        self.assertEqual(self.progress["sync"]["lastimporterror"],dict(checked=True,probe="unknown"))
 
-    def test_missing_member_distinguishes_reserved_folder_without_disclosing_name(self):
-        from import_diagnostics import missing_member
-        from trial_import import Trial
-        from uuid import UUID,uuid5
-        data=self.group()
-        local=data["local"]
-        keys=local["package"]["ids"][:3]
-        local["package"].update(ids=keys,**{"import":self.job.state})
-        self.progress["outcomes"][keys[0]]=dict(outcome="created")
-        child=Trial(local["outcomes"][keys[1]]["import"],self.blobs,self.job.credential)
-        uid=uuid5(UUID(child.job),child.state["file"])
-        self.job.request=Mock(side_effect=[dict(value=[dict(sharepointIds=dict(listItemId="32",
-            listItemUniqueId=str(uid)))]),dict(value=[dict(FileSystemObjectType=1)])])
-        store.reserve(self.job,31,3)
-        store.reserve(self.job,34,2,folder_id=33)
-        target=dict(itemNumber=31,listId=str(uuid4()),folderPath="/sample")
-        with patch.object(Trial,"saved",side_effect=[target,dict(id="folder")]):
-            result=missing_member(self.job,self.progress,local)
-        self.assertEqual((result["absent"],result["position"],result["number"],result["renumbered"]),
-                         (1,3,"folder",0))
-        self.assertTrue(result["stagingNumber"])
-        self.assertEqual(result["overlaps"],1)
-        self.assertNotIn(".txt",str(result))
-        self.assertTrue(self.job.request.call_args.args[1].endswith("eq%2033"))
 
     def test_partial_job_end_only_allows_individual_readback_of_new_current_members(self):
         for files,mode,expected in [(29,"current","readback"),(0,"current","done"),(29,"history","done")]:

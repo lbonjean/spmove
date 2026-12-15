@@ -11,7 +11,6 @@ import job_overview
 import job_worker
 import library_sync as sync
 from library_job import LibraryJob
-from library_package import Package
 from overview_fixture import OWNER, request
 import pipeline_buffer
 import pipeline_parent
@@ -151,72 +150,6 @@ class WorkerStopTests(WorkerStopFixture):
         self.assertEqual(self.state["remaining"], "1")
         self.assertFalse(self.decision()["pending"])
         self.assertIsNone(self.claim.data)
-
-    def poll(self, event, n=0, **fields):
-        data = self.update_stage(n, due=0)
-        imported = data["local"]["package"]["import"]["importid"]
-        reply = dict(Logs=[dict(Event=event, JobId=imported, **fields)], NextToken="87")
-        with patch.object(Trial, "request", return_value=reply) as request:
-            self.deliver("status", n)
-            self.deliver("status", n)
-        request.assert_called_once()
-        self.assertEqual(request.call_args.args[0], "migration-progress")
-        self.assertIn(imported, request.call_args.args[1])
-
-    def verify_publication(self, *, conflict=False):
-        """Use real conditional publication and a simulated destination with fresh observations."""
-        package = store.read(self.packages[0])
-        item = package["local"]["outcomes"]["0"]
-        wanted = str(uuid4())
-        child = Trial(item["import"], self.blobs, self.credential)
-        child.report("intent.json", dict(name="staged", folderId="folder", target=dict(fileId=wanted)))
-        staged = dict(id="original", eTag="verified-etag", cTag="content", size=3, file={},
-                      sharepointIds=dict(listItemUniqueId=wanted))
-        target = dict(staged, eTag="published")
-        observed = [dict(id="external", sharepointIds=dict(listItemUniqueId=str(uuid4())))] if conflict else [
-            None, target, target]
-        mutations = []
-
-        def verify(trial, save, recovering=False):
-            self.assertFalse(recovering)
-            for result in trial.progress["outcomes"].values():
-                result["import"].update(phase="verified", destinationetag="verified-etag", cleaned="yes")
-            save("verified")
-
-        def destination(operation, url, body=None, **options):
-            if operation == "publish-new-file":
-                self.assert_reserved()
-                self.assertEqual(options, dict(method="PATCH", etag="verified-etag"))
-                self.assertIn("/items/original?@microsoft.graph.conflictBehavior=fail", url)
-                self.assertEqual(body["name"], "file-0.txt")
-                mutations.append(operation)
-                return {}
-            self.assertIsNone(body)
-            self.assertNotIn("method", options)
-            return {"read-staged-file": staged, "staging-folder-etag": {"eTag": "folder-tag"},
-                    "staging-folder-contents": {"value": ["preserved"]}}[operation]
-
-        source = Mock(pressure=None)
-        source.metadata.return_value = {"eTag": "source-tag"}
-        with patch.object(Package, "read_back", autospec=True, side_effect=verify) as read, \
-                patch.object(pipeline_steps, "cleanup_current"), patch("staging_index.publication_index"), \
-                patch("staging_index.publication_item", return_value=None), \
-                patch("staging_index.current_media", return_value=None), \
-                patch("staging_index.staged_by_name", return_value=None), \
-                patch.object(LibraryJob, "source", return_value=source), \
-                patch.object(LibraryJob, "optional_item", side_effect=observed), \
-                patch.object(LibraryJob, "revalidate", return_value=True), \
-                patch.object(LibraryJob, "request", side_effect=destination):
-            self.deliver("verify")
-            self.deliver("verify")
-        read.assert_called_once()
-        record = store.read(self.packages[0])
-        self.assertEqual(record["step"], "done")
-        self.assertEqual(mutations, [] if conflict else ["publish-new-file"])
-        outcome = record["local"]["outcomes"]["0"]
-        self.assertEqual(outcome["outcome"], "conflicted" if conflict else "created")
-        if conflict:
-            self.assertEqual(outcome["reason"], "DestinationChangedBeforePublish")
 
     def test_outstanding_package_survives_rollback_and_finishes_once_without_opening_prepared_peer(self):
         for conflict in (False, True):

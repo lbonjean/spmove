@@ -103,7 +103,7 @@ class ContinuationTests(TestCase):
         self.job.state=control_state(self.control.metadata).copy()
         self.assertEqual(self.job.state["statusseal"],"prior/status")
         self.assertEqual(self.job.state["unconfirmed"],"3")
-        self.assertEqual(self.job.state["parsercontinuation"],"")
+        self.assertNotIn("parsercontinuation",self.job.state)
         @contextmanager
         def lock(blob):
             yield Mock(),lambda data:blob.upload_blob(store.encoded(data),overwrite=True)
@@ -169,7 +169,7 @@ class ContinuationTests(TestCase):
         self.job.state=control_state(self.control.metadata).copy()
         self.assertEqual(self.job.state["sealedpackage"],"older")
         self.assertEqual(self.job.state["unconfirmed"],"1")
-        self.assertEqual(self.job.state["parsercontinuation"],"")
+        self.assertNotIn("parsercontinuation",self.job.state)
         self.assertEqual(self.job.state["phase"],"preparing")
         @contextmanager
         def lock(blob):
@@ -214,7 +214,7 @@ class ContinuationTests(TestCase):
         def lock(blob):
             yield Mock(),lambda data:blob.upload_blob(store.encoded(data),overwrite=True)
         with patch.object(store,"locked",lock),patch.object(store,"send") as send, \
-                patch.object(store,"download_depth",return_value=0),patch("revision_diagnostics.inspect_closed"):
+                patch.object(store,"download_depth",return_value=0):
             parent.reconcile(self.job,self.job.progress(),Mock())
         stages=[call.args[3] for call in send.call_args_list if len(call.args)>3 and call.args[2]==self.data["key"]]
         self.assertEqual(stages,["status"])
@@ -234,7 +234,7 @@ class ContinuationTests(TestCase):
         self.job.state["phase"]="preparing"
         self.job.transfer_limits["upload"]=2
         with patch.object(store,"send") as send,patch.object(store,"download_depth",return_value=0), \
-                patch("revision_diagnostics.inspect_closed"),patch.object(parent.buffer,"release"):
+                patch.object(parent.buffer,"release"):
             parent.reconcile(self.job,self.job.progress(),Mock())
         saved=self.job.progress()
         self.assertEqual(self.record.data,original)
@@ -327,10 +327,10 @@ class ContinuationTests(TestCase):
         self.job.state=control_state(self.control.metadata).copy()
         self.assertEqual([self.job.state[k] for k in ("statusseal","readbackseal","sealedpackage","unconfirmed")],
                          ["prior/status","prior/readback","older","4"])
-        self.assertEqual(self.job.state["parsercontinuation"],"")
+        self.assertNotIn("parsercontinuation",self.job.state)
         report=Mock()
         with patch.object(store,"send") as send,patch.object(store,"download_depth",return_value=0), \
-                patch("revision_diagnostics.inspect_closed"),patch.object(parent.buffer,"release"), \
+                patch.object(parent.buffer,"release"), \
                 patch("library_package.Package.submit") as submit,patch("library_package.Package.verify") as verify:
             self.assertTrue(parent.reconcile(self.job,self.job.progress(),report))
             submit.assert_not_called()
@@ -438,7 +438,7 @@ class ContinuationTests(TestCase):
         with patch.dict("os.environ",AzureWebJobsStorage__accountName="test"),patch(
                 "operator_api.clients",clients),patch("job_worker.clients",clients),patch.object(
                 store,"send") as send,patch.object(store,"download_depth",return_value=0),patch.object(
-                LibraryJob,"process_document") as publish,patch("revision_diagnostics.inspect_closed"):
+                LibraryJob,"process_document") as publish:
             self.assertEqual(operator_api.operator_route(request).status_code,403)
             request.headers["Origin"]=origin
             response=operator_api.operator_route(request)

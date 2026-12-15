@@ -3,7 +3,7 @@ from contextlib import contextmanager
 from unittest.mock import patch, Mock
 from uuid import uuid4
 
-from job_worker import run_job, recheck_inventory
+from job_worker import run_job, should_dispatch
 from control_fixture import enroll
 from job_control import control_state
 from source_inventory import revision_author
@@ -19,9 +19,6 @@ class RecoveryTests(unittest.TestCase):
         result = revision_identity(graph,"item",dict(id="1.0",lastModifiedDateTime="2026-01-01T10:00:00Z"))
         self.assertTrue(result["authorId"].startswith("unresolved:"))
         self.assertEqual(result["sourceAuthorEvidence"], {"rejectedFallback":"list-version-time"})
-        state = dict(kind="library",phase="failed",operation="source-revisions",error="RevisionIdentityMismatch")
-        self.assertTrue(recheck_inventory(state))
-        self.assertFalse(recheck_inventory(dict(state,revisionrecheck="list-version")))
 
     def test_only_stable_source_author_keys_can_reach_resolution(self):
         for kind in ("application","siteUser"):
@@ -30,7 +27,7 @@ class RecoveryTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError,"RevisionAuthorUnavailable"):
             revision_author({"lastModifiedBy":{"user":{"displayName":"Unknown"}}})
 
-    def test_resume_legacy_preview_without_other_reads_or_imports(self):
+    def test_closed_legacy_preview_is_not_dispatched_or_restarted(self):
         state = dict(kind="library",phase="failed",job=str(uuid4()),site="https://target.sharepoint.com/sites/test",
                      sourcetenant="source",desttenant="dest",sourcedrive="src",destdrive="dst",versionmode="history",
                      error="IncompleteRevisionInventory",operation="source-revisions")
@@ -47,11 +44,10 @@ class RecoveryTests(unittest.TestCase):
         with patch("job_worker.clients",clients),patch.object(LibraryJob,"source",return_value=graph),patch.object(
                 LibraryJob,"settings",return_value=settings()),patch.object(LibraryJob,"copy") as copy:
             run_job(state["job"])
-            self.assertEqual(control_state(control.metadata)["phase"],"preview")
+            self.assertEqual(control_state(control.metadata)["phase"],"failed")
             self.assertFalse(any("/children" in url for url in graph.urls))
             copy.assert_not_called()
-        for change in (dict(kind="file"),dict(phase="completed"),dict(revisionrecheck="list-version"),dict(operation="copy")):
-            self.assertFalse(recheck_inventory(dict(state,**change)))
+        self.assertFalse(should_dispatch(blobs,control.metadata))
 
     def test_lookup_same_label_and_mark_unresolved_without_guessing_an_account(self):
         from source_inventory import revision_identity

@@ -114,14 +114,16 @@ def _personal(blobs, m):
 
 UNKNOWN = "Onbekend"
 PHASES = (*job_control.ACTIVE, *job_control.FINAL, *job_control.STOPPED, "preview",
-          "stopping", "cancelling", "indeterminate", "review")
+          "stopping", "cancelling", *job_control.PAUSES, "indeterminate", "review")
 COUNTS = (
     "available", "selected", "scanned", "scannedfolders", "foldercount", "itemhint",
     "selectedbytes", "writtenbytes", "versioncount", "created", "updated", "skipped",
     "failed", "conflicted", "deleted", "warnings", "notebookfailed", "fieldwarnings",
     "metadataonly", "sampled", "importactive", "importwaiting", "importlimit",
     "submitted", "uploading", "downloadactive", "awaitingverification", "unconfirmed",
-    "withheldfiles", "revisions", "differences", "remaining",
+    "withheldfiles", "withheldslots", "revisions", "differences", "remaining", "reported", "metadatabytes",
+    "previouslyclosed", "downloaddepth", "downloadempty", "downloadsample", "downloadfiles", "downloadready",
+    "packaging", "importidle", "limit", "currentbytes", "mapped", "fallback",
 )
 
 
@@ -145,16 +147,21 @@ def snapshot(blobs, state, last_changed, control):
     if phase not in PHASES:
         raise job_control.Unavailable
     item = _personal(blobs, state)
-    if control["stop"] or control["archived"] or phase in ("stopping", *job_control.STOPPED):
+    if control["stop"] or control["archived"] or phase in ("stopping", *job_control.STOPPED, *job_control.PAUSES):
         for key in ("continueRemaining", "continueStatus", "limits"):
             item.pop(key, None)
     item.update(phase=phase, revision=control["revision"], archived=control["archived"],
                 canStop=job_control.can_stop(state, control),
+                canPause=job_control.can_pause(state, control),
+                canResume=job_control.can_resume(state, control),
                 canArchive=job_control.can_archive(state, control),
                 submitter=control["submitter"], submitterLabel=_label(state.get("upn"), control["submitter"]),
                 sourcename=_label(item.get("sourcename")), destname=_label(item.get("destname")),
                 sourceTenant=_tenant(state.get("sourcetenant")), destinationTenant=control["tenant"],
                 lastchange=last_changed.isoformat())
+    if state.get("kind") == "library" and state.get("filelog") == "1":
+        item["fileLog"] = True
+        item["reported"] = state.get("reported", "0")
     if phase in ("stopping", "stopped", "review"):
         item["remaining"] = state.get("remaining") or "unknown"
     if phase == "cancelled" and state["phase"] == "preview":
@@ -185,6 +192,25 @@ def overview(item):
             result[key] = value
     if item.get("remaining") == "unknown":
         result["remaining"] = "unknown"
+    if item.get("fileLog") is True and result["kind"] == "library":
+        result["fileLog"] = True
+    if result["kind"] == "document" and item.get("file"):
+        result["file"] = _label(item["file"])
+    # These are typed fields produced by _personal. Keep session, identity
+    # credentials and all owner-only action capabilities out of this view.
+    for key in ("transfer", "servicehour", "importwait", "verification", "packageissue", "reportedcauses"):
+        if key in item:
+            result[key] = item[key]
+    if item.get("limits"):
+        result["limits"] = {k: item["limits"][k] for k in ("download", "upload", "trustImport", "sampling")
+                            if k in item["limits"]}
+    for key, values in (("checkpoint", ("saved", "retained")), ("flowpause", ("source", "destination", "shared")),
+                        ("cleaned", ("yes", "no")), ("sampledstopped", ("yes", "no"))):
+        if item.get(key) in values:
+            result[key] = item[key]
+    if item.get("error"):
+        code = item["error"]
+        result["error"] = code if isinstance(code, str) and code.isalnum() and len(code) <= 64 else "Other"
     for key in ("jobrate", "hourrate"):
         rate = item.get(key)
         if isinstance(rate, dict) and all(type(rate.get(k)) in (int, float) and 0 <= rate[k] < 1e15

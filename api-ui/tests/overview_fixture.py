@@ -43,11 +43,14 @@ def headers(principal, origin=ORIGIN):
     return {"Origin": origin, "X-MS-CLIENT-PRINCIPAL": b64encode(json.dumps(principal).encode()).decode()}
 
 
-def request(blobs, principal, action="jobs", data=None, origin=ORIGIN, **query):
+def request(blobs, principal, action="jobs", data=None, origin=ORIGIN, *, viewer=None, **query):
     from operator_api import operator_route
     path = "/api/operator/" + action
+    fields = headers(principal, origin)
+    if viewer is not None:
+        fields["X-SPMove-Viewer"] = viewer
     req = func.HttpRequest("GET" if data is None else "POST", ORIGIN + path, params=query,
-                           route_params={"action": action}, headers=headers(principal, origin),
+                           route_params={"action": action}, headers=fields,
                            body=json.dumps(data).encode())
     with patch("operator_api.clients", return_value=nullcontext((blobs, Mock()))):
         r = operator_route.build().get_user_function()(req)

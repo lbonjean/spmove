@@ -35,14 +35,6 @@ ACTIVE = job_control.ACTIVE
 TERMINAL = (*job_control.FINAL, "indeterminate", "stopped")
 
 
-def recheck_inventory(state):
-    """Retry the old undifferentiated metadata error once, without restarting a transfer."""
-    return (state.get("kind") == "library" and state.get("phase") == "failed"
-            and state.get("operation") == "source-revisions"
-            and state.get("error") in ("IncompleteRevisionInventory", "RevisionAuthorUnavailable", "RevisionIdentityMismatch")
-            and state.get("revisionrecheck") != "list-version" and not state.get("cleaned"))
-
-
 def cleanup_due(state, now):
     if state.get("phase") not in TERMINAL or state.get("cleaned") == "yes":
         return False
@@ -99,38 +91,38 @@ def history_progress(state):
 
 def should_dispatch(blobs, metadata: dict, *, decision=None) -> bool:
     """Keep repair and admitted imports schedulable across a restart or UI rollback."""
-    import pilot_check
-    import retired_stage
-    import sync_recovery
     try:
         state = job_control.control_state(metadata)
         phase = state.get("phase")
         child = state.get("kind") == "library-document"
-        maintenance = (state.get("parserrestore") == "pending" or sync_recovery.due(state)
-                       or retired_stage.due(state) or pilot_check.due(state) or recheck_inventory(state)
+        # A listed pause may defer delivery. Only the authoritative record can admit work.
+        if not child and decision is not None and decision.get("status") == "paused":
+            return False
+        maintenance = (state.get("parserrestore") == "pending"
                        or cleanup_due(state, datetime.now(timezone.utc)))
         if not maintenance and phase not in ACTIVE:
-            if child or (decision is not None and decision.get("status") not in ("stopping", "completing")):
+            if child or (decision is not None and decision.get("status") not in (*job_control.DRAINING, "completing")):
                 return False
             if phase not in (*TERMINAL, "preview", "review", "cancelled"):
                 return False
         gate = job_gate.Gate(blobs, state)
         status = gate.value["status"]
+        if status == "paused":
+            return False
         if status == "open" and selection_scope.paused(blobs, state):
             return False
         if child:
-            if status == "stopping":
+            if status in job_control.DRAINING:
                 from job_stop import submitted_child
                 return submitted_child(blobs, state, gate.state)
             return (phase in ACTIVE and status == "open" and gate.state["phase"] in ("requested", "preparing")
                     or maintenance and phase in TERMINAL and status != "review")
-        if status in ("stopping", "completing"):
+        if status in (*job_control.DRAINING, "completing"):
             return True
         if gate.value["stop"]:
             return status == "stopped" and cleanup_due(state, datetime.now(timezone.utc))
         if status == "review":
-            return bool(not gate.value["pending"] and (
-                state.get("parserrestore") == "pending" or sync_recovery.due(state) or pilot_check.due(state)))
+            return bool(phase in TERMINAL and not gate.value["pending"] and state.get("parserrestore") == "pending")
         if phase in ACTIVE:
             return status == "open"
         return bool(maintenance and not gate.value["pending"])
@@ -168,16 +160,18 @@ def run_job(job_id):
             gate = job_gate.Gate(blobs, state)
             child = gate.kind == "child"
             status = gate.value["status"]
+            if status == "paused":
+                return
             if status == "open" and selection_scope.paused(blobs, state):
                 return
             if child and state["phase"] in ACTIVE:
-                if status == "stopping":
+                if status in job_control.DRAINING:
                     from job_stop import submitted_child
                     if not submitted_child(blobs, state, gate.state):
                         return
                 elif status != "open" or gate.state["phase"] not in ("requested", "preparing"):
                     return
-            elif state["phase"] in ACTIVE and status not in ("open", "stopping", "completing"):
+            elif state["phase"] in ACTIVE and status not in ("open", *job_control.DRAINING, "completing"):
                 return
             if state["phase"] in ACTIVE and state.get("controlformat") != "1":
                 # The first compatible lease fences earlier consumers before
@@ -205,7 +199,7 @@ def run_job(job_id):
             if state.get("sync") == "current":
                 guard.pressure = pressure
 
-            def save(phase, **values):
+            def save(phase, *, _paused=False, **values):
                 nonlocal props, state
                 guard()
                 if phase == "preview":
@@ -228,7 +222,7 @@ def run_job(job_id):
                 if gate.kind in ("single", "child") and phase in ("verified", "mismatch", "failed"):
                     gate.release(state["job"])
                 closing = (not child and phase in (*TERMINAL, "review", "cancelled")
-                           and (gate.value["status"] in ("open", "stopping", "completing")
+                           and (gate.value["status"] in ("open", *job_control.DRAINING, "completing")
                                 or gate.value["status"] == "review" and state.get("parserrestore") == "pending"
                                 and values.get("parserrestore") == "done" and phase in job_control.FINAL))
                 if closing:
@@ -272,9 +266,11 @@ def run_job(job_id):
                     release_destination(blobs, state)
                 if closing:
                     gate.completed(state)
+                elif _paused:
+                    gate.pause_ready(state)
                 if not child:
                     from job_overview import publish_progress
-                    publish_progress(blobs, props)
+                    publish_progress(blobs, props, force=_paused)
 
             def settle():
                 from job_stop import settle_parent
@@ -292,7 +288,7 @@ def run_job(job_id):
                 else:
                     save(result["phase"], **result["changes"])
                 return
-            if not child and status == "stopping":
+            if not child and status in job_control.DRAINING:
                 settle()
                 return
             if gate.value["stop"] and not (child and state["phase"] == "submitted"):
@@ -302,52 +298,15 @@ def run_job(job_id):
                 return
 
             if state.get("parserrestore") == "pending" and state["phase"] in TERMINAL:
-                from parser_trial import parser
+                from destination_settings import restore_parser
                 if not job_control._claimed(blobs, state):
                     return
-                parser(trial, False)
+                restore_parser(trial)
                 save(state["phase"],parserrestore="done")
-                return
-            import sync_recovery
-            if sync_recovery.due(state):
-                try:
-                    details = sync_recovery.probe(trial)
-                except TrialError as error:
-                    details = dict(pathcheck="unavailable",patherror=error.code)
-                except (KeyError, ResourceNotFoundError):
-                    details = dict(pathcheck="incomplete")
-                save(state["phase"], **details)
-                return
-            import retired_stage
-            if status == "final" and retired_stage.due(state):
-                try:
-                    result = retired_stage.recycle(trial)
-                except (TrialError, ValueError, KeyError, OSError):
-                    result = "review"
-                save(state["phase"], retiredstage=result)
-                return
-            import pilot_check
-            if pilot_check.due(state):
-                try:
-                    details = pilot_check.compare(trial)
-                except ResourceModifiedError:
-                    raise
-                except Exception as error:
-                    attempts = int(state.get("audittries", "0")) + 1
-                    details = dict(audittries=str(attempts), audit="unavailable" if attempts >= 3 else "",
-                                   auditerror=error.code if isinstance(error, TrialError) else type(error).__name__)
-                save(state["phase"], **details)
                 return
             if status == "review":
                 # Retain all private evidence until a verified recovery decision.
                 return
-            if status == "open" and recheck_inventory(state):
-                selection = trial.saved("library-tree.json")
-                save("inventorying", revisionrecheck="list-version", stage="versions", error="", retries="0",
-                     ended="", retryafter="", available=str(selection["available"]),
-                     selected=str(selection["documents"] if "pageSize" in selection else len(selection["documents"])),
-                     scanned=str(trial.progress().get("inventory", {}).get("documents", 0)))
-                trial.state = dict(state)
             phase = state["phase"]
             if phase == "cancelled":
                 return
@@ -443,7 +402,7 @@ def run_job(job_id):
             except InventoryCancelled:
                 save("cancelled", retryafter="", ended=datetime.now(timezone.utc).isoformat())
             except job_control.Stopping:
-                if not child and gate.refresh()["status"] == "stopping":
+                if not child and gate.refresh()["status"] in job_control.DRAINING:
                     settle()
             except (job_control.Conflict, job_control.Unavailable):
                 raise
@@ -501,6 +460,10 @@ def run_job(job_id):
                         save(state["phase"], retries=str(attempts), operation=trial.operation, lastretry=code)
                     else:
                         save("failed", operation=trial.operation, error=str(code))
+        except job_control.Stopping:
+            # A pause or stop also wins a race with the error handler's final save.
+            # The timer will deliver the durable decision under a fresh lease.
+            return
         except (job_control.Unavailable, job_control.Conflict):
             logging.warning("Job processing deferred until its parent decision can be verified.")
         finally:

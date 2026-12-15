@@ -2,25 +2,10 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from threading import Barrier
 
-from notebook_check import classify
 from trial_import import prepare_current
 
 
 class DirectReadTests(TestCase):
-    def test_candidate_requires_complete_subtree_and_exactly_one_index(self):
-        source=Mock()
-        def file(parent,name):
-            return {"parentReference":{"id":parent},"file":{},"name":name}
-        folder={"id":"nested","folder":{},"parentReference":{"id":"root"}}
-        root=[folder,file("root","toc.onetoc2")]
-        nested=[file("nested","section.one"),file("nested","index.onetoc2")]
-        for children,expected in [(nested,"candidate"),(nested[:1],"mixed"),(nested+nested,"mixed"),
-                                  (nested+[file("nested","extra.docx")],"mixed"),
-                                  ([file("foreign","index.onetoc2")],"unknown")]:
-            source.collection.side_effect=[root,children]
-            self.assertEqual(classify(source,"drive","root",[3],set()),expected)
-        source.collection.side_effect=[root]
-        self.assertEqual(classify(source,"drive","root",[1],set()),"unknown")
 
     def test_current_reads_overlap_but_preserve_identity_and_buffer_bound(self):
         members=[Mock(state=dict(sourcesite="site",sourcedrive="drive",sourceitem=str(i),sourceetag=str(i)))
@@ -67,21 +52,6 @@ class DirectReadTests(TestCase):
         self.assertEqual(docs[2]["workid"],"2/individual")
         self.assertEqual(docs[0]["workid"],"0/regroup")
 
-    def test_notebook_root_precedes_an_index_emitted_from_a_nested_group(self):
-        from notebook_check import check
-        job=Mock(state={"sourcedrive":"drive"})
-        source=job.source.return_value
-        source.metadata.side_effect=[
-            dict(id="a",eTag="v",parentReference=dict(id="root",driveId="drive")),
-            dict(id="root",package={"type":"oneNote"}),
-            dict(id="b",eTag="v",parentReference=dict(id="child",driveId="drive"))]
-        source.collection.side_effect=[
-            [dict(id="child",folder={},parentReference={"id":"root"}),
-             dict(name="a.onetoc2",file={},parentReference={"id":"root"})],
-            [dict(name="b.onetoc2",file={},parentReference={"id":"child"})]]
-        rows=[dict(path="book/group/b.onetoc2",id="b",etag="v"),dict(path="book/a.onetoc2",id="a",etag="v")]
-        self.assertEqual(check(job,dict(documents=rows,outcomes={k:dict(outcome="failed") for k in ("a","b")})),
-                         "candidate=1,tagged=1")
 
     def test_readback_refills_a_free_slot_before_the_slow_peer_finishes(self):
         from library_package import Package

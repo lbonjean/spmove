@@ -420,8 +420,7 @@ def continue_remaining(blobs,credential,account,payload):
                 updated["withheldseal"]=fingerprint
             else:
                 updated["statusseal"]=fingerprint
-            if state.get("parserrestore")=="done" and state.get("parsercontinuation")=="active":
-                updated["parsercontinuation"]=""
+            updated.pop("parsercontinuation",None)
         else:
             updated.update(sealedpackage=fingerprint,unconfirmed=str(count))
         job_control.resume(blobs,state)

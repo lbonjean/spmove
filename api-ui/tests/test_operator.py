@@ -384,9 +384,9 @@ class SupervisionTests(unittest.TestCase):
         self.index()
         with patch("operator_api.verified_sites") as sites, patch("operator_api.transfer_limits.update") as limits, \
                 patch("operator_api.package_continuation.continue_remaining") as resume, \
-                patch("operator_api.pilot_issue") as issue:
+                patch("file_log.read_page") as issue:
             for principal in (self.stranger, self.admin):
-                for action in ("limits", "continue", "pilot-issue", "confirm"):
+                for action in ("limits", "continue", "pause", "resume", "confirm"):
                     response = request(self.store, principal, action, dict(job=job.metadata["job"]))
                     self.assertEqual(response[0], 403)
                     self.assertNotIn(job.metadata["job"], str(response))

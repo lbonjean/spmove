@@ -388,18 +388,6 @@ class SyncTests(TestCase):
         self.assertEqual(result["pagedocs"],"1")
         self.assertNotIn("private-file-name",str(result))
 
-    def test_denied_folder_probe_reads_only_root_and_pending_path(self):
-        import sync_recovery
-        self.job.progress=Mock(return_value=dict(sync=sync.start(self.job),warnings={},folders={"":self.root},
-            batch={"folders":[{"path":"private/foo"}],"documents":[]}))
-        self.job.optional_item.side_effect=[self.root,TrialError("HTTP403")]
-        result=sync_recovery.probe(self.job)
-        self.assertEqual(result["pathcheck"],"denied")
-        self.assertNotIn("private",str(result))
-        self.assertEqual(self.job.optional_item.call_count,2)
-        failed=dict(self.state,phase="failed",stage="sync",operation="destination-path",error="HTTP403")
-        self.assertTrue(sync_recovery.due(failed))
-        self.assertFalse(sync_recovery.due(dict(failed,**result)))
 
     def test_denied_path_rechecks_parent_and_never_treats_denial_as_absence(self):
         self.job = LibraryJob(self.state,self.blobs,Mock())
@@ -422,11 +410,6 @@ class SyncTests(TestCase):
         self.assertTrue(progress["folders"]["denied/sub"]["blocked"])
         self.assertFalse(sync.promote(self.job,progress["sync"]))
 
-    def test_difference_report_omits_file_names_and_unknown_fields(self):
-        import sync_recovery
-        self.job.progress=Mock(return_value=dict(batch={"documents":[self.row]},outcomes={
-            "doc":{"import":{"phase":"mismatch","fields":"bytes,sha256,private"}}}))
-        self.assertEqual(sync_recovery.differences(self.job.progress()),"bytes=1,docx=1,sha256=1")
 
     def test_completed_package_isolates_locked_readback_and_preserves_verified_members(self):
         from library_package import Package
@@ -442,24 +425,6 @@ class SyncTests(TestCase):
         with self.assertRaises(HTTPError):
             Package.read_back(package,self.save,recovering=True)
 
-    def test_retry_preserves_prior_evidence_and_never_resubmits_pending_package(self):
-        import sync_recovery
-        child=str(uuid4())
-        progress=dict(sync={},batch={"documents":[self.row]},outcomes={
-            "doc":{"import":{"job":child,"phase":"mismatch","fields":"sha256"},"outcome":"failed"}},
-            package={"ids":["doc"]})
-        self.job.report=Mock()
-        self.job.checkpoint=Mock()
-        with self.assertRaisesRegex(TrialError,"PendingPackage"):
-            sync_recovery.retry_mismatches(self.job,progress)
-        del progress["package"]
-        sync_recovery.retry_mismatches(self.job,progress)
-        self.assertNotIn("doc",progress["outcomes"])
-        self.assertNotEqual(self.row["workid"],"doc")
-        self.assertEqual(self.job.report.call_count,2)
-        progress["outcomes"]["doc"]={"import":{"phase":"mismatch","fields":"sha256"}}
-        sync_recovery.retry_mismatches(self.job,progress)
-        self.job.checkpoint.assert_called_once()
 
     def test_unstable_staging_never_publishes_or_obscures_other_errors(self):
         from library_package import Package
@@ -494,44 +459,7 @@ class SyncTests(TestCase):
         self.assertEqual(self.row["workid"],"doc/individual")
         self.job.checkpoint.assert_called_once()
 
-    def test_live_edit_refresh_requires_same_path_identity_and_never_replays_publishing(self):
-        import sync_recovery
-        self.job.report=Mock()
-        self.job.checkpoint=Mock()
-        failed=dict(outcome="failed",reason="SourceChangedSincePreview")
-        progress=dict(sync=sync.start(self.job),outcomes={"doc":failed})
-        self.source.metadata.return_value=dict(id="another",eTag="fresh",file={})
-        self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
-        self.job.checkpoint.assert_not_called()
-        self.source.metadata.return_value=dict(id="doc",eTag="fresh",file={})
-        with patch("library_batches.revisions",return_value=[dict(bytes=3)]) as revisions:
-            for flag in ("publishing","previous"):
-                failed[flag]=True
-                self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
-                del failed[flag]
-            revisions.assert_not_called()
-            self.assertTrue(sync_recovery.refresh_changed(self.job,progress,self.row))
-            self.assertEqual(self.row["etag"],"fresh")
-            self.assertTrue(progress["outcomes"]["doc"]["retrying"])
-            progress["outcomes"]["doc"]=failed
-            self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
-            revisions.assert_called_once()
 
-    def test_sealed_edit_is_carried_once_without_counting_twice(self):
-        import sync_recovery
-        self.job.checkpoint=Mock()
-        self.job.saved=Mock(return_value=dict(documents=[self.row],outcomes={"doc":dict(
-            outcome="failed",reason="SourceChangedSincePreview")}))
-        cursor=dict(sync.start(self.job),page=2,failed=17,issue="SourceChangedSincePreview,mismatch")
-        progress=dict(sync=cursor,batch={"documents":[]},outcomes={},warnings={})
-        for i in range(2):
-            sync_recovery.recover_first_page_edits(self.job,progress)
-        self.job.saved.assert_called_once_with("sync/results/0.json")
-        self.job.checkpoint.assert_called_once()
-        self.assertEqual(len(progress["batch"]["documents"]),1)
-        self.assertEqual(cursor["failed"],16)
-        sync.report(self.save,progress)
-        self.assertEqual(self.save.call_args.kwargs["failed"],"17")
 
     def test_large_direct_page_roundtrip_legacy_json_and_conditional_writes(self):
         from azure.core.exceptions import ResourceModifiedError

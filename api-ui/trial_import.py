@@ -20,6 +20,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from checkpoint import stage_revision
 import job_gate
+import import_receipt
 from copy_timing import timed, add
 from copy_pressure import CoordinatorPressure, LocalBackoff, Pressure
 from copy_pressure import width
@@ -135,7 +136,10 @@ class Trial:
             with reservation, self.http.open(request, timeout=timeout) as response:
                 if pressure:
                     pressure.observe(response.status,response.headers,category)
-                return {} if response.status == 204 else json.load(response)
+                result = {} if response.status == 204 else json.load(response)
+                if operation == "parser-read" and response.headers.get("ETag"):
+                    result["odata.etag"] = response.headers["ETag"]
+                return result
         except LocalBackoff:
             raise
         except urllib.error.HTTPError as error:
@@ -629,40 +633,39 @@ class Trial:
             raise TrialError("UnexpectedMigrationJob")
         if "service_clock" in vars(self):
             from import_clock import observe
-            observe(self.service_clock,job_id,events,report=vars(self).get("service_report"),
-                    section=vars(self).get("section_status") is True)
+            observe(self.service_clock,job_id,events,report=vars(self).get("service_report"))
         issues = [e for e in events if e.get("Event") in ("JobFatalError", "JobError", "JobWarning")]
-        end = next((e for e in events if e.get("Event") == "JobEnd"), None)
+        ends = [e for e in events if e.get("Event") == "JobEnd"]
+        end = ends[0] if ends else None
+        failed = (self.state.get("serviceerror") == "yes" or
+                  any(e.get("Event") in ("JobError", "JobFatalError") for e in issues))
         if issues and "service_clock" in vars(self):
-            from import_diagnostics import notice
+            from import_clock import notice
             notice(self.service_clock,job_id,issues,end is not None)
-        def summary(event):
-            text = str(event.get("Message") or event.get("ErrorMessage") or event.get("ErrorCode") or "unspecified")
-            text = re.sub(r"https?://\S+|[\w.+-]+@[\w.-]+|[A-Za-z0-9+/=_-]{24,}", "[redacted]", text)
-            return re.sub(r"[^a-zA-Z0-9 ,.:_()/'-]", " ", text)[:350]
-        notes = ""
-        if not getattr(self,"status_only",False):
-            issues.sort(key=lambda e: e.get("Event") == "JobWarning")
-            notes = " | ".join(dict.fromkeys(summary(e) for e in issues))[:2300] or self.state.get("detail", "")
+        # The private results retain only stable failure codes. Progress text
+        # can contain addresses, file paths and short-lived provider URLs.
+        if any(e.get("Event") == "JobFatalError" for e in issues):
+            save("failed", operation="migration-service", error="FatalError")
+            return
         if not end:
-            if any(e.get("Event") == "JobFatalError" for e in issues):
-                save("failed", operation="migration-service", error="FatalError", detail=notes)
-                return
             recognized=("JobQueued","JobStart","JobProgress","JobWarning","JobError")
             if vars(self).get("service_report",{}).get("event")=="JobPostponed":
                 recognized+=("JobPostponed",)
             names=[e.get("Event") for e in events if e.get("Event") in recognized]
-            save("submitted", cursor=str(int(payload["NextToken"])), detail=notes,
+            save("submitted", cursor=str(int(payload["NextToken"])), serviceerror="yes" if failed else "",
                  eventreplay=self.state.get("eventreplay") or ("yes" if not cursor else ""),
                  lastevent=names[-1] if names else self.state.get("lastevent","pending"))
             return
-        if int(end.get("TotalErrors", 0)):
-            save("failed", operation="migration-service", error="ImportErrors", detail=notes,
-                 errors=str(end["TotalErrors"]), files=str(end.get("FilesCreated", "")))
+        if failed or any(int(e.get("TotalErrors", 0)) for e in ends):
+            save("failed", operation="migration-service", error="ImportErrors",
+                 errors=str(end.get("TotalErrors", "")), files=str(end.get("FilesCreated", "")))
             return
+        confirmed = (len(ends) == 1 and import_receipt.confirmed(
+            self.state, end, vars(self).get("service_clock", {}), len(vars(self).get("members", [self]))))
         if getattr(self,"status_only",False):
-            save("imported")
+            save("imported", **({"serviceConfirmed": True} if confirmed else {}))
             return
+        self.service_confirmed = confirmed
         with timed(getattr(self,"timing",None),"readback"):
             self.read_back(save)
 
@@ -681,27 +684,14 @@ class Trial:
         if item is None and not recovering:
             item = staged_by_name(self,intent)
         self.used_listing = item is not None
-        section=False
+        receipt = vars(self).get("service_confirmed") is True and import_receipt.enabled(self.state)
         if item is None:
             url = (GRAPH + "/drives/" + segment(intent["driveId"]) + "/items/" +
                    segment(intent["folderId"]) + ":/" + segment(intent["name"]) +
                    "?$select=id,eTag,cTag,size,sharepointIds,file")
-            section=(not recovering and vars(self).get("section_versions") is True
-                     and vars(self).get("confirmed_current_import") is True
-                     and self.state.get("trustImport") is True and self.state.get("versionmode")=="current"
-                     and self.state.get("sync")=="current" and intent["name"].casefold().endswith(".one"))
-            if section:
-                # The ordinary staging GET remains authoritative. Never persist
-                # expanded data, response links, labels, identities or authors.
-                try:
-                    from section_lock import SECTION_FIELDS
-                    item = self.request("destination-item", url+SECTION_FIELDS)
-                except TrialError as error:
-                    if error.code not in ("HTTP400","HTTP403","HTTP405","HTTP501"):
-                        raise
-                    section=False
-            if not section:
-                item = self.request("destination-item",url)
+            if receipt:
+                url += ",parentReference,remoteItem,folder,package,deleted,malware,publication"
+            item = self.request("destination-item", url)
         if UUID(item["sharepointIds"]["listItemUniqueId"]) != UUID(intent["target"]["fileId"]):
             raise TrialError("DestinationIdentityMismatch")
         if self.state.get("trustImport") is True:
@@ -712,6 +702,9 @@ class Trial:
             tag = item.get("eTag")
             valid_tag = isinstance(tag, str) and bool(tag.strip())
             expected = source["revisions"][0]["bytes"]
+            proof = {}
+            if receipt and import_receipt.safe_file(item):
+                proof.update(serviceConfirmed=True, stagedctag=item["cTag"])
             if not valid_tag or not valid_size or actual != expected:
                 fields = []
                 extra = {}
@@ -722,13 +715,13 @@ class Trial:
                 elif actual != expected:
                     fields.append("bytes")
                     extra["stagedbytes"] = str(actual)
-                    if section and valid_tag:
-                        from section_lock import bound_section, initial_revision_sizes
-                        if bound_section(item,intent["driveId"],intent["folderId"]):
-                            extra.update(initial_revision_sizes(item))
+                    if proof:
+                        save("verified", assurance="service", stagedid=item["id"], destinationetag=tag,
+                             differences="1", fields="bytes", **proof, **extra)
+                        return
                 save("mismatch",fields=",".join(fields),differences=str(len(fields)),**extra)
                 return
-            save("verified",assurance="metadata",stagedid=item["id"],destinationetag=item["eTag"],differences="0")
+            save("verified",assurance="metadata",stagedid=item["id"],destinationetag=item["eTag"],differences="0",**proof)
             return
         resolved = self.saved("resolutions.json")
         if getattr(self,"metadata_only",False) is True and not recovering:

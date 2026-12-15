@@ -706,13 +706,6 @@ def advance(job,data,save):
             package.status_only=True
             package.service_clock=data.setdefault("serviceClock",{})
             package.service_report=data.setdefault("serviceReport",{})
-            rows=progress["batch"]["documents"]
-            package.section_status=(not data.get("terminalObservedAt") and job.state.get("sync")=="current"
-                                    and state.get("trustImport") is True
-                                    and state.get("versionmode")=="current" and len(rows)==1
-                                    and rows[0]["path"].casefold().endswith(".one")
-                                    and work["ids"]==[rows[0]["id"]] and not work.get("deferred")
-                                    and not work.get("historyStaging"))
             data["polls"]=data.get("polls",0)+1
             if review_due(job,data,state):
                 # Do not advance the real cursor or interpret this as an acknowledgement.
@@ -742,12 +735,8 @@ def advance(job,data,save):
             return "done",0
         if state["phase"]!="imported":
             raise TrialError("UnexpectedPackageState")
-        from section_lock import initial_delay, observe_section
-        delay=initial_delay(job,data,progress,time())
-        if delay and vars(package).get("section_status") is True:
-            observe_section(package,data,time)
-            delay=max(0,data["sectionReadyAt"]-time())
-        return "readback",delay
+        from section_lock import initial_delay
+        return "readback",initial_delay(job,data,progress,time())
     if step!="verify":
         raise TrialError("InvalidPackageStage")
     if data.get("sectionReadyAt",0)>time():
@@ -768,11 +757,6 @@ def advance(job,data,save):
                     and o["import"].get("trustImport") is True for o in outcomes.values())):
         for member in package.members:
             member.confirmed_current_import=True
-        if (len(package.members)==1 and data.get("sectionReadyAt")
-                and data.get("serviceReport",{}).get("sectionFiles")==1
-                and not data.get("sectionLock") and not data.get("attempts")
-                and progress["batch"]["documents"][0]["path"].casefold().endswith(".one")):
-            package.members[0].section_versions=True
     if state["phase"] in ("imported","dispatching"):
         with timed(package.timing,"verifyread"):
             package.read_back(update,recovering=state["phase"]=="dispatching")

@@ -17,7 +17,7 @@ PAGE_SIZE = 25
 
 def _order(item):
     phase = item["phase"]
-    rank = (0 if phase in (*job_control.ACTIVE, "stopping", "cancelling") else
+    rank = (0 if phase in (*job_control.ACTIVE, "stopping", "cancelling", *job_control.PAUSES) else
             1 if phase in ("preview", "review", "indeterminate") else 2)
     return rank, -datetime.fromisoformat(item["lastchange"]).timestamp(), item["job"]
 
@@ -89,7 +89,7 @@ def list_jobs(blobs, account, policy, action, query):
     items, next_page = _page(key, context, query.get("continuation"), selected)
     for item in items:
         if not job_control.enabled():
-            item.update(canArchive=False, canStop=False)
+            item.update(canArchive=False, canStop=False, canPause=False, canResume=False)
     identity = dict(scope, id=viewer, label=account["upn"], administrator=account["administrator"])
     result = dict(jobs=items, total=len(selected), filters=options, continuation=next_page,
                   viewer=identity, view=action, checked=checked)
