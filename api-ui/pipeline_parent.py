@@ -492,7 +492,14 @@ def initial(job,progress,group):
         local["package"]["preferredOrder"]=True
         if group.get("spacedOrder") is True and group["child"] in progress["sync"].get("spacingProbes",{}):
             local["package"]["spacedOrder"]=True
-    return dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
+    data=dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
+    # Only a new assignment gets this hint. The coordinator creates its
+    # record conditionally and never adds the hint when reloading one.
+    if (job.state.get("sync")=="current" and 228<=len(rows)<=library_package.CURRENT_ITEMS
+            and vars(job).get("transfer_limits",{}).get("trustImport") is True
+            and set(local["package"])=={"ids","child"}):
+        data["newDownload"]=True
+    return data
 
 
 def check_preparation(job,pending,limit,started):
