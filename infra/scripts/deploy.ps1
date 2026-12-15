@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-z0-9][a-z0-9-]{0,39}$')][string]$Instance,
     [Parameter(Mandatory)][string]$ResourceGroup,
     [guid]$SubscriptionId,
+    [switch]$ApplicationOnly,
     [switch]$DeployRbac,
     [switch]$DeploySecrets,
     [switch]$WarmTransfer,
@@ -13,6 +14,9 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'deployment-handoff.ps1')
+if ($ApplicationOnly -and ($DeploySecrets -or $DeployRbac -or $WarmTransfer)) {
+    throw 'Application-only deployment cannot change credentials, role assignments or warm capacity.'
+}
 if (!$NoGhContext -and $env:GITHUB_ACTIONS -ne 'true') { throw 'For an operator session specify -NoGhContext.' }
 $accountJson = az account show --only-show-errors --output json
 if ($LASTEXITCODE) { throw 'An active destination Azure CLI session is required.' }
@@ -75,7 +79,21 @@ try {
     if ($WarmTransfer) {
         Write-Information -InformationAction Continue 'Four billed Flex instances will remain ready until the next deployment without -WarmTransfer.'
     }
-    $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "instance=$Instance" "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" "enableJobActions=$actions" --query properties.outputs --only-show-errors --output json
+    if ($ApplicationOnly) {
+        if (!$previous) { throw 'Application-only deployment requires an existing deployment handoff.' }
+        Assert-DestinationDeployment -Instance $Instance -Registration $source -Deployment $previous
+        Assert-HostIdentities -Deployment $previous
+        Assert-LinkedBackendAuthentication -Deployment $previous
+        Assert-ApplicationSettings -Deployment $previous
+        $applicationPath = Join-Path $PSScriptRoot '../application.bicep'
+        $suffix = $previous.staticSite.Substring('swa-spmove-'.Length)
+        $bindings = @("instance=$Instance", "suffix=$suffix", "sourceTenantId=$($source.sourceTenantId)",
+            "sourceClientId=$($source.sourceClientId)", "sourceSiteId=$($source.sourceSiteId)",
+            "destinationDelegatedClientId=$($source.destinationDelegatedClientId)", "enableJobActions=$actions")
+        $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --mode Incremental --template-file $applicationPath --parameters @bindings --query properties.outputs --only-show-errors --output json
+    } else {
+        $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "instance=$Instance" "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" "enableJobActions=$actions" --query properties.outputs --only-show-errors --output json
+    }
     if ($LASTEXITCODE) { throw 'Azure deployment failed.' }
     $outputs = $result | ConvertFrom-Json
     if ($outputs.destinationTenantId.value -ne $account.tenantId -or $outputs.subscriptionId.value -ne $account.id) {
@@ -98,20 +116,9 @@ try {
         }
     }
 
-    # Check the real identity attachment on each host before handing IDs to the Graph administrator.
-    foreach ($workload in 'worker','swa') {
-        $type = if ($workload -eq 'worker') { 'Microsoft.Web/sites' } else { 'Microsoft.Web/staticSites' }
-        $hostName = if ($workload -eq 'worker') { $handoff.functionName } else { $handoff.staticSite }
-        $attached = az resource show --subscription $account.id --resource-group $ResourceGroup --resource-type $type --name $hostName --api-version 2024-04-01 --query identity --only-show-errors --output json | ConvertFrom-Json -AsHashtable
-        if ($LASTEXITCODE -or $attached.type -ne 'UserAssigned' -or $attached.userAssignedIdentities.Count -ne 1) {
-            throw "Expected one user-assigned managed identity on $workload."
-        }
-        $resourceId = @($attached.userAssignedIdentities.Keys)[0]
-        $actual = $attached.userAssignedIdentities[$resourceId]
-        if ($resourceId -ne $handoff[$workload + 'IdentityResourceId'] -or
-            $actual.clientId -ne $handoff[$workload + 'ClientId'] -or $actual.principalId -ne $handoff[$workload + 'PrincipalId']) {
-            throw "Managed identity readback mismatch for $workload."
-        }
+    Assert-HostIdentities -Deployment $handoff
+    if ($ApplicationOnly) {
+        Assert-ApplicationSettings -Deployment $handoff -Verify
     }
     Assert-LinkedBackendAuthentication -Deployment $handoff
     $tempPath = Join-Path $instancePath ([IO.Path]::GetRandomFileName())

@@ -2,9 +2,50 @@ Describe 'Compiled SWA and Function identity boundaries' {
     BeforeAll {
         $template = bicep build "$PSScriptRoot/../main.bicep" --no-restore --stdout | ConvertFrom-Json -Depth 100 -AsHashtable
         if ($LASTEXITCODE) { throw 'Bicep build failed.' }
+        $app = bicep build "$PSScriptRoot/../application.bicep" --no-restore --stdout | ConvertFrom-Json -Depth 100 -AsHashtable
+        if ($LASTEXITCODE) { throw 'Application Bicep build failed.' }
         $outputs = $template.outputs
         $worker = $template.resources | Where-Object { $_.type -eq 'Microsoft.Web/sites' }
         $swa = $template.resources | Where-Object { $_.type -eq 'Microsoft.Web/staticSites' }
+    }
+
+    It 'scopes application-only changes to two settings collections and backend authentication' {
+        $app.resources.Count | Should -Be 3
+        $app.parameters.Keys | Should -Not -Contain 'deploySecrets'
+        $app.parameters.Keys | Should -Not -Contain 'deployRbac'
+        $app.parameters.Keys | Should -Not -Contain 'warmTransfer'
+        $app.parameters.enableJobActions.defaultValue | Should -BeFalse
+        $auth = @($app.resources | Where-Object type -eq 'Microsoft.Resources/deployments')
+        $auth.Count | Should -Be 1
+        $auth[0].properties.mode | Should -BeExactly 'Incremental'
+        $auth[0].properties.template.resources.Count | Should -Be 1
+        $linked = $auth[0].properties.template.resources[0]
+        $linked.type | Should -BeExactly 'Microsoft.Web/sites/config'
+        $linked.name | Should -Match 'authsettingsV2'
+        $linked.properties.globalValidation.unauthenticatedClientAction | Should -BeExactly 'Return401'
+        $linked.properties.identityProviders.legacyMicrosoftAccount.enabled | Should -BeFalse
+        $auth[0].properties.parameters.linkedClientId.value | Should -Match 'authsettingsV2.*azureStaticWebApps.registration.clientId'
+        $function = $app.resources | Where-Object type -eq 'Microsoft.Web/sites/config'
+        $website = $app.resources | Where-Object type -eq 'Microsoft.Web/staticSites/config'
+        $function.name | Should -Match 'appsettings'
+        $website.name | Should -Match 'appsettings'
+        $function.dependsOn -join ' ' | Should -Match 'linked-auth-'
+        $website.dependsOn -join ' ' | Should -Match 'Microsoft.Web/sites/config'
+        $website.properties.Count | Should -Be 2
+        $website.properties.DESTINATION_DELEGATED_CLIENT_ID | Should -BeExactly $app.outputs.delegatedClientId.value
+        $website.properties.OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID | Should -BeExactly $app.outputs.swaClientId.value
+        ($app.outputs.Keys | Sort-Object) -join ',' | Should -BeExactly (($outputs.Keys | Sort-Object) -join ',')
+    }
+
+    It 'matches the source-only settings in the complete template and has no legacy secret handling' {
+        $settings = ($app.resources | Where-Object type -eq 'Microsoft.Web/sites/config').properties
+        $settings.Count | Should -Be 13
+        foreach ($entry in $worker.properties.siteConfig.appSettings) {
+            $settings.Contains($entry.name) | Should -BeTrue
+        }
+        $settings.AZURE_CLIENT_ID | Should -BeExactly $app.outputs.workerClientId.value
+        $settings.SOURCE_CLIENT_SECRET | Should -Match 'secrets/source-client-secret'
+        $app | ConvertTo-Json -Depth 100 -Compress | Should -Not -Match 'keepLegacyDestinationReference|DESTINATION_DELEGATED_CLIENT_SECRET|destination-delegated-client-secret'
     }
 
     It 'keeps one different identity on each host and grants only the existing Function identity access' {
@@ -75,7 +116,7 @@ Describe 'Compiled SWA and Function identity boundaries' {
         $config.globalValidation.excludedPaths.Count | Should -Be 0
         $config.identityProviders.azureStaticWebApps.enabled | Should -BeTrue
         $config.identityProviders.azureStaticWebApps.registration.clientId | Should -Match 'linkedClientId'
-        foreach ($other in 'azureActiveDirectory','apple','facebook','gitHub','google','twitter') {
+        foreach ($other in 'azureActiveDirectory','apple','facebook','gitHub','google','legacyMicrosoftAccount','twitter') {
             $config.identityProviders[$other].enabled | Should -BeFalse
         }
         $config.identityProviders.customOpenIdConnectProviders.Count | Should -Be 0

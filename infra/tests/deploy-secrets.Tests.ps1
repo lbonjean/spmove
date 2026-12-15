@@ -29,6 +29,7 @@ Describe 'Bicep secret deployment inputs' {
             readbackError='ERROR: (Forbidden) Private diagnostic text that must not be echoed.'
             deployment=New-TestDeployment -SourceTenantId $sourceTenant -DestinationTenantId $tenant -DestinationClientId $destinationClient -SubscriptionId $subscription
         }
+        $fixture.keyReads = 0
         $fixture.actual = $fixture.deployment.Clone()
         $record = Join-Path $instancePath 'deployment.json'
         if (Test-Path -LiteralPath $record) { Remove-Item -LiteralPath $record }
@@ -65,6 +66,31 @@ Describe 'Bicep secret deployment inputs' {
                 $identity = @{clientId=$fixture.actual[$workload + 'ClientId']; principalId=$fixture.actual[$workload + 'PrincipalId']}
                 return (@{type='UserAssigned';userAssignedIdentities=@{$resourceId=$identity}} | ConvertTo-Json -Depth 4)
             }
+            if ($Arguments[0] -eq 'rest' -and $Arguments[2] -eq 'post') {
+                if ($Arguments -notcontains 'keys(properties)' -or $Arguments -notcontains $subscription) {
+                    throw 'Application setting read must be limited to keys on this subscription.'
+                }
+                $fixture.keyReads++
+                $sites = "https://management.azure.com/subscriptions/$subscription/resourceGroups/test-rg/providers/Microsoft.Web"
+                if ($Arguments -contains "$sites/sites/func-spmove-fixture/config/appsettings/list?api-version=2025-03-01") {
+                    $names = @('APPLICATIONINSIGHTS_CONNECTION_STRING','AzureWebJobsStorage__accountName',
+                        'AzureWebJobsStorage__credential','AzureWebJobsStorage__clientId','AZURE_CLIENT_ID',
+                        'SOURCE_TENANT_ID','SOURCE_CLIENT_ID','SOURCE_SITE_ID','SOURCE_CLIENT_SECRET',
+                        'DESTINATION_TENANT_ID','DESTINATION_DELEGATED_CLIENT_ID')
+                    if ($fixture.captured) { $names += 'SPMOVE_INSTANCE','SPMOVE_JOB_ACTIONS' }
+
+                    if ($fixture.extraWorker) { $names += 'OTHER_SETTING' }
+                    return (ConvertTo-Json -InputObject $names)
+                }
+                if ($Arguments -contains "$sites/staticSites/swa-spmove-fixture/listAppSettings?api-version=2025-03-01") {
+                    if ($fixture.extraSite) { return '["OTHER_SETTING"]' }
+                    if ($fixture.captured -and !$fixture.missingWebsiteSetting) {
+                        return '["DESTINATION_DELEGATED_CLIENT_ID","OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID"]'
+                    }
+                    return '[]'
+                }
+                throw 'Unexpected settings read.'
+            }
             if ($Arguments[0] -eq 'rest' -and $Arguments[2] -eq 'get') {
                 $webId = "/subscriptions/$subscription/resourceGroups/test-rg/providers/Microsoft.Web"
                 if ($Arguments -contains "https://management.azure.com$webId/staticSites/swa-spmove-fixture/linkedBackends?api-version=2025-03-01") {
@@ -86,6 +112,54 @@ Describe 'Bicep secret deployment inputs' {
     }
     AfterEach {
         foreach ($variable in $variableNames) { [Environment]::SetEnvironmentVariable($variable,$savedEnvironment[$variable]) }
+    }
+
+    It 'updates only the prepared application settings without deployment secrets or capacity changes' {
+        $fixture.deployment | ConvertTo-Json | Set-Content -LiteralPath $record
+        & $entry @parameters -ApplicationOnly -EnableJobActions
+        $fixture.keyReads | Should -Be 4
+        $fixture.captured.arguments | Should -Contain 'Incremental'
+        $fixture.captured.arguments | Should -Contain 'enableJobActions=true'
+        $fixture.captured.arguments | Should -Contain 'suffix=fixture'
+        $fixture.captured.arguments -join ' ' | Should -Match 'application\.bicep '
+        $fixture.captured.arguments -join ' ' | Should -Not -Match 'main\.bicepparam|deployRbac|deploySecrets|warmTransfer|Synthetic'
+        $fixture.captured.source | Should -BeNullOrEmpty
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
+    }
+
+    It 'requires a matching provisioned installation before updating settings' {
+        { & $entry @parameters -ApplicationOnly } | Should -Throw '*existing deployment*'
+        $fixture.deployment | ConvertTo-Json | Set-Content -LiteralPath $record
+        $fixture.actual.swaClientId = [guid]::NewGuid().ToString()
+        { & $entry @parameters -ApplicationOnly } | Should -Throw '*identity readback*'
+        $fixture.captured | Should -BeNullOrEmpty
+    }
+
+    It 'does not combine an application update with credentials, permission or capacity switches' {
+        foreach ($switch in 'DeploySecrets','DeployRbac','WarmTransfer') {
+            $additional = @{$switch=$true}
+            { & $entry @parameters -ApplicationOnly @additional } | Should -Throw '*cannot change*'
+        }
+        $fixture.captured | Should -BeNullOrEmpty
+    }
+
+    It 'protects unknown settings on either host without showing the settings' {
+        $fixture.deployment | ConvertTo-Json | Set-Content -LiteralPath $record
+        $fixture.extraWorker=$true
+        { & $entry @parameters -ApplicationOnly } | Should -Throw '*Worker application settings*'
+        $fixture.extraWorker=$false
+        $fixture.extraSite=$true
+        { & $entry @parameters -ApplicationOnly } | Should -Throw '*Website application settings*'
+        $fixture.captured | Should -BeNullOrEmpty
+    }
+
+    It 'preserves the reviewed handoff when the website settings cannot be verified' {
+        $fixture.deployment | ConvertTo-Json | Set-Content -LiteralPath $record
+        $before = (Get-FileHash $record).Hash
+        $fixture.missingWebsiteSetting=$true
+        { & $entry @parameters -ApplicationOnly } | Should -Throw '*Website application settings*'
+        $fixture.keyReads | Should -Be 4
+        (Get-FileHash $record).Hash | Should -BeExactly $before
     }
 
     It 'keeps normal deployments free of secret input and readback' {
