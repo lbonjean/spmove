@@ -255,7 +255,7 @@ class TrustTests(TestCase):
         self.child.saved("intent.json")["name"]="private.ONE"
         self.child.confirmed_current_import=True
         self.child.section_versions=True
-        return dict(self.item,size=7,versions=[
+        return dict(self.item,size=7,file={},parentReference=dict(id="folder",driveId="dst"),versions=[
             dict(self.version,id="2.0",size=7,**{"@microsoft.graph.downloadUrl":"signed"}),
             dict(self.version,private="secret")])
 
@@ -268,6 +268,13 @@ class TrustTests(TestCase):
         self.assertIn("$expand=versions",self.child.request.call_args.args[1])
         save.assert_called_once_with("mismatch",fields="bytes",differences="1",stagedbytes="7",
                                      sectionversions="2",sectioninitialbytes="5")
+        for change in (dict(parentReference=dict(id="other",driveId="dst")),dict(remoteItem={}),
+                       dict(parentReference=dict(id="folder",driveId="other")),dict(folder={}),dict(file=None)):
+            with self.subTest(change=change):
+                save.reset_mock()
+                self.child.request.return_value=dict(item,**change)
+                self.child.read_back(save)
+                save.assert_called_once_with("mismatch",fields="bytes",differences="1",stagedbytes="7")
         # A foreign file identity can never supply diagnostic evidence.
         save.reset_mock()
         self.child.request.return_value=dict(item,sharepointIds=dict(listItemUniqueId=str(uuid4())))
@@ -292,7 +299,7 @@ class TrustTests(TestCase):
         save=Mock()
         self.child.read_back(save)
         urls=[call.args[1] for call in self.child.request.call_args_list]
-        self.assertEqual(urls[0],urls[1]+"&$expand=versions")
+        self.assertEqual(urls[0],urls[1]+",parentReference,remoteItem,folder,package,deleted&$expand=versions")
         self.assertNotIn("/content",urls[0])
         save.assert_called_once_with("mismatch",fields="bytes",differences="1",stagedbytes="7")
         for code in ("HTTP429","HTTP503","HTTP404"):

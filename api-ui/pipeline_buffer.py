@@ -263,6 +263,7 @@ def withheld(cursor):
 
 def capacity(job,cursor,states,*,shared_until=0):
     """Probe acknowledged imports separately from verified publications."""
+    from section_lock import changed_after_import
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
     verify=cursor.setdefault("verifywindow",dict(limit=2,success=0))
     now=int(time())
@@ -301,7 +302,8 @@ def capacity(job,cursor,states,*,shared_until=0):
                 or local.get("package",{}).get("import",{}).get("partial")
                 or local.get("package",{}).get("sampleFailure")):
             if (outcomes and not vars(job).get("destination_paused") and not vars(job).get("download_paused")
-                    and isolated_precondition(data,outcomes,now)):
+                    and (isolated_precondition(data,outcomes,now)
+                         or changed_after_import(data,outcomes,now))):
                 hold=True
                 continue  # A stronger stop on another package still takes priority.
             # Do not cancel work already accepted by SharePoint.
