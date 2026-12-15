@@ -19,7 +19,8 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
             Deployment=New-TestDeployment -SourceTenantId 'c49ed456-5b96-40d7-b0a9-018e2e631e07' -DestinationTenantId '4d47c882-a02f-47b6-9335-89ea4dd168e8' -DestinationClientId '89043e56-b073-4bda-9271-fe65fa5c485b'
             App=@{
                 id='00000000-0000-0000-0000-000000000010';appId=$ExpectedClient; displayName='Fixture app'
-                web=@{redirectUris=@('https://existing.example.test/callback')}
+                web=@{redirectUris=@('https://existing.example.test/callback')
+                      implicitGrantSettings=@{enableIdTokenIssuance=$false;enableAccessTokenIssuance=$false}}
                 requiredResourceAccess=@()
                 appRoles=@()
                 passwordCredentials=@()
@@ -78,6 +79,10 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
                 if ($Method -eq 'PATCH') {
                     $patch = $Body | ConvertFrom-Json -AsHashtable
                     if ($patch.ContainsKey('web')) {
+                        if ($patch.web.ContainsKey('implicitGrantSettings')) {
+                            if ($Side -ne 'destination') { throw 'Unexpected source token change' }
+                            if (!$fixture.IgnoreIdTokenChange) { $fixture.App.web.implicitGrantSettings = $patch.web.implicitGrantSettings }
+                        }
                         $fixture.App.web.redirectUris = @($patch.web.redirectUris | Where-Object {
                             !$fixture.MissingWebsiteCallback -or $_ -notlike '*/.auth/*'
                         })
@@ -162,11 +167,15 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
             @($fixture.App.web.redirectUris).Count | Should -Be 2
             $fixture.App.appRoles.Count | Should -Be 0
             $second.WebsiteCallback | Should -BeNullOrEmpty
+            $second.WebsiteIdTokensEnabled | Should -BeNullOrEmpty
+            $fixture.App.web.implicitGrantSettings.enableIdTokenIssuance | Should -BeFalse
             $fixture.Trusts.Count | Should -Be 0
         } else {
             @($fixture.App.web.redirectUris).Count | Should -Be 3
             $second.WebsiteCallback | Should -BeExactly 'https://fixture.azurestaticapps.net/.auth/login/aad/callback'
             $fixture.App.web.redirectUris | Should -Contain $second.WebsiteCallback
+            $second.WebsiteIdTokensEnabled | Should -BeTrue
+            $fixture.App.web.implicitGrantSettings.enableAccessTokenIssuance | Should -BeFalse
             $fixture.Trusts.Count | Should -Be 2
             foreach ($workload in 'swa','worker') {
                 $trust = $fixture.Trusts | Where-Object { $_.name -ceq "spmove-test-$workload" }
@@ -196,6 +205,31 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
     }
 
     if ($Side -eq 'destination') {
+        It 'repairs missing Web ID tokens after a previous PostDeploy without altering existing grants or trusts' {
+            & $entry @run | Out-Null
+            $fixture.App.web.implicitGrantSettings.enableIdTokenIssuance | Should -BeFalse
+            $run.Phase = 'PostDeploy'
+            & $entry @run | Out-Null
+            $fixture.App.web.implicitGrantSettings.enableIdTokenIssuance = $false
+            $fixture.App.web.implicitGrantSettings.enableAccessTokenIssuance = $true
+            $result = & $entry @run
+            $result.ApplicationUpdated | Should -BeTrue
+            $result.WebsiteIdTokensEnabled | Should -BeTrue
+            $fixture.App.web.implicitGrantSettings.enableAccessTokenIssuance | Should -BeTrue
+            (& $entry @run).ApplicationUpdated | Should -BeFalse
+            Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -eq 'POST' } -Times 2 -Exactly
+            Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -eq 'PATCH' } -Times 3 -Exactly
+        }
+
+        It 'refuses a missing or unconfirmed Web ID token setting' {
+            & $entry @run | Out-Null
+            $run.Phase = 'PostDeploy'
+            $fixture.IgnoreIdTokenChange = $true
+            { & $entry @run } | Should -Throw '*Web token settings readback failed*'
+            $fixture.App.web.implicitGrantSettings.Remove('enableAccessTokenIssuance')
+            { & $entry @run } | Should -Throw '*Cannot verify the destination Web token settings*'
+        }
+
         It 'reuses matching administrator trusts and preserves unrelated entries' {
             & $entry @run | Out-Null
             $run.Phase='PostDeploy'

@@ -55,7 +55,11 @@ Use the updated records from the same commit in the destination Graph session.
 ./infra/scripts/entra.ps1 -Phase PostDeploy -Instance devtestspmove -Side Destination | Format-List
 ```
 
-Expect both **Web** redirect URIs, two `FederatedSubjects`, the original role IDs and `ConfigurationVerified = True`. With the recorded hostname, the callbacks are
+Expect both **Web** redirect URIs, two `FederatedSubjects`, the original role IDs, `WebsiteIdTokensEnabled = True` and `ConfigurationVerified = True`. If an earlier handoff omitted the ID-token check, run this phase again on the destination.
+
+SWA requests `code id_token` at sign-in. [Microsoft Entra hybrid flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow#request-an-id-token-as-well-or-hybrid-flow) requires Web ID-token issuance. Destination PostDeploy enables it and verifies that the separate implicit access-token setting stayed unchanged. The delegated library callbacks continue to use an authorization code. Keep browser sign-in responses out of diagnostics.
+
+The recorded hostname gives these callbacks
 
 - `https://proud-grass-031bde403.3.azurestaticapps.net/.auth/login/aad/callback` for SWA.
 - `https://proud-grass-031bde403.3.azurestaticapps.net/auth/destination/callback` for delegated access.
