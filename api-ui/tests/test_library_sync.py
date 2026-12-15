@@ -1059,3 +1059,18 @@ class DirectDeltaTests(TestCase):
                 sync.resolve_page(self.job,self.cursor,progress)
             self.assertNotIn("batch",progress)
             self.job.checkpoint.assert_not_called()
+
+    def test_history_late_page_error_does_not_commit_earlier_versions(self):
+        observed=self.history_folder(32,lambda files,n:dict(value=files))
+        normal=self.source.metadata.side_effect
+        def metadata(url):
+            if url.endswith("/items/11/versions"):
+                return {"value":[]}
+            return normal(url)
+        self.source.metadata.side_effect=metadata
+        progress={}
+        with self.assertRaisesRegex(ValueError,"NoRevisionsReturned"):
+            sync.resolve_page(self.job,self.cursor,progress)
+        self.assertNotIn("batch",progress)
+        self.assertEqual(observed,[0])
+        self.job.checkpoint.assert_not_called()

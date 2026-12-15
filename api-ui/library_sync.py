@@ -240,11 +240,8 @@ def resolve_page(job, cursor, progress):
                     return revision_metadata(reader,drive,row,"history")
                 return revisions(reader,drive,row,"history")
 
-            for index in range(0,len(documents),4):
-                group = documents[index:index+4]
-                histories = pool.map(read_history,group)
-                for row,versions in zip(group,histories):
-                    row["versions"] = versions
+            history_snapshot.read_versions(pool,documents,read_history,vars(source).get("pressure"),
+                                           refill=history and not job.state.get("limited"))
             if history and files:
                 history_snapshot.validate(reader,pool,drive,files,events)
     progress["batch"] = {"documents":documents+closed,"folders":folders,"removed":[i for i in events if events[i]],key:link}

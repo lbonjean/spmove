@@ -1,8 +1,29 @@
 """Use fresh folder listings to bracket history reads for dense folders."""
 from collections import defaultdict
+from concurrent.futures import FIRST_COMPLETED, wait
 
 from dispatch_check import PAGE_SIZE, folder_items
 from source_inventory import GRAPH, segment
+
+
+def read_versions(pool, documents, read, pressure, *, refill):
+    """Keep four readers busy within a bounded part of the uncommitted page."""
+    active = {}
+    index = 0
+    while active or index < len(documents):
+        # Drain on quota advice, then return to the ordinary four at a time.
+        if not active or (refill and not (pressure and (pressure.low or pressure.status))):
+            if pressure:
+                pressure.check()
+            # A single slow request may never cause unbounded lookahead.
+            stop = min(len(documents), min(active.values(), default=index) + 8)
+            while index < stop and len(active) < 4:
+                active[pool.submit(read, documents[index])] = index
+                index += 1
+        finished, _ = wait(active, return_when=FIRST_COMPLETED)
+        for task in finished:
+            # Only a complete, validated page can be saved. Preserve delta order.
+            documents[active.pop(task)]["versions"] = task.result()
 
 
 def observe(reader, drive, hints, events, *, parent_count=None):
