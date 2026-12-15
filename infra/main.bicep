@@ -229,7 +229,7 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'AzureWebJobsStorage__clientId', value: identity.properties.clientId }
         { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
         { name: 'SPMOVE_INSTANCE', value: instance }
-        { name: 'SPMOVE_JOB_ACTIONS', value: string(enableJobActions) }
+        { name: 'SPMOVE_JOB_ACTIONS', value: enableJobActions ? 'true' : 'false' }
         { name: 'SOURCE_TENANT_ID', value: sourceTenantId }
         { name: 'SOURCE_CLIENT_ID', value: sourceClientId }
         { name: 'SOURCE_SITE_ID', value: sourceSiteId }

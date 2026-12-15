@@ -44,6 +44,7 @@ Describe 'Compiled SWA and Function identity boundaries' {
         $names.Count | Should -Be 14
         foreach ($key in $names) { $settings.Contains("'$key',") | Should -BeTrue }
         $settings.Contains("'AZURE_CLIENT_ID', $($app.outputs.workerClientId.value.Trim('[]'))") | Should -BeTrue
+        $settings.Contains("'SPMOVE_JOB_ACTIONS', if(parameters('enableJobActions'), 'true', 'false')") | Should -BeTrue
         $parts = $settings.Split("if(parameters('keepLegacyDestinationReference'), ")
         $parts.Count | Should -Be 2
         $parts[0] | Should -Match 'SOURCE_CLIENT_SECRET.*secrets/source-client-secret'
@@ -85,7 +86,7 @@ Describe 'Compiled SWA and Function identity boundaries' {
             AZURE_CLIENT_ID=$outputs.workerClientId.value
             DESTINATION_DELEGATED_CLIENT_ID=$outputs.delegatedClientId.value
             SPMOVE_INSTANCE=$outputs.deployedInstance.value
-            SPMOVE_JOB_ACTIONS="[string(parameters('enableJobActions'))]"
+            SPMOVE_JOB_ACTIONS="[if(parameters('enableJobActions'), 'true', 'false')]"
         }
         foreach ($key in $expected.Keys) {
             $settings.Contains("'name', '$key', 'value', $($expected[$key].Trim('[]'))") | Should -BeTrue

@@ -130,7 +130,7 @@ try {
 
     Assert-HostIdentities -Deployment $handoff
     if ($ApplicationOnly) {
-        Assert-ApplicationSettings -Deployment $handoff -Verify -KeepLegacy:$KeepLegacyDestinationReference
+        Assert-ApplicationSettings -Deployment $handoff -Verify -EnableJobActions:$EnableJobActions -KeepLegacy:$KeepLegacyDestinationReference
     }
     Assert-LinkedBackendAuthentication -Deployment $handoff
     $tempPath = Join-Path $instancePath ([IO.Path]::GetRandomFileName())

@@ -67,10 +67,11 @@ function Assert-ApplicationSettings {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Deployment,
+        [switch]$EnableJobActions,
         [switch]$Verify,
         [switch]$KeepLegacy
     )
-    # ARM replaces each collection. Read names only and fail before overwriting
+    # ARM replaces each collection. Check names before overwriting
     # a setting owned by another deployment or using an incomplete installation.
     $scope = "https://management.azure.com/subscriptions/$($Deployment.subscriptionId)/resourceGroups/$($Deployment.resourceGroup)/providers/Microsoft.Web"
     $workerKeys = @('APPLICATIONINSIGHTS_CONNECTION_STRING','AzureWebJobsStorage__accountName',
@@ -94,8 +95,22 @@ function Assert-ApplicationSettings {
             $required = @()
             if ($Verify) { $required = $websiteKeys }
         }
-        $keys = az rest --method post --url $url --subscription $Deployment.subscriptionId --query 'keys(properties)' --only-show-errors --output json |
+        # The Worker expects the exact lowercase string. Return only the names
+        # and a boolean comparison from the CLI, never any setting values.
+        $query = 'keys(properties)'
+        $checkActions = $Verify -and $side -eq 'Worker'
+        if ($checkActions) {
+            $expected = $EnableJobActions.IsPresent.ToString().ToLowerInvariant()
+            $query = "{names:keys(properties),matches:properties.SPMOVE_JOB_ACTIONS == '$expected'}"
+        }
+        $keys = az rest --method post --url $url --subscription $Deployment.subscriptionId --query $query --only-show-errors --output json |
             ConvertFrom-Json -NoEnumerate
+        if ($checkActions) {
+            if ($LASTEXITCODE -or $keys.matches -isnot [bool] -or !$keys.matches) {
+                throw 'Worker job action setting did not match the requested lowercase value.'
+            }
+            $keys = $keys.names
+        }
         if ($LASTEXITCODE -or $keys -isnot [array] -or @($keys | Where-Object { $_ -cnotin $allowed }).Count -or
             @($required | Where-Object { $_ -cnotin $keys }).Count) {
             throw "Unexpected $side application settings. Review the installation before continuing."
