@@ -6,6 +6,7 @@ from azure.core.exceptions import ResourceNotFoundError
 
 import graph_metadata
 import history_exclusions
+import job_gate
 from library_inventory import revisions, selected_page, start_scan
 from selection_rules import digest
 import selection_scope
@@ -100,13 +101,15 @@ def resolve(job, cursor: dict, progress: dict) -> None:
         elif key in closed:
             row["versions"] = []
             documents.append(row)
-    if cursor["mode"]=="history":
-        # Only admitted files enter the history reader. Closed failures are
-        # retained for reporting without another source transfer.
-        eligible = [row for row in documents if row["id"] not in closed]
+    # Only admitted files enter the history reader. Closed failures are
+    # retained for reporting without another source transfer.
+    eligible = [row for row in documents if row["id"] not in closed]
+    if cursor["mode"]=="history" and eligible:
         with graph_metadata.readers(job.source()) as reader, ThreadPoolExecutor(max_workers=4) as pool:
             def history(row):
+                job_gate.check(job)
                 row["versions"] = revisions(reader,job.state["sourcedrive"],row,"history")
             list(pool.map(history,eligible))
+        job_gate.check(job)
     progress["batch"] = {"documents":documents,"folders":folders,"removed":removed,field:token}
     job.checkpoint(progress)

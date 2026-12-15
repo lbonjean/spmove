@@ -166,11 +166,28 @@ class FeedTests(OperatorFixture):
                      for i in range(205)]
         self.graph.pages[self.base] = self.delta([*unrelated,*self.graph.items.values()])
         job = self.submit()
+        self.graph.reads.clear()
         self.assertEqual(self.execute(job)["checkpoint"],"saved")
         self.assertFalse(any("/items/other0?" in url for url in self.graph.reads))
         self.assertEqual([event[0] for event in self.copies],["keep","doc"])
         self.assertFalse(any(b"private-link" in (blob.data or b"") for blob in self.blobs.blobs.values()))
         self.assertEqual(job.progress()["sync"]["page"],3)
+        # A rule is verified at delivery, when observed, and at promotion.
+        # Unrelated chunks must not reread every explicit rule.
+        self.assertEqual(sum("/items/keep?" in url for url in self.graph.reads),3)
+        self.assertEqual(sum("/scope/events/" in path for _,path in self.blobs.blobs),2)
+
+    def test_collection_pages_open_no_history_readers_and_skip_redundant_event_storage(self):
+        import graph_metadata
+        self.graph.pages[self.base] = self.delta([],self.next,following=True)
+        self.graph.pages[self.next] = self.delta(list(self.graph.items))
+        job = self.submit("history")
+        with patch("selection_pages.graph_metadata") as metadata:
+            metadata.readers.side_effect = graph_metadata.readers
+            self.assertEqual(self.execute(job)["checkpoint"],"saved")
+            self.assertEqual(metadata.readers.call_count,1)
+        self.assertFalse(any("/scope/events/" in path for _,path in self.blobs.blobs))
+        self.assertCountEqual(self.graph.versioned,["keep","doc"])
 
     def test_missing_membership_page_requires_a_new_profile_baseline(self):
         baseline = self.baseline()
@@ -220,13 +237,57 @@ class FeedTests(OperatorFixture):
         job = self.submit()
         self.graph.pages[self.base] = self.delta(list(self.graph.items))
         for data in (self.delta(["doc"],self.point),self.delta([],self.point,following=True),
-                     self.delta([],self.latest),self.delta([],self.point.replace("/src/","/other/")),
+                     self.delta([],self.latest),self.delta([],self.latest+"&track=true"),
+                     self.delta([],self.base+"?%74oken=%6catest"),self.delta([],self.base+"(token='latest')"),
+                     self.delta([],self.point.replace("/src/","/other/")),
                      self.delta([],self.base+"(token='valid')/children?page=2")):
             self.graph.pages[self.latest] = data
             with self.assertRaises(TrialError):
                 job.step(Mock())
         self.assertFalse(self.reopen()["eligible"])
         self.assertEqual(self.copies,[])
+
+    def test_first_changes_revisits_a_branch_that_moved_during_the_baseline_without_child_events(self):
+        items = self.graph.items
+        items.update(branch=item("branch","root","Incoming",True),leaf=item("leaf","branch","Leaf.docx"))
+        self.graph.pages[self.base] = self.delta(["branch","leaf","projects","doc","archive","keep","empty"],
+                                                 self.next,following=True)
+        self.graph.pages[self.next] = self.delta(["branch"])
+        baseline = self.submit()
+        def copy(row,progress):
+            self.process(row,progress)
+            items["branch"]["parentReference"]["id"] = "projects"
+        baseline.process_document.side_effect = copy
+        self.assertEqual(self.execute(baseline)["checkpoint"],"saved")
+        selected = pages(baseline,baseline,self.checkpoint(baseline)["members"],"root")
+        self.assertIn("branch",selected)
+        self.assertNotIn("leaf",selected)
+        self.copies.clear()
+        self.graph.pages[self.point] = self.delta(["branch"])
+        changes = self.submit("changes")
+        self.assertEqual(self.execute(changes)["checkpoint"],"saved")
+        self.assertEqual(self.copies,[("leaf","Projects/Incoming/Leaf.docx","tag-leaf")])
+        self.assertEqual(self.graph.listed,["branch"])
+        self.copies.clear()
+        self.graph.pages[self.tail] = self.delta(["branch"],self.base+"?token=further")
+        self.assertEqual(self.execute(self.submit("changes"))["checkpoint"],"saved")
+        self.assertEqual(self.graph.listed,["branch"])
+        self.assertFalse(self.copies)
+
+    def test_conflicting_live_branch_and_deleted_child_observations_retain_the_change_point(self):
+        baseline = self.baseline()
+        saved = self.checkpoint(baseline)
+        self.graph.items.update(branch=item("branch","projects","Incoming",True),
+                                leaf=item("leaf","branch","Leaf.docx"))
+        removed = dict(id="leaf",deleted={})
+        for first,last in ((removed,"branch"),("branch",removed)):
+            self.graph.pages[self.point] = self.delta([first],self.next,following=True)
+            self.graph.pages[self.next] = self.delta([last])
+            job = self.submit("changes")
+            with self.subTest(first=first),self.assertRaisesRegex(TrialError,"SelectionReviewRequired"):
+                job.step(Mock())
+            self.assertEqual(self.checkpoint(baseline),saved)
+            release_destination(job.blobs,job.state)
 
     def test_move_into_and_out_of_selection_reconciles_unreported_descendants(self):
         items = self.graph.items

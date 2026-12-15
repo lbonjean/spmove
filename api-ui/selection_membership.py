@@ -25,7 +25,7 @@ def previous(job, record):
             raise TrialError("SelectionBaselineRequired")
     except (ResourceNotFoundError,TypeError,KeyError,ValueError):
         raise TrialError("SelectionBaselineRequired") from None
-    return owner
+    return owner,frozen["binding"]["sync"]!="changes"
 
 
 def pages(job, owner, token, root):
@@ -66,10 +66,14 @@ class Index:
         self.emitted = {}
         self.files = set()
         self.events = set()
+        self.walked = set()
+        self.after_baseline = False
+        self.changes = bool(state["origin"])
         self.pending = []
-        if state["origin"]:
+        if self.changes:
             origin = state["origin"]
-            self.prior = pages(job,previous(job,origin),origin["members"],state["root"])
+            owner,self.after_baseline = previous(job,origin)
+            self.prior = pages(job,owner,origin["members"],state["root"])
             for row in self.prior.values():
                 self.add(row)
         for token in [*state["parts"],None]:
@@ -98,11 +102,16 @@ class Index:
             pending = [value]
             while pending:
                 key = pending.pop()
+                if self.changes and key in self.emitted:
+                    # A branch walk and the final feed observation disagree.
+                    raise TrialError("SelectionReviewRequired")
                 if key in self.rows:
                     self.unbind(self.rows.pop(key))
                 pending.extend(self.children.pop(key,()))
         elif action=="event":
             self.events.add(value)
+        elif action=="walked":
+            self.walked.add(value)
         elif action=="shell":
             self.emitted[value] = None
         elif action=="member":

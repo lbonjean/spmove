@@ -30,13 +30,6 @@ def validate_request(action: str, data: dict) -> None:
         raise ValueError("Ongeldige aanvraag voor een selectieprofiel.")
 
 
-def pair(state: dict) -> list:
-    values = [state[key] for key in scope.PAIR]
-    if not all(isinstance(value,str) and value for value in values):
-        raise TrialError("InvalidSelection")
-    return values
-
-
 def uuid(value) -> bool:
     try:
         return isinstance(value,str) and str(UUID(value))==value
@@ -72,7 +65,7 @@ def write(blob, value, etag, conflict: str) -> None:
 
 
 def catalog(blobs, state):
-    owner = pair(state)
+    owner = scope.pair(state)
     blob = blobs.get_blob_client("jobs","selection-profiles/"+digest(owner)+"/index.json")
     data,etag = download(blob)
     if etag is None:
@@ -169,7 +162,7 @@ def handle(action: str, blobs, state: dict, source, data: dict) -> dict:
 def checkpoint_binding(state, profile, mode):
     if mode not in POLICIES or not profile:
         raise TrialError("InvalidSelection")
-    return dict(pair=pair(state),profile=profile,mode=mode)
+    return dict(pair=scope.pair(state),profile=profile,mode=mode)
 
 
 def checkpoint_blob(blobs, state, profile, mode):

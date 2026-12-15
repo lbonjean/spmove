@@ -65,7 +65,7 @@ class ScopeTests(OperatorFixture):
                 self.job.step(Mock())
             preview.assert_not_called()
         self.snapshot.data = json.dumps(original).encode()
-        for change in (dict(submitter="else"),dict(destdrive="else"),dict(sourcesite="else"),
+        for change in (dict(submitter="else"),dict(instance="else"),dict(destdrive="else"),dict(sourcesite="else"),
                        dict(versionmode="current"),dict(scopeformat="2"),dict(scopekey="0"*64),
                        dict(limit="99"),dict(scopedigest="0"*64)):
             with patch.dict(self.job.state,change),self.assertRaises(TrialError):
@@ -74,6 +74,16 @@ class ScopeTests(OperatorFixture):
         progress.pop("scopedigest")
         with self.assertRaises(TrialError):
             self.job.checkpoint(progress)
+
+    def test_active_delivery_checks_for_stop_before_reading_any_source_rule(self):
+        self.submit()
+        self.runtime.return_value.metadata.reset_mock()
+        self.job.guard = Mock()
+        gate = self.job.guard.job_gate = Mock(settling=False,value={"status":"open"})
+        gate.check.side_effect = job_control.Stopping
+        with self.assertRaises(job_control.Stopping):
+            scope.load(self.job,verify=True)
+        self.runtime.return_value.metadata.assert_not_called()
 
     def test_empty_stale_unavailable_and_unsupported_requests_cannot_create_work(self):
         for request,status in (({},409),(None,409),(dict(format=True,rules=self.rules),409),

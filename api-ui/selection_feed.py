@@ -1,9 +1,10 @@
 """Initial drive enumeration and incremental, selection-aware Graph delta handling."""
 import re
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from azure.core.exceptions import ResourceExistsError
 
+import job_gate
 import pipeline_buffer
 from selection_browse import identity
 from selection_membership import Index, member, pages
@@ -28,8 +29,15 @@ def checked_link(drive, link):
     prefix = "/v1.0/drives/"+drive+"/"
     path = parsed.path.replace("%21","!")
     route = path.removeprefix(prefix)
-    if (not path.startswith(prefix) or not re.fullmatch(r"root/(?:microsoft\.graph\.)?delta(?:\(token='[^'()/]+'\))?",route,re.I)
-            or not parsed.query and "(" not in route or parsed.query.casefold()=="token=latest"):
+    match = re.fullmatch(r"root/(?:microsoft\.graph\.)?delta(?:\(token='([^'()/]+)'\))?",route,re.I)
+    if not path.startswith(prefix) or not match or not parsed.query and not match[1]:
+        raise TrialError("InvalidDeltaLink")
+    # Only the explicit pre-baseline request may ask Graph to skip all prior changes.
+    tokens = [value for key,value in parse_qsl(parsed.query,keep_blank_values=True)
+              if key.lstrip("$").casefold()=="token"]
+    if match[1]:
+        tokens.append(unquote(match[1]))
+    if len(tokens)>1 or any(value.strip().casefold() in ("","latest") for value in tokens):
         raise TrialError("InvalidDeltaLink")
     return link
 
@@ -98,16 +106,38 @@ def read_events(job, state):
                  for key,deleted in events.items()]
     except ValueError:
         raise TrialError("IncompleteDelta") from None
-    chunks = [store(job,"events",pairs[offset:offset+BATCH]) for offset in range(0,len(pairs),BATCH)]
-    state["events"].extend(chunks if changes else reversed(chunks))
+    # Consume the next chunk in memory. Persist only deferred chunks so an
+    # ordinary baseline page needs no event-blob write and immediate reread.
+    chunks = [pairs[offset:offset+BATCH] for offset in range(0,len(pairs),BATCH)]
+    if not changes:
+        chunks.reverse()
+    current = chunks.pop() if chunks and not (changes and state["graph"]) else None
+    state["events"].extend(store(job,"events",chunk) for chunk in chunks)
+    return current
 
 
-def visit(job, source, index, state):
+def visit(job, index, state):
     """Resolve current ancestry before any version work. Walk only newly affected subtrees."""
     changes = bool(state["origin"])
     roots,rows = [],[]
+    events = None
+    if not state["walk"]:
+        if state["graph"] and (changes or not state["events"]):
+            events = read_events(job,state)
+        if changes and state["graph"]:
+            return rows
+        if not events and state["events"]:
+            events = read(job,"events",state["events"].pop())
+        if not events:
+            return rows
 
-    def admit(entry, *, walking=False):
+    # The Worker validates every explicit choice at delivery, dispatch and
+    # promotion. A fresh reader checks the actual ancestry of this page.
+    source = Drive.runtime(job.scope.drive,job.source(),lambda:job_gate.check(job))
+    if source.root()["id"]!=state["root"]:
+        raise TrialError("SelectionReviewRequired")
+
+    def admit(entry, *, walking=False, observed=False):
         if not entry["path"]:
             return
         key = entry["id"]
@@ -124,13 +154,22 @@ def visit(job, source, index, state):
         else:
             row = member(entry)
             old = index.rows.get(key)
-            if changes and not first and index.emitted[key]!=digest(row):
+            if changes and (key in index.events and not old or not first and index.emitted[key]!=digest(row)):
                 # The last observations could not be reconciled in this pass.
                 raise TrialError("SelectionReviewRequired")
-            if folder and (not old or old["path"]!=row["path"] or old["ancestors"]!=row["ancestors"]):
-                if old:
+            if folder:
+                moved = not old or old["path"]!=row["path"] or old["ancestors"]!=row["ancestors"]
+                if moved and old:
                     index.change("drop",key)
-                if changes and not walking and first and not any(root["id"] in entry["ancestors"] for root in roots):
+                # The baseline can see the new folder location after it already
+                # filtered the children at their old location. Replay this first
+                # overlapping folder event even when its recorded path matches.
+                overlap = observed and index.after_baseline and key not in job.scope.locations
+                if (changes and not walking
+                        and (moved or overlap and not index.walked.intersection([key,*entry["ancestors"]]))
+                        and not any(root["id"] in entry["ancestors"] for root in roots)):
+                    index.change("walked",key)
+                    roots[:] = [root for root in roots if key not in root["ancestors"]]
                     roots.append(dict(id=key,path=entry["path"],ancestors=entry["ancestors"]))
             if first or index.rows.get(key)!=row:
                 index.change("member",row)
@@ -143,6 +182,7 @@ def visit(job, source, index, state):
             rows.append([key,"/".join(entry["path"]),entry["etag"],folder,extra])
 
     if state["walk"]:
+        job.scope_source = source
         token = state["walk"]
         block,_,field,following = tree_page(job,read(job,"cursor",token),token)
         state["walk"] = None if field=="end" else following
@@ -150,32 +190,31 @@ def visit(job, source, index, state):
             admit(dict(id=key,path=path.split("/"),etag=etag,kind="folder" if folder else "file",**extra),walking=True)
         return rows
 
-    if state["graph"] and (changes or not state["events"]):
-        read_events(job,state)
-    if changes and state["graph"] or not state["events"]:
-        return rows
-    for key,deleted,parent_hint in read(job,"events",state["events"].pop()):
-        if changes:
-            if key in index.events:
-                continue
-            index.change("event",key)
+    candidates = []
+    for key,deleted,parent_hint in events:
+        if changes and key in index.events:
+            continue
+        if (not changes and parent_hint and key not in job.scope.locations and key not in index.rows
+                and not job.scope.matches(source.resolve(parent_hint))):
+            continue
+        candidates.append((key,deleted))
+    source.prime(key for key,deleted in candidates if not deleted)
+    for key,deleted in candidates:
         if deleted:
             if key==state["root"] or key in job.scope.locations:
                 raise TrialError("SelectionReviewRequired")
             if key in index.rows:
                 index.change("drop",key)
-            continue
-        if (not changes and parent_hint and key not in job.scope.locations and key not in index.rows
-                and not job.scope.matches(source.resolve(parent_hint))):
-            continue
-        entry = source.resolve(key)
-        if not job.scope.matches(entry):
-            if key in index.rows:
+        else:
+            entry = source.resolve(key)
+            if job.scope.matches(entry):
+                for parent in entry["ancestors"]:
+                    admit(source.resolve(parent))
+                admit(entry,observed=True)
+            elif key in index.rows:
                 index.change("drop",key)
-            continue
-        for parent in entry["ancestors"]:
-            admit(source.resolve(parent))
-        admit(entry)
+        if changes:
+            index.change("event",key)
     if roots:
         from library_inventory import start_scan
         scan = start_scan(job.scope.drive,job.scope)
@@ -190,11 +229,6 @@ def page(job, state, token):
         raise TrialError("InvalidSelection")
     if "members" in state:
         return departures(job,state,[])
-    source = Drive(job.scope.drive,job.source().metadata)
-    if source.root()["id"]!=state["root"]:
-        raise TrialError("SelectionReviewRequired")
-    job.scope.verify(source)
-    job.scope_source = source
     cache = vars(job).setdefault("_feed_index",{})
     index = cache.pop("index",None) if cache.get("token")==token else None
     if index is None:
@@ -204,7 +238,7 @@ def page(job, state, token):
             if error.code=="SelectionBaselineRequired":
                 invalidate(job,state)
             raise
-    rows = visit(job,source,index,state)
+    rows = visit(job,index,state)
     if state["graph"] or state["walk"] or state["events"]:
         index.checkpoint(job,state)
         following = store(job,"cursor",state)
@@ -228,7 +262,6 @@ def departures(job, state, rows):
 
 def promote(job, cursor):
     """One conditional write publishes the link together with its verified membership."""
-    import job_gate
     gate = job_gate.of(job)
     closed = job.state.get("phase") == "completed"
     replay = (closed and gate and gate.value["status"]=="completing"

@@ -7,6 +7,7 @@ from uuid import UUID, uuid5
 
 from azure.core.exceptions import ResourceNotFoundError
 
+import job_gate
 from selection_rules import Drive, Rules, digest, valid_entry
 from trial_import import TrialError
 
@@ -62,12 +63,24 @@ def paused(blobs, state: dict) -> bool:
 def binding(state: dict) -> dict:
     if not all(state.get(key) for key in (*PAIR,"job","sourceclient","destclient","site")):
         raise TrialError("InvalidSelection")
-    return {key:state.get(key) for key in BINDING}
+    value = {key:state.get(key) for key in BINDING}
+    if "instance" in state:
+        value["instance"] = state["instance"]
+    return value
+
+
+def pair(state: dict) -> list:
+    """Keep the original shape for earlier snapshots with no installation field."""
+    values = [state[key] for key in PAIR]
+    if "instance" in state:
+        values.append(state["instance"])
+    if not all(isinstance(value,str) and value for value in values):
+        raise TrialError("InvalidSelection")
+    return values
 
 
 def scope_key(snapshot: dict) -> str:
-    pair = [snapshot["binding"][key] for key in PAIR]
-    return digest([pair,snapshot["rules"],snapshot["profile"]])
+    return digest([pair(snapshot["binding"]),snapshot["rules"],snapshot["profile"]])
 
 
 def parse(scope: dict, drive: str, *, profiles=False) -> Rules:
@@ -129,7 +142,9 @@ def load(job, *, verify=False) -> Rules | None:
     job.scope = rules
     job.scope_profile = value["profile"]
     if verify:
-        job.scope_source = Drive(rules.drive,job.source().metadata)
+        gate = job_gate.of(job)
+        check = gate.check if gate and not gate.settling and gate.value["status"]!="completing" else None
+        job.scope_source = Drive.runtime(rules.drive,job.source(),check)
         rules.verify(job.scope_source)
     return rules
 

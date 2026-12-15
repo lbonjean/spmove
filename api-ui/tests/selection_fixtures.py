@@ -138,7 +138,7 @@ class OperatorFixture(TestCase):
             context.start()
             self.addCleanup(context.stop)
 
-    def call(self, data, status=200, action="children", *, authenticated=True, origin=None):
+    def call(self, data, status=200, action="children", *, authenticated=True, origin=None, viewer=None):
         self.blobs.get_container_client("spmove-ui").metadata = {"policy":json.dumps(self.policy)}
         principal = self.principal
         if authenticated and principal["userId"] != "site-" + self.account["id"]:
@@ -149,6 +149,8 @@ class OperatorFixture(TestCase):
         headers = {"Origin":origin or self.policy["origin"]}
         if authenticated:
             headers["X-MS-CLIENT-PRINCIPAL"] = base64.b64encode(json.dumps(principal).encode()).decode()
+            if data is not None:
+                headers["X-SPMove-Viewer"] = self.account["id"] if viewer is None else viewer
         req = func.HttpRequest("POST" if data is not None else "GET",
                               "https://operator.test/api/operator/" + action, route_params={"action":action},
                               body=json.dumps(data).encode(), headers=headers)

@@ -1,6 +1,11 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import TestCase
+from unittest.mock import patch
+from urllib.error import HTTPError
 
 from selection_rules import Drive, Rules
 from selection_fixtures import item
@@ -94,3 +99,37 @@ class RuleTests(TestCase):
         self.items["projects"]["parentReference"]=dict(id="root",driveId="other")
         with self.assertRaises(TrialError):
             rules.verify(Drive("src",self.source.read))
+
+    def test_large_validation_uses_bounded_independent_gets_and_shares_actual_parents(self):
+        requests = []
+        for i in range(256):
+            key = "entry-"+str(i)
+            self.items[key] = item(key,"projects",key)
+            requests.append(dict(choice("doc"),id=key,path=["Projects",key]))
+        rules = Rules("src",requests)
+        reader = SimpleNamespace(metadata=self.source.read)
+        source = Drive.runtime("src",reader)
+        with patch("selection_rules.graph_metadata.readers",return_value=nullcontext(reader)) as readers, \
+                patch("selection_rules.ThreadPoolExecutor",wraps=ThreadPoolExecutor) as pool:
+            rules.verify(source)
+            rules.verify(source)
+            readers.assert_called_once_with(reader)
+            pool.assert_called_once_with(max_workers=4)
+        self.assertEqual(len(self.reads),258)
+        self.assertEqual(self.reads.count("root"),1)
+        self.assertEqual(self.reads.count("projects"),1)
+
+    def test_throttling_stops_the_next_group_and_discards_partial_observations(self):
+        requests = [choice(key) for key in ("projects","keep","empty","doc","archive","other")]
+        def metadata(url):
+            row = self.source.read(url)
+            if row["id"]=="projects":
+                raise HTTPError(url,429,"",{},None)
+            return row
+        source = Drive("src",metadata)
+        with self.assertRaises(HTTPError):
+            Rules("src",requests).verify(source,requests)
+        self.assertEqual(set(source.cache),{"root"})
+        self.assertEqual(source.pending,{})
+        self.assertLessEqual(len(self.reads),5)
+        self.assertNotIn("other",self.reads)

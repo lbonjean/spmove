@@ -62,7 +62,8 @@ def children(blobs, account, source, destination, sites, data: dict) -> dict:
         parent = identity(folder["id"])
     root = base + "/items/" + segment(parent) + "/children"
     url = root + "?$select=" + FIELDS + "&$top=" + str(PAGE_SIZE)
-    context = [account["id"], source.session, destination.session, [site["id"] for site in sites], drive, parent]
+    context = [account.get("instance"), account.get("tenant"), account["id"], source.session, destination.session,
+               [site["id"] for site in sites], drive, parent]
     binding = sha256(json.dumps(context).encode()).hexdigest()
     handle = data.get("page", "")
     key = handle[:32] or uuid4().hex

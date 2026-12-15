@@ -7,6 +7,7 @@ from library_job import LibraryJob
 from selection_fixtures import OperatorFixture
 from test_library_copy import settings
 from test_selection_rules import choice, fixture_items
+import selection_profiles as profiles
 import selection_scope as scope
 import job_control
 
@@ -95,6 +96,22 @@ class ProfileTests(OperatorFixture):
             self.call(self.binding,404,"profiles")
             self.call(dict(self.submit(created),sync="current"),409,"sync")
 
+    def test_account_switch_before_polling_rejects_the_stale_tab_before_delegated_access(self):
+        created = self.create()
+        old = self.account["id"]
+        before = {name:blob.data for name,blob in self.blobs.blobs.items() if name not in self.identity_keys}
+        self.verify.reset_mock()
+        with patch.dict(self.account,id=str(uuid4())):
+            for action,data in (("children",self.request),("profiles",self.binding),
+                                ("profile",dict(self.binding,id=created["id"])),("save-profile",self.payload),
+                                ("sync",dict(self.submit(created),sync="current"))):
+                result = self.call(data,403,action,viewer=old)
+                self.assertNotIn(created["name"],str(result))
+        self.verify.assert_not_called()
+        for name,value in before.items():
+            self.assertEqual(value,self.blobs.blobs[name].data)
+        self.assertEqual(set(self.blobs.controls),{"spmove-ui"})
+
     def test_conditional_save_rejects_stale_browser_and_storage_races(self):
         profile = self.create()
         revised = self.call(dict(self.edit(profile),name="Jaaroverzicht"),action="save-profile")
@@ -116,6 +133,8 @@ class ProfileTests(OperatorFixture):
         with patch("library_job.LibraryJob.settings",return_value=settings()):
             key = self.call(dict(self.submit(profile),sync="history"),202,"sync")["job"]
         state = job_control.control_state(self.blobs.get_container_client("spmove-job-"+key).metadata)
+        self.assertIn(profile["id"],profiles.catalog(self.blobs,state)[1]["profiles"])
+        self.assertEqual(profiles.catalog(self.blobs,dict(state,instance="different"))[1]["profiles"],{})
         job = LibraryJob(state,self.blobs,Mock())
         self.assertEqual(state["versionmode"],"history")
         self.assertNotIn(profile["name"],str(state))

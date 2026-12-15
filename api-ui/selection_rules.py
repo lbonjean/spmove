@@ -1,8 +1,10 @@
 """Identity, ancestry and inclusion rules shared by previews and direct jobs."""
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 import json
 from urllib.error import HTTPError
 
+import graph_metadata
 from library_inventory import component
 from selection_browse import identity, item_kind
 from source_inventory import GRAPH, segment
@@ -79,7 +81,9 @@ class Rules:
 
     def verify(self, source, requested=None) -> None:
         # Check even redundant choices before dropping them at the API boundary.
-        for expected in self.rules if requested is None else requested:
+        expected_rules = self.rules if requested is None else requested
+        source.prime(expected["id"] for expected in expected_rules)
+        for expected in expected_rules:
             actual = source.resolve(expected["id"])
             if any(expected[k] != actual[k] for k in CHOICE - {"include"}):
                 raise TrialError("SelectionReviewRequired")
@@ -87,20 +91,51 @@ class Rules:
 
 class Drive:
     """Resolve each parent once in a validation pass. Only metadata GETs are accepted."""
-    def __init__(self, drive: str, read):
+    def __init__(self, drive: str, read, *, graph=None, check=None):
         self.drive = identity(drive)
         self.base = GRAPH + "/drives/" + segment(drive)
         self.read = read
+        self.graph = graph
+        self.check = check
         self.cache = {}
+        self.pending = {}
 
-    def metadata(self, route: str) -> dict:
+    @classmethod
+    def runtime(cls, drive, graph, check=None):
+        return cls(drive,graph.metadata,graph=graph,check=check)
+
+    def metadata(self, route: str, *, read=None) -> dict:
+        if self.check:
+            self.check()
         try:
-            return self.read(self.base + route + "?$select=" + FIELDS)
+            return (read or self.read)(self.base + route + "?$select=" + FIELDS)
         except HTTPError as error:
             if error.code not in (400,403,404):
                 raise
             error.close()
             raise TrialError("SelectionReviewRequired") from None
+
+    def prime(self, keys) -> None:
+        """Bound independent GETs to one wave at a time. Resolve parents serially
+        from returned metadata so no client-supplied ancestor triggers a read."""
+        keys = list(dict.fromkeys(keys))
+        if len(keys)<4:
+            return
+        self.root()
+        keys = [identity(key) for key in keys if key not in self.cache and key not in self.pending]
+        if len(keys)<4:
+            return
+        # Delegated GETs already use separate openers. Worker threads each
+        # obtain a reusable fixed-origin connection for this validation pass.
+        with graph_metadata.readers(self.graph) as reader, ThreadPoolExecutor(max_workers=4) as pool:
+            fetch = self.read if self.graph is None else reader.metadata
+            def observe(key):
+                return self.metadata("/items/"+segment(key),read=fetch)
+            pending = {}
+            for offset in range(0,len(keys),4):
+                group = keys[offset:offset+4]
+                pending.update(zip(group,pool.map(observe,group)))
+        self.pending.update(pending)
 
     def root(self) -> dict:
         if not self.cache:
@@ -136,7 +171,7 @@ class Drive:
             if key in visiting or len(visiting)>256:
                 raise ValueError
             if key not in self.cache:
-                item = self.metadata("/items/" + segment(key))
+                item = self.pending.pop(key) if key in self.pending else self.metadata("/items/" + segment(key))
                 if item["id"] != key:
                     raise ValueError
                 parent = self.resolve(item["parentReference"]["id"], visiting | {key})
