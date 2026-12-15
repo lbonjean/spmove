@@ -14,7 +14,8 @@ from azure.data.tables import TableClient, UpdateMode
 import failure_index
 import job_control
 import job_index
-from library_job import read_progress
+from job_summary import relative_path as _path
+from library_job import LibraryJob, read_progress
 
 
 TABLE = "SpmoveFileLog"
@@ -38,15 +39,6 @@ def client(credential):
     account = os.environ["AzureWebJobsStorage__accountName"]
     return TableClient(f"https://{account}.table.core.windows.net", TABLE, credential=credential,
                        retry_total=1, connection_timeout=4, read_timeout=8, logging_enable=False)
-
-
-def _path(value):
-    # The only free text exposed is a relative library path. No provider text,
-    # download locations, caller-supplied links or control characters.
-    if (isinstance(value, str) and 0 < len(value) <= 2048 and not any(c in value for c in "\\?:")
-            and all(c.isprintable() for c in value) and all(p not in ("", ".", "..") for p in value.split("/"))):
-        return value
-    return ""
 
 
 def _bytes(value):
@@ -93,6 +85,57 @@ def _stamp(item):
 def _load(blobs, key):
     raw = blobs.get_blob_client("jobs", key).download_blob().readall()
     return json.loads(raw)
+
+
+def _caught_up(cursor, outcomes, summary):
+    """The parent can report package counts before it merges the corresponding rows."""
+    if not cursor or "failed" not in cursor:
+        return True
+    for name in ("failed", "conflicted", "reported"):
+        expected = int(summary.get(name) or 0) - cursor.get(name, 0)
+        if expected > 0:
+            actual = sum(bool(o.get("observation")) if name == "reported" else o.get("outcome") == name
+                         for o in outcomes.values())
+            if actual < expected:
+                return False
+    return True
+
+
+def _current(blobs, state, progress, item):
+    """Read the bounded active window only when the job reports an outstanding issue.
+
+    A paused or stopped job can retain finished members in its package journals
+    indefinitely. Use the same assignment checks as settlement, without taking
+    a lease, creating a record, contacting SharePoint or sending notifications.
+    """
+    from job_stop import current_assignment
+    from pipeline_buffer import MAX_PACKAGES
+    import pipeline_store
+    from pipeline_worker import bound
+
+    outcomes = dict(progress.get("outcomes", {}))
+    cursor = progress.get("sync")
+    if _caught_up(cursor, outcomes, item):
+        return outcomes, True
+    groups = progress.get("pipeline", [])
+    if not groups or len(groups) > MAX_PACKAGES:
+        return outcomes, False
+    parent = LibraryJob(dict(state, versionmode=cursor["mode"]), blobs, None)
+    for group in groups:
+        key = group["child"]
+        try:
+            data = pipeline_store.read(pipeline_store.record(blobs, parent.job, key))
+        except ResourceNotFoundError:
+            continue
+        if data.get("step") == "fallback":
+            continue
+        if (not bound(parent, data, key) or not current_assignment(parent, data, progress)
+                or set(outcomes).intersection(group["ids"])):
+            raise ValueError("Invalid log assignment")
+        outcomes.update(data["local"]["outcomes"])
+        if _caught_up(cursor, outcomes, item):
+            return outcomes, True
+    return outcomes, False
 
 
 def _outcomes(blobs, job, progress, start):
@@ -151,8 +194,11 @@ def project(blobs, table, scope, item):
         return
     end = progress.get("sync", {}).get("page", progress.get("copy", {}).get("documents", 0))
     changes, active = {}, {}
+    caught_up = True
     previous = memo["active"]
     for position, rows, outcomes in _outcomes(blobs, key, progress, memo["next"]):
+        if position is None and progress.get("sync"):
+            outcomes, caught_up = _current(blobs, state, progress, item)
         for row in rows:
             outcome = outcomes.get(row["id"], {})
             record = entry(key, row, outcome)
@@ -174,7 +220,7 @@ def project(blobs, table, scope, item):
     complete = memo["next"] >= end
     memo["active"] = active if complete else previous | active
     marker.upload_blob(json.dumps(memo, separators=(",", ":")).encode(),
-                       metadata={"stamp":stamp if complete else "pending"}, **options)
+                       metadata={"stamp":stamp if complete and caught_up else "pending"}, **options)
 
 
 def synchronize(blobs, credential):

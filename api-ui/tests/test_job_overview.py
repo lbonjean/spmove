@@ -99,14 +99,14 @@ class OverviewTests(unittest.TestCase):
                               sourceitem="private", versionmode="history", failed="3", writtenbytes="190",
                               foldercount="private", operation="private url", diagnostics="not-json",
                               selection="private rules", authormapjob="private", destdrive="private")
-        single = self.store.add(self.other, phase="requested", file="personal.docx")
+        single = self.store.add(self.other, phase="requested", file="Map%20een%2Fpersonal.docx")
         single.metadata.pop("kind")
         single.metadata.pop("sourcename")
         self.index()
         self.assertEqual(self.listing(self.c)["jobs"], [])
         self.assertEqual(self.listing(self.a)["filters"], {})
         self.assertNotIn("Other", str(self.listing(self.a)))
-        self.assertEqual(self.listing(self.b)["jobs"][0]["file"], "personal.docx")
+        self.assertEqual(self.listing(self.b)["jobs"][0]["file"], "Map een/personal.docx")
         result = self.listing(self.c, "all-jobs", submitter=self.other, status="failed", source="Two", destination="Other")
         self.assertEqual(result["total"], 1)
         self.assertEqual(result["jobs"][0]["job"], item.metadata["job"])
@@ -116,7 +116,7 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(all_jobs["jobs"][0]["sourcename"], "Onbekend")
         self.assertEqual(all_jobs["jobs"][0]["kind"], "document")
         self.assertEqual(len(result["filters"]["submitter"]), 2)
-        self.assertEqual(all_jobs["jobs"][0]["file"], "personal.docx")
+        self.assertEqual(all_jobs["jobs"][0]["file"], "Map een/personal.docx")
         self.assertEqual(result["jobs"][0]["error"], "Other")
         for text in ("private", "sourcedrive", "operation", "continue", "selection"):
             self.assertNotIn(text, json.dumps(all_jobs))

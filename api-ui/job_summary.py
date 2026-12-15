@@ -127,6 +127,15 @@ COUNTS = (
 )
 
 
+def relative_path(value):
+    # The only free text exposed is a relative library path. No provider text,
+    # download locations, caller-supplied links or control characters.
+    if (isinstance(value, str) and 0 < len(value) <= 2048 and not any(c in value for c in "\\?:")
+            and all(c.isprintable() for c in value) and all(p not in ("", ".", "..") for p in value.split("/"))):
+        return value
+    return ""
+
+
 def _label(value, fallback=UNKNOWN):
     if (isinstance(value, str) and value.strip() and len(value) <= 320
             and all(c.isprintable() and c not in "/\\" for c in value)):
@@ -195,7 +204,7 @@ def overview(item):
     if item.get("fileLog") is True and result["kind"] == "library":
         result["fileLog"] = True
     if result["kind"] == "document" and item.get("file"):
-        result["file"] = _label(item["file"])
+        result["file"] = relative_path(item["file"]) or UNKNOWN
     # These are typed fields produced by _personal. Keep session, identity
     # credentials and all owner-only action capabilities out of this view.
     for key in ("transfer", "servicehour", "importwait", "verification", "packageissue", "reportedcauses"):

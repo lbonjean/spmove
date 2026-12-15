@@ -5,7 +5,7 @@ from hashlib import sha256
 import json
 from unittest import TestCase
 from unittest.mock import Mock, patch
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 from azure.core.exceptions import ServiceRequestError
 from azure.data.tables import UpdateMode
@@ -185,6 +185,55 @@ class LogTests(TestCase):
         self.tick()
         self.assertEqual(self.table.deliveries,[1,1])
         self.assertEqual(len(self.table.items),2)
+
+    def test_late_package_result_is_published_without_mutating_the_parent_or_the_queue(self):
+        import pipeline_store
+        self.parent.metadata.update(phase="stopped", failed="1", reported="0", conflicted="0",
+                                    sync="current", versionmode="current", site="https://target.sharepoint.com/sites/test")
+        self.index()
+        row = dict(self.row("one"), workid="source-rev", etag="rev")
+        package = str(uuid5(UUID(self.job), "package/" + row["workid"]))
+        member = str(uuid5(UUID(self.job), row["workid"]))
+        group = dict(child=package, ids=["one"])
+        self.progress_rows({}, sync=dict(mode="current",page=0,failed=0,conflicted=0),
+                           pipeline=[group],batch=dict(documents=[row]))
+        blob = pipeline_store.record(self.store,self.job,package)
+        self.tick()
+        self.assertIsNone(blob.data)
+        self.assertEqual(self.marker.metadata["stamp"], "pending")
+        self.assertEqual(self.table.deliveries, [])
+        state = dict(self.parent.metadata, job=member, parent=self.job, sourceitem="one",
+                     sourceetag="rev", package=package)
+        outcome = dict(child=member, outcome="failed", reason="HTTP403", **{"import":state})
+        record = dict(key=package,parent=self.job,step="done",
+                      local=dict(batch=dict(documents=[row]),package=group,outcomes={"one":outcome}))
+        with patch.dict(state, submitter=str(uuid4())):
+            blob.upload_blob(pipeline_store.encoded(record), overwrite=True)
+            with self.assertLogs(level="WARNING"):
+                self.tick()
+            self.assertEqual(self.table.deliveries, [])
+        blob.upload_blob(pipeline_store.encoded(record), overwrite=True)
+        before = blob.data, self.progress.data, deepcopy(self.parent.metadata)
+        with patch("pipeline_store.send", side_effect=AssertionError), patch("pipeline_store.locked", side_effect=AssertionError):
+            self.tick()
+            self.tick()
+        self.assertEqual((blob.data,self.progress.data,self.parent.metadata),before)
+        self.assertEqual(self.table.deliveries, [1])
+        self.assertFalse(self.read()[1]["pending"])
+        self.assertEqual(self.read()[1]["rows"][0]["path"],row["path"])
+
+    def test_summary_before_checkpoint_is_revisited_without_another_issue_or_phase_change(self):
+        self.parent.metadata.update(failed="1", reported="0", conflicted="0")
+        self.index()
+        batch = dict(documents=[self.row("a")])
+        sync = dict(page=0, failed=0, conflicted=0)
+        self.progress_rows({}, sync=sync, batch=batch)
+        self.tick()
+        self.assertTrue(self.read()[1]["pending"])
+        self.progress_rows({"a":dict(outcome="failed",reason="HTTP403")}, sync=sync,batch=batch)
+        self.tick()
+        self.assertFalse(self.read()[1]["pending"])
+        self.assertEqual(self.table.deliveries,[1])
 
     def test_preview_copy_reads_its_own_archived_pages_and_open_row(self):
         self.blob("library-inventory.json",dict(documents=3,pageSize=2))

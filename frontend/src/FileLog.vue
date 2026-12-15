@@ -35,6 +35,16 @@ const reasons:Record<string,string>={
   SourceChangedSincePreview:'De bron is gewijzigd', ExistingDestinationUnverified:'Bestaand bestand beschermd',
   DestinationChangedBeforePublish:'Het doel is gewijzigd', DestinationFolderConflict:'De doelmap wijkt af',
   DispatchUnconfirmed:'Indiening niet bevestigd', ImportStatusUnavailable:'Importstatus onbekend',
+  HTTP400:'Ongeldig verzoek', HTTP401:'Aanmelding vereist', HTTP403:'Toegang geweigerd',
+  HTTP404:'Bestand niet gevonden', HTTP409:'De bewerking geeft een conflict',
+  HTTP412:'Het bestand is intussen gewijzigd', HTTP423:'Het bestand is vergrendeld',
+  HTTP429:'De dienst beperkt het aantal aanvragen', HTTP503:'De dienst is tijdelijk niet beschikbaar',
+  SourceMalwareFlag:'De bron meldt mogelijke schadelijke inhoud',
+  SourcePendingOperations:'Het bronbestand wordt nog verwerkt',
+  StagedIdentityMismatch:'De tijdelijke kopie komt niet overeen met de opdracht',
+  VerifiedStagingChanged:'De tijdelijke kopie is intussen gewijzigd',
+  PublishedIdentityMismatch:'Het doelbestand komt niet overeen met de opdracht',
+  PublishedVerificationMismatch:'De controle op de bestemming is mislukt',
   SourceItemForbidden:'Geen toegang tot het bronbestand', Other:'Geen verdere details beschikbaar',
 }
 const numbers=new Intl.NumberFormat('nl-BE')
