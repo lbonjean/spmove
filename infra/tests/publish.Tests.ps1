@@ -17,7 +17,14 @@ Describe 'Instance-bound publishing' {
         $deploymentPath = Join-Path $root 'infra/instances/test/deployment.json'
         $params = @{FunctionName=$instance.functionName; ResourceGroup='example-rg'; Instance='test'}
 
+        function Assert-PublishEnvironment {
+            param([switch]$Website)
+            if ($env:SPMOVE_SOURCE_CLIENT_SECRET -or $env:SPMOVE_TEST_CLIENT_SECRET) { throw 'Application input exposed to publication tool' }
+            if (!$Website -and $env:SWA_CLI_DEPLOYMENT_TOKEN) { throw 'Unexpected publication credential' }
+        }
+
         function az {
+            Assert-PublishEnvironment
             $command = $args -join ' '
             if ($command -like 'account show --only-show-errors*') { return $fixture.active | ConvertTo-Json }
             if ($command -notlike "*--subscription $($instance.subscriptionId)*") { throw 'Unexpected subscription' }
@@ -37,10 +44,11 @@ Describe 'Instance-bound publishing' {
                 default { throw 'Unexpected Azure command' }
             }
         }
-        function func { $fixture.published = $args -join ' ' }
-        function uv { if ($args[0] -ne 'pip') { throw 'Unexpected dependency command' } }
+        function func { Assert-PublishEnvironment; $fixture.published = $args -join ' ' }
+        function uv { Assert-PublishEnvironment; if ($args[0] -ne 'pip') { throw 'Unexpected dependency command' } }
         function npm {
-            if ($env:SWA_CLI_DEPLOYMENT_TOKEN) { throw 'Publication token exposed to frontend build' }
+            Assert-PublishEnvironment
+            if ($args[0] -eq 'ci' -and '--ignore-scripts' -notin $args) { throw 'Dependency install scripts enabled' }
             if ($args[0] -notin 'ci','run') { throw 'Unexpected frontend command' }
             if ($args[0] -eq 'run') {
                 Copy-Item -Path './public/*' -Destination './dist' -Force
@@ -48,6 +56,7 @@ Describe 'Instance-bound publishing' {
             }
         }
         function swa {
+            Assert-PublishEnvironment -Website
             if (!$env:SWA_CLI_DEPLOYMENT_TOKEN) { throw 'Missing publication credential' }
             if ($fixture.failPublish) { throw 'Synthetic publication failure.' }
             $fixture.published = $args -join ' '
@@ -165,6 +174,35 @@ Describe 'Instance-bound publishing' {
             $fixture.lookups | Should -Be 2
             $env:SWA_CLI_DEPLOYMENT_TOKEN | Should -BeNullOrEmpty
         } finally { $env:SWA_CLI_DEPLOYMENT_TOKEN = $prior }
+    }
+
+    It 'isolates setup secrets for both components and restores them after failed publication' {
+        $sourceBefore = $env:SPMOVE_SOURCE_CLIENT_SECRET
+        $testBefore = $env:SPMOVE_TEST_CLIENT_SECRET
+        $tokenBefore = $env:SWA_CLI_DEPLOYMENT_TOKEN
+        try {
+            $sourceValue = [guid]::NewGuid().ToString()
+            $testValue = [guid]::NewGuid().ToString()
+            $tokenValue = [guid]::NewGuid().ToString()
+            $env:SPMOVE_SOURCE_CLIENT_SECRET = $sourceValue
+            $env:SPMOVE_TEST_CLIENT_SECRET = $testValue
+            $env:SWA_CLI_DEPLOYMENT_TOKEN = $tokenValue
+            foreach ($target in 'Worker', 'Frontend') {
+                & $scriptPath @params -Component $target -SubscriptionId $instance.subscriptionId
+                $env:SPMOVE_SOURCE_CLIENT_SECRET -ceq $sourceValue | Should -BeTrue
+                $env:SPMOVE_TEST_CLIENT_SECRET -ceq $testValue | Should -BeTrue
+                $env:SWA_CLI_DEPLOYMENT_TOKEN -ceq $tokenValue | Should -BeTrue
+            }
+            $fixture.failPublish = $true
+            { & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId } | Should -Throw '*Synthetic publication failure*'
+            $env:SPMOVE_SOURCE_CLIENT_SECRET -ceq $sourceValue | Should -BeTrue
+            $env:SPMOVE_TEST_CLIENT_SECRET -ceq $testValue | Should -BeTrue
+            $env:SWA_CLI_DEPLOYMENT_TOKEN -ceq $tokenValue | Should -BeTrue
+        } finally {
+            $env:SPMOVE_SOURCE_CLIENT_SECRET = $sourceBefore
+            $env:SPMOVE_TEST_CLIENT_SECRET = $testBefore
+            $env:SWA_CLI_DEPLOYMENT_TOKEN = $tokenBefore
+        }
     }
 
     It 'hides any prior publication token during builds and restores it on success and failure' {
