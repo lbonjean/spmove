@@ -5,6 +5,7 @@ from threading import Lock, local
 from time import monotonic
 from urllib.error import HTTPError
 
+from import_metadata import expansion_ready
 from library_inventory import compatible
 import replacement
 from source_inventory import GRAPH, segment, transfer_opener
@@ -86,6 +87,72 @@ def confirm_source(job,source,rows,parent,pool,deadline):
     return verified
 
 
+def overlap_ready(job,probe):
+    """Only independent tenants with three proven destination controls may overlap reads."""
+    origin=job.state.get("sourcetenant")
+    target=job.state.get("desttenant")
+    return bool(isinstance(origin,str) and origin and isinstance(target,str) and target
+                and origin.casefold()!=target.casefold() and probe and expansion_ready(probe))
+
+
+def overlap_prefix(job,source,rows,check_target,pool,deadline,probe):
+    """Keep up to three final source GETs in flight during just the next target wave."""
+    pressure=source.pressure
+    accepted=[]
+
+    def confirm(row):
+        try:
+            return source_matches(job,source,row)
+        except HTTPError as error:
+            if error.code not in (400,403,404):
+                raise
+            error.close()
+            return False
+        except TrialError as error:
+            if error.code not in ("HTTP400","HTTP403","HTTP404","DestinationParentMismatch"):
+                raise
+            return False
+
+    def consume(tasks):
+        # Drain the entire wave before accepting anything. A 429 on a later
+        # identity takes precedence over an earlier ordinary mismatch.
+        results=[(key,task.result()) for key,task in tasks]
+        pressure.check()
+        for key,ok in results:
+            if not ok:
+                return False
+            accepted.append(key)
+        return True
+
+    pending=[]
+    with ThreadPoolExecutor(max_workers=3) as reads:
+        for offset in range(0,len(rows),3):
+            if pressure.low or pressure.status or monotonic()>=deadline:
+                break
+            job.guard()
+            wave=rows[offset:offset+3]
+            verified=list(pool.map(check_target,wave))
+            if not consume(pending):
+                return accepted,False
+            pending=[]
+            if pressure.low or monotonic()>=deadline:
+                break
+            job.guard()
+            for row,ok in zip(wave,verified,strict=True):
+                if not ok:
+                    break
+                pending.append((row["id"],reads.submit(confirm,row)))
+            if not all(verified):
+                break
+            if not expansion_ready(probe):
+                # The combined read fell back to the full proof. Drain this
+                # wave and return the next untouched row to the ordinary path.
+                complete=consume(pending)
+                return accepted,complete
+        consume(pending)
+    return accepted,False
+
+
 def skip_prefix(job, progress, rows, settings, source, deadline):
     """Only the leased owner records skips. Never parallelize a replacement or import."""
     pressure = getattr(getattr(job, "guard", None), "pressure", None)
@@ -106,7 +173,7 @@ def skip_prefix(job, progress, rows, settings, source, deadline):
     probe=(Lock(),{}) if len(group)>=9 else None
     source_parent=common_parent(group)
 
-    def unchanged(row):
+    def unchanged(row,*,target_only=False):
         if not hasattr(thread, "reader"):
             reader = thread.reader = copy(job)
             reader.state = dict(job.state)
@@ -124,7 +191,7 @@ def skip_prefix(job, progress, rows, settings, source, deadline):
                 return False
             replacement.classify(reader, row, existing, outcome, skip_probe=probe)
             return (outcome.get("outcome") == "skipped" and not outcome.get("previous")
-                    and (bool(source_parent) or source_matches(reader, source, row)))
+                    and (target_only or bool(source_parent) or source_matches(reader, source, row)))
         except HTTPError as error:
             if error.code not in (400, 403, 404):
                 raise
@@ -137,8 +204,16 @@ def skip_prefix(job, progress, rows, settings, source, deadline):
 
     accepted = []
     with ThreadPoolExecutor(max_workers=3) as pool:
-        for offset in range(0, len(group), 3):
+        while len(accepted)<len(group):
+            offset=len(accepted)
             if pressure.low or pressure.status or monotonic() >= deadline:
+                break
+            if not source_parent and offset>=3 and len(group)-offset>=6 and overlap_ready(job,probe):
+                confirmed,resume=overlap_prefix(job,source,group[offset:],lambda row:unchanged(row,target_only=True),
+                                                pool,deadline,probe)
+                accepted.extend(confirmed)
+                if resume:
+                    continue
                 break
             job.guard()
             wave = group[offset:offset+3]

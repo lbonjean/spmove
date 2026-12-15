@@ -158,6 +158,98 @@ class HistoryReadTests(TestCase):
         self.assertTrue(self.check())
         self.assertEqual(versions.call_count,6)
 
+    def test_only_the_next_three_target_checks_overlap_final_source_observations(self):
+        complete=set()
+        lock=Lock()
+        target_keys={row["path"]:row["id"] for row in self.rows}
+        barrier=Barrier(6,timeout=4)
+        calls=Counter()
+        def verify(path,item):
+            with lock:
+                complete.add(target_keys[path])
+            return item
+        self.trusted_prefix(verify)
+        source=self.read.side_effect
+        target=self.job.optional_item.side_effect
+        def observe(src,url):
+            key=url.split("/items/")[1].split("?")[0]
+            with lock:
+                self.assertIn(key,complete)
+                calls[key]+=1
+            if key in ("3","4","5"):
+                barrier.wait()
+            return source(src,url)
+        def destination(path,*,expand_versions=False):
+            if not expand_versions and target_keys[path] in ("6","7","8"):
+                barrier.wait()
+            return target(path,expand_versions=expand_versions)
+        self.read.side_effect=observe
+        self.job.optional_item.side_effect=destination
+        with patch("replacement.park",side_effect=AssertionError),patch.object(Trial,"submit",side_effect=AssertionError):
+            self.assertTrue(self.check())
+        self.assertEqual(calls,Counter(row["id"] for row in self.rows))
+        self.assertEqual(list(self.progress["outcomes"]),[r["id"] for r in self.rows])
+        self.assertEqual(self.job.optional_item.call_count,68)
+        self.job.request.assert_not_called()
+
+    def test_changed_source_discards_the_lookahead_and_stops_before_later_rows(self):
+        self.trusted_prefix()
+        original=self.read.side_effect
+        for error in (None,HTTPError("private",404,"gone",{},None),TrialError("HTTP403")):
+            def confirm(src,url):
+                if "/4?" in url:
+                    if error:
+                        raise error
+                    return dict(id="4",eTag="new")
+                return original(src,url)
+            self.read.side_effect=confirm
+            self.progress["outcomes"].clear()
+            self.job.optional_item.reset_mock()
+            self.assertTrue(self.check())
+            self.assertEqual(list(self.progress["outcomes"]),["0","1","2","3"])
+            self.assertLessEqual(self.job.optional_item.call_count,18)
+            self.assertNotIn("pipeline",self.progress)
+        self.job.request.assert_not_called()
+
+    def test_error_on_last_source_reader_overrides_an_ordinary_mismatch_in_the_same_wave(self):
+        self.trusted_prefix()
+        source=self.read.side_effect
+        def changed(src,url):
+            if "/3?" in url:
+                return dict(id="3",eTag="changed")
+            if "/5?" in url:
+                raise HTTPError("private",429,"wait",{},None)
+            return source(src,url)
+        self.read.side_effect=changed
+        with self.assertRaises(HTTPError) as err:
+            self.check()
+        self.assertEqual(err.exception.code,429)
+        self.assertFalse(self.progress["outcomes"])
+        self.assertNotIn("historyExpansion",self.progress["sync"])
+
+    def test_pressure_on_final_check_drains_its_three_readers_without_approving_the_next_wave(self):
+        self.trusted_prefix()
+        source=self.read.side_effect
+        def low(src,url):
+            if "/3?" in url:
+                self.pressure.low=True
+            return source(src,url)
+        self.read.side_effect=low
+        self.assertTrue(self.check())
+        self.assertEqual(list(self.progress["outcomes"]),[str(i) for i in range(6)])
+        self.assertEqual(self.read.call_count,6)
+        self.assertLessEqual(self.job.optional_item.call_count,18)
+
+    def test_only_distinct_tenants_and_fresh_matching_controls_enable_read_overlap(self):
+        from history_checks import overlap_ready
+        good=(Lock(),dict(requests=3,match=3))
+        self.assertTrue(overlap_ready(self.job,good))
+        for change in (dict(desttenant="SOURCE"),dict(desttenant=None),dict(sourcetenant="")):
+            with patch.dict(self.job.state,change):
+                self.assertFalse(overlap_ready(self.job,good))
+        for counts in (dict(requests=2,match=2),dict(requests=3,match=3,fallback=1)):
+            self.assertFalse(overlap_ready(self.job,(Lock(),counts)))
+
     def baseline_calls(self):
         counts=Counter()
         lock=Lock()
