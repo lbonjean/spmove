@@ -1,4 +1,5 @@
-"""Retain completed mail bodies privately across a shared pause."""
+"""Retain completed mail bodies privately across a quota pause."""
+from time import time
 from uuid import UUID
 
 from azure.core import MatchConditions
@@ -57,7 +58,7 @@ def blob(package):
     return package.blobs.get_blob_client("content",str(UUID(package.job))+"/paused-mail.dat")
 
 
-def retain(package,scanned,allowed,*,require_all=False):
+def retain(package,scanned,allowed,*,require_all=False,expected=None):
     work=package.progress["package"]
     if work.get("pausedMail") or work.get("pausedMailWrite"):
         return
@@ -72,7 +73,8 @@ def retain(package,scanned,allowed,*,require_all=False):
         if isinstance(data,bytes) and data and len(data)==allowed.get(url):
             positions.append(i)
             chunks.append(data)
-    if require_all and len(positions)!=len(package.members):
+    if ((require_all and len(positions)!=len(package.members))
+            or (expected is not None and positions!=expected)):
         return
     selected=selection(package,scanned,allowed,positions)
     if not selected:
@@ -88,6 +90,44 @@ def retain(package,scanned,allowed,*,require_all=False):
     if response.get("etag"):
         work["pausedMail"]=dict(positions=positions,etag=response["etag"],binding=binding,size=size)
         work["pausedMailWrite"]=len(positions)
+
+
+def defer_group(package,scanned,allowed,results,hints,projected):
+    """Keep a single dense group together when a soft pause would split its listing."""
+    from dispatch_check import MIN_PER_PAGE, PAGE_SIZE, large_mail
+    from import_clock import mail_group
+    work=package.progress["package"]
+    pressure=getattr(package.guard,"pressure",None)
+    if (not pressure or not getattr(pressure,"downloading",False) or pressure.status
+            or getattr(pressure,"advisory_until",0)<=time() or package.job_owner.state.get("limit")
+            or any(work.get(k) for k in ("downloaded","pausedMailWrite","pausedMail","pausedReads"))
+            or not mail_group(package.progress) or len(hints)<len(package.members)-1
+            or len(results)!=len(package.members) or len(projected)!=len(hints)-3):
+        return False
+    keys=list(hints)
+    pilots={keys[0],keys[len(keys)//2],keys[-1]}
+    if (projected.keys()!=hints.keys()-pilots or not hints.keys()<=scanned.keys()
+            or any(not large_mail(scanned[k]) for k in keys)
+            or len({scanned[k].get("deltaparent") for k in keys})!=1):
+        return False
+    # All buffered bodies must be complete, including the three independent
+    # observations. A separately staged ordinary sibling keeps its own proof.
+    received=[]
+    for i,(key,result) in enumerate(zip(work["ids"],results,strict=True)):
+        if isinstance(result,dict) and key in hints and result.get("itemId")==key:
+            received.append(i)
+        elif result is not None and not (result=="staged" and key not in hints):
+            return False
+    remaining=len(keys)-len(received)
+    count=max(scanned[k]["parentcount"] for k in keys)
+    if (len(received)<8 or remaining<64 or count<=PAGE_SIZE*(remaining//MIN_PER_PAGE)
+            or not pilots.issubset(work["ids"][i] for i in received)):
+        return False
+    retain(package,scanned,allowed,expected=received)
+    if not work.get("pausedMail"):
+        return False
+    work["softMailPause"]=len(received)
+    return True
 
 
 def restore(package,scanned,allowed):

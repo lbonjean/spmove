@@ -282,6 +282,13 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** retain no tokens or signed locations, put no content in queue or control records and repeat version observations and the final source check before staging
 - **AND** reject invalid buffer evidence, preserve normal reads for remaining files and remove temporary data through ordinary package cleanup
 
+#### Scenario: A soft source advisory would split a dense mail observation
+- **WHEN** a current metadata-only download has three matching controls, at least eight complete messages in one large mail parent and at least 64 outstanding messages that would lose their grouped checks
+- **THEN** allow the same single conditional private buffer for the received messages before committing any of their inventories and keep the original quota deadline
+- **AND** keep any separately staged ordinary sibling outside that buffer, never include a failed or incomplete read, and fall back to ordinary progress on a failed private write
+- **AND** on resumption repeat the live initial observation, three independent version reads, post-download and pre-dispatch checks without reusing the first delivery's observations
+- **AND** never create a second buffer, repeat a completed publication or turn the advisory into a failed file
+
 #### Scenario: A source metadata refusal follows the last buffered mail download
 - **WHEN** a complete current-only mail assignment in metadata mode receives HTTP 503 on the grouped post-download source check before staging any member
 - **THEN** persist the unchanged shared delay first and permit the same bounded private buffer only if all assigned messages were fully received

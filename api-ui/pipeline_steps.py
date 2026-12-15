@@ -168,6 +168,12 @@ def download(package):
             results=list(pool.map(remaining,package.members))
             if listing:
                 listing.clear()
+            if (bind and projected and None in results and not interrupted
+                    and bind.defer_group(results,hints,projected)):
+                # No inventory for the deferred messages exists yet. The next
+                # delivery must repeat the pilots and observe live revisions.
+                work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v=="staged"}
+                return max(1,pressure.advisory_until-time())
             download_check.finish(package,metadata,results,pool,projected,hints=hints,
                                   received_before_refusal=bind.received_before_refusal if bind else None)
     if None in results or interrupted:
