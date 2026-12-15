@@ -78,8 +78,8 @@ Describe 'Bicep secret deployment inputs' {
                 if ($fixture.denyReadback) { $global:LASTEXITCODE=1;return $fixture.readbackError }
                 $secretUri=$Arguments[[array]::IndexOf($Arguments,'--id')+1]
                 if ($fixture.mismatch) { return ('mismatch' | ConvertTo-Json) }
-                $value=if ($secretUri.EndsWith('/source-client-secret')) { $fixture.source } else { $fixture.destination }
-                return ($value | ConvertTo-Json)
+                if (!$secretUri.EndsWith('/source-client-secret')) { throw 'Unexpected vault credential.' }
+                return ($fixture.source | ConvertTo-Json)
             }
             throw 'Unexpected CLI operation.'
         }
@@ -91,12 +91,11 @@ Describe 'Bicep secret deployment inputs' {
     It 'keeps normal deployments free of secret input and readback' {
         & $entry @parameters
         $fixture.captured.source | Should -BeNullOrEmpty
-        $fixture.captured.destination | Should -BeNullOrEmpty
         $fixture.captured.arguments | Should -Contain 'deploySecrets=false'
         $fixture.captured.arguments | Should -Contain 'deployRbac=false'
         $fixture.captured.arguments | Should -Contain 'warmTransfer=false'
         $fixture.captured.arguments | Should -Contain 'enableJobActions=false'
-        $fixture.captured.arguments | Should -Contain 'keepLegacyDestinationReference=false'
+        $fixture.captured.arguments -join ' ' | Should -Not -Match 'keepLegacyDestinationReference|destinationDelegatedClientSecret'
         $fixture.captured.client | Should -Be $destinationClient
         Should -Invoke Read-Host -Times 0 -Exactly
         Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
@@ -104,29 +103,16 @@ Describe 'Bicep secret deployment inputs' {
         $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeExactly $fixture.destination
     }
 
-    It 'allows the previous Worker reference during preparation without delivering or reading a vault credential' {
-        & $entry @parameters -KeepLegacyDestinationReference
-        (Get-Content -Raw -LiteralPath $record | ConvertFrom-Json).keepLegacyDestinationReference | Should -BeTrue
-        $fixture.captured.arguments | Should -Contain 'keepLegacyDestinationReference=true'
-        $fixture.captured.arguments | Should -Contain 'enableJobActions=false'
-        $fixture.captured.arguments | Should -Contain 'deploySecrets=false'
-        $fixture.captured.destination | Should -BeNullOrEmpty
-        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
-        Should -Invoke Read-Host -Times 0 -Exactly
-        & $entry @parameters
-        $fixture.captured.arguments | Should -Contain 'keepLegacyDestinationReference=false'
-        (Get-Content -Raw -LiteralPath $record | ConvertFrom-Json).keepLegacyDestinationReference | Should -BeNullOrEmpty
-    }
-
-    It 'rejects enabling job actions during legacy preparation before any Azure operation' {
-        { & $entry @parameters -KeepLegacyDestinationReference -EnableJobActions } | Should -Throw '*legacy Worker*'
-        Should -Invoke az -Times 0 -Exactly
+    It 'has no destination password fallback mode or destination secret parameter' {
+        (Get-Command $entry).Parameters.Keys | Should -Not -Contain 'KeepLegacyDestinationReference'
+        $script = Get-Content -Raw -LiteralPath $entry
+        $script | Should -Not -Match 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET|destination-delegated-client-secret|destinationDelegatedClientSecret'
     }
 
     It 'writes just the verified non-sensitive host and identity bindings and allows explicit job action opt-in' {
         & $entry @parameters -EnableJobActions
         $fixture.captured.arguments | Should -Contain 'enableJobActions=true'
-        $fixture.captured.arguments | Should -Contain 'keepLegacyDestinationReference=false'
+        $fixture.captured.arguments -join ' ' | Should -Not -Match 'keepLegacyDestinationReference|destinationDelegatedClientSecret'
         $saved = Get-Content -Raw -LiteralPath $record | ConvertFrom-Json -AsHashtable
         $saved.Count | Should -Be $fixture.actual.Count
         foreach ($key in $fixture.actual.Keys) { $saved[$key] | Should -BeExactly $fixture.actual[$key] }
@@ -186,25 +172,27 @@ Describe 'Bicep secret deployment inputs' {
         Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
     }
 
-    It 'preserves both supplied secrets literally and keeps values out of CLI arguments' {
+    It 'preserves the source secret literally and keeps all credentials out of CLI arguments' {
         & $entry @parameters -DeploySecrets
         $fixture.captured.source | Should -BeExactly $fixture.source
-        $fixture.captured.destination | Should -BeExactly $fixture.destination
         $fixture.captured.arguments | Should -Contain 'deploySecrets=true'
         $fixture.captured.arguments | Should -Not -Contain $fixture.source
         $fixture.captured.arguments | Should -Not -Contain $fixture.destination
         Should -Invoke Write-Host -Times 0 -Exactly
         Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' -and 'set' -in $Arguments } -Times 0 -Exactly
         Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' -and $Arguments -contains 'https://kv-spmove-fixture.vault.azure.net/secrets/source-client-secret' } -Times 1 -Exactly
-        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' -and $Arguments -contains 'https://kv-spmove-fixture.vault.azure.net/secrets/destination-delegated-client-secret' } -Times 1 -Exactly
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' -and $Arguments -contains 'https://kv-spmove-fixture.vault.azure.net/secrets/destination-delegated-client-secret' } -Times 0 -Exactly
         $env:SPMOVE_SOURCE_CLIENT_SECRET | Should -BeExactly $fixture.source
         $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeExactly $fixture.destination
     }
 
-    It 'rejects a missing destination input before any deployment' {
+    It 'deploys and verifies only the source secret without any destination input or prompt' {
         $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET=$null
-        { & $entry @parameters -DeploySecrets } | Should -Throw '*SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET*'
-        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'deployment' } -Times 0 -Exactly
+        & $entry @parameters -DeploySecrets
+        Should -Invoke Read-Host -Times 0 -Exactly
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'deployment' } -Times 1 -Exactly
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 1 -Exactly
+        Should -Invoke az -ParameterFilter { 'delete' -in $Arguments -or 'purge' -in $Arguments } -Times 0 -Exactly
         $env:SPMOVE_SOURCE_CLIENT_SECRET | Should -BeExactly $fixture.source
         $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeNullOrEmpty
     }
@@ -223,17 +211,17 @@ Describe 'Bicep secret deployment inputs' {
         $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeExactly $fixture.destination
     }
 
-    It 'reports mismatched readback for both secrets without failing a completed deployment' {
+    It 'reports mismatched readback for the source secret without failing a completed deployment' {
         $fixture.mismatch=$true
         & $entry @parameters -DeploySecrets
-        Should -Invoke Write-Host -ParameterFilter { $ForegroundColor -eq 'Red' -and $Object -like '*mismatched*Operator review required*' } -Times 2 -Exactly
+        Should -Invoke Write-Host -ParameterFilter { $ForegroundColor -eq 'Red' -and $Object -like '*mismatched*Operator review required*' } -Times 1 -Exactly
     }
 
-    It 'reports unavailable readback for both secrets without elevating permissions' {
+    It 'reports unavailable readback for the source secret without elevating permissions' {
         $fixture.denyReadback=$true
         & $entry @parameters -DeploySecrets
-        Should -Invoke Write-Host -ParameterFilter { $ForegroundColor -eq 'Red' -and $Object -like '*unverified*Operator review required*' } -Times 2 -Exactly
-        Should -Invoke Write-Host -ParameterFilter { $Object -like '*readback failed (Forbidden)*' } -Times 2 -Exactly
+        Should -Invoke Write-Host -ParameterFilter { $ForegroundColor -eq 'Red' -and $Object -like '*unverified*Operator review required*' } -Times 1 -Exactly
+        Should -Invoke Write-Host -ParameterFilter { $Object -like '*readback failed (Forbidden)*' } -Times 1 -Exactly
         Should -Invoke Write-Host -ParameterFilter { $Object -like '*Private diagnostic*' } -Times 0 -Exactly
     }
 
@@ -241,7 +229,7 @@ Describe 'Bicep secret deployment inputs' {
         $fixture.denyReadback=$true
         $fixture.readbackError='ERROR: (UnknownProviderCode) ' + $fixture.source
         & $entry @parameters -DeploySecrets
-        Should -Invoke Write-Host -ParameterFilter { $Object -like '*readback request failed*' } -Times 2 -Exactly
+        Should -Invoke Write-Host -ParameterFilter { $Object -like '*readback request failed*' } -Times 1 -Exactly
         Should -Invoke Write-Host -ParameterFilter { $Object.Contains($fixture.source) -or $Object.Contains('UnknownProviderCode') } -Times 0 -Exactly
     }
 }

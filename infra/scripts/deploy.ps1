@@ -7,7 +7,6 @@ param(
     [guid]$SubscriptionId,
     [switch]$DeployRbac,
     [switch]$DeploySecrets,
-    [switch]$KeepLegacyDestinationReference,
     [switch]$WarmTransfer,
     [switch]$EnableJobActions,
     [switch]$NoGhContext
@@ -15,9 +14,6 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'deployment-handoff.ps1')
 if (!$NoGhContext -and $env:GITHUB_ACTIONS -ne 'true') { throw 'For an operator session specify -NoGhContext.' }
-if ($KeepLegacyDestinationReference -and $EnableJobActions) {
-    throw 'Keep job actions disabled until the legacy Worker has drained and the federated deployment is verified.'
-}
 $accountJson = az account show --only-show-errors --output json
 if ($LASTEXITCODE) { throw 'An active destination Azure CLI session is required.' }
 $account = $accountJson | ConvertFrom-Json
@@ -51,11 +47,9 @@ $inputs = @{
     SPMOVE_DESTINATION_DELEGATED_CLIENT_ID=$source.destinationDelegatedClientId
     SPMOVE_SOURCE_SITE_ID=$source.sourceSiteId
     SPMOVE_SOURCE_CLIENT_SECRET=''
-    SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET=''
 }
 $secretInputs = [ordered]@{
     SPMOVE_SOURCE_CLIENT_SECRET='source-client-secret'
-    SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET='destination-delegated-client-secret'
 }
 $expected = @{}
 $original = @{}
@@ -78,11 +72,10 @@ try {
     $secrets = $DeploySecrets.IsPresent.ToString().ToLowerInvariant()
     $warm = $WarmTransfer.IsPresent.ToString().ToLowerInvariant()
     $actions = $EnableJobActions.IsPresent.ToString().ToLowerInvariant()
-    $legacy = $KeepLegacyDestinationReference.IsPresent.ToString().ToLowerInvariant()
     if ($WarmTransfer) {
         Write-Information -InformationAction Continue 'Four billed Flex instances will remain ready until the next deployment without -WarmTransfer.'
     }
-    $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "instance=$Instance" "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" "enableJobActions=$actions" "keepLegacyDestinationReference=$legacy" --query properties.outputs --only-show-errors --output json
+    $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "instance=$Instance" "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" "enableJobActions=$actions" --query properties.outputs --only-show-errors --output json
     if ($LASTEXITCODE) { throw 'Azure deployment failed.' }
     $outputs = $result | ConvertFrom-Json
     if ($outputs.destinationTenantId.value -ne $account.tenantId -or $outputs.subscriptionId.value -ne $account.id) {
@@ -98,7 +91,6 @@ try {
         swaIdentityResourceId=$outputs.swaIdentityResourceId.value
         staticSite=$outputs.staticSite.value; functionName=$outputs.functionName.value; storageAccount=$outputs.storageAccount.value
     }
-    if ($KeepLegacyDestinationReference) { $handoff.keepLegacyDestinationReference = $true }
     Assert-DestinationDeployment -Instance $Instance -Registration $source -Deployment $handoff
     foreach ($key in 'workerClientId','workerPrincipalId','swaClientId','swaPrincipalId','siteHostname') {
         if ($previous.$key -and $previous.$key -ne $handoff[$key]) {

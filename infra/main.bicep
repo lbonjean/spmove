@@ -10,8 +10,6 @@ param sourceSiteId string
 param storageOperatorIp string = ''
 param deployRbac bool = false
 param deploySecrets bool = false
-@description('Keep the legacy runtime reference during infrastructure preparation for a still-deployed password-based Worker.')
-param keepLegacyDestinationReference bool = false
 @description('Enable job actions only after all older consumers have drained and the instance is reconciled.')
 param enableJobActions bool = false
 @description('Keep one billed Flex instance ready on each queue from coordination through import. Disable after the transfer.')
@@ -21,8 +19,6 @@ param warmTransfer bool = false
 param workerUpdateStrategy string = 'Recreate'
 @secure()
 param sourceClientSecret string = ''
-@secure()
-param destinationDelegatedClientSecret string = ''
 
 var suffix = uniqueString(resourceGroup().id, instance)
 var resourceStem = 'spmove-${suffix}'
@@ -126,11 +122,6 @@ resource secret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (deploySecre
   parent: vault
   name: 'source-client-secret'
   properties: { value: sourceClientSecret }
-}
-resource destinationSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (deploySecrets) {
-  parent: vault
-  name: 'destination-delegated-client-secret'
-  properties: { value: destinationDelegatedClientSecret }
 }
 var services = ['blob', 'queue', 'table', 'vault']
 module endpoints 'modules/private-endpoint.bicep' = [for service in services: {
@@ -236,14 +227,11 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'DESTINATION_TENANT_ID', value: tenant().tenantId }
         { name: 'DESTINATION_DELEGATED_CLIENT_ID', value: destinationDelegatedClientId }
         { name: 'SOURCE_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/source-client-secret)' }
-        ...(keepLegacyDestinationReference ? [
-          { name: 'DESTINATION_DELEGATED_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/destination-delegated-client-secret)' }
-        ] : [])
       ]
     }
   }
-  // Secret references use versionless URI strings, so their creation dependency is explicit.
-  dependsOn: [monitoring, endpoints, containers, fileLog, assignments, secret, destinationSecret]
+  // The versionless source reference requires an explicit creation dependency.
+  dependsOn: [monitoring, endpoints, containers, fileLog, assignments, secret]
 }
 resource swa 'Microsoft.Web/staticSites@2024-04-01' = {
   name: 'swa-${resourceStem}'

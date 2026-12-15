@@ -86,14 +86,17 @@ function Set-DelegatedApplication {
     $handoffPath = Join-Path $InstancePath 'predeploy.json'
     $handoff = Get-Content -Raw -LiteralPath $handoffPath | ConvertFrom-Json -AsHashtable
     $source = $Side -eq 'Source'
-    $secretInputVariable = if ($source) { 'SPMOVE_SOURCE_CLIENT_SECRET' } else { 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET' }
-    $credentialDisplayName = if ($source) { "spmove-$($handoff.instance)-source" } else { "spmove-$($handoff.instance)-delegated" }
+    if ($CreateClientSecret -and (!$source -or $Phase -ne 'PreDeploy')) {
+        throw '-CreateClientSecret requires -Phase PreDeploy and -Side Source.'
+    }
+    $secretInputVariable = 'SPMOVE_SOURCE_CLIENT_SECRET'
+    $credentialDisplayName = "spmove-$($handoff.instance)-source"
     $clientId = [guid]$(if ($source) { $handoff.sourceClientId } else { $handoff.destinationDelegatedClientId })
     if ($clientId -eq [guid]::Empty) { throw 'The instance handoff lacks the selected delegated client ID.' }
     $objectField = if ($source) { 'sourceApplicationObjectId' } else { 'destinationDelegatedApplicationObjectId' }
     $appUri = "$graph/applications(appId='$clientId')"
-    $select = '?$select=id,appId,displayName,web,requiredResourceAccess,passwordCredentials'
-    if (!$source) { $select += ',appRoles,api' }
+    $select = '?$select=id,appId,displayName,web,requiredResourceAccess'
+    if ($source) { $select += ',passwordCredentials' } else { $select += ',appRoles,api' }
     $app = Invoke-MgGraphRequest -Method GET -Uri ($appUri + $select)
     if ($app.appId -ne "$clientId" -or !$app.id -or [guid]$app.id -eq [guid]::Empty -or
         $handoff[$objectField] -and $handoff[$objectField] -ne $app.id) { throw 'Unexpected application registration.' }
@@ -102,11 +105,9 @@ function Set-DelegatedApplication {
         $rolePlan = Get-DestinationAppRolePlan -Application $app -AddMissing:($Phase -eq 'PreDeploy')
     }
     if ($CreateClientSecret) {
-        if ($Phase -ne 'PreDeploy') { throw 'Explicit credential creation belongs to PreDeploy.' }
         if ([Environment]::GetEnvironmentVariable($secretInputVariable)) { throw "$secretInputVariable already contains an input. Use deploy.ps1 -DeploySecrets." }
         $existingCredentials = @($app.passwordCredentials | Where-Object { $_ })
-        if (!$source -and $existingCredentials.Count) { throw 'The destination app already has password credentials. Reuse an existing value or arrange an explicit rotation.' }
-        if ($source -and ($existingCredentials | Where-Object { $_.displayName -eq $credentialDisplayName })) {
+        if ($existingCredentials | Where-Object { $_.displayName -eq $credentialDisplayName }) {
             throw 'A source setup credential was already issued. Reuse its value or arrange an explicit rotation.'
         }
     }
@@ -248,7 +249,7 @@ function Set-DelegatedApplication {
         FederatedSubjects=$(if ($websiteCallback) { $trusts.subject })
         UserRoleIds=$(if (!$source) { $rolePlan.Ids })
         Permissions=($wanted | ForEach-Object { "$($_.type):$($_.name)" }) -join '; '
-        HasUnexpiredClientSecret=[bool]@($verified.passwordCredentials | Where-Object { [datetimeoffset]$_.endDateTime -gt [datetimeoffset]::UtcNow }).Count
+        HasUnexpiredClientSecret=$(if ($source) { [bool]@($verified.passwordCredentials | Where-Object { [datetimeoffset]$_.endDateTime -gt [datetimeoffset]::UtcNow }).Count })
         Consent='Managed separately by the tenant administrator'
         ClientSecretCreated=$CreateClientSecret.IsPresent
         SecretInputVariable=$(if ($CreateClientSecret) { $secretInputVariable } else { $null })

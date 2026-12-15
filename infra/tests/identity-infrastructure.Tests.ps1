@@ -34,7 +34,6 @@ Describe 'Compiled SWA and Function identity boundaries' {
         $settings.properties.DESTINATION_DELEGATED_CLIENT_ID | Should -BeExactly $outputs.delegatedClientId.value
         $settings.properties.OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID | Should -BeExactly $outputs.swaClientId.value
         $settings.properties.DESTINATION_DELEGATED_CLIENT_ID | Should -Not -Be $outputs.swaClientId.value
-        # A conditional spread in appSettings compiles to an ARM expression.
         $settings = $worker.properties.siteConfig.appSettings
         $expected = @{
             AZURE_CLIENT_ID=$outputs.workerClientId.value
@@ -43,20 +42,26 @@ Describe 'Compiled SWA and Function identity boundaries' {
             SPMOVE_JOB_ACTIONS="[string(parameters('enableJobActions'))]"
         }
         foreach ($key in $expected.Keys) {
-            $settings.Contains("'name', '$key', 'value', $($expected[$key].Trim('[]'))") | Should -BeTrue
+            $field = @($settings | Where-Object name -eq $key)
+            $field.Count | Should -Be 1
+            $field[0].value | Should -BeExactly $expected[$key]
         }
         $template.parameters.enableJobActions.defaultValue | Should -BeFalse
     }
 
-    It 'keeps the source reference and omits the destination reference unless preparing a legacy Worker' {
-        $template.parameters.keepLegacyDestinationReference.defaultValue | Should -BeFalse
+    It 'delivers only a source credential and never deploys a destination secret or fallback' {
+        $compiled = $template | ConvertTo-Json -Depth 100 -Compress
+        $compiled | Should -Not -Match 'destinationDelegatedClientSecret|keepLegacyDestinationReference|DESTINATION_DELEGATED_CLIENT_SECRET|destination-delegated-client-secret'
+        $parameters = Get-Content -Raw -LiteralPath "$PSScriptRoot/../instances/devtestspmove/main.bicepparam"
+        $parameters | Should -Not -Match 'destinationDelegatedClientSecret|DESTINATION_DELEGATED_CLIENT_SECRET'
         $settings = $worker.properties.siteConfig.appSettings
-        $parts = $settings.Split("if(parameters('keepLegacyDestinationReference'), ")
-        $parts.Count | Should -Be 2
-        $parts[0] | Should -Match "SOURCE_CLIENT_SECRET.*secrets/source-client-secret\)"
-        $parts[0] | Should -Not -Match 'DESTINATION_DELEGATED_CLIENT_SECRET|destination-delegated-client-secret'
-        $parts[1] | Should -Match "^createArray\(createObject\('name', 'DESTINATION_DELEGATED_CLIENT_SECRET'.*secrets/destination-delegated-client-secret\).*?, createArray\(\)\)+\]$"
-        $settings | Should -Not -Match "parameters\('deploySecrets'\)"
+        @($settings | Where-Object name -eq 'SOURCE_CLIENT_SECRET').Count | Should -Be 1
+        ($settings | Where-Object name -eq 'SOURCE_CLIENT_SECRET').value | Should -Match 'secrets/source-client-secret'
+        $credentials = @($template.resources | Where-Object type -eq 'Microsoft.KeyVault/vaults/secrets')
+        $credentials.Count | Should -Be 1
+        $credentials[0].name | Should -Match 'source-client-secret'
+        $credentials[0].properties.value | Should -BeExactly "[parameters('sourceClientSecret')]"
+        $template.parameters.sourceClientSecret.type | Should -BeExactly 'securestring'
     }
 
     It 'retains only the registration created by linking and rejects every anonymous backend route' {
