@@ -99,7 +99,9 @@ Both paths use management-plane access to the private policy container. Expect `
 
 ### Publish compatible consumers first
 
-Use the existing subscription and the reviewed deployment record. The Worker package includes the API, timer and queue consumers. Wait for old consumers to drain and confirm the parent index and private controls have been reconciled. Ambiguous historical ownership remains blocked for review.
+Use the existing subscription and the reviewed deployment record. The publishing script temporarily removes the Entra setup inputs and any previous website deployment token from the process environment. Dependency installation skips npm lifecycle scripts. Only the SWA deployment step receives its freshly requested token. The script restores the original environment when it exits, including on failure.
+
+The Worker package includes the API, timers and queue consumers. Wait for old consumers to drain and confirm the parent index and private controls have been reconciled. Ambiguous historical ownership remains blocked for review.
 
 ```powershell
 $d = Get-Content -Raw -LiteralPath ./infra/instances/devtestspmove/deployment.json | ConvertFrom-Json
