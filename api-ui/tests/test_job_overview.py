@@ -99,7 +99,8 @@ class OverviewTests(unittest.TestCase):
                               sourceitem="private", versionmode="history", failed="3", writtenbytes="190",
                               foldercount="private", operation="private url", diagnostics="not-json",
                               selection="private rules", authormapjob="private", destdrive="private")
-        single = self.store.add(self.other, phase="requested", file="Map%20een%2Fpersonal.docx")
+        single = self.store.add(self.other, phase="requested", file="Map%20een%2Fpersonal.docx",
+                                mapped="1.0,1.1,2.0", fallback="2.1")
         single.metadata.pop("kind")
         single.metadata.pop("sourcename")
         self.index()
@@ -117,11 +118,22 @@ class OverviewTests(unittest.TestCase):
         self.assertEqual(all_jobs["jobs"][0]["kind"], "document")
         self.assertEqual(len(result["filters"]["submitter"]), 2)
         self.assertEqual(all_jobs["jobs"][0]["file"], "Map een/personal.docx")
+        self.assertEqual(all_jobs["jobs"][0]["mapped"], "1.0,1.1,2.0")
+        self.assertEqual(all_jobs["jobs"][0]["fallback"], "2.1")
         self.assertEqual(result["jobs"][0]["error"], "Other")
         for text in ("private", "sourcedrive", "operation", "continue", "selection"):
             self.assertNotIn(text, json.dumps(all_jobs))
 
-    def test_same_cost_with_half_a_million_children_and_paged_personal_index(self):
+    def test_admin_document_only_contains_valid_version_labels(self):
+        single = self.store.add(self.other, phase="requested", file="doc.docx",
+                                mapped="1.0,private", fallback="2.1\n")
+        single.metadata.pop("kind")
+        self.index()
+        document = self.listing(self.c, "all-jobs")["jobs"][0]
+        self.assertNotIn("mapped", document)
+        self.assertNotIn("fallback", document)
+
+    def test_same_cost_with_half_a_million_children_in_both_indexes(self):
         for i in range(120):
             self.store.add(created=str(i), writtenbytes=str(i))
         self.store.add(self.other)
@@ -136,6 +148,12 @@ class OverviewTests(unittest.TestCase):
             self.assertEqual(len(result["jobs"]), 25)
             self.assertEqual(self.store.cost, dict(page=2, read=3, parent=1))
             self.assertTrue(self.store.folders[-1].endswith("/" + OWNER + "/"))
+            self.store.cost.clear()
+            with patch.object(self.store, "list_containers", side_effect=AssertionError(count)):
+                all_jobs = self.listing(self.c, "all-jobs")
+            self.assertEqual(all_jobs["total"], 121)
+            self.assertEqual(len(all_jobs["jobs"]), 25)
+            self.assertEqual(self.store.cost, dict(page=2, read=3, parent=1))
 
     def test_signed_pages_cannot_transfer_between_users_views_filters_or_changed_order(self):
         for _ in range(29):

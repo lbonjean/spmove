@@ -1,6 +1,7 @@
 """Bounded summaries of user-submitted parents for the private jobs index."""
 from datetime import datetime
 import json
+import re
 from time import time
 from urllib.parse import unquote
 from uuid import UUID
@@ -123,8 +124,21 @@ COUNTS = (
     "submitted", "uploading", "downloadactive", "awaitingverification", "unconfirmed",
     "withheldfiles", "withheldslots", "revisions", "differences", "remaining", "reported", "metadatabytes",
     "previouslyclosed", "downloaddepth", "downloadempty", "downloadsample", "downloadfiles", "downloadready",
-    "packaging", "importidle", "limit", "currentbytes", "mapped", "fallback",
+    "packaging", "importidle", "limit", "currentbytes",
 )
+
+
+def file_log_stamp(item):
+    """Only issue counts and settlement can require another table projection."""
+    numbers = []
+    for key in ("failed", "conflicted", "reported", "previouslyclosed"):
+        value = str(item.get(key) or 0)
+        if not re.fullmatch(r"[0-9]{1,20}", value):
+            return ""
+        numbers.append(int(value))
+    if not any(numbers[:3]) and item.get("phase") not in ("review", "indeterminate"):
+        return ""
+    return "-".join(map(str, [*numbers, item["phase"]]))
 
 
 def relative_path(value):
@@ -203,8 +217,15 @@ def overview(item):
         result["remaining"] = "unknown"
     if item.get("fileLog") is True and result["kind"] == "library":
         result["fileLog"] = True
-    if result["kind"] == "document" and item.get("file"):
-        result["file"] = relative_path(item["file"]) or UNKNOWN
+    if result["kind"] == "document":
+        if item.get("file"):
+            result["file"] = relative_path(item["file"]) or UNKNOWN
+        # A document records author mapping as version labels, not a count.
+        for key in ("mapped", "fallback"):
+            labels = item.get(key)
+            if (isinstance(labels, str) and len(labels) <= 8192
+                    and re.fullmatch(r"[0-9]{1,10}\.[0-9]{1,10}(?:,[0-9]{1,10}\.[0-9]{1,10})*", labels)):
+                result[key] = labels
     # These are typed fields produced by _personal. Keep session, identity
     # credentials and all owner-only action capabilities out of this view.
     for key in ("transfer", "servicehour", "importwait", "verification", "packageissue", "reportedcauses"):
