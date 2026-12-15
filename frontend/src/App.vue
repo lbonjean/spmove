@@ -95,7 +95,27 @@ const syncLabels: Record<string,string>={
 }
 const copyTypes=[...Object.entries(syncLabels).map(([value,label])=>({label,value})),{label:'Bibliotheek met preview',value:'library'},{label:'Eén bestand',value:'file'}]
 const revisionModes=[{label:'Alle versies',value:'history'},{label:'Alleen de huidige versie',value:'current'}]
+const syncDialog=ref<HTMLDialogElement>()
+const syncSummary=ref('')
+const syncMessage=ref('')
+const syncProblem=ref(false)
+let finishSyncPrompt:((confirmed:boolean)=>void)|undefined
+function answerSync(confirmed=false){
+ const resolve=finishSyncPrompt
+ finishSyncPrompt=undefined
+ syncDialog.value?.close()
+ syncSummary.value=''
+ resolve?.(confirmed)
+}
+function confirmSync(summary:string){
+ const dialog=syncDialog.value
+ if(!dialog || dialog.open)throw Error('De bevestiging kon niet worden geopend.')
+ syncSummary.value=summary
+ dialog.showModal()
+ return new Promise<boolean>(resolve=>{finishSyncPrompt=resolve})
+}
 function identityChanged(){
+ answerSync()
  identityVersion++
  user.value=''
  capability.value=''
@@ -171,6 +191,7 @@ async function decide(job:Job, action:JobChange){
  await refresh()
 }
 function reset(){
+ syncMessage.value=''
  selection.value=null
  changesMode.value='current'
  profileBusy.value=destinationBusy.value=creatingDestination.value=false
@@ -196,6 +217,7 @@ async function setupAccess(){
  grants.value=r.grants;notice.value='De sitegrants zijn teruggelezen. Uitvoeringstoegang wordt bij indiening gecontroleerd.'
 }
 const initialLimits=ref<Limits>({download:2,upload:10})
+watch([sourceDrive,destDrive,target,copyType,selection,changesMode,initialLimits],()=>{syncMessage.value=''})
 async function changeLimits(job:string,values:Limits){
  try{
   const limits=await api('limits',{job,limits:transferLimits(values),revision:values.revision})
@@ -213,14 +235,30 @@ async function submit(){
    destdrive:destDrive.value,...targetFields(target.value)}
  const scoped=selectionRequest(selection.value,copyType.value,changesMode.value)
  if(syncLabels[copyType.value]){
+  const version=identityVersion
   const names=[sources.value.find(l=>l.id===sourceDrive.value)?.name,destinations.value.find(l=>l.id===destDrive.value)?.name]
   const range=selection.value?'\nAlleen de selectie · '+(selection.value.rules.length===1?'1 expliciete keuze':selection.value.rules.length+' expliciete keuzes'):''
   const active=selection.value?.profile
   const profile=active?'\nProfiel '+active.name+' · revisie '+active.revision+(profileBaseline.value?
     '\nDe eerste inventarisatie leest metadata van de hele bronbibliotheek.':changesMode.value==='history'?' · alle versies':' · huidige versies'):''
-  if(!names.every(Boolean) || !window.confirm(syncLabels[copyType.value]+'\n'+names.join(' → ')+(target.value?' / '+target.value.path:'')+range+profile+'\nStart nu zonder preview? Alleen ongewijzigde SPMove-kopieën mogen worden vervangen. Deellinks kunnen wijzigen.'))return
-  const r=await api('sync',{...location,...scoped,sync:copyType.value,limits:transferLimits({...initialLimits.value,sampling:copyType.value==="current"&&initialLimits.value.sampling})})
-  notice.value='Synchronisatie '+r.job+' gestart.'
+  syncMessage.value=''
+  if(!names.every(Boolean))throw Error('Kies beide bibliotheken opnieuw.')
+  const payload={...location,...scoped,sync:copyType.value,limits:transferLimits({...initialLimits.value,sampling:copyType.value==="current"&&initialLimits.value.sampling})}
+  const summary=syncLabels[copyType.value]+'\n'+names.join(' → ')+' / '+(target.value?.path || 'Hoofdmap')+(range || '\nHele bibliotheek')+profile
+  if(!await confirmSync(summary) || version!==identityVersion)return
+  syncProblem.value=false
+  syncMessage.value='Synchronisatie wordt aangevraagd…'
+  try{
+   const r=await api('sync',payload)
+   if(version!==identityVersion)return
+   syncMessage.value='Synchronisatie '+r.job+' gestart.'
+  }catch(cause){
+   if(version===identityVersion){
+    syncProblem.value=true
+    syncMessage.value=(cause as Error).message
+   }
+   return
+  }
   await showNewJob()
   return
  }
@@ -287,6 +325,16 @@ onUnmounted(()=>{
 })
 </script>
 <template>
+<dialog ref="syncDialog" aria-labelledby="sync-title" aria-describedby="sync-summary sync-warning"
+ @cancel.prevent="answerSync()" @close="!syncDialog?.open && answerSync()">
+ <h2 id="sync-title">Synchronisatie bevestigen</h2>
+ <p id="sync-summary">{{syncSummary}}</p>
+ <p id="sync-warning">Je start zonder preview. Alleen ongewijzigde SPMove-kopieën mogen worden vervangen. Deellinks kunnen wijzigen.</p>
+ <div class="sync-actions">
+  <Button type="button" label="Annuleren" outlined autofocus @click="answerSync()"/>
+  <Button type="button" label="Nu starten" @click="answerSync(true)"/>
+ </div>
+</dialog>
 <header><strong>SharePoint-kopie</strong><span v-if="user">{{user}} · <a href="/.auth/logout?post_logout_redirect_uri=/" @click="leave">Afmelden</a></span></header>
 <main>
 <h1>{{listing.view==='all-jobs'?'Alle opdrachten':'SharePoint kopiëren'}}</h1>
@@ -356,6 +404,7 @@ onUnmounted(()=>{
  </div>
  <label v-else>Bestandsnaam of pad binnen de bronbibliotheek<InputText required v-model="file"/></label>
  <Button type="submit" :label="syncLabels[copyType]?'Synchronisatie starten':copyType==='library'?'Bibliotheek inventariseren':'Bestand kopiëren'" :disabled="busy || destinationBusy || !scopeReady || grants.some(g=>!g.ready) || !sourceDrive || !destDrive || (copyType==='file' && !file.trim())"/>
+ <p v-if="syncMessage && syncLabels[copyType]" :role="syncProblem?'alert':'status'">{{syncMessage}}</p>
 </form>
 </template>
 <section :aria-label="listing.view==='jobs'?'Mijn opdrachten':'Alle opdrachten'">
@@ -435,6 +484,11 @@ onUnmounted(()=>{
 </article></section>
 </template></main></template>
 <style>
+dialog{width:min(30rem,calc(100% - 2rem));border:1px solid #d3dee0;border-radius:.7rem;padding:1.4rem;color:#18323c;overflow-wrap:anywhere}
+dialog::backdrop{background:#102e3a80}
+dialog h2{margin:0;font-size:1.3rem}
+#sync-summary{white-space:pre-line;font-weight:600;background:#eff8f5;padding:.75rem;border-radius:.4rem}
+.sync-actions{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:.6rem}
 .view-switch{display:flex;flex-wrap:wrap;gap:.45rem;margin-bottom:1.2rem;border-bottom:1px solid #ccdadd}
 .view-switch button{cursor:pointer;color:#395868;font:inherit;font-weight:600;background:transparent;border:0;border-bottom:3px solid transparent;padding:.65rem .8rem}
 .view-switch button[aria-pressed=true]{border-color:#047857;color:#046447}

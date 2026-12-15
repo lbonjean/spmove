@@ -18,7 +18,7 @@ async function run(){
  try{
   const page=await browser.newPage({viewport:{width:375,height:900}})
   page.setDefaultTimeout(5000)
-  const errors=[], commands=[], confirmations=[]
+  const errors=[], commands=[]
   let libraries=[], created=false, hold, stale=false, denied=false
   const actions=name=>commands.filter(cmd=>cmd.action===name).map(cmd=>cmd.data)
   const button=name=>page.getByRole('button',{name,exact:true})
@@ -30,7 +30,6 @@ async function run(){
   }
   const fits=async()=>assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=document.documentElement.clientWidth))
   page.on('pageerror',error=>errors.push(error.message))
-  page.on('dialog',async dialog=>{confirmations.push(dialog.message());await dialog.accept()})
   await page.route('**/*',async r=>{
     const req=r.request(),url=new URL(req.url()),route=url.pathname
     if(url.origin!=='https://spmove.invalid')return r.abort()
@@ -130,6 +129,15 @@ async function run(){
   assert.deepEqual(actions('save-profile')[0].target,target)
   assert.ok(!('target' in actions('children')[0]))
   assert.ok(!('target' in actions('counts')[0]))
+  const copyMode=page.locator('form').nth(1).getByRole('combobox').first()
+  await pick(copyMode,'Direct kopiëren · huidige versies')
+  await click('Synchronisatie starten')
+  const prompt=page.getByRole('dialog',{name:'Synchronisatie bevestigen'})
+  await prompt.getByText(/Alleen de selectie/).waitFor()
+  assert.ok((await prompt.innerText()).includes('Testprofiel'))
+  await page.keyboard.press('Escape')
+  assert.equal(actions('sync').length,0)
+  await pick(copyMode,'Bibliotheek met preview')
   await click('Map kiezen')
   await click('Hoofdmap')
   await click('Deze map kiezen')
@@ -145,9 +153,20 @@ async function run(){
   const type=page.locator('form').nth(1).getByRole('combobox').first()
   for(const mode of ['Direct kopiëren · huidige versies','Wijzigingen sinds de vorige kopie','Volledige historie in dezelfde bibliotheek']){
     await pick(type,mode)
+    const before=actions('sync').length
+    const dialog=page.getByRole('dialog',{name:'Synchronisatie bevestigen'})
     await click('Synchronisatie starten')
-    await page.getByText(/Synchronisatie synthetic/).waitFor()
-    assert.ok(confirmations.at(-1).includes(library.name+' / '+top.path))
+    await dialog.waitFor()
+    assert.ok((await dialog.innerText()).includes(library.name+' / '+top.path))
+    assert.ok((await dialog.innerText()).includes(mode))
+    if(before===0)await page.keyboard.press('Escape')
+    else await dialog.getByRole('button',{name:'Annuleren'}).click()
+    await dialog.waitFor({state:'hidden'})
+    assert.equal(actions('sync').length,before)
+    await click('Synchronisatie starten')
+    await dialog.getByRole('button',{name:'Nu starten'}).click()
+    await page.getByText(/Synchronisatie synthetic/).first().waitFor()
+    assert.equal(actions('sync').length,before+1)
     assert.deepEqual(actions('sync').at(-1).target,top)
   }
   assert.deepEqual(actions('sync').map(data=>data.sync),['current','changes','history'])
