@@ -18,7 +18,7 @@ ROLE = {"roles", "http://schemas.microsoft.com/ws/2008/06/identity/claims/role"}
 
 
 def _uuid(value):
-    if not isinstance(value, str) or not (identifier := UUID(value)).int:
+    if not isinstance(value, str) or not (identifier := UUID(value)).int or str(identifier) != value.lower():
         raise ValueError
     return str(identifier)
 
@@ -41,26 +41,42 @@ def _context(principal):
 def _claims(payload, context):
     claims = payload["claims"]
     if not isinstance(claims, list) or not all(isinstance(c, dict) and isinstance(c.get("typ"), str)
-                                               and isinstance(c.get("val"), str) for c in claims):
+                                               for c in claims):
         raise ValueError
 
     def values(types):
-        return {claim["val"] for claim in claims if claim["typ"] in types}
+        result = set()
+        for claim in claims:
+            if claim["typ"] not in types:
+                continue
+            value = claim.get("val")
+            # SWA can supply repeated mapped role claims. The Entra roles claim
+            # itself is a string array. Never split a label or read userRoles here.
+            entries = value if claim["typ"] == "roles" and isinstance(value, list) else [value]
+            if not all(isinstance(entry, str) for entry in entries):
+                raise ValueError
+            result.update(entries)
+        return result
 
     if {_uuid(value) for value in values(TENANT)} != {context["tenant"]}:
         raise ValueError
     # SWA validates the token. Its callback may omit issuer and audience.
     issuer = "https://login.microsoftonline.com/" + context["tenant"] + "/v2.0"
-    if values({"iss"}) - {issuer} or values({"aud"}) - {context["client"]}:
+    if values({"iss"}) - {issuer} or {_uuid(value) for value in values({"aud"})} - {context["client"]}:
         raise ValueError
     owner, = {_uuid(value) for value in values(OBJECT)}
-    roles = values(ROLE)
+    try:
+        roles = values(ROLE)
+    except ValueError:
+        # A recognized account with malformed grants must lose stale privileges.
+        return owner, []
     if "Administrator" in roles:
         return owner, [OPERATOR, ADMINISTRATOR]
     return owner, [OPERATOR] if "Operator" in roles else []
 
 
 def _binding(blobs, context):
+    # An SWA ID is an opaque per-site key, even when it resembles an Entra GUID.
     digest = hashlib.sha256(context["userId"].encode()).hexdigest()
     return blobs.get_blob_client("jobs", f"operator-bindings/v1/{context['instance']}/aad/{digest}.json")
 

@@ -10,6 +10,8 @@ param sourceSiteId string
 param storageOperatorIp string = ''
 param deployRbac bool = false
 param deploySecrets bool = false
+@description('Keep the legacy runtime reference during infrastructure preparation for a still-deployed password-based Worker.')
+param keepLegacyDestinationReference bool = false
 @description('Enable job actions only after all older consumers have drained and the instance is reconciled.')
 param enableJobActions bool = false
 @description('Keep one billed Flex instance ready on each queue from coordination through import. Disable after the transfer.')
@@ -234,7 +236,9 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'DESTINATION_TENANT_ID', value: tenant().tenantId }
         { name: 'DESTINATION_DELEGATED_CLIENT_ID', value: destinationDelegatedClientId }
         { name: 'SOURCE_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/source-client-secret)' }
-        { name: 'DESTINATION_DELEGATED_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/destination-delegated-client-secret)' }
+        ...(keepLegacyDestinationReference ? [
+          { name: 'DESTINATION_DELEGATED_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/destination-delegated-client-secret)' }
+        ] : [])
       ]
     }
   }

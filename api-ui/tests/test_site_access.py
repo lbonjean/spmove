@@ -7,7 +7,8 @@ from unittest.mock import Mock, call, patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from azure.core.exceptions import ClientAuthenticationError, ResourceNotFoundError
+from azure.core import MatchConditions
+from azure.core.exceptions import ClientAuthenticationError, ResourceModifiedError, ResourceNotFoundError
 from msal import ConfidentialClientApplication
 
 from site_access import (AccessError, DelegatedSite, begin_sign_in, finish_sign_in,
@@ -111,14 +112,36 @@ class SiteAccessTests(unittest.TestCase):
             self.assertNotIn(b"synthetic-assertion", saved)
             self.assertNotIn(b"source-secret", saved)
             cache_blob.download_blob.return_value.readall.return_value = saved
+            cache_blob.download_blob.return_value.properties.etag = "initial-session"
             if reject == "refresh_token":
                 with self.assertRaises(AccessError) as error:
                     DelegatedSite(blobs, owner, self.policy, side)
                 self.assertNotIn("private-trust-detail", str(error.exception))
+                self.assertEqual(cache_blob.upload_blob.call_count, 1)
             else:
                 site = DelegatedSite(blobs, owner, self.policy, side)
                 self.assertEqual(site.tokens["https://graph.microsoft.com"], "delegated-refresh_token")
                 self.assertEqual(site.tokens[site.config["origin"]], "delegated-authorization_code")
+                self.assertEqual(cache_blob.upload_blob.call_count, 2)
+                write = cache_blob.upload_blob.call_args
+                self.assertEqual(write.kwargs, dict(overwrite=True, etag="initial-session",
+                                                   match_condition=MatchConditions.IfNotModified))
+                refreshed = write.args[0]
+                self.assertNotIn(b"synthetic-assertion", refreshed)
+                self.assertNotIn(b"source-secret", refreshed)
+                self.assertEqual(dict(json.loads(saved), cache=None), dict(json.loads(refreshed), cache=None))
+                self.assertEqual(site.session[-1], json.loads(saved)["sessionId"])
+                self.assertNotIn("synthetic-refresh", str(site.session))
+                # The next selection page must use the private cache without
+                # another token request or a cursor-invalidating session change.
+                count = len(requests)
+                cache_blob.download_blob.return_value.readall.return_value = refreshed
+                cache_blob.download_blob.return_value.properties.etag = "renewed-session"
+                following = DelegatedSite(blobs, owner, self.policy, side)
+                self.assertEqual(site.session, following.session)
+                self.assertTrue(site.tokens == following.tokens)
+                self.assertEqual(len(requests), count)
+                self.assertEqual(cache_blob.upload_blob.call_count, 2)
             return requests
 
     def test_destination_assertion_is_fetched_for_code_and_renewal_without_a_secret(self):
@@ -178,13 +201,72 @@ class SiteAccessTests(unittest.TestCase):
         blobs.get_blob_client.return_value.download_blob.side_effect = None
         for changed in ({"tenant":str(uuid4())}, {"client":str(uuid4())}, {"expires":time.time()-1},
                         {"owner":str(uuid4())}, {"side":"destination"}, {"ownerTenant":str(uuid4())},
-                        {"instance":"other"}, {"oid":None}, {"oid":"invalid"}):
-            saved = dict(tenant=self.tenant, client=self.client, oid=self.oid, expires=time.time()+3600)
+                        {"instance":"other"}, {"oid":None}, {"oid":"invalid"}, {"sessionId":None},
+                        {"sessionId":"invalid"}, {"expires":None}, {"cache":"invalid-private-data"}):
+            saved = dict(tenant=self.tenant, client=self.client, oid=self.oid, expires=time.time()+3600,
+                         owner=self.account["id"], side="source", instance=None, ownerTenant=None,
+                         sessionId=str(uuid4()), cache="{}")
             saved.update(changed)
             blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value = json.dumps(saved).encode()
             with self.subTest(changed=changed), self.assertRaises(AccessError), patch("site_access.msal_app") as app:
                 DelegatedSite(blobs, self.account, self.policy, "source")
             app.assert_not_called()
+
+    def test_partial_session_binding_never_uses_legacy_fallback(self):
+        account = dict(self.account, instance="fixture", tenant=self.env["DESTINATION_TENANT_ID"])
+        for missing in ("owner", "side", "instance", "ownerTenant"):
+            saved = dict(tenant=self.tenant, client=self.client, oid=self.oid, expires=time.time()+3600,
+                         owner=account["id"], side="source", instance=account["instance"], ownerTenant=account["tenant"],
+                         sessionId=str(uuid4()), cache="{}")
+            del saved[missing]
+            blobs = Mock()
+            blobs.get_blob_client.return_value.download_blob.return_value.readall.return_value = json.dumps(saved).encode()
+            with self.subTest(missing=missing), self.assertRaises(AccessError), patch("site_access.msal_app") as app:
+                DelegatedSite(blobs, account, self.policy, "source")
+            app.assert_not_called()
+
+    def test_renewal_races_never_overwrite_another_login_or_recreate_a_deleted_session(self):
+        owner = dict(self.account, instance="fixture", tenant=self.env["DESTINATION_TENANT_ID"])
+        saved = dict(tenant=self.tenant, client=self.client, oid=self.oid, expires=time.time()+3600,
+                     owner=owner["id"], instance=owner["instance"], ownerTenant=owner["tenant"], side="source",
+                     sessionId=str(uuid4()), cache="{}")
+        for kind, change in (("other renewal", {}), ("new login", {"sessionId":str(uuid4())}),
+                             ("owner replaced", {"owner":str(uuid4())}), ("deleted", None)):
+            blobs, app = Mock(), Mock()
+            blob = blobs.get_blob_client.return_value
+            download = blob.download_blob.return_value
+            download.properties.etag = "first"
+            download.readall.side_effect = [
+                json.dumps(saved).encode(),
+                ResourceNotFoundError() if change is None else json.dumps(dict(saved, cache="new", **change)).encode(),
+            ]
+            blob.upload_blob.side_effect = ResourceModifiedError("private-error-detail")
+            app.get_accounts.return_value = [dict(local_account_id=self.oid, realm=self.tenant)]
+            app.acquire_token_silent.return_value = {"access_token":"private-token"}
+            with self.subTest(case=kind), patch("site_access.msal_app", return_value=app), \
+                    patch("site_access.msal.SerializableTokenCache") as cache, self.assertNoLogs():
+                cache.return_value.has_state_changed = True
+                cache.return_value.serialize.return_value = "private-cache"
+                if kind == "other renewal":
+                    site = DelegatedSite(blobs, owner, self.policy, "source")
+                    self.assertEqual(site.session[-1], saved["sessionId"])
+                else:
+                    with self.assertRaises(AccessError) as error:
+                        DelegatedSite(blobs, owner, self.policy, "source")
+                    self.assertNotIn("private-", str(error.exception))
+                blob.upload_blob.assert_called_once()
+                self.assertEqual(blob.upload_blob.call_args.kwargs["etag"], "first")
+                self.assertEqual(blob.upload_blob.call_args.kwargs["match_condition"], MatchConditions.IfNotModified)
+
+    def test_discovery_errors_do_not_surface_provider_details(self):
+        for side in ("source", "destination"):
+            blobs = Mock()
+            with self.subTest(side=side), patch("site_access.msal.ConfidentialClientApplication",
+                    side_effect=ValueError("private-provider-response")), self.assertRaises(AccessError) as failure:
+                begin_sign_in(blobs, self.account, self.policy, side, self.selection)
+            self.assertEqual(failure.exception.code, "AuthorizationUnavailable")
+            self.assertNotIn("private-", str(failure.exception))
+            blobs.get_blob_client.assert_not_called()
 
     def test_both_sessions_verified_before_site_resolution(self):
         with patch("site_access.DelegatedSite",side_effect=[Mock(),AccessError("destination","sign-in","Missing",True)]) as site:
@@ -380,7 +462,6 @@ class SiteAccessTests(unittest.TestCase):
         blobs.get_blob_client.return_value.delete_blob.assert_called_once()
 
     def test_consumed_flow_cannot_be_redeemed_again(self):
-        from azure.core.exceptions import ResourceModifiedError
         blobs, app = Mock(), Mock()
         state = str(uuid4())
         record = dict(owner=self.account["id"], side="source", client=self.client, tenant=self.tenant,
@@ -415,6 +496,7 @@ class SiteAccessTests(unittest.TestCase):
                 else:
                     site = DelegatedSite(blobs,self.account,self.policy,"source")
                     self.assertEqual(set(site.tokens),{"https://graph.microsoft.com","https://src.sharepoint.com"})
+                    blobs.get_blob_client.return_value.upload_blob.assert_not_called()
 
     def test_grant_setup_resumes_after_partial_success_and_reuses_correct_grants(self):
         clients = [Mock(side="source"),Mock(side="destination")]

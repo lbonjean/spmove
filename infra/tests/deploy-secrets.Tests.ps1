@@ -66,6 +66,10 @@ Describe 'Bicep secret deployment inputs' {
                 return (@{type='UserAssigned';userAssignedIdentities=@{$resourceId=$identity}} | ConvertTo-Json -Depth 4)
             }
             if ($Arguments[0] -eq 'rest' -and $Arguments[2] -eq 'get') {
+                $webId = "/subscriptions/$subscription/resourceGroups/test-rg/providers/Microsoft.Web"
+                if ($Arguments -contains "https://management.azure.com$webId/staticSites/swa-spmove-fixture/linkedBackends?api-version=2025-03-01") {
+                    return (@{value=@(@{properties=@{backendResourceId="$webId/sites/func-spmove-fixture"}})} | ConvertTo-Json -Depth 6)
+                }
                 $expected = "https://management.azure.com/subscriptions/$subscription/resourceGroups/test-rg/providers/Microsoft.Web/sites/func-spmove-fixture/config/authsettingsV2?api-version=2025-03-01"
                 if ($Arguments -notcontains $expected) { throw 'Unexpected authentication readback.' }
                 return ($fixture.backend | ConvertTo-Json -Depth 6)
@@ -92,6 +96,7 @@ Describe 'Bicep secret deployment inputs' {
         $fixture.captured.arguments | Should -Contain 'deployRbac=false'
         $fixture.captured.arguments | Should -Contain 'warmTransfer=false'
         $fixture.captured.arguments | Should -Contain 'enableJobActions=false'
+        $fixture.captured.arguments | Should -Contain 'keepLegacyDestinationReference=false'
         $fixture.captured.client | Should -Be $destinationClient
         Should -Invoke Read-Host -Times 0 -Exactly
         Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
@@ -99,9 +104,29 @@ Describe 'Bicep secret deployment inputs' {
         $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeExactly $fixture.destination
     }
 
+    It 'allows the previous Worker reference during preparation without delivering or reading a vault credential' {
+        & $entry @parameters -KeepLegacyDestinationReference
+        (Get-Content -Raw -LiteralPath $record | ConvertFrom-Json).keepLegacyDestinationReference | Should -BeTrue
+        $fixture.captured.arguments | Should -Contain 'keepLegacyDestinationReference=true'
+        $fixture.captured.arguments | Should -Contain 'enableJobActions=false'
+        $fixture.captured.arguments | Should -Contain 'deploySecrets=false'
+        $fixture.captured.destination | Should -BeNullOrEmpty
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
+        Should -Invoke Read-Host -Times 0 -Exactly
+        & $entry @parameters
+        $fixture.captured.arguments | Should -Contain 'keepLegacyDestinationReference=false'
+        (Get-Content -Raw -LiteralPath $record | ConvertFrom-Json).keepLegacyDestinationReference | Should -BeNullOrEmpty
+    }
+
+    It 'rejects enabling job actions during legacy preparation before any Azure operation' {
+        { & $entry @parameters -KeepLegacyDestinationReference -EnableJobActions } | Should -Throw '*legacy Worker*'
+        Should -Invoke az -Times 0 -Exactly
+    }
+
     It 'writes just the verified non-sensitive host and identity bindings and allows explicit job action opt-in' {
         & $entry @parameters -EnableJobActions
         $fixture.captured.arguments | Should -Contain 'enableJobActions=true'
+        $fixture.captured.arguments | Should -Contain 'keepLegacyDestinationReference=false'
         $saved = Get-Content -Raw -LiteralPath $record | ConvertFrom-Json -AsHashtable
         $saved.Count | Should -Be $fixture.actual.Count
         foreach ($key in $fixture.actual.Keys) { $saved[$key] | Should -BeExactly $fixture.actual[$key] }

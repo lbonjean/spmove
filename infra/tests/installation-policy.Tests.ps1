@@ -6,7 +6,7 @@ Describe 'Private installation defaults' {
         Copy-Item "$PSScriptRoot/../scripts/register-operator.ps1","$PSScriptRoot/../scripts/deployment-handoff.ps1" -Destination $scripts
         $entry = Join-Path $scripts 'register-operator.ps1'
         $deployment = New-TestDeployment
-        $deployment | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $instancePath 'deployment.json')
+        $deploymentPath = Join-Path $instancePath 'deployment.json'
         @{
             instance='test'; sourceTenantId=$deployment.sourceTenantId; destinationTenantId=$deployment.destinationTenantId
             destinationDelegatedClientId=$deployment.destinationDelegatedClientId
@@ -42,6 +42,7 @@ Describe 'Private installation defaults' {
     }
 
     BeforeEach {
+        $deployment | ConvertTo-Json | Set-Content -LiteralPath $deploymentPath
         $fixture = @{
             context=@{id=$deployment.subscriptionId;tenantId=$deployment.destinationTenantId}
             hostName=$deployment.siteHostname;metadata=$null;writes=0
@@ -57,6 +58,16 @@ Describe 'Private installation defaults' {
                 newer=@{id=$owner;tenant=$deployment.destinationTenantId;upn='renamed@example.test'}
             }
         }
+    }
+
+    It 'keeps selection unavailable during legacy preparation while allowing installation and pause' {
+        ($deployment + @{keepLegacyDestinationReference=$true}) | ConvertTo-Json | Set-Content -LiteralPath $deploymentPath
+        foreach ($mode in 'Preview','Direct','Profiles') {
+            { & $entry @fresh -Selection $mode } | Should -Throw '*federated settings*'
+        }
+        $fixture.writes | Should -Be 0
+        (& $entry @fresh).Selection | Should -Be 'off'
+        (& $entry -Instance test -Selection Paused).Selection | Should -Be 'paused'
     }
 
     It 'creates a private policy without any user and verifies a repeat run without writes' {

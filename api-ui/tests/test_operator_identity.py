@@ -83,6 +83,59 @@ class OperatorIdentityTests(unittest.TestCase):
         ]
         self.assertEqual(assign_roles(self, payload), [OPERATOR])
 
+    def test_swa_callback_and_api_use_the_exact_site_key_but_ownership_uses_only_tid_and_oid(self):
+        mapped = "http://schemas.microsoft.com/ws/2008/06/identity/claims/role"
+        for site_key in ("b3ad043007944b08831ea5684e930a1e", "99991aff-e740-4998-a4e0-84bb07694de0"):
+            with self.subTest(site_key=site_key):
+                login = dict(identityProvider="aad", userId=site_key, userDetails="operator@example.test")
+                claims = [
+                    dict(typ="http://schemas.microsoft.com/identity/claims/tenantid", val=self.tenant),
+                    dict(typ="http://schemas.microsoft.com/identity/claims/objectidentifier", val=self.owner),
+                    dict(typ="http://schemas.xmlsoap.org/ws/2005/05/identity/claims/nameidentifier", val=site_key),
+                    dict(typ="aud", val=self.client.upper()),
+                    dict(typ=mapped, val="Operator"), dict(typ=mapped, val="Administrator"),
+                ]
+                payload = dict(login, claims=claims, accessToken="private-fixture")
+                with patch("job_worker.clients", return_value=nullcontext((self, None))):
+                    response = operator_roles(func.HttpRequest("POST", "/api/roles", body=json.dumps(payload).encode()))
+                app_roles = json.loads(response.get_body())["roles"]
+                self.assertEqual(app_roles, [OPERATOR, ADMINISTRATOR])
+
+                def request(key):
+                    # The normal SWA API principal does not include raw claims.
+                    principal = dict(login, userId=key, userRoles=["anonymous", "authenticated", *app_roles])
+                    encoded = base64.b64encode(json.dumps(principal).encode()).decode()
+                    return func.HttpRequest("POST", "/api/operator/children", body=b"{}", headers={
+                        "x-ms-client-principal": encoded, "origin": self.policy["origin"]})
+
+                account = verified_operator(self, request(site_key), self.policy)
+                self.assertEqual((account["tenant"], account["id"]), (self.tenant, self.owner))
+                self.assertTrue(account["administrator"])
+                for wrong_key in (self.owner, site_key.upper(), str(uuid4())):
+                    with self.assertRaises(PermissionError):
+                        verified_operator(self, request(wrong_key), self.policy)
+
+    def test_raw_role_array_and_repeated_values_grant_only_recognized_app_roles(self):
+        self.assertEqual(assign_roles(self, self.payload(["Operator", "Elsewhere"])), [OPERATOR])
+        self.assertEqual(assign_roles(self, self.payload(["Operator", "Administrator"])), [OPERATOR, ADMINISTRATOR])
+        for invalid in ([], ["Operator", None], ["Administrator", {}], "Operator,Administrator",
+                        '["Administrator"]', "migrationoperator"):
+            with self.subTest(roles=invalid):
+                assign_roles(self, self.payload("Administrator"))
+                payload = self.payload(invalid, userRoles=["Operator", "Administrator"])
+                payload["claims"].append(dict(typ="wids", val=["Administrator"]))
+                self.assertEqual(assign_roles(self, payload), [])
+                with self.assertRaises(PermissionError):
+                    verified_operator(self, self.request(OPERATOR, ADMINISTRATOR), self.policy)
+
+    def test_opaque_website_id_and_email_never_replace_a_missing_or_malformed_object_id(self):
+        for oid in (None, self.owner.replace("-", ""), "{" + self.owner + "}", "0" * 36, [self.owner]):
+            with self.subTest(oid=oid):
+                payload = self.payload("Administrator", userId=self.owner)
+                payload["claims"][1]["val"] = oid
+                self.assertEqual(assign_roles(self, payload), [])
+        self.assertFalse(self.records)
+
     def test_assignment_removal_invalidates_an_issued_session(self):
         session = self.request(OPERATOR, ADMINISTRATOR)
         for raw in ([], ["migrationoperator"], ["Global Administrator"], [ADMINISTRATOR], ["operator"]):

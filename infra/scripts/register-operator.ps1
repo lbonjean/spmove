@@ -17,6 +17,9 @@ $root = Join-Path $PSScriptRoot "../instances/$Instance"
 $deploy = Get-Content -Raw -LiteralPath (Join-Path $root 'deployment.json') | ConvertFrom-Json
 $registration = Get-Content -Raw -LiteralPath (Join-Path $root 'predeploy.json') | ConvertFrom-Json
 Assert-DestinationDeployment -Instance $Instance -Registration $registration -Deployment $deploy
+if ($deploy.keepLegacyDestinationReference -and $Selection -in 'Preview','Direct','Profiles') {
+    throw 'Deploy the federated settings before enabling library selection.'
+}
 if (($StorageAccount -and $StorageAccount -ne $deploy.storageAccount) -or ($StaticSite -and $StaticSite -ne $deploy.staticSite)) {
     throw 'The supplied storage account or static site differs from the deployment.'
 }

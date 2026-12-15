@@ -14,7 +14,7 @@ Describe 'Instance-bound publishing' {
         Copy-Item -Recurse -LiteralPath "$PSScriptRoot/../../frontend/public" -Destination (Join-Path $root 'frontend')
         $instance = New-TestDeployment -ResourceGroup 'example-rg'
         $registrationPath = Join-Path $root 'infra/instances/test/predeploy.json'
-        $instance | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $root 'infra/instances/test/deployment.json')
+        $deploymentPath = Join-Path $root 'infra/instances/test/deployment.json'
         $params = @{FunctionName=$instance.functionName; ResourceGroup='example-rg'; Instance='test'}
 
         function az {
@@ -22,6 +22,9 @@ Describe 'Instance-bound publishing' {
             if ($command -like 'account show --only-show-errors*') { return $fixture.active | ConvertTo-Json }
             if ($command -notlike "*--subscription $($instance.subscriptionId)*") { throw 'Unexpected subscription' }
             if ($command -like 'account show *') { return $fixture.target | ConvertTo-Json }
+            if ($command -like 'rest --method get */swa-spmove-fixture/linkedBackends?api-version=2025-03-01 *') {
+                return $fixture.links | ConvertTo-Json -Depth 6
+            }
             if ($command -like 'rest --method get */func-spmove-fixture/config/authsettingsV2?api-version=2025-03-01 *') {
                 $fixture.backendChecks++
                 return $fixture.backend | ConvertTo-Json -Depth 6
@@ -37,6 +40,7 @@ Describe 'Instance-bound publishing' {
         function func { $fixture.published = $args -join ' ' }
         function uv { if ($args[0] -ne 'pip') { throw 'Unexpected dependency command' } }
         function npm {
+            if ($env:SWA_CLI_DEPLOYMENT_TOKEN) { throw 'Publication token exposed to frontend build' }
             if ($args[0] -notin 'ci','run') { throw 'Unexpected frontend command' }
             if ($args[0] -eq 'run') {
                 Copy-Item -Path './public/*' -Destination './dist' -Force
@@ -45,6 +49,7 @@ Describe 'Instance-bound publishing' {
         }
         function swa {
             if (!$env:SWA_CLI_DEPLOYMENT_TOKEN) { throw 'Missing publication credential' }
+            if ($fixture.failPublish) { throw 'Synthetic publication failure.' }
             $fixture.published = $args -join ' '
             $fixture.config = Get-Content -Raw -LiteralPath './dist/staticwebapp.config.json' | ConvertFrom-Json -AsHashtable
         }
@@ -52,6 +57,7 @@ Describe 'Instance-bound publishing' {
 
     BeforeEach {
         $LASTEXITCODE = 0
+        $instance | ConvertTo-Json | Set-Content -LiteralPath $deploymentPath
         $registration = @{
             instance='test'; sourceTenantId=$instance.sourceTenantId; destinationTenantId=$instance.destinationTenantId
             destinationDelegatedClientId=$instance.destinationDelegatedClientId
@@ -64,6 +70,7 @@ Describe 'Instance-bound publishing' {
             worker="/subscriptions/$($instance.subscriptionId)/resourceGroups/example-rg/providers/Microsoft.Web/sites/$($instance.functionName)"
             published=''; lookups=0; backendChecks=0; backend=New-TestLinkedBackend
         }
+        $fixture.links = @{value=@(@{properties=@{backendResourceId=$fixture.worker}})}
     }
 
     It 'keeps the existing default check and rejects an unrelated subscription' {
@@ -99,11 +106,37 @@ Describe 'Instance-bound publishing' {
         $fixture.backendChecks | Should -Be 2
     }
 
+    It 'allows a compatible Worker during preparation and waits for federated settings before frontend cutover' {
+        ($instance + @{keepLegacyDestinationReference=$true}) | ConvertTo-Json | Set-Content -LiteralPath $deploymentPath
+        { & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId } | Should -Throw '*legacy Worker*'
+        $fixture.lookups | Should -Be 0
+        & $scriptPath @params -Component Worker -SubscriptionId $instance.subscriptionId
+        $fixture.published | Should -Match 'azure functionapp publish'
+    }
+
+    It 'requires the production SWA to point at the same Function even if the linked provider still exists' {
+        $link = $fixture.links.value[0]
+        foreach ($links in @{value=@()}, @{value=@($link,$link)}, @{value=@($link);nextLink='more'},
+                           @{value=@(@{properties=@{backendResourceId="$($fixture.worker)/slots/other"}})}) {
+            $fixture.links = $links
+            foreach ($component in 'Frontend','Worker') {
+                { & $scriptPath @params -Component $component -SubscriptionId $instance.subscriptionId } | Should -Throw '*linked backend*'
+            }
+        }
+        $fixture.lookups | Should -Be 0
+        $fixture.published | Should -Be ''
+        $link.properties.backendResourceId = $fixture.worker.ToUpperInvariant() + '/'
+        $fixture.links = @{value=@($link)}
+        & $scriptPath @params -Component Worker -SubscriptionId $instance.subscriptionId
+        $fixture.published | Should -Match 'azure functionapp publish'
+    }
+
     It 'blocks both components before publication when linked backend authentication permits a bypass' {
         $mutations = @(
             { $fixture.backend.platform.enabled = $false }
             { $fixture.backend.httpSettings.requireHttps = $false }
             { $fixture.backend.globalValidation.requireAuthentication = $false }
+            { $fixture.backend.globalValidation.requireAuthentication = 'false' }
             { $fixture.backend.globalValidation.unauthenticatedClientAction = 'AllowAnonymous' }
             { $fixture.backend.globalValidation.excludedPaths = @('/api/roles') }
             { $fixture.backend.identityProviders.azureStaticWebApps.enabled = $false }
@@ -126,11 +159,40 @@ Describe 'Instance-bound publishing' {
     It 'pins both frontend lookups and clears the temporary credential' {
         $prior = $env:SWA_CLI_DEPLOYMENT_TOKEN
         try {
+            $env:SWA_CLI_DEPLOYMENT_TOKEN = $null
             & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId
             $fixture.published | Should -Be 'deploy ./dist --swa-config-location ./dist --env production --no-use-keychain'
             $fixture.lookups | Should -Be 2
             $env:SWA_CLI_DEPLOYMENT_TOKEN | Should -BeNullOrEmpty
         } finally { $env:SWA_CLI_DEPLOYMENT_TOKEN = $prior }
+    }
+
+    It 'hides any prior publication token during builds and restores it on success and failure' {
+        $prior = $env:SWA_CLI_DEPLOYMENT_TOKEN
+        try {
+            $synthetic = [guid]::NewGuid().ToString()
+            $env:SWA_CLI_DEPLOYMENT_TOKEN = $synthetic
+            & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId
+            $env:SWA_CLI_DEPLOYMENT_TOKEN | Should -BeExactly $synthetic
+            $fixture.failPublish = $true
+            { & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId } | Should -Throw '*Synthetic publication failure*'
+            $env:SWA_CLI_DEPLOYMENT_TOKEN | Should -BeExactly $synthetic
+        } finally { $env:SWA_CLI_DEPLOYMENT_TOKEN = $prior }
+    }
+
+    It 'rejects build changes to access rules, callback headers or either relay asset before requesting a token' {
+        $mutations = @(
+            { (Get-Content -Raw dist/staticwebapp.config.json).Replace('spmoveadministrator','spmoveoperator') | Set-Content dist/staticwebapp.config.json }
+            { (Get-Content -Raw dist/staticwebapp.config.json).Replace('no-store','public') | Set-Content dist/staticwebapp.config.json }
+            { Add-Content -LiteralPath 'dist/auth-callback.html' -Value 'unexpected' }
+            { Add-Content -LiteralPath 'dist/auth-callback.js' -Value 'unexpected' }
+        )
+        foreach ($mutate in $mutations) {
+            $fixture.mutate = $mutate
+            { & $scriptPath @params -Component Frontend -SubscriptionId $instance.subscriptionId } | Should -Throw '*changed during the build*'
+        }
+        $fixture.published | Should -Be ''
+        $fixture.lookups | Should -Be $mutations.Count
     }
 
     It 'publishes a tenant-bound provider, only the reserved role callback and ordered API rules' {

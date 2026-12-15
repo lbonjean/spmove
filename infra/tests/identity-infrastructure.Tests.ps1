@@ -34,13 +34,29 @@ Describe 'Compiled SWA and Function identity boundaries' {
         $settings.properties.DESTINATION_DELEGATED_CLIENT_ID | Should -BeExactly $outputs.delegatedClientId.value
         $settings.properties.OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID | Should -BeExactly $outputs.swaClientId.value
         $settings.properties.DESTINATION_DELEGATED_CLIENT_ID | Should -Not -Be $outputs.swaClientId.value
-        $workerSettings = @{}
-        foreach ($item in $worker.properties.siteConfig.appSettings) { $workerSettings[$item.name] = $item.value }
-        $workerSettings.AZURE_CLIENT_ID | Should -BeExactly $outputs.workerClientId.value
-        $workerSettings.DESTINATION_DELEGATED_CLIENT_ID | Should -BeExactly $outputs.delegatedClientId.value
-        $workerSettings.SPMOVE_INSTANCE | Should -BeExactly $outputs.deployedInstance.value
-        $workerSettings.SPMOVE_JOB_ACTIONS | Should -Match 'enableJobActions'
+        # A conditional spread in appSettings compiles to an ARM expression.
+        $settings = $worker.properties.siteConfig.appSettings
+        $expected = @{
+            AZURE_CLIENT_ID=$outputs.workerClientId.value
+            DESTINATION_DELEGATED_CLIENT_ID=$outputs.delegatedClientId.value
+            SPMOVE_INSTANCE=$outputs.deployedInstance.value
+            SPMOVE_JOB_ACTIONS="[string(parameters('enableJobActions'))]"
+        }
+        foreach ($key in $expected.Keys) {
+            $settings.Contains("'name', '$key', 'value', $($expected[$key].Trim('[]'))") | Should -BeTrue
+        }
         $template.parameters.enableJobActions.defaultValue | Should -BeFalse
+    }
+
+    It 'keeps the source reference and omits the destination reference unless preparing a legacy Worker' {
+        $template.parameters.keepLegacyDestinationReference.defaultValue | Should -BeFalse
+        $settings = $worker.properties.siteConfig.appSettings
+        $parts = $settings.Split("if(parameters('keepLegacyDestinationReference'), ")
+        $parts.Count | Should -Be 2
+        $parts[0] | Should -Match "SOURCE_CLIENT_SECRET.*secrets/source-client-secret\)"
+        $parts[0] | Should -Not -Match 'DESTINATION_DELEGATED_CLIENT_SECRET|destination-delegated-client-secret'
+        $parts[1] | Should -Match "^createArray\(createObject\('name', 'DESTINATION_DELEGATED_CLIENT_SECRET'.*secrets/destination-delegated-client-secret\).*?, createArray\(\)\)+\]$"
+        $settings | Should -Not -Match "parameters\('deploySecrets'\)"
     }
 
     It 'retains only the registration created by linking and rejects every anonymous backend route' {

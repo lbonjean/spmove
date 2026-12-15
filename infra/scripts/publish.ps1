@@ -25,13 +25,24 @@ if ($account.id -ne $subscription) {
 $registration = Get-Content -Raw -LiteralPath "$root/infra/instances/$Instance/predeploy.json" | ConvertFrom-Json
 Assert-DestinationDeployment -Instance $Instance -Registration $registration -Deployment $deployment
 if ($deployment.functionName -ne $FunctionName) { throw 'Unexpected instance Function name.' }
+if ($Component -eq 'Frontend' -and $deployment.keepLegacyDestinationReference) {
+    throw 'The handoff still targets the legacy Worker. Deploy the federated settings before publishing the frontend.'
+}
 Assert-LinkedBackendAuthentication -Deployment $deployment
 if ($Component -eq 'Frontend') {
     $sites = az staticwebapp list --subscription $subscription -g $ResourceGroup -o json --only-show-errors | ConvertFrom-Json
     $site = @($sites | Where-Object { $_.defaultHostname -eq $deployment.siteHostname -and $_.name -eq $deployment.staticSite })
     if ($LASTEXITCODE -or $site.Count -ne 1) { throw 'Cannot identify instance frontend.' }
     Push-Location (Join-Path $root 'frontend')
+    $priorToken = $env:SWA_CLI_DEPLOYMENT_TOKEN
     try {
+        # Dependencies and build scripts must never inherit a publication token.
+        Remove-Item Env:SWA_CLI_DEPLOYMENT_TOKEN -ErrorAction SilentlyContinue
+        $reviewedConfig = Get-Content -Raw -LiteralPath 'public/staticwebapp.config.json'
+        $relay = @{}
+        foreach ($file in 'auth-callback.html','auth-callback.js') {
+            $relay[$file] = (Get-FileHash -LiteralPath "public/$file" -Algorithm SHA256).Hash
+        }
         npm ci --no-audit --no-fund
         if ($LASTEXITCODE) { throw 'Frontend dependencies unavailable.' }
         npm run build
@@ -42,11 +53,20 @@ if ($Component -eq 'Frontend') {
 
         # Only the built copy receives the verified, single-tenant issuer.
         $configPath = Join-Path $root 'frontend/dist/staticwebapp.config.json'
-        $config = Get-Content -Raw -LiteralPath $configPath | ConvertFrom-Json -AsHashtable
+        $built = Get-Content -Raw -LiteralPath $configPath
+        $config = $built | ConvertFrom-Json -AsHashtable
         $provider = $config.auth.identityProviders.azureActiveDirectory
         $template = 'https://login.microsoftonline.com/__DESTINATION_TENANT_ID__/v2.0'
         if ($provider.registration.openIdIssuer -cne $template) {
             throw 'Unexpected or unresolved destination tenant in SWA configuration.'
+        }
+        if ($built -cne $reviewedConfig) {
+            throw 'SWA authentication configuration or route rules changed during the build.'
+        }
+        foreach ($file in $relay.Keys) {
+            if ((Get-FileHash -LiteralPath "dist/$file" -Algorithm SHA256).Hash -cne $relay[$file]) {
+                throw 'Delegated callback relay changed during the build.'
+            }
         }
         $issuer = "https://login.microsoftonline.com/$([guid]$deployment.destinationTenantId)/v2.0"
         $provider.registration.openIdIssuer = $issuer
@@ -66,7 +86,8 @@ if ($Component -eq 'Frontend') {
         swa deploy ./dist --swa-config-location ./dist --env production --no-use-keychain
         if ($LASTEXITCODE) { throw 'Frontend publication failed.' }
     } finally {
-        Remove-Item Env:SWA_CLI_DEPLOYMENT_TOKEN -ErrorAction SilentlyContinue
+        $env:SWA_CLI_DEPLOYMENT_TOKEN = $priorToken
+        $priorToken = $null
         Pop-Location
     }
     return

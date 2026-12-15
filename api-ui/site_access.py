@@ -9,7 +9,7 @@ from uuid import UUID, uuid4
 
 import msal
 from azure.core import MatchConditions
-from azure.core.exceptions import AzureError, ResourceNotFoundError
+from azure.core.exceptions import AzureError, ResourceModifiedError, ResourceNotFoundError
 from azure.identity import ManagedIdentityCredential
 
 from source_inventory import GRAPH, segment
@@ -71,8 +71,12 @@ def msal_app(config, cache):
     # MSAL invokes the callable only for an actual token exchange or refresh.
     proof = (config["secret"] if config["side"] == "source"
              else {"client_assertion": lambda: _client_assertion(config["identity"])})
-    return msal.ConfidentialClientApplication(config["client"], client_credential=proof,
-        authority="https://login.microsoftonline.com/" + config["tenant"], token_cache=cache)
+    try:
+        return msal.ConfidentialClientApplication(config["client"], client_credential=proof,
+            authority="https://login.microsoftonline.com/" + config["tenant"], token_cache=cache)
+    except (OSError, RuntimeError, ValueError):
+        # Discovery failures can include the provider response and request details.
+        raise AccessError(config["side"], "sign-in", "AuthorizationUnavailable", True) from None
 
 
 def _usable_token(result):
@@ -82,7 +86,7 @@ def _usable_token(result):
 
 def _valid_object_id(value):
     try:
-        return isinstance(value, str) and UUID(value).int != 0
+        return isinstance(value, str) and (identifier := UUID(value)).int != 0 and str(identifier) == value.lower()
     except ValueError:
         return False
 
@@ -138,9 +142,41 @@ def finish_sign_in(blobs, account, policy, side, params):
     session = {"tenant": config["tenant"], "client": config["client"], "oid": claims["oid"],
                "owner": account["id"], "instance": account.get("instance"),
                "ownerTenant": account.get("tenant"), "side": side,
-               "expires": time.time() + 3600, "cache": cache.serialize()}
+               "sessionId": str(uuid4()), "expires": time.time() + 3600, "cache": cache.serialize()}
     session_blob(blobs, account, side).upload_blob(json.dumps(session).encode(), overwrite=True)
     return record["selection"]
+
+
+def _session_record(blob, side):
+    try:
+        session = blob.download_blob()
+        saved = json.loads(session.readall())
+        if not isinstance(saved, dict) or not session.properties.etag or not isinstance(saved.get("cache"), str):
+            raise ValueError
+        return saved, session.properties.etag
+    except ResourceNotFoundError:
+        raise AccessError(side, "sign-in", "MissingSession", True) from None
+    except (TypeError, ValueError):
+        raise AccessError(side, "sign-in", "SessionMismatch", True) from None
+
+
+def _persist_renewal(blob, saved, etag, cache):
+    # Older sessions bind browsing cursors to their ETag. Leave those records
+    # untouched until the next sign-in provides a stable session ID.
+    if "sessionId" not in saved or not cache.has_state_changed:
+        return
+    updated = dict(saved, cache=cache.serialize())
+    try:
+        blob.upload_blob(json.dumps(updated).encode(), overwrite=True, etag=etag,
+                         match_condition=MatchConditions.IfNotModified)
+    except ResourceModifiedError:
+        # A concurrent renewal for the same login can win. Never overwrite a
+        # new sign-in, even when it selected the same delegated account.
+        current, _ = _session_record(blob, saved["side"])
+        if dict(current, cache=None) != dict(saved, cache=None):
+            raise AccessError(saved["side"], "sign-in", "SessionMismatch", True) from None
+    except ResourceNotFoundError:
+        raise AccessError(saved["side"], "sign-in", "MissingSession", True) from None
 
 
 class DelegatedSite:
@@ -148,29 +184,29 @@ class DelegatedSite:
     def __init__(self, blobs, account, policy, side):
         self.side = side
         self.config = settings(side, policy)
-        try:
-            session = session_blob(blobs, account, side).download_blob()
-            saved = json.loads(session.readall())
-        except ResourceNotFoundError:
-            raise AccessError(side, "sign-in", "MissingSession", True) from None
-        # Original private sessions were scoped by the owner/side blob path.
-        # New records also bind the installation and operator inside the record.
-        if (saved["tenant"] != self.config["tenant"] or saved["client"] != self.config["client"]
+        blob = session_blob(blobs, account, side)
+        saved, etag = _session_record(blob, side)
+        # Only the original record format relied solely on the owner/side path.
+        binding = dict(owner=account["id"], side=side, instance=account.get("instance"), ownerTenant=account.get("tenant"))
+        bound = "sessionId" in saved or any(key in saved for key in binding)
+        if (saved.get("tenant") != self.config["tenant"] or saved.get("client") != self.config["client"]
                 or not _valid_object_id(saved.get("oid"))
-                or saved.get("owner", account["id"]) != account["id"] or saved.get("side", side) != side
-                or saved.get("instance", account.get("instance")) != account.get("instance")
-                or saved.get("ownerTenant", account.get("tenant")) != account.get("tenant")
-                or saved["expires"] <= time.time()):
+                or bound and any(key not in saved or saved[key] != value for key, value in binding.items())
+                or "sessionId" in saved and not _valid_object_id(saved["sessionId"])
+                or type(saved.get("expires")) not in (int, float) or not saved["expires"] > time.time()):
             raise AccessError(side, "sign-in", "SessionMismatch", True)
         cache = msal.SerializableTokenCache()
-        cache.deserialize(saved["cache"])
+        try:
+            cache.deserialize(saved["cache"])
+        except (TypeError, ValueError):
+            raise AccessError(side, "sign-in", "SessionMismatch", True) from None
         app = msal_app(self.config, cache)
         accounts = [a for a in app.get_accounts() if a.get("local_account_id") == saved["oid"]
                     and a.get("realm") == self.config["tenant"]]
         if len(accounts) != 1:
             raise AccessError(side, "sign-in", "AccountMismatch", True)
         # A new delegated sign-in invalidates outstanding browsing handles.
-        self.session = (saved["tenant"], saved["client"], saved["oid"], saved["expires"],str(session.properties.etag))
+        self.session = (saved["tenant"], saved["client"], saved["oid"], saved["expires"], saved.get("sessionId", str(etag)))
         self.tokens = {}
         for resource, scopes in (("https://graph.microsoft.com", ["https://graph.microsoft.com/Sites.FullControl.All",
                                                                  "https://graph.microsoft.com/User.Read"]),
@@ -188,7 +224,7 @@ class DelegatedSite:
                     or claims.get("tid") != saved["tenant"] or claims.get("aud") != saved["client"]):
                 raise AccessError(side, "sign-in", "AccountMismatch", True)
             self.tokens[resource] = result["access_token"]
-        # Refreshed credentials stay in memory; the next request can use the persisted refresh token.
+        _persist_renewal(blob, saved, etag, cache)
 
     def request(self, operation, url, body=None):
         if url.startswith(GRAPH + "/"):

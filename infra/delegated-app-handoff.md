@@ -25,17 +25,27 @@ Check the tenant, client and application object against the table. Expect `Confi
 
 The required delegated declarations are Graph `Sites.FullControl.All` and `User.Read`, plus SharePoint `AllSites.FullControl`. Check their consent separately in **App registrations → API permissions**. The registration shares these permissions across both sign-in flows. Sharing the client makes both managed identities part of its trust boundary.
 
-## 2. Azure owner deploys the two managed identities
+## 2. Azure owner prepares the identity handoff
 
-Use the existing Azure CLI session for the subscription above. The deployment owner needs resource deployment, identity attachment and readback rights. This upgrade reuses existing Worker permissions. Keep job controls disabled while older consumers can run. Check the [runbook](README.md) for the independent warm-capacity and first-installation options.
+Keep the existing Function identity. Attach a dedicated user-assigned identity exclusively to the SWA. It needs no Worker, storage, vault or SharePoint grant. Use the existing Azure CLI session for the subscription above. The deployment owner needs resource deployment, identity attachment and readback rights.
+
+### While a copy is running
+
+Defer the full deployment, policy migration and publication. If the Azure owner separately prepares the SWA identity, limit that operation to the identity and its attachment. Verify both host identities against Azure and record their resource, client and principal IDs in the instance handoff. Set `keepLegacyDestinationReference` to `true` in this preparation record. The administrator can then perform PostDeploy and role assignment. The Worker, existing SWA settings, sign-in flow and backend link stay unchanged.
+
+### First full deployment in the approved cutover window
+
+For an existing installation with the previous Worker, run this step once the copy is idle. This step is still required if only the SWA identity was prepared earlier. Review the planned resource changes before applying them. Check the existing SWA deployment authentication policy, provider, inbound address, traffic splitting, hostname, application settings and backend link. Resolve unintended changes before deployment. Review [warm capacity](README.md#worker-performance) separately.
 
 ```powershell
-./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext
+./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext -KeepLegacyDestinationReference
 Get-Content -Raw -LiteralPath ./infra/instances/devtestspmove/deployment.json | ConvertFrom-Json |
-    Select-Object instance, destinationTenantId, subscriptionId, siteHostname, workerClientId, workerPrincipalId, swaClientId, swaPrincipalId
+    Select-Object instance, destinationTenantId, subscriptionId, siteHostname, workerClientId, workerPrincipalId, swaClientId, swaPrincipalId, keepLegacyDestinationReference
 ```
 
-The previous deployment record lacks the SWA identity. Wait for successful deployment, host identity readback and verification of the linked Function's authentication settings. Check that the existing Function identity remains on the Function and the new SWA identity is attached exclusively to the static site. Review and commit the regenerated `deployment.json` for the administrator. The credential deployment switch stays off.
+The switch preserves the previous Worker's versionless destination reference during preparation. It leaves job actions disabled. Keep `-DeploySecrets` off throughout this upgrade. A fresh installation without the old Worker can omit `-KeepLegacyDestinationReference`.
+
+Wait for host identity readback and verification of the [production backend link](https://learn.microsoft.com/en-us/rest/api/appservice/static-sites/get-linked-backends?view=rest-appservice-2025-03-01). The Function must require the linked SWA provider, with HTTPS, no anonymous paths and `Return401`. Review the regenerated `deployment.json` with the administrator. If PostDeploy was performed against a separately prepared handoff, compare the registration, identities and hostname again. A mismatch requires another administrator review before publication.
 
 ## 3. Destination administrator runs PostDeploy
 
@@ -64,6 +74,20 @@ In the destination tenant, open **Enterprise applications** and select the clien
 
 Keep a roleless test user for rejection checks. Remove assignments through the same enterprise application. Review direct and group membership, then require a fresh sign-in to test revocation. Existing sessions can remain valid until assignments refresh. Invitations confer no privileges.
 
+## 5. Application owner switches to federated sign-in
+
+1. Complete the first full deployment and PostDeploy checks. Keep users signed out while upgrading the private policy and publishing the compatible Worker through the [cutover runbook](README.md#browser-cutover-and-acceptance). The preparation handoff allows Worker publication. It blocks frontend publication and activation of library selection. Leave new job actions disabled.
+2. Verify all instances running the previous code have drained. Apply the ordinary deployment below with both legacy and job-action switches omitted. This replaces the [Function app settings collection](https://learn.microsoft.com/en-us/azure/azure-functions/functions-rollback-deployments). The new code uses the Function identity to prove the client for both authorization code redemption and silent renewal. It never falls back to a destination password.
+
+```powershell
+./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext
+```
+
+3. Wait for the settings rollout to finish. Confirm the preparation marker has gone from the handoff. Check the Function setting **names** and [Key Vault reference metadata](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/get-app-settings-key-vault-references?view=rest-appservice-2025-03-01). Expect `SOURCE_CLIENT_SECRET` to remain available and `DESTINATION_DELEGATED_CLIENT_SECRET` to be absent. Leave the existing vault secret and Entra credential untouched. Never print setting values or raw provider output.
+4. Publish the frontend. The [SWA provider](https://learn.microsoft.com/en-us/azure/static-web-apps/authentication-custom) uses the destination app client ID and the dedicated SWA identity client ID. The [SWA user ID](https://learn.microsoft.com/en-us/azure/static-web-apps/user-information) identifies a website account. The destination tenant and [immutable Entra object ID](https://learn.microsoft.com/en-us/entra/identity-platform/id-token-claims-reference) identify the job owner, even after a username change. Microsoft's [role assignment tutorial](https://learn.microsoft.com/en-us/azure/static-web-apps/assign-roles-microsoft-graph) labels function-based role management as preview. Verify the internal callback and denial of direct calls in the approved installation.
+5. Test two operators, an administrator and a roleless user. Verify account switching and assignment removal after fresh sign-in. Exercise each delegated sign-in and the first site checks that acquire Graph access through silent renewal. Open another selection page when selection is approved. The [MSAL cache](https://learn.microsoft.com/en-us/entra/msal/python/advanced/msal-python-token-cache-serialization) stays in the same private per-owner, per-side blob. Renewal preserves the active browsing session and a new sign-in invalidates its old page handles.
+6. Only enable job actions and selection after the relevant [acceptance checks](README.md#verify-the-approved-test-installation) and reconciliation. Keep compatible consumers available during rollback to finish accepted decisions. Reintroducing the old reference alone cannot restore the old login flow.
+
 ## Source administrator, only for source setup or a changed hostname
 
 The existing source tenant `c49ed456-5b96-40d7-b0a9-018e2e631e07` and client `fd9a70f7-1ecb-4d55-a3da-222b45d9099b` remain independent. This destination upgrade requires no source changes. For a separate source setup, run the following in the authorized source Graph context before deployment.
@@ -86,4 +110,4 @@ Return only non-secret phase summaries, verified IDs, callback URLs and the stat
 
 The previous operator reports from 11 December 2026 cover earlier registration and callback work. The original source consent was shown. Both legacy vault references subsequently resolved. Those results predate the new trusts. Do not remove any credential until both destination flows pass authorized live checks and the credential owner separately approves retirement.
 
-Microsoft guidance linked above and [Entra app roles](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-app-roles-in-apps) was reviewed on 14 December 2026. Azure MCP Best Practices was unavailable.
+The original administrator guidance was reviewed on 14 December 2026. The linked cutover guidance, [Entra app roles](https://learn.microsoft.com/en-us/entra/identity-platform/howto-add-app-roles-in-apps) and managed identity federation were checked on 15 December 2026. Azure MCP Best Practices was unavailable.
