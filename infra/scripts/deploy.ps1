@@ -138,6 +138,7 @@ try {
         [IO.File]::WriteAllText($tempPath, ($handoff | ConvertTo-Json))
         [IO.File]::Move($tempPath, $deploymentPath, $true)
     } finally { [IO.File]::Delete($tempPath) }
+    Write-WorkerPermissionHandoff -Deployment $handoff -InstancePath $instancePath
     Write-Information -InformationAction Continue "Deployment $name completed."
     if ($DeploySecrets) {
         foreach ($variable in $secretInputs.Keys) {

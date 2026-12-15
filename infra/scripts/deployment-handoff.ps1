@@ -1,3 +1,65 @@
+function Write-WorkerPermissionHandoff {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)]$Deployment,
+        [Parameter(Mandatory)][string]$InstancePath
+    )
+    # Only canonical GUIDs enter the executable template.
+    $tenant = ([guid]$Deployment.destinationTenantId).ToString()
+    $principal = ([guid]$Deployment.workerPrincipalId).ToString()
+    $client = ([guid]$Deployment.workerClientId).ToString()
+    $template = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'worker-permissions.ps1.template')
+    $command = $template.Replace('__TENANT__', $tenant).Replace('__PRINCIPAL__', $principal).Replace('__CLIENT__', $client)
+    $markdown = @'
+# Destination Worker permissions for __INSTANCE__
+
+To the destination tenant administrator
+
+Grant the Worker managed identity the **Sites.Selected** application permission on both Microsoft Graph and Office 365 SharePoint Online. Existing assignments are skipped. This grants no access to any specific site by itself.
+
+| Verify before running | Expected value |
+| --- | --- |
+| Tenant ID | `__TENANT__` |
+| Managed identity | `__NAME__` |
+| Object ID | `__PRINCIPAL__` |
+| Client ID | `__CLIENT__` |
+
+Use PowerShell 7 with Microsoft.Graph.Authentication and Microsoft.Graph.Applications. Sign in first using your approved Microsoft Graph command in the destination tenant. Use an account authorized to assign Microsoft Graph application roles with [Application.Read.All and AppRoleAssignment.ReadWrite.All](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-post-approleassignedto?view=graph-rest-1.0). A session without a tenant ID also needs organization read access for tenant verification.
+
+Review the script below. From the directory containing the accompanying file run this command once.
+
+```powershell
+./Grant-WorkerPermissions.ps1
+```
+
+Expect one **Assigned** or **Already assigned** row per API. If only one assignment succeeded, verify both in Entra under **Enterprise applications → Managed identities → Permissions** before retrying. No sign-in, PIM activation, Azure role change or site grant is performed by this script.
+
+The operator separately approves [site access](https://learn.microsoft.com/en-us/graph/permissions-selected-overview) in SPMove. Each approved destination site requires `fullcontrol` for the Worker client ID. This is separate from application permissions and the website identity.
+
+## Standalone copy
+
+If you received only this document, run the following block instead of the file.
+
+```powershell
+__SCRIPT__
+```
+'@
+    $markdown = $markdown.Replace('__INSTANCE__', $Deployment.instance).Replace('__NAME__', ($Deployment.workerIdentityResourceId -split '/')[-1])
+    $markdown = $markdown.Replace('__TENANT__', $tenant).Replace('__PRINCIPAL__', $principal).Replace('__CLIENT__', $client)
+    $files = [ordered]@{
+        'Grant-WorkerPermissions.ps1' = $command
+        'worker-permissions.md' = $markdown.Replace('__SCRIPT__', $command.TrimEnd()) + [Environment]::NewLine
+    }
+    foreach ($file in $files.Keys) {
+        $temp = Join-Path $InstancePath ([IO.Path]::GetRandomFileName())
+        try {
+            [IO.File]::WriteAllText($temp, $files[$file])
+            [IO.File]::Move($temp, (Join-Path $InstancePath $file), $true)
+        } finally { [IO.File]::Delete($temp) }
+    }
+    Write-Information -InformationAction Continue "Destination administrator handoff: $InstancePath/worker-permissions.md"
+}
+
 function Assert-DestinationDeployment {
     [CmdletBinding()]
     param(

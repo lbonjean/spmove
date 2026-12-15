@@ -5,7 +5,7 @@ Describe 'Bicep secret deployment inputs' {
         function az { param([Parameter(ValueFromRemainingArguments)][string[]]$Arguments) }
         $instancePath = New-Item -ItemType Directory -Force -Path "$TestDrive/infra/instances/test"
         $scripts = New-Item -ItemType Directory -Force -Path "$TestDrive/infra/scripts"
-        Copy-Item "$PSScriptRoot/../scripts/deploy.ps1","$PSScriptRoot/../scripts/deployment-handoff.ps1" -Destination $scripts
+        Copy-Item "$PSScriptRoot/../scripts/deploy.ps1","$PSScriptRoot/../scripts/deployment-handoff.ps1","$PSScriptRoot/../scripts/worker-permissions.ps1.template" -Destination $scripts
         $entry = Join-Path $scripts 'deploy.ps1'
         $subscription = [guid]::NewGuid().ToString()
         $tenant = [guid]::NewGuid().ToString()
@@ -227,6 +227,13 @@ Describe 'Bicep secret deployment inputs' {
 
     It 'keeps normal deployments free of secret input and readback' {
         & $entry @parameters
+        $guide = Get-Content -Raw (Join-Path $instancePath 'worker-permissions.md')
+        $command = Get-Content -Raw (Join-Path $instancePath 'Grant-WorkerPermissions.ps1')
+        $guide.Contains($command.TrimEnd()) | Should -BeTrue
+        $guide.Contains($fixture.source) | Should -BeFalse
+        $guide.Contains($fixture.destination) | Should -BeFalse
+        $guide.Contains($fixture.deployment.swaPrincipalId) | Should -BeFalse
+        $guide.Contains($fixture.deployment.workerPrincipalId) | Should -BeTrue
         $fixture.captured.source | Should -BeNullOrEmpty
         $fixture.captured.destination | Should -BeNullOrEmpty
         $fixture.captured.arguments | Should -Contain 'deploySecrets=false'

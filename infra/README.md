@@ -14,6 +14,10 @@ Use the [administrator handoff](delegated-app-handoff.md) for copyable commands 
 4. **Administrator assignment.** In **Enterprise applications → Users and groups** assign `Operator` or `Administrator` to approved users or groups on the destination app. Administrator includes personal operator capability. SWA invitations and directory administrator status grant no job access. The setup scripts leave role assignments, consent, PIM and existing credentials to the administrator.
 5. **Application owner.** Follow [browser cutover and acceptance](#browser-cutover-and-acceptance) before activating job controls.
 
+### Worker application permissions
+
+After a verified deployment, send `infra/instances/<instance>/worker-permissions.md` and optionally its companion `Grant-WorkerPermissions.ps1` to the destination administrator. See the [generated test handoff](instances/devtestspmove/worker-permissions.md). Only the administrator runs the permission command. Neither `deploy.ps1` nor `entra.ps1` assigns these application roles. Keep destination site grants separate.
+
 ### Application-only upgrade
 
 For a prepared installation, `-ApplicationOnly` limits the incremental deployment to the Function settings, [linked backend authentication](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/update-auth-settings-v-2?view=rest-appservice-2025-03-01) and website settings. It leaves the host resources, warm capacity, networking, Key Vault, storage, permissions and deployment container untouched. Updating application settings can restart the Worker. Wait until the active migration is idle and use an approved window.
