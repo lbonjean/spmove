@@ -320,29 +320,14 @@ class Trial:
                     root = self.request("library-root", api + "/web/lists(guid'" + str(UUID(library["id"])) +
                                         "')/RootFolder?$select=UniqueId")
                     first = max(int(entry["Id"]) for entry in newest) + 1
-                    ordered=(getattr(self,"prepared_package",False) and mode=="current"
-                             and self.state.get("sync")=="current" and self.state.get("trustImport") is True
-                             and (self.progress["package"].get("orderTrial") is True
-                                  or self.progress["package"].get("preferredOrder") is True)
-                             and not self.progress["package"].get("deferred")
-                             and 64<=len(members)<=249)
-                    gap=0
                     if getattr(self,"prepared_package",False):
                         from pipeline_store import reserve
-                        if ordered and self.progress["package"].get("spacedOrder") is True:
-                            from pipeline_buffer import MAX_PACKAGES
-                            gap=MAX_PACKAGES
-                        first = reserve(self.job_owner,first,len(members),ids.get("listItemId"),gap=gap)
+                        first = reserve(self.job_owner, first, len(members), ids.get("listItemId"))
                     target = dict(rootFolderId=root["UniqueId"], itemNumber=first, siteUrl=self.site, webPath=self.web_path, webId=web["Id"], listId=library["id"],
                                   folderId=ids["listItemUniqueId"], fileId=str(uuid5(UUID(self.job), self.state["file"])),
                                   folderPath=folder_path, listPath=list_path, relativeFolder=folder_path[len(self.web_path)+1:],
                                   name=self.state["file"], buildVersion="16.0.0.0", databaseVersion="11552",
                                   siteVersion=str(web["UIVersion"]))
-                    if ordered:
-                        # The immutable target fixes the XML order on redelivery.
-                        target["highestFirst"]=True
-                        if gap:
-                            target["numberGap"]=gap
                     self.report("target.json", target)
             with timed(stats,"manifest"):
                 job_gate.check(self, force=True)
@@ -361,13 +346,9 @@ class Trial:
                              parallel=queued_current,workers=min(blob_lanes,azure_width(self,source.pressure)))
                 if queued_current:
                     self.progress["package"]["firstNumber"]=target["itemNumber"]
-                    if target.get("highestFirst") is True:
-                        self.progress["package"]["highestFirst"]=True
-                        if target.get("numberGap"):
-                            self.progress["package"]["numberGap"]=target["numberGap"]
                 files = package_manifests(documents, mode=mode)
-                compare = queued_current and manifest_trial(self, source.pressure, len(members), files)
-                stage_manifests(self, files, manifests, key, stats, compare=compare)
+                parallel = queued_current and parallel_manifests(self, source.pressure, len(members), files)
+                stage_manifests(self, files, manifests, key, stats, parallel=parallel)
             with timed(stats,"sourcetag"):
                 job_gate.check(self, force=True)
                 progress = None
@@ -930,8 +911,8 @@ def azure_width(package,pressure,prepared=None):
     return width
 
 
-def manifest_trial(package,pressure,count,files):
-    """Only compare independent XML uploads after all direct snapshot reads matched."""
+def parallel_manifests(package,pressure,count,files):
+    """Allow independent XML uploads after all direct snapshot reads matched."""
     if (azure_width(package,pressure)<=4 or not 228<=count<=249
             or package.state.get("phase")!="preparing" or package.state.get("importid")
             or getattr(getattr(package,"guard",None),"pressure",None) is not pressure or len(files)!=8
@@ -942,10 +923,8 @@ def manifest_trial(package,pressure,count,files):
             and work.get("snapshotReadsSaved")==count-3)
 
 
-def stage_manifests(package,files,container,key,stats,*,compare):
+def stage_manifests(package,files,container,key,stats,*,parallel):
     """Each file has its own conditional checkpoint, IV and encrypted snapshot."""
-    # Independent of the low bit used for the third transfer lane comparison.
-    parallel=compare and bool(UUID(package.job).int & 16)
     def upload(pair):
         name,xml=pair
         job_gate.check(package)
@@ -965,15 +944,13 @@ def stage_manifests(package,files,container,key,stats,*,compare):
             package.guard.pressure.check()
         return upload_encrypted(container,name,[xml],key,size=len(xml))
 
-    timer=timed(stats,"xmlparallel" if parallel else "xmlserial") if compare else nullcontext()
-    with timer:
-        if parallel:
-            with ThreadPoolExecutor(max_workers=4) as pool:
-                costs=list(pool.map(upload,files.items()))
-            package.guard()
-            package.guard.pressure.check()
-        else:
-            costs=list(map(upload,files.items()))
+    if parallel:
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            costs=list(pool.map(upload,files.items()))
+        package.guard()
+        package.guard.pressure.check()
+    else:
+        costs=list(map(upload,files.items()))
     for cost in costs:
         if isinstance(cost,int):
             add(stats,"crypto",cost)

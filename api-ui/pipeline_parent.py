@@ -132,68 +132,6 @@ def check_selection(job,progress,scratch,rows):
     return True
 
 
-def choose_order(job,progress,group):
-    """Test a fixed number of new groups before changing the normal order."""
-    cursor=progress["sync"]
-    limits=vars(job).get("transfer_limits",{})
-    if (job.state.get("sync")!="current" or cursor.get("mode")!="current"
-            or limits.get("trustImport") is not True or limits.get("upload",1)<2
-            or "upgrades" in group or not 64<=len(group["ids"])<=library_package.CURRENT_ITEMS
-            or cursor.get("orderStopped")):
-        return
-    probes=cursor.setdefault("orderProbes",{})
-    if len(probes)<3:
-        probes.setdefault(group["child"],"waiting")
-    if probes.get(group["child"])=="waiting" or (len(probes)==3 and set(probes.values())=={"confirmed"}):
-        group["highestFirst"]=True
-        return
-    # A previous package may advance SharePoint's list counter while the
-    # next one is being prepared. Test separation independently of the
-    # original order gate, only after an observed occupied file number.
-    error=cursor.get("lastimporterror",{})
-    if (len(probes)==3 and "held" in probes.values() and "waiting" not in probes.values()
-            and group["child"] not in probes and error.get("checked") and error.get("errors")==1
-            and error.get("absent")==1 and error.get("number")=="file"
-            and error.get("position")==1 and error.get("files")==error.get("matched")
-            and type(error.get("matched")) is int and error["matched"]>0
-            and error.get("members")==error["matched"]+1):
-        trial=cursor.setdefault("spacingProbes",{})
-        if len(trial)<3:
-            trial.setdefault(group["child"],"waiting")
-        if trial.get(group["child"])=="waiting":
-            group.update(highestFirst=True,spacedOrder=True)
-
-
-def observe_order(cursor,data):
-    """A missing or reassigned pilot ID prevents wider use in this job."""
-    local=data["local"]
-    work=local["package"]
-    probes=cursor.get("orderProbes",{})
-    key=data["key"]
-    spaced=cursor.get("spacingProbes",{})
-    if key in spaced:
-        probes=spaced
-    if key not in probes and not work.get("highestFirst"):
-        return
-    state=work.get("import",{})
-    clock=data.get("serviceClock",{})
-    if (data["step"]!="done" or state.get("phase")!="verified" or not state.get("importid")
-            or state.get("error") or state.get("partial") or not clock.get("JobEnd")
-            or clock.get("ambiguous") or work.get("highestFirst") is not True):
-        cursor["orderStopped"]=True
-    if key in probes:
-        clean=(not cursor.get("orderStopped") and type(work.get("renumbered")) is int
-               and work["renumbered"]==0 and not work.get("deferred")
-               and (key not in spaced or work.get("numberGap")==buffer.MAX_PACKAGES)
-               and (not clock.get("issue") or clock.get("notices")=={"warning+none":1})
-               and state.get("trustImport") is True and work["child"]==key
-               and len(work["ids"])==len(local["outcomes"])>=64
-               and set(work["ids"])==local["outcomes"].keys()
-               and all(o.get("outcome")=="created" and o.get("contentverified")=="metadata"
-                       and not o.get("previous") for o in local["outcomes"].values()))
-        probes[key]="confirmed" if clean else "held"
-
-
 def plan(job,progress,rows):
     """Choose disjoint chunks before any worker can publish. Existing targets stay serial."""
     if (not getattr(job,"pipeline_enabled",False) or "package" in progress or "pipeline" in progress
@@ -250,8 +188,6 @@ def plan(job,progress,rows):
             break
     if not selected:
         return False
-    for group in selected:
-        choose_order(job,progress,group)
     progress["pipeline"]=selected
     job.checkpoint(progress)
     return True
@@ -416,8 +352,6 @@ def refill(job,progress,*,look_ahead=False,pending=()):
     # A previous scan may have been empty while singletons were in flight.
     # A successful selection invalidates that result for the next refill.
     progress.pop("refillblocked",None)
-    if not splitting:
-        choose_order(job,progress,scratch["package"])
     progress["pipeline"].append(scratch["package"])
     job.checkpoint(progress)
     return True
@@ -491,12 +425,6 @@ def initial(job,progress,group):
         local["package"]["parentPending"]=True
     elif "upgrades" in group:
         local["package"]["historyStaging"]=True
-    elif progress["sync"].get("orderTrial")==group["child"] and job.state.get("sync")=="current":
-        local["package"]["orderTrial"]=True
-    elif group.get("highestFirst") is True and job.state.get("sync")=="current":
-        local["package"]["preferredOrder"]=True
-        if group.get("spacedOrder") is True and group["child"] in progress["sync"].get("spacingProbes",{}):
-            local["package"]["spacedOrder"]=True
     data=dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
     # Only a new assignment gets this hint. The coordinator creates its
     # record conditionally and never adds the hint when reloading one.
@@ -743,7 +671,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             continue
         merged=True
         local=data["local"]
-        observe_order(cursor,data)
         if local["package"].get("sampleFailure"):
             cursor["sampledstopped"]="yes"
         retain(job,local["package"])

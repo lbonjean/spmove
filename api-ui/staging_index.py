@@ -1,5 +1,5 @@
 """One delivery's initial observations of an acknowledged import folder."""
-from uuid import UUID, uuid5
+from uuid import UUID
 
 from source_inventory import GRAPH, children_page, segment
 from trial_import import TrialError
@@ -101,38 +101,6 @@ def staged_by_name(child,intent):
     return item
 
 
-def observe_numbers(package,pending,index):
-    """Measure reassignment only on a complete staging set bound by file GUIDs."""
-    work=vars(package).get("progress",{}).get("package",{})
-    first=work.get("firstNumber")
-    if (type(first) is not int or first<=0 or len(pending)!=len(work.get("ids",[]))
-            or len(index)!=len(pending) or "renumbered" in work):
-        return
-    try:
-        numbers={}
-        for item in index.values():
-            identity=item["sharepointIds"]
-            number=int(identity["listItemId"])
-            if number<=0:
-                return
-            numbers[UUID(identity["listItemUniqueId"])]=number
-        if len(set(numbers.values()))!=len(pending):
-            return
-        changed=0
-        for offset,(_,child) in enumerate(pending):
-            if child.state.get("sourceitem")!=work["ids"][offset]:
-                return
-            changed+=numbers[uuid5(UUID(child.job),child.state["file"])]!=first+offset
-    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
-        return
-    # Record only aggregate bounds for a complete, GUID-bound observation.
-    # A changed integer within the reservation differs from spill into a peer.
-    if numbers:
-        work.update(renumbered=changed,lowestNumber=min(numbers.values()),
-                    highestNumber=max(numbers.values()),
-                    outsideRange=sum(not first<=n<first+len(pending) for n in numbers.values()))
-
-
 def attach(package, pending):
     """Use only the first observation. Never cache a digest, absence or publication decision."""
     if (not vars(package).get("prepared_package")
@@ -147,7 +115,6 @@ def attach(package, pending):
         if error.code not in ("HTTP400","HTTP403","HTTP404","HTTP410"):
             raise
         return
-    observe_numbers(package,pending,index)
     for _,child in pending:
         if vars(child).get("metadata_only") or child.state["file"].lower().endswith((".one",".onetoc2",".onetemp")):
             continue

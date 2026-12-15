@@ -149,7 +149,8 @@ class BlobLaneTests(TestCase):
         self.assertEqual(lanes(),4)
 
     def test_first_five_azure_transfers_use_stable_groups_without_increasing_graph_capacity(self):
-        for last,expected in (("2",[8,8,8,6,6,4]),("d",[8,8,6,6,6,4])):
+        expected=[8,8,6,6,6,4]
+        for last in ("2","d"):
             with patch.dict(self.work,child=self.work["child"][:-1]+last):
                 for position,desired in enumerate(expected,1):
                     with patch.dict(self.data,admitted=position):

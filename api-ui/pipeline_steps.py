@@ -603,7 +603,7 @@ def review_due(job,data,state):
 
 
 def blob_lanes(job,data,progress):
-    """Compare Azure concurrency on small mail while keeping the source read cap."""
+    """Bound Azure concurrency separately from the source read cap."""
     from import_clock import mail_group
     work=progress["package"]
     if (job.state.get("sync")!="current" or job.state.get("limited")
@@ -616,11 +616,8 @@ def blob_lanes(job,data,progress):
             or any(not row.get("etag") or not 0<=row["versions"][0]["bytes"]<=SMALL_BLOB
                    for row in progress["batch"]["documents"])):
         return 4
-    # The package UUID is bound to the immutable assignment in the queue
-    # consumer. Compare six and eight transfers only at position three.
-    if data["admitted"]<=2 or (data["admitted"]==3 and work["child"][-1] in "02468ace"):
-        return 8
-    return 6
+    # Leave additional connections for status and publication as more imports overlap.
+    return 8 if data["admitted"] <= 2 else 6
 
 
 def advance(job,data,save):

@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 from copy_pressure import LocalBackoff, Pressure
 from job_control import Stopping
-from trial_import import TrialError, manifest_trial, stage_manifests
+from trial_import import TrialError, parallel_manifests, stage_manifests
 
 
 class XmlUploads(TestCase):
@@ -71,15 +71,15 @@ class XmlUploads(TestCase):
                 self.encrypted_snapshots.add(name)
         return SimpleNamespace(upload_blob=encrypted,create_snapshot=snap)
 
-    def stage_files(self,compare=True):
-        stage_manifests(self.package,self.files,self,self.key,self.stats,compare=compare)
+    def stage_files(self,parallel=True):
+        stage_manifests(self.package,self.files,self,self.key,self.stats,parallel=parallel)
 
     def test_require_matched_first_upload_and_eight_small_manifests(self):
         def eligible(count=249):
-            return manifest_trial(self.package,self.pressure,count,self.files)
+            return parallel_manifests(self.package,self.pressure,count,self.files)
         self.assertTrue(eligible())
         self.assertFalse(eligible(250))
-        self.assertFalse(manifest_trial(self.package,Pressure(),249,self.files))
+        self.assertFalse(parallel_manifests(self.package,Pressure(),249,self.files))
         for obj,change in ((self.state,dict(sync="history")),(self.state,dict(versionmode="history")),
                            (self.state,dict(phase="submitted")),(self.state,dict(importid="present")),
                            (self.state,dict(trustImport=False)),(self.work,dict(child="other")),
@@ -99,19 +99,17 @@ class XmlUploads(TestCase):
         self.assertEqual(self.local_snapshots,self.files.keys())
         self.assertEqual(self.encrypted_snapshots,self.files.keys())
         self.assertEqual(len(self.threads),4)
-        self.assertGreater(self.stats["xmlparallel"],0)
         self.assertGreater(self.stats["crypto"],0)
-        self.assertNotIn("xmlserial",self.stats)
 
-    def test_control_uses_sequential_execution_independent_of_transfer_width_bit(self):
+    def test_parallelism_does_not_depend_on_the_assignment_uuid(self):
         self.package.job=str(UUID(int=1))
         self.work["child"]=self.package.job
+        self.barrier=Barrier(4,timeout=4)
         self.stage_files()
-        self.assertEqual(self.threads,{get_ident()})
-        self.assertGreater(self.stats["xmlserial"],0)
+        self.assertEqual(len(self.threads),4)
         self.assertEqual(self.remote,self.files)
 
-    def test_ineligible_upload_keeps_original_path_without_experiment_metrics(self):
+    def test_ineligible_upload_uses_serial_path(self):
         self.stage_files(False)
         self.assertEqual(self.threads,{get_ident()})
         self.assertEqual(self.encrypted_snapshots,self.files.keys())
