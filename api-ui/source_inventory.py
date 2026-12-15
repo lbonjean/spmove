@@ -235,31 +235,6 @@ def find_document(graph, site_id, name):
     return matches[0]
 
 
-def find_acceptance_fixture(graph, site_id):
-    """Inspect only metadata in the default Documenten library and stop at the first match."""
-    drive = graph.metadata(f"{GRAPH}/sites/{segment(site_id)}/drive?$select=id,name")
-    if drive["name"] != "Documenten":
-        raise ValueError("Unexpected source library")
-    base = f"{GRAPH}/drives/{segment(drive['id'])}"
-    folders = ["root"]
-    inspected = 0
-    while folders:
-        for item in graph.collection(base + "/" + folders.pop() + "/children?$select=id,name,folder,file,remoteItem"):
-            if "remoteItem" in item:
-                continue
-            path = "items/" + segment(item["id"])
-            if "folder" in item:
-                folders.append(path)
-            elif "file" in item:
-                inspected += 1
-                versions = list(graph.collection(base + "/" + path + "/versions?$select=id,lastModifiedBy"))
-                authors = {v.get("lastModifiedBy", {}).get("user", {}).get("id") for v in versions}
-                if (len(versions) >= 3 and len(authors - {None}) >= 2
-                        and any(not v["id"].endswith(".0") for v in versions)):
-                    return {"inspected": inspected, "candidate": item["name"]}
-    return {"inspected": inspected, "candidate": None}
-
-
 def revision_author(version):
     identity = version.get("lastModifiedBy") or {}
     user = (identity.get("user") or {}).get("id")

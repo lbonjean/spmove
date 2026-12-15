@@ -26,7 +26,7 @@ from copy_pressure import CoordinatorPressure, LocalBackoff, Pressure
 from copy_pressure import width
 from author_resolution import DirectoryUnavailable, resolve_revisions
 from migration_manifest import package_manifests
-from source_inventory import GRAPH, SourceGraph, find_acceptance_fixture, find_document, inventory, segment, transfer_opener
+from source_inventory import GRAPH, SourceGraph, inventory, segment, transfer_opener
 from version_comparison import compare_selected
 
 
@@ -363,16 +363,6 @@ class Trial:
                                        "options": {"AES256CBCKey": provision["EncryptionKey"]}},dispatch=save)
             job_id = result.get("value") or result.get("CreateMigrationJobEncrypted")
             save("submitted", importid=str(UUID(job_id)))
-            if self.state.get("kind") == "library-document":
-                return
-            # The log container and decryption key are available only in this invocation.
-            try:
-                trace = migration_trace(manifests, key)
-                if trace:
-                    save("submitted", trace=trace)
-            except Exception:
-                # The durable progress endpoint still owns the outcome.
-                pass
         finally:
             manifests.close()
             content.close()
@@ -394,22 +384,17 @@ class Trial:
         return mapping
 
     def prepare_source(self, source, api, settings, save, source_rows=None, *, saved_maps=None):
-        site_id = self.state.get("sourcesite") or os.environ["SOURCE_SITE_ID"]
-        if self.state.get("scanfixture") == "yes":
-            fixture = find_acceptance_fixture(source, site_id)
-            self.report("fixture.json", fixture)
-            save("preparing", inspected=str(fixture["inspected"]),
-                 candidate=urllib.parse.quote(fixture["candidate"] or "", safe=""))
-        if self.state.get("sourcedrive"):
-            drive_id = self.state["sourcedrive"]
-            item_id = self.state.get("sourceitem") or source.metadata(GRAPH + "/drives/" + segment(drive_id) + "/root:/" +
-                                      segment(self.state["file"]) + "?$select=id")["id"]
-        else:
-            drive_id, item_id = find_document(source, site_id, self.state["file"])
+        # The authenticated submission already resolved an exact source item.
+        # A missing binding must never trigger a filename search on another drive.
+        site_id = self.state.get("sourcesite")
+        drive_id = self.state.get("sourcedrive")
+        item_id = self.state.get("sourceitem")
+        if not site_id or not drive_id or not item_id:
+            raise TrialError("MissingSourceBinding")
         mode = self.state.get("versionmode", "history")
         if saved_maps is not None:
             # Only the queue stage consumes an immutable inventory written by download.
-            if source_rows is not None or self.state.get("mapalias"):
+            if source_rows is not None:
                 raise TrialError("InvalidPackageMembers")
             source_rows = self.saved("inventory.json")
             if (source_rows["siteId"], source_rows["driveId"], source_rows["itemId"]) != (site_id, drive_id, item_id):
@@ -438,47 +423,15 @@ class Trial:
         if saved_maps is None:
             mapping = self.author_map()
         else:
-            # This cache belongs to one preparation delivery. Never cache alias edits.
+            # This cache belongs to one preparation delivery.
             key = self.state.get("authormapjob") or None
             if key not in saved_maps:
                 saved_maps[key] = self.author_map()
             mapping = saved_maps[key]
-        requested_source = None
-        if self.state.get("mapalias"):
-            self.operation = "identify-source-author"
-            item_url = GRAPH + "/drives/" + segment(drive_id) + "/items/" + segment(item_id)
-            versions = list(source.collection(item_url + "/versions"))
-            alias = self.state["mapalias"].casefold()
-            matches = set()
-            for version in versions:
-                identity = version.get("lastModifiedBy") or {}
-                user_info = identity.get("user") or {}
-                claims = [user_info.get("email"), user_info.get("userPrincipalName"),
-                          (identity.get("siteUser") or {}).get("loginName")]
-                for claim in filter(None, claims):
-                    address = claim.split("|")[-1].casefold()
-                    if "@" in address and alias in (address, address.split("@")[0]):
-                        matches.add(str(UUID(user_info["id"])))
-            if len(matches) != 1:
-                raise TrialError("SourceLoginNotUniquelyIdentified")
-            requested_source = matches.pop()
-            tenant_map = mapping.setdefault(os.environ["SOURCE_TENANT_ID"], {})
-            entry = {"id": str(UUID(self.state["mapobject"])), "login": self.state["maplogin"]}
-            if requested_source in tenant_map and tenant_map[requested_source] != entry:
-                raise TrialError("ExistingMappingConflict")
-            tenant_map[requested_source] = entry
-            self.report("author-map.json", mapping)
         resolved = resolve_revisions(rows, os.environ["SOURCE_TENANT_ID"], mapping,
                                      submitters[lookup],
                                      self.resolve_mapping)
         self.report("resolutions.json", resolved)
-        if requested_source:
-            mapped = [v for v, r in resolved.items() if r["sourceAuthorId"] == requested_source]
-            if not mapped or any(resolved[v]["substitution"] for v in mapped):
-                raise TrialError("RequestedMappingUnresolved")
-            save("preparing", mapped=",".join(mapped),
-                 fallback=",".join(v for v, r in resolved.items() if r["substitution"]))
-
         save("preparing", mapped=",".join(v for v,r in resolved.items() if not r["substitution"]),
              fallback=",".join(v for v,r in resolved.items() if r["substitution"]))
         return source_rows, resolved
@@ -752,27 +705,6 @@ class Trial:
         save("verified" if result["verified"] else "mismatch", revisions=str(len(dest["revisions"])),
              differences=str(len(result["differences"])), fields=fields, recovered="yes" if recovering else "no",
              destinationetag=item.get("eTag", ""), **proof)
-
-
-def migration_trace(container, key):
-    """Retain only SharePoint/.NET method names from service diagnostics."""
-    for attempt in range(10):
-        for entry in container.list_blobs(include=["metadata"]):
-            if not entry.name.lower().endswith((".log", ".err")) or entry.size > 2_000_000:
-                continue
-            data = container.get_blob_client(entry.name).download_blob().readall()
-            metadata = {k.lower(): v for k, v in (entry.metadata or {}).items()}
-            if metadata.get("iv"):
-                iv = base64.b64decode(metadata["iv"], validate=True)
-                decryptor = Cipher(algorithms.AES(key), modes.CBC(iv)).decryptor()
-                data = decryptor.update(data) + decryptor.finalize()
-            lines = data.decode("utf-8", errors="ignore").replace("\x00", "")
-            methods = re.findall(r"\bat ((?:Microsoft\.SharePoint|System)\.[A-Za-z0-9._]+)\(", lines)
-            if methods:
-                return " ".join(dict.fromkeys(methods))[:1500]
-        if attempt < 9:
-            time.sleep(8)
-    return ""
 
 
 def package_container(url):

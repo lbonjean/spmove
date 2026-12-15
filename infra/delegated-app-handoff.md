@@ -15,7 +15,7 @@ Both directory phases require an existing Microsoft.Graph.Authentication session
 
 ## 1. Destination administrator runs PreDeploy
 
-Keep `-Side Destination` explicit. The original modes without `-Side` manage site grants and are outside this change. Leave `-CreateClientSecret` off.
+The side is mandatory. Use `-Side Destination` and leave `-CreateClientSecret` off. Setup never changes site grants.
 
 ```powershell
 ./infra/scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Destination | Format-List

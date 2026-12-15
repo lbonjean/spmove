@@ -40,6 +40,19 @@ class PackageEncryptionTests(unittest.TestCase):
         self.assertEqual(error.exception.code,"JobIdentityConfigurationChanged")
         credential.get_token.assert_not_called()
 
+    def test_missing_source_binding_never_scans_other_libraries(self):
+        from unittest.mock import Mock
+        from uuid import uuid4
+        state = dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",sourcesite="src",
+                     sourcedrive="drive",sourceitem="item",file="duplicate.txt")
+        for field in ("sourcesite","sourcedrive","sourceitem"):
+            with self.subTest(field=field):
+                source = Mock()
+                member = Trial(dict(state, **{field:""}), Mock(), Mock())
+                with self.assertRaisesRegex(TrialError, "MissingSourceBinding"):
+                    member.prepare_source(source, "api", {}, Mock())
+                self.assertEqual(source.mock_calls, [])
+
     def test_roundtrip_and_snapshot_for_each_file(self):
         key = bytes(range(32))
         for parts in ([b""], [b"1234", b"567890abcdef", b"abcdefg"]):
