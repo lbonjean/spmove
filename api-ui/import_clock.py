@@ -242,6 +242,10 @@ def mail_poll_delay(cursor,now,*,mixed=False):
     # minute. Preserve the regular schedule for consistently short imports.
     ordered=sorted(durations)
     if (ordered[3]>=64_000 and 68_000<=ordered[6]<=88_000 and ordered[7]<=100_000):
+        # A narrowly clustered recent mail window can finish earlier. Mixed
+        # groups do not provide comparable evidence for this shorter delay.
+        if not mixed and ordered[6]<=74_000 and ordered[7]<=82_000:
+            return 74
         return 82
     if mixed or sum(68_000<=value<=100_000 for value in durations)<5:
         return 68

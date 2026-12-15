@@ -537,6 +537,9 @@ def first_status_delay(job,data,progress):
                 and state.get("phase")=="submitted" and state.get("importid")
                 and not data.get("limited") and not data.get("error")):
             from import_clock import mail_group
+            if data.get("mailPollDelay")==74:
+                # Check the final submitted set after any exclusions.
+                return 74 if mail_group(progress) else 68
             if data.get("mailPollDelay")==82 and mail_group(progress,timing_only=True):
                 return 82
             if mail_group(progress):

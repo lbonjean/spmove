@@ -168,6 +168,7 @@ def resolve_page(job, cursor, progress):
     closed=history_exclusions.exclude(cursor,events,progress)
     base = GRAPH + "/drives/" + segment(drive) + "/items/"
     parents = {}
+    observed_parent = {}
     child_counts = {}
     pressure=getattr(source,"pressure",None) if current and vars(job).get("lookahead") else None
 
@@ -180,11 +181,28 @@ def resolve_page(job, cursor, progress):
             raise TrialError("UnexpectedSourceIdentity")
         return item
 
+    def parent_count(reader, identity):
+        # This is the same live read used to build the path below. A stale
+        # parent hint must not prevent a file from resolving in a new folder.
+        if identity in files or identity in (".", ".."):
+            return None
+        try:
+            item = fetch(reader,identity)
+        except HTTPError as error:
+            if error.code not in (400,403,404,410,414):
+                raise
+            error.close()
+            return None
+        if (isinstance(item.get("folder"),dict)
+                and not any(k in item for k in ("file","package","deleted","remoteItem"))):
+            observed_parent[identity] = item
+            return item["folder"].get("childCount")
+
     def parent_path(identity, seen):
         if not identity or identity in seen:
             raise TrialError("InvalidSourceParent")
         if identity not in parents:
-            folder = fetch(source,identity)
+            folder = observed_parent.pop(identity,None) or fetch(source,identity)
             if "folder" not in folder:
                 raise TrialError("InvalidSourceParent")
             count = (folder["folder"] or {}).get("childCount")
@@ -208,7 +226,7 @@ def resolve_page(job, cursor, progress):
     documents, folders = [], []
     with graph_metadata.readers(source) as reader, ThreadPoolExecutor(max_workers=4) as pool:
         if history:
-            files = history_snapshot.observe(reader,drive,files,events)
+            files = history_snapshot.observe(reader,drive,files,events,parent_count=parent_count)
         for index in range(0,len(items),4):
             job_gate.check(job)
             group=items[index:index+4]
@@ -244,16 +262,14 @@ def resolve_page(job, cursor, progress):
             # Use the same bounded readers and retain delta order. No partial
             # page can be checkpointed if a version list or final ETag fails.
             def read_history(row):
+                job_gate.check(job)
                 if files and row["id"] in files:
                     return revision_metadata(reader,drive,row,"history")
                 return revisions(reader,drive,row,"history")
 
-            for index in range(0,len(documents),4):
-                job_gate.check(job)
-                group = documents[index:index+4]
-                histories = pool.map(read_history,group)
-                for row,versions in zip(group,histories):
-                    row["versions"] = versions
+            history_snapshot.read_versions(pool,documents,read_history,vars(source).get("pressure"),
+                                           refill=history and not job.state.get("limited"))
+            job_gate.check(job)
             if history and files:
                 history_snapshot.validate(reader,pool,drive,files,events)
     progress["batch"] = {"documents":documents+closed,"folders":folders,"removed":[i for i in events if events[i]],key:link}

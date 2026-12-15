@@ -991,6 +991,73 @@ class DirectDeltaTests(TestCase):
         self.assertTrue(all(row["historyparent"]=="dir" and row["parentcount"]==200 for row in rows))
         self.job.checkpoint.assert_called_once()
 
+    def history_with_parent(self,count,*,changed=None):
+        observed=self.history_folder(200,lambda files,n:dict(value=files),changed)
+        regular=self.source.metadata.side_effect
+        def metadata(url):
+            if "/items/dir?" in url:
+                if isinstance(count,Exception):
+                    raise count
+                return dict(id="dir",folder={"childCount":count},root={})
+            return regular(url)
+        self.source.metadata.side_effect=metadata
+        return observed
+
+    def test_large_history_parent_skips_only_the_unfinishable_listing(self):
+        observed=self.history_with_parent(28592)
+        progress={}
+        sync.resolve_page(self.job,self.cursor,progress)
+        self.assertFalse(observed)
+        self.assertEqual(self.source.metadata.call_count,602)
+        rows=progress["batch"]["documents"]
+        self.assertEqual([r["id"] for r in rows],[str(n) for n in range(200)])
+        self.assertTrue(all([v["label"] for v in r["versions"]]==["2.0","1.0"] for r in rows))
+        self.assertTrue(all("historyparent" not in row for row in rows))
+        self.assertNotIn("private-fixture",json.dumps(progress))
+
+    def test_history_count_never_confirms_or_hides_a_change(self):
+        observed=self.history_with_parent(7993,changed="65")
+        with self.assertRaisesRegex(ValueError,"SourceChanged"):
+            sync.resolve_page(self.job,self.cursor,{})
+        self.assertFalse(observed)
+        self.job.checkpoint.assert_not_called()
+
+    def test_history_count_boundary_and_unusable_counts_still_require_both_listings(self):
+        for count in (7992,True,None,"28592"):
+            with self.subTest(count=count):
+                self.source.metadata.reset_mock()
+                observed=self.history_with_parent(count)
+                sync.resolve_page(self.job,self.cursor,{})
+                self.assertEqual(observed,[0,200])
+                self.assertEqual(self.source.metadata.call_count,204)
+
+    def test_history_parent_rate_limit_stops_before_a_listing_or_checkpoint(self):
+        observed=self.history_with_parent(HTTPError(self.link,429,"wait",{},None))
+        with self.assertRaises(HTTPError):
+            sync.resolve_page(self.job,self.cursor,{})
+        self.assertFalse(observed)
+        self.assertEqual(self.source.metadata.call_count,2)
+        self.job.checkpoint.assert_not_called()
+
+    def test_stale_history_parent_does_not_override_the_live_file_location(self):
+        observed=self.history_with_parent(HTTPError(self.link,404,"gone",{},None))
+        regular=self.source.metadata.side_effect
+        def moved(url):
+            if "/items/dir/children?" in url:
+                raise HTTPError(self.link,404,"gone",{},None)
+            if "/items/new?" in url:
+                return dict(id="new",folder={},root={})
+            result=regular(url)
+            if "file" in result:
+                return dict(result,name="fresh-"+result["name"],parentReference=dict(id="new",driveId="src"))
+            return result
+        self.source.metadata.side_effect=moved
+        progress={}
+        sync.resolve_page(self.job,self.cursor,progress)
+        self.assertFalse(observed)
+        self.assertEqual(progress["batch"]["documents"][0]["path"],"fresh-0.docx")
+        self.job.checkpoint.assert_called_once()
+
     def test_incomplete_or_foreign_history_observations_require_individual_reads(self):
         def listing(files,n):
             if n==1:
@@ -1067,3 +1134,42 @@ class DirectDeltaTests(TestCase):
                 sync.resolve_page(self.job,self.cursor,progress)
             self.assertNotIn("batch",progress)
             self.job.checkpoint.assert_not_called()
+
+    def test_history_stop_during_refill_does_not_checkpoint_or_start_another_version_list(self):
+        from threading import Event
+        from job_control import Stopping
+        stopped=Event()
+        observed=self.history_folder(32,lambda files,n:dict(value=files))
+        normal=self.source.metadata.side_effect
+        reads=[]
+        def metadata(url):
+            if url.endswith("/versions"):
+                reads.append(True)
+                stopped.set()
+            return normal(url)
+        def check(job,**kwargs):
+            if stopped.is_set():
+                raise Stopping
+        self.source.metadata.side_effect=metadata
+        progress={}
+        with patch("library_sync.job_gate.check",side_effect=check),self.assertRaises(Stopping):
+            sync.resolve_page(self.job,self.cursor,progress)
+        self.assertNotIn("batch",progress)
+        self.assertEqual(observed,[0])
+        self.assertTrue(1<=len(reads)<=4)
+        self.job.checkpoint.assert_not_called()
+
+    def test_history_late_page_error_does_not_commit_earlier_versions(self):
+        observed=self.history_folder(32,lambda files,n:dict(value=files))
+        normal=self.source.metadata.side_effect
+        def metadata(url):
+            if url.endswith("/items/11/versions"):
+                return {"value":[]}
+            return normal(url)
+        self.source.metadata.side_effect=metadata
+        progress={}
+        with self.assertRaisesRegex(ValueError,"NoRevisionsReturned"):
+            sync.resolve_page(self.job,self.cursor,progress)
+        self.assertNotIn("batch",progress)
+        self.assertEqual(observed,[0])
+        self.job.checkpoint.assert_not_called()

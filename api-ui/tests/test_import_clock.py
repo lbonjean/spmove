@@ -68,6 +68,20 @@ class ImportClockTests(TestCase):
             pair[1]=65_000
         self.assertEqual(mail_poll_delay(cursor,10000),68)
 
+    def test_fast_mail_window_requires_seven_within_74_and_all_within_82(self):
+        samples={str(i):[9900,duration] for i,duration in enumerate(
+            (60_000,62_000,63_999,64_000,66_000,68_000,74_000,82_000))}
+        cursor=dict(mailDurations=samples)
+        self.assertEqual(mail_poll_delay(cursor,10000),74)
+        self.assertEqual(mail_poll_delay(cursor,10000,mixed=True),82)
+        for key,duration,delay in (("6",74_001,82),("7",82_001,82),("3",63_999,68),("6",68_000,74)):
+            with patch.dict(samples,{key:[9900,duration]}):
+                self.assertEqual(mail_poll_delay(cursor,10000),delay)
+        with patch.dict(samples,{"0":[6400,60_000]}):
+            self.assertEqual(mail_poll_delay(cursor,10000),68)
+        del samples["0"]
+        self.assertEqual(mail_poll_delay(cursor,10000),68)
+
     def test_only_the_first_observation_of_a_mixed_group_can_use_the_mail_schedule(self):
         samples={str(i):[9900,duration] for i,duration in enumerate(
             (60_000,62_000,63_999,64_000,66_000,66_500,68_000,98_000))}

@@ -772,6 +772,32 @@ class PipelineTests(TestCase):
         self.assertEqual(steps.first_status_delay(self.job,data,local),68)
 
     @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
+    def test_fast_mail_poll_is_bound_to_the_actual_acknowledged_group(self):
+        self.job.transfer_limits=dict(download=2,upload=6,trustImport=True)
+        state=dict(phase="preparing",versionmode="current",trustImport=True,sync="current")
+        key=str(uuid4())
+        rows=[dict(path=f"{n}.eml",id=str(n),versions=[dict(bytes=1024)]) for n in range(249)]
+        work={"ids":[r["id"] for r in rows],"import":state}
+        local=dict(package=work,batch=dict(documents=rows),outcomes={k:{"import":state} for k in work["ids"]})
+        data=dict(step="prepared",key=key,local=local,due=0,protectNumbers=True)
+        self.progress["sync"]["mailDurations"]={str(i):[9900,69000] for i in range(8)}
+        blob=store.record(self.blobs,self.uid,key)
+        blob.upload_blob(store.encoded(data))
+        with patch("pipeline_buffer.time",return_value=10000),patch("staging_allocation.Admission.open",return_value=True):
+            parent.buffer.release(self.job,[data],1,progress=self.progress)
+        self.assertEqual(store.read(blob)["mailPollDelay"],74)
+        local=data["local"]
+        self.assertEqual(steps.first_status_delay(self.job,data,local),68)
+        local["package"]["import"].update(phase="submitted",importid="ok")
+        self.assertEqual(steps.first_status_delay(self.job,data,local),74)
+        for change,delay in ((dict(overlapProbe=True),15),(dict(attempts=1),15),(dict(polls=1),15),
+                             (dict(limited="quota"),68),(dict(error="unknown"),68),(dict(protectNumbers=False),68)):
+            self.assertEqual(steps.first_status_delay(self.job,dict(data,**change),local),delay)
+        for row in local["batch"]["documents"][:50]:
+            row["path"]="regular.pdf"
+        self.assertEqual(steps.first_status_delay(self.job,data,local),68)
+
+    @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
     def test_mixed_mail_admission_only_changes_first_status_time(self):
         from import_clock import mail_group
         self.job.transfer_limits=dict(download=2,upload=6,trustImport=True)
