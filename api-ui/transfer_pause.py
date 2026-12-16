@@ -1,7 +1,7 @@
 """One delayed continuation of a still-unpublished current revision."""
 from checkpoint import BLOCK
 from source_ranges import MAX_CONTINUATIONS, RevisionSizeMismatch
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 DELAY_SECONDS=30
@@ -42,7 +42,7 @@ def restore(child,row,blocks,record):
     if (not key or not isinstance(record,dict) or type(record.get("used")) is not int
             or not 0<=record["used"]<MAX_CONTINUATIONS
             or record!=dict(key,offset=record.get("offset"),used=record["used"])):
-        raise TrialError("InvalidPackageStage")
+        raise ImportFailure("InvalidPackageStage")
     if not blocks.resume(record["offset"],key["size"]):
         raise RevisionSizeMismatch(before_content=False,observation=dict(
             reason="missing-block",received=0,expected=key["size"],complete=0))

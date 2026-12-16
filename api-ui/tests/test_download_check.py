@@ -14,7 +14,7 @@ import pipeline_steps
 from library_job import LibraryJob
 from library_package import Package, initialize
 from test_library_copy import Blobs
-from trial_import import Trial
+from document_import import DocumentImport
 
 
 class Source:
@@ -143,7 +143,7 @@ class DownloadCheckTests(TestCase):
             return SimpleNamespace(properties=self.props,size=len(self.blob.data),readall=lambda:self.blob.data)
         self.blob.upload_blob=Mock(side_effect=upload)
         self.blob.download_blob=Mock(side_effect=download)
-        with self.assertRaises(LocalBackoff),patch.object(Trial,"report") as report:
+        with self.assertRaises(LocalBackoff),patch.object(DocumentImport,"report") as report:
             pipeline_steps.download(self.package)
         report.assert_not_called()
         self.assertEqual(len(self.reads),32)
@@ -486,7 +486,7 @@ class DownloadCheckTests(TestCase):
         self.assertFalse(download_check.candidates(rows,{},expand=True))
 
     def check_mail_listings(self,count,children,pages):
-        from trial_import import verify_before_dispatch
+        from document_import import verify_before_dispatch
         self.mail_package(count=count)
         for row in self.rows:
             row["parentcount"]=children
@@ -604,7 +604,7 @@ class DownloadCheckTests(TestCase):
         self.assertEqual(self.work["filecheck"],dict(requests=1,eligible=100))
         self.assertEqual(self.work["revisioncheck"],{"match":99,"time":1})
 
-    def test_manifest_order_trial_has_no_new_png_optimization(self):
+    def test_legacy_manifest_order_has_no_new_png_optimization(self):
         self.mail_package(extension="png")
         self.work["orderTrial"]=True
         self.assertEqual(pipeline_steps.download(self.package),0)
@@ -779,7 +779,7 @@ class DownloadCheckTests(TestCase):
 
     def test_throttle_cannot_commit_buffered_bytes_or_fall_back_to_individual_reads(self):
         self.source.metadata=Mock(side_effect=HTTPError("test",429,"",{},None))
-        with self.assertRaises(HTTPError),patch.object(Trial,"report") as report:
+        with self.assertRaises(HTTPError),patch.object(DocumentImport,"report") as report:
             pipeline_steps.download(self.package)
         report.assert_not_called()
         self.source.metadata.assert_called_once()
@@ -915,7 +915,7 @@ class DownloadCheckTests(TestCase):
     def test_throttled_postcheck_leaves_blocks_uncommitted(self):
         staged,committed=self.single_block_group(16)
         self.source.metadata=Mock(side_effect=HTTPError("test",429,"",{},None))
-        with self.assertRaises(HTTPError),patch.object(Trial,"report") as report:
+        with self.assertRaises(HTTPError),patch.object(DocumentImport,"report") as report:
             pipeline_steps.download(self.package)
         self.assertEqual(len(staged),16)
         report.assert_not_called()

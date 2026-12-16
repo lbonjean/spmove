@@ -2,25 +2,10 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 from threading import Barrier
 
-from notebook_check import classify
-from trial_import import prepare_current
+from document_import import prepare_current
 
 
 class DirectReadTests(TestCase):
-    def test_candidate_requires_complete_subtree_and_exactly_one_index(self):
-        source=Mock()
-        def file(parent,name):
-            return {"parentReference":{"id":parent},"file":{},"name":name}
-        folder={"id":"nested","folder":{},"parentReference":{"id":"root"}}
-        root=[folder,file("root","toc.onetoc2")]
-        nested=[file("nested","section.one"),file("nested","index.onetoc2")]
-        for children,expected in [(nested,"candidate"),(nested[:1],"mixed"),(nested+nested,"mixed"),
-                                  (nested+[file("nested","extra.docx")],"mixed"),
-                                  ([file("foreign","index.onetoc2")],"unknown")]:
-            source.collection.side_effect=[root,children]
-            self.assertEqual(classify(source,"drive","root",[3],set()),expected)
-        source.collection.side_effect=[root]
-        self.assertEqual(classify(source,"drive","root",[1],set()),"unknown")
 
     def test_current_reads_overlap_but_preserve_identity_and_buffer_bound(self):
         members=[Mock(state=dict(sourcesite="site",sourcedrive="drive",sourceitem=str(i),sourceetag=str(i)))
@@ -33,14 +18,14 @@ class DirectReadTests(TestCase):
             if int(item)<4:
                 barrier.wait()
             return item
-        with patch("trial_import.inventory",side_effect=read):
+        with patch("document_import.inventory",side_effect=read):
             prepare_current(members,source,"api",{})
         self.assertEqual(source.independent_reader.call_count,4)
         self.assertEqual([m.prepare_source.call_args.args[-1] for m in members],list(map(str,range(9))))
         self.assertEqual(sum({id(m.buffer):m.buffer["remaining"] for m in members}.values()),16*1024*1024)
         for child in members:
             child.prepare_source.reset_mock()
-        with patch("trial_import.inventory",side_effect=TimeoutError),self.assertRaises(TimeoutError):
+        with patch("document_import.inventory",side_effect=TimeoutError),self.assertRaises(TimeoutError):
             prepare_current(members,source,"api",{})
         for child in members:
             child.prepare_source.assert_not_called()
@@ -53,7 +38,7 @@ class DirectReadTests(TestCase):
         def read(reader,site,drive,item,**kwargs):
             if item=="2":
                 raise ValueError("Revision size changed or transfer was incomplete")
-        with patch("trial_import.inventory",side_effect=read),self.assertRaises(ValueError) as failed:
+        with patch("document_import.inventory",side_effect=read),self.assertRaises(ValueError) as failed:
             prepare_current(members,Mock(),"api",{})
         self.assertEqual(failed.exception.member_index,2)
         keys=[str(i) for i in range(5)]
@@ -62,26 +47,11 @@ class DirectReadTests(TestCase):
         progress=dict(batch={"documents":docs},package=package,
                       outcomes={k:{"import":{"phase":"preparing","job":str(uuid4())}} for k in keys})
         with patch("library_document.advance",side_effect=failed.exception):
-            library_package.advance(Mock(),progress)
+            library_package.advance(Mock(state={}),progress)
         self.assertEqual(progress["outcomes"],{"2":{}})
         self.assertEqual(docs[2]["workid"],"2/individual")
         self.assertEqual(docs[0]["workid"],"0/regroup")
 
-    def test_notebook_root_precedes_an_index_emitted_from_a_nested_group(self):
-        from notebook_check import check
-        job=Mock(state={"sourcedrive":"drive"})
-        source=job.source.return_value
-        source.metadata.side_effect=[
-            dict(id="a",eTag="v",parentReference=dict(id="root",driveId="drive")),
-            dict(id="root",package={"type":"oneNote"}),
-            dict(id="b",eTag="v",parentReference=dict(id="child",driveId="drive"))]
-        source.collection.side_effect=[
-            [dict(id="child",folder={},parentReference={"id":"root"}),
-             dict(name="a.onetoc2",file={},parentReference={"id":"root"})],
-            [dict(name="b.onetoc2",file={},parentReference={"id":"child"})]]
-        rows=[dict(path="book/group/b.onetoc2",id="b",etag="v"),dict(path="book/a.onetoc2",id="a",etag="v")]
-        self.assertEqual(check(job,dict(documents=rows,outcomes={k:dict(outcome="failed") for k in ("a","b")})),
-                         "candidate=1,tagged=1")
 
     def test_readback_refills_a_free_slot_before_the_slow_peer_finishes(self):
         from library_package import Package
@@ -107,14 +77,14 @@ class DirectReadTests(TestCase):
 
     def test_readback_stops_admission_on_error_and_preserves_successful_peers(self):
         from library_package import Package
-        from trial_import import TrialError
+        from document_import import ImportFailure
         ids=list("abc")
         progress=dict(package={"ids":ids},outcomes={k:{"import":{"phase":"preparing"}} for k in ids})
         package=Mock(progress=progress,lanes=1,members=[Mock() for _ in ids])
         package.members[0].read_back.side_effect=lambda record,recovering:record("verified")
-        package.members[1].read_back.side_effect=TrialError("HTTP429","120")
+        package.members[1].read_back.side_effect=ImportFailure("HTTP429","120")
         save=Mock()
-        with self.assertRaisesRegex(TrialError,"HTTP429"):
+        with self.assertRaisesRegex(ImportFailure,"HTTP429"):
             Package.read_back(package,save)
         package.members[2].read_back.assert_not_called()
         self.assertEqual(progress["outcomes"]["a"]["import"]["phase"],"verified")
@@ -122,7 +92,7 @@ class DirectReadTests(TestCase):
 
     def test_completed_import_reads_four_at_once_and_resumes_only_incomplete_members(self):
         from library_package import Package
-        from trial_import import TrialError
+        from document_import import ImportFailure
         from threading import get_ident
         owner=get_ident()
         barrier=Barrier(4,timeout=4)
@@ -135,12 +105,12 @@ class DirectReadTests(TestCase):
             self.assertFalse(recovering)
             barrier.wait()
             if key=="b":
-                raise TrialError("HTTP429","120")
+                raise ImportFailure("HTTP429","120")
             record("verified",destinationetag=key)
         for key,child in zip(ids,package.members):
             child.read_back.side_effect=lambda *a,key=key,**kw:read(key,*a,**kw)
         save=Mock()
-        with self.assertRaisesRegex(TrialError,"HTTP429"):
+        with self.assertRaisesRegex(ImportFailure,"HTTP429"):
             Package.read_back(package,save)
         save.assert_not_called()
         package.job_owner.checkpoint.assert_called_once()
@@ -155,7 +125,7 @@ class DirectReadTests(TestCase):
         from library_job import LibraryJob
         from library_package import publish_ready
         from uuid import uuid4,uuid5,UUID
-        from trial_import import TrialError
+        from document_import import ImportFailure
         from threading import get_ident
         from copy import deepcopy
         state=dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",destdrive="dst",sourcedrive="src")
@@ -185,16 +155,16 @@ class DirectReadTests(TestCase):
         readers.return_value.metadata.side_effect=read
         def optional(worker,path):
             if path=="c.txt":
-                raise TrialError("HTTP429","20")
+                raise ImportFailure("HTTP429","20")
             if path=="b.txt":
                 return {"id":"unknown","sharepointIds":{"listItemUniqueId":"unrelated"}}
             return None
         with patch.object(LibraryJob,"optional_item",autospec=True,side_effect=optional), \
-                patch("trial_import.Trial.saved",return_value=dict(target=dict(fileId="wanted"),name="a.txt",folderId="folder")), \
+                patch("document_import.DocumentImport.saved",return_value=dict(target=dict(fileId="wanted"),name="a.txt",folderId="folder")), \
                 patch.object(LibraryJob,"request",side_effect=[dict(sharepointIds=dict(listItemUniqueId="wanted"),
-                    id="item",eTag="stable"),TrialError("HTTP412")]) as requests, \
-                patch("trial_import.Trial.submit") as submit:
-            with self.assertRaisesRegex(TrialError,"HTTP429"):
+                    id="item",eTag="stable"),ImportFailure("HTTP412")]) as requests, \
+                patch("document_import.DocumentImport.submit") as submit:
+            with self.assertRaisesRegex(ImportFailure,"HTTP429"):
                 publish_ready(job,progress,rows)
             submit.assert_not_called()
             self.assertEqual(requests.call_count,2)
@@ -208,7 +178,7 @@ class DirectReadTests(TestCase):
             self.assertFalse(publish_ready(job,progress,rows[2:]))
 
     def test_encrypted_staging_preserves_order_identity_and_error_boundary(self):
-        from trial_import import stage_current, TrialError
+        from document_import import stage_current, ImportFailure
         barrier=Barrier(4,timeout=4)
         def stage(source,rows,container,key,drive,parent,prefix):
             barrier.wait()
@@ -224,22 +194,22 @@ class DirectReadTests(TestCase):
         for m in members:
             m.guard.assert_called_once()
             m.stage_content.side_effect=None
-        members[1].stage_content.side_effect=TrialError("StagedRevisionMismatch")
-        with self.assertRaisesRegex(TrialError,"StagedRevisionMismatch"):
+        members[1].stage_content.side_effect=ImportFailure("StagedRevisionMismatch")
+        with self.assertRaisesRegex(ImportFailure,"StagedRevisionMismatch"):
             stage_current(*args)
         members[1].job="0"
-        with self.assertRaisesRegex(TrialError,"InvalidPackageMembers"):
+        with self.assertRaisesRegex(ImportFailure,"InvalidPackageMembers"):
             stage_current(*args)
 
     def test_pre_dispatch_check_identifies_the_changed_member(self):
-        from trial_import import verify_before_dispatch,TrialError
+        from document_import import verify_before_dispatch,ImportFailure
         source=Mock()
         source.metadata.return_value={"eTag":"same"}
         members=[Mock(state=dict(sourcedrive="drive",sourceitem=str(i),sourceetag="same")) for i in range(5)]
         verify_before_dispatch(source,members)
         self.assertEqual(source.metadata.call_count,5)
         members[3].state["sourceetag"]="different"
-        with self.assertRaisesRegex(TrialError,"SourceChangedSincePreview") as failed:
+        with self.assertRaisesRegex(ImportFailure,"SourceChangedSincePreview") as failed:
             verify_before_dispatch(source,members)
         self.assertEqual(failed.exception.member_index,3)
 
@@ -253,7 +223,7 @@ class DirectReadTests(TestCase):
         self.assertEqual(len(candidates(small,32)),3)
 
     def test_timing_counts_cipher_cpu_only_while_encryption_runs(self):
-        from trial_import import upload_encrypted
+        from document_import import upload_encrypted
         from copy_timing import summary
         ticks=[0]
         def chunks():
@@ -265,7 +235,7 @@ class DirectReadTests(TestCase):
             return ticks[0]
         container=Mock()
         container.get_blob_client.return_value.upload_blob.side_effect=lambda stream,**kw:list(stream)
-        with patch("trial_import.time.thread_time_ns",side_effect=clock):
+        with patch("document_import.time.thread_time_ns",side_effect=clock):
             cost=upload_encrypted(container,"private",chunks(),bytes(32))
         self.assertEqual(summary({"timing":{"crypto":cost}}),"crypto=4")
 
@@ -297,7 +267,7 @@ class DirectReadTests(TestCase):
         package=Package(state,job,progress)
         for child in package.members:
             child.prepare_source=Mock(side_effect=lambda *a:a[-1])
-        with patch("trial_import.inventory",return_value={"itemId":"fresh"}) as read_now:
+        with patch("document_import.inventory",return_value={"itemId":"fresh"}) as read_now:
             result=prepare_current(package.members,Mock(),"api",{},progress["sync"]["timing"])
             read_now.assert_called_once()
             self.assertEqual(read_now.call_args.kwargs["expected_etag"],"new")

@@ -5,23 +5,47 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[a-z0-9][a-z0-9-]{0,39}$')][string]$Instance,
     [Parameter(Mandatory)][string]$ResourceGroup,
     [guid]$SubscriptionId,
+    [switch]$ApplicationOnly,
     [switch]$DeployRbac,
     [switch]$DeploySecrets,
+    [switch]$KeepLegacyDestinationReference,
     [switch]$WarmTransfer,
+    [switch]$EnableJobActions,
     [switch]$NoGhContext
 )
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'deployment-handoff.ps1')
+if ($ApplicationOnly -and ($DeploySecrets -or $DeployRbac -or $WarmTransfer)) {
+    throw 'Application-only deployment cannot change credentials, role assignments or warm capacity.'
+}
 if (!$NoGhContext -and $env:GITHUB_ACTIONS -ne 'true') { throw 'For an operator session specify -NoGhContext.' }
+if ($KeepLegacyDestinationReference -and $EnableJobActions) {
+    throw 'Keep job actions disabled until the legacy Worker has drained and the federated deployment is verified.'
+}
 $accountJson = az account show --only-show-errors --output json
 if ($LASTEXITCODE) { throw 'An active destination Azure CLI session is required.' }
 $account = $accountJson | ConvertFrom-Json
 $instancePath = Join-Path $PSScriptRoot "../instances/$Instance"
 $source = Get-Content -Raw -LiteralPath (Join-Path $instancePath 'predeploy.json') | ConvertFrom-Json
-if (!$account.id -or !$account.tenantId -or $source.destinationTenantId -ne $account.tenantId -or $source.instance -ne $Instance -or
+if (!$account.id -or !$account.tenantId -or [guid]$account.id -eq [guid]::Empty -or [guid]$account.tenantId -eq [guid]::Empty -or
+    $source.destinationTenantId -ne $account.tenantId -or $source.instance -cne $Instance -or
     ($SubscriptionId -and "$SubscriptionId" -ne $account.id)) { throw 'Azure subscription, destination tenant or instance mismatch.' }
-if ([guid]$source.sourceTenantId -eq [guid]::Empty -or [guid]$source.sourceClientId -eq [guid]::Empty -or
+$deploymentPath = Join-Path $instancePath 'deployment.json'
+$previous = if (Test-Path -LiteralPath $deploymentPath) {
+    Get-Content -Raw -LiteralPath $deploymentPath | ConvertFrom-Json
+}
+if ($previous -and ($previous.subscriptionId -ne $account.id -or $previous.resourceGroup -ne $ResourceGroup -or
+    $previous.destinationTenantId -ne $account.tenantId -or $previous.sourceTenantId -ne $source.sourceTenantId -or
+    $previous.instance -cne $Instance -or
+    ($previous.destinationDelegatedClientId -and $previous.destinationDelegatedClientId -ne $source.destinationDelegatedClientId))) {
+    throw 'Existing deployment belongs to a different subscription, resource group, instance, registration or tenant pair.'
+}
+if (!$source.sourceTenantId -or !$source.sourceClientId -or
+    [guid]$source.sourceTenantId -eq [guid]::Empty -or [guid]$source.sourceClientId -eq [guid]::Empty -or
     $source.sourceTenantId -eq $source.destinationTenantId -or !$source.sourceSiteId) { throw 'Invalid source handoff.' }
-if ([guid]$source.destinationDelegatedClientId -eq [guid]::Empty -or
+if (!$source.destinationDelegatedClientId -or !$source.destinationDelegatedApplicationObjectId -or
+    $source.destinationDelegatedClientId -eq $source.sourceClientId -or
+    [guid]$source.destinationDelegatedClientId -eq [guid]::Empty -or
     [guid]$source.destinationDelegatedApplicationObjectId -eq [guid]::Empty) { throw 'Run destination Entra PreDeploy before deploying the delegated app settings.' }
 Write-Information -InformationAction Continue "Deploying $Instance in tenant $($account.tenantId), subscription $($account.id), group $ResourceGroup."
 $name = "spmove-$([datetime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
@@ -57,23 +81,64 @@ try {
     $rbac = $DeployRbac.IsPresent.ToString().ToLowerInvariant()
     $secrets = $DeploySecrets.IsPresent.ToString().ToLowerInvariant()
     $warm = $WarmTransfer.IsPresent.ToString().ToLowerInvariant()
+    $actions = $EnableJobActions.IsPresent.ToString().ToLowerInvariant()
+    $legacy = $KeepLegacyDestinationReference.IsPresent.ToString().ToLowerInvariant()
     if ($WarmTransfer) {
         Write-Information -InformationAction Continue 'Four billed Flex instances will remain ready until the next deployment without -WarmTransfer.'
     }
-    $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" --query properties.outputs --only-show-errors --output json
+    if ($ApplicationOnly) {
+        if (!$previous) { throw 'Application-only deployment requires an existing deployment handoff.' }
+        if ($previous.keepLegacyDestinationReference -and $EnableJobActions) {
+            throw 'Complete the federated deployment and acceptance checks before enabling job actions.'
+        }
+        Assert-DestinationDeployment -Instance $Instance -Registration $source -Deployment $previous
+        Assert-HostIdentities -Deployment $previous
+        Assert-LinkedBackendAuthentication -Deployment $previous -PreparingLegacyWorker:$KeepLegacyDestinationReference
+        Assert-ApplicationSettings -Deployment $previous -KeepLegacy:$KeepLegacyDestinationReference
+        $applicationPath = Join-Path $PSScriptRoot '../application.bicep'
+        $suffix = $previous.staticSite.Substring('swa-spmove-'.Length)
+        $bindings = @("instance=$Instance", "suffix=$suffix", "sourceTenantId=$($source.sourceTenantId)",
+            "sourceClientId=$($source.sourceClientId)", "sourceSiteId=$($source.sourceSiteId)",
+            "destinationDelegatedClientId=$($source.destinationDelegatedClientId)", "enableJobActions=$actions")
+        $bindings += "keepLegacyDestinationReference=$legacy"
+        $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --mode Incremental --template-file $applicationPath --parameters @bindings --query properties.outputs --only-show-errors --output json
+    } else {
+        $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "instance=$Instance" "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" "enableJobActions=$actions" "keepLegacyDestinationReference=$legacy" --query properties.outputs --only-show-errors --output json
+    }
     if ($LASTEXITCODE) { throw 'Azure deployment failed.' }
     $outputs = $result | ConvertFrom-Json
-    if ($outputs.destinationTenantId.value -ne $account.tenantId -or !$outputs.workerPrincipalId.value -or !$outputs.workerClientId.value) { throw 'Deployment returned incomplete or unexpected identity information.' }
+    if ($outputs.destinationTenantId.value -ne $account.tenantId -or $outputs.subscriptionId.value -ne $account.id) {
+        throw 'Deployment returned an unexpected subscription or destination tenant.'
+    }
     $handoff = [ordered]@{
-        instance=$Instance; sourceTenantId=$source.sourceTenantId; destinationTenantId=$account.tenantId
+        instance=$outputs.deployedInstance.value; sourceTenantId=$source.sourceTenantId; destinationTenantId=$account.tenantId
+        destinationDelegatedClientId=$outputs.delegatedClientId.value
         subscriptionId=$account.id; resourceGroup=$ResourceGroup; workerPrincipalId=$outputs.workerPrincipalId.value
         workerClientId=$outputs.workerClientId.value; siteHostname=$outputs.siteHostname.value; vaultUri=$outputs.vaultUri.value
+        workerIdentityResourceId=$outputs.workerIdentityResourceId.value
+        swaPrincipalId=$outputs.swaPrincipalId.value; swaClientId=$outputs.swaClientId.value
+        swaIdentityResourceId=$outputs.swaIdentityResourceId.value
+        staticSite=$outputs.staticSite.value; functionName=$outputs.functionName.value; storageAccount=$outputs.storageAccount.value
     }
+    if ($KeepLegacyDestinationReference) { $handoff.keepLegacyDestinationReference = $true }
+    Assert-DestinationDeployment -Instance $Instance -Registration $source -Deployment $handoff
+    foreach ($key in 'workerClientId','workerPrincipalId','swaClientId','swaPrincipalId','siteHostname') {
+        if ($previous.$key -and $previous.$key -ne $handoff[$key]) {
+            throw "The deployed $key changed. Review the existing installation before replacing the handoff."
+        }
+    }
+
+    Assert-HostIdentities -Deployment $handoff
+    if ($ApplicationOnly) {
+        Assert-ApplicationSettings -Deployment $handoff -Verify -EnableJobActions:$EnableJobActions -KeepLegacy:$KeepLegacyDestinationReference
+    }
+    Assert-LinkedBackendAuthentication -Deployment $handoff
     $tempPath = Join-Path $instancePath ([IO.Path]::GetRandomFileName())
     try {
         [IO.File]::WriteAllText($tempPath, ($handoff | ConvertTo-Json))
-        [IO.File]::Move($tempPath, (Join-Path $instancePath 'deployment.json'), $true)
+        [IO.File]::Move($tempPath, $deploymentPath, $true)
     } finally { [IO.File]::Delete($tempPath) }
+    Write-WorkerPermissionHandoff -Deployment $handoff -InstancePath $instancePath
     Write-Information -InformationAction Continue "Deployment $name completed."
     if ($DeploySecrets) {
         foreach ($variable in $secretInputs.Keys) {

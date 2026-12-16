@@ -1,65 +1,189 @@
-# Cross-tenant trial setup
+# Cross-tenant migration infrastructure
 
-Use PowerShell 7 and Microsoft.Graph.Authentication for the directory steps. Use an existing Azure CLI session in the destination tenant for the resource deployment. The worker and private resources use the existing resource group region. The trial static site uses West Europe because Static Web Apps is unavailable in Belgium Central. The Standard static site, storage and four private endpoints incur charges. The isolated trial VNet uses 10.46.0.0/24.
+Use PowerShell 7 from the repository root. Directory work requires Microsoft.Graph.Authentication in the intended tenant. Resource deployment and publication reuse the destination Azure CLI session. Use an approved change window with the current installation backed up. Wait for active copies and prior Worker versions to drain before changing incompatible consumers or restarting the host.
 
-1. Run `scripts/entra.ps1 -Phase PreDeploy` with the instance, source and destination tenant IDs, and the HTTPS source site URL. Use an authorized source operator. The script reuses the registration and principal, confirms Graph Sites.Selected application consent and establishes read on that site. The resulting non-secret identity handoff is `instances/<instance>/predeploy.json`.
-2. Run `scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup <group> -NoGhContext -DeployRbac` in the destination Azure context. The first run needs resource deployment and role assignment permission on the trial resource group. Ordinary deployments omit the RBAC switch. The managed identity needs Storage Blob Data Owner for Functions host storage, Storage Queue Data Contributor on the dedicated trial storage account and Key Vault Secrets User on its dedicated vault. Resource provisioning produces `deployment.json` in the same instance directory.
-3. For deliberate credential deployment, provide the existing source credential through `SPMOVE_SOURCE_CLIENT_SECRET` and the destination delegated credential through `SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET`, or enter missing values at the masked prompts. Run the same deployment with `-DeploySecrets`; Bicep writes both declared secrets to the trial vault. Both inputs are required when this switch is enabled. Routine deployments leave stored values unchanged and do not request secret input. The Function uses versionless Key Vault references. An operator outside the private network may be unable to perform secret readback; the script then reports a red verification warning without failing a completed deployment.
-4. In the destination operator context run `scripts/entra.ps1 -Phase PostDeploy` with the same instance and tenant IDs and the HTTPS destination site URL. It grants the worker Sites.Selected on Microsoft Graph and SharePoint and confirms fullcontrol on the one destination site. The linked SWA backend uses platform authentication. Provisioning does not prove SharePoint will accept a migration job.
-5. Exercise the source app-only read and the destination import on the designated revision fixture before expanding to unattended jobs. Private staging is reachable from the worker VNet. For SharePoint ingestion use the service-provisioned import containers accessible to SharePoint.
+The Function, storage and private endpoints use the existing resource group's region. The Standard Static Web App uses West Europe because Static Web Apps is unavailable in Belgium Central. The static site, storage and four private endpoints incur charges. The installation VNet uses `10.46.0.0/24`.
 
-Directory setup requires permissions to read and manage the application and service principal and to assign application roles. For delegated Graph application consent use an authorized Privileged Role Administrator or equivalent. For site grants use an operator with delegated Sites.FullControl.All, the required SharePoint administrative role and membership of the trial site. The operator session and the worker have separate grants. [Application role assignment](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-post-approleassignedto) · [Site grants](https://learn.microsoft.com/en-us/graph/api/site-post-permissions).
+## Upgrade an existing browser installation
 
-For the whole-library change's existing delegated source and destination registrations, use `scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Source` or `-Side Destination` in the matching existing Graph session. This configures permission declarations and records application IDs. The matching PostDeploy phase consumes deployment outputs to set Web callbacks. The [tenant administrator handoff](delegated-app-handoff.md) provides the short invocation blocks. Each administrator handles consent; backend credential configuration and live acceptance follow separately.
+Use the [administrator handoff](delegated-app-handoff.md) for copyable commands and the exact devtestspmove IDs. Keep phases separate and exchange the reviewed non-secret files under `infra/instances/<instance>/` through version control. The upgrade reuses the destination registration and requires no new SharePoint grants.
 
-## Managed secrets
+1. **Destination PreDeploy.** In the destination Graph session run `./infra/scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Destination`. Verify the app object, delegated permission declarations and enabled user roles `Operator` and `Administrator`. The `predeploy.json` record binds the instance, source and destination tenant IDs, source site and registration IDs, and destination delegated application client and object IDs. Consent is a separate administrator decision.
+2. **Resource deployment.** Wait for an approved maintenance window after the active copy. Follow the [identity-only preparation](delegated-app-handoff.md) if the previous Worker must keep running. For the [prepared test installation](#application-only-upgrade), preserve its credential reference during the first application deployment with `./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext -ApplicationOnly -KeepLegacyDestinationReference`. The script validates the existing subscription, resource group and tenant pair. A full deployment provisions both identities. The scoped deployment uses the identities already attached. The script rechecks each host's single identity before replacing `deployment.json`. Check the optional [warm-capacity setting](#worker-performance) before redeployment.
+3. **Destination PostDeploy.** Use the updated handoff in the destination Graph session with `./infra/scripts/entra.ps1 -Phase PostDeploy -Instance devtestspmove -Side Destination`. The script verifies both principals and merges both Web callbacks and federated trusts on the recorded app. It enables Web ID tokens for SWA and preserves the implicit access-token setting. Check `WebsiteIdTokensEnabled = True` before testing sign-in. Repeating the phase preserves unrelated callbacks, permissions and trust entries. Resolve any conflict with the application owner.
+4. **Administrator assignment.** In **Enterprise applications → Users and groups** assign `Operator` or `Administrator` to approved users or groups on the destination app. Administrator includes personal operator capability. SWA invitations and directory administrator status grant no job access. The setup scripts leave role assignments, consent, PIM and existing credentials to the administrator.
+5. **Application owner.** Follow [browser cutover and acceptance](#browser-cutover-and-acceptance) before activating job controls.
 
-Both secrets target the instance's existing vault, `https://kv-spmove-bw2sh6xkibqgm.vault.azure.net/` for devtestspmove.
+### Worker application permissions
+
+After a verified deployment, send `infra/instances/<instance>/worker-permissions.md` and optionally its companion `Grant-WorkerPermissions.ps1` to the destination administrator. See the [generated test handoff](instances/devtestspmove/worker-permissions.md). Only the administrator runs the permission command. Neither `deploy.ps1` nor `entra.ps1` assigns these application roles. Keep destination site grants separate.
+
+### Application-only upgrade
+
+For a prepared installation, `-ApplicationOnly` limits the incremental deployment to the Function settings, [linked backend authentication](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/update-auth-settings-v-2?view=rest-appservice-2025-03-01) and website settings. It leaves the host resources, warm capacity, networking, Key Vault, storage, permissions and deployment container untouched. Updating application settings can restart the Worker. Wait until the active migration is idle and use an approved window.
+
+Use this option only after the two managed identities, linked website, monitoring, private endpoints, queues, table and table-scoped Worker role are provisioned. The deployment handoff must describe this exact installation. The script checks the actual identity on each host and the link before applying changes. It requests only the [Function setting names](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/list-application-settings?view=rest-appservice-2025-03-01) and [website setting names](https://learn.microsoft.com/en-us/rest/api/appservice/static-sites/list-static-site-app-settings?view=rest-appservice-2025-03-01) for comparison. Unknown keys interrupt the upgrade because each complete collection is replaced. Review the installation before continuing. A failed readback preserves the previous handoff and requires a check of the actual resources.
+
+For initial provisioning or a change to the infrastructure itself, omit `-ApplicationOnly` and review the complete resource plan. The scoped option rejects `-DeploySecrets`, `-DeployRbac` and `-WarmTransfer`. Its settings come from the same approved app and tenant bindings as the full deployment.
+
+### Identity handoff and permissions
+
+The deployment record contains the instance, both tenant IDs, subscription, resource group, destination delegated client ID, static site name and hostname, Function name, storage account and vault URI. The `swa` and `worker` fields each include `ClientId`, `PrincipalId` and `IdentityResourceId`. A pre-upgrade record lacks the SWA fields. Regenerate it with deployment and review the diff before PostDeploy. Never infer these IDs or copy them from another installation.
+
+| Host | Sign-in settings | Resource access |
+| --- | --- | --- |
+| Standard SWA | `DESTINATION_DELEGATED_CLIENT_ID` holds the app client ID. `OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID` holds the SWA identity client ID. | Dedicated identity for browser sign-in only. No Worker, storage, vault or SharePoint roles. |
+| Function | `AZURE_CLIENT_ID` selects the existing Worker identity. `DESTINATION_DELEGATED_CLIENT_ID` selects the app for delegated redemption and renewal. | Existing Worker permissions. The Function requests `api://AzureADTokenExchange/.default` for client proof. Delegated calls retain the user's permissions. |
+
+Keep both identities exclusive to their hosts. The shared app trusts both identities. Each trust uses the verified principal ID as subject. The linked backend's platform registration is a separate binding that Azure creates during linking. Bicep reads that registration after linking, keeps only its provider enabled, requires authentication and rejects unauthenticated requests with HTTP 401. A missing linked registration stops the deployment.
+
+The deployment owner and publisher need read access to the Function's non-secret authentication settings. The scripts verify HTTPS, required authentication, the linked provider, anonymous rejection and absence of excluded routes before replacing the deployment record or publishing either component. If readback fails, inspect the link and its provider in Azure. The previous handoff stays in place even if Azure has already applied resource changes.
+
+For an authorized first installation, add `-DeployRbac` to the deployment invocation when the project must create the existing Worker permissions. The operator needs assignment rights at those scopes. The Worker uses Storage Blob Data Owner for Functions host storage, Storage Queue Data Contributor on its dedicated account and Key Vault Secrets User on its dedicated vault. Routine deployments leave RBAC changes off. Omitting the switch leaves prior grants in place.
+
+### File log access
+
+The `file-log` Bicep module creates `SpmoveFileLog` in the same storage account. The Function identity needs [Storage Table Data Contributor scoped to that table](https://learn.microsoft.com/en-us/azure/storage/tables/assign-azure-role-data-access). The SWA identity and end users need no table role. A full `-DeployRbac` affects other resources too. If approval covers only the table, deploy only the module at that scope with the approved Worker identity. An existing grant requires no new assignment. The Worker uses the table private endpoint.
+
+The independent `project_file_logs` timer runs every 30 seconds. Only library jobs submitted with the new log marker participate. It checks private parent summaries for changed issue counts and reads the job's own checkpoint or assigned packages. Ordinary successful files and folder warnings do not generate table operations. The partition is the job UUID and the row key is a digest of the stable source item ID. Each row contains an authorized relative source path, outcome, allowlisted codes and observed byte counts. Treat this as private business data.
+
+The [Table client](https://learn.microsoft.com/en-us/python/api/azure-data-tables/azure.data.tables.tableclient) replaces the same entity after a lost response. Transactions group at most 100 unique rows for one job. A separate conditional progress marker advances after the writes succeed. No SharePoint action depends on the table. The authenticated API rechecks installation, tenant, actual parent, owner or administrator and viewer identity before reading a page. Neither the browser nor the log receives a storage key, provider URL or access token.
+
+During acceptance use a new controlled library job. Verify that only the owner and an administrator see the log, a second operator is denied and a temporary log fault leaves transfers running. Check a single known discrepancy and a duplicate delivery. Never replay previous jobs into the log or change a file automatically to clear its entry.
+
+## Managed secrets during the transition
+
+The source app still uses its existing credential. Both destination flows use managed identity assertions with no password fallback. Until real sign-in and renewal succeed without the destination secret, the legacy deployment switch, both secure inputs, the vault entries and Function references remain available for the controlled transition. The upgrade above leaves `-DeploySecrets` off. Never issue or rotate a destination secret to work around failed federation.
+
+For an independently authorized secret deployment only, `-DeploySecrets` still requires **both** inputs. The operator script reads existing process variables or prompts with masked input, then restores its process environment. Bicep writes both declared secrets to the instance vault. The devtestspmove vault is `https://kv-spmove-bw2sh6xkibqgm.vault.azure.net/`. Function references use versionless URIs.
 
 | Key Vault secret | Operator input | Function setting |
 | --- | --- | --- |
 | source-client-secret | SPMOVE_SOURCE_CLIENT_SECRET | SOURCE_CLIENT_SECRET |
 | destination-delegated-client-secret | SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | DESTINATION_DELEGATED_CLIENT_SECRET |
 
-The destination client ID is read from the verified Entra PreDeploy handoff. If that application has no password credentials, explicitly run `scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Destination -CreateClientSecret`. It creates one 90-day credential and holds its value only in the current process's named input variable; its returned summary contains no credential value. It refuses to issue a replacement when credentials or an input value already exist. Keep that PowerShell process open for `scripts/deploy.ps1 -DeploySecrets`, then clear the input after successful delivery. Reuse the valid source credential when providing the source input.
+Ordinary phases issue no credential. An explicit `-CreateClientSecret` on a delegated PreDeploy remains a separate legacy operation. It holds the one-time value only in the named current-process input. A populated input blocks issuance. Destination issuance also stops on existing credentials. Source issuance preserves prior credentials and refuses a repeat of the same managed name. Clear any expressly supplied secret inputs after authorized delivery. Keep values out of commands, logs, chat, source and handoffs.
 
-When explicitly requested because the source value is unavailable, `scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Source -CreateClientSecret` adds a source credential and places its one-time value in SPMOVE_SOURCE_CLIENT_SECRET. Earlier source credentials are preserved. A source setup credential with the same managed name, or an already populated matching input, blocks repeat issuance. The current source Graph session is required. Ordinary phases remain idempotent and do not issue credentials.
+Explicit delivery compares exact UTF-8 input hashes against authorized versionless readback. The script distinguishes a mismatch from unverified readback with a red warning. The deployment can complete even when readback is unavailable from outside the private network. Have the authorized owner review warnings without changing vault permissions or networking solely for verification. After the live federation checks, retire the legacy destination input and references in the coordinated follow-up. Credential deletion requires a separate administrator decision.
 
-Bicep is the secret writer. The operator script passes values through environment-backed secure parameters, restores modified environment state in finally, and verifies literal UTF-8 input hashes against authorized versionless readback. It neither creates credentials nor writes secrets through a separate CLI data-plane path. Never put credential values in command arguments, output, chat or tracked handoffs.
+## Setup for existing registrations
 
-Readback warnings distinguish an input mismatch from unavailable verification. Recognized CLI service codes are reported without raw response text. A completed Bicep deployment can still have unverified readback when the operator cannot reach or read the private vault. Diagnose with a metadata-only query; do not broaden permissions or vault networking solely to verify secrets.
+Keep a reviewed `predeploy.json` in the instance directory. It identifies the instance, source and destination tenant IDs, source Graph site ID and two existing client IDs. Use `sourceClientId` for the reader and `destinationDelegatedClientId` for website and destination sign-in. PreDeploy checks and records the application object IDs. For a new instance, use its own handoff and deployment parameters. Do not copy a deployment record from another instance.
 
-## Teardown
+In each tenant's existing Graph session, run the corresponding PreDeploy before deploying resources and PostDeploy after checking the deployment record. The selected side is mandatory. The setup script cannot create a registration, consent to permissions, configure site grants or start a copy. The tenant administrator handles consent and user assignments separately. Site access is a separate, explicit SWA operation.
 
-Record ownership before provisioning and retain the accepted verification report. Identify trial-created credentials, site permission IDs, application role assignments, registration, and Azure resources from the handoffs and operator records. Coordinate removal of the test copy with the site owner, revoke only trial-created grants and credentials, and remove only trial-owned Azure resources. Check the resource group for pre-existing resources before considering deletion. Key Vault soft-delete retention applies.
+Keep the IDs of all resources, grants and credentials that belong to an installation. Coordinate any retirement with its owner and check the resource group for shared resources. Removing credentials, permissions, documents or infrastructure requires its own authorization.
 
 ## Source inventory
 
-With the source credential in `SPMOVE_SOURCE_CLIENT_SECRET`, run `python api-ui/source_inventory.py --handoff infra/instances/devtestspmove/predeploy.json --drive <drive-id> --item <item-id>`. Compare the returned revisions against the independently known fixture, including its minor revision. This command streams content for hashing and reports stable source author IDs, UTC times, labels and sizes.
+With the source credential in `SPMOVE_SOURCE_CLIENT_SECRET`, run `python api-ui/source_inventory.py --handoff infra/instances/devtestspmove/predeploy.json --drive <drive-id> --item <item-id>`. Compare the returned revisions against a known document, including any minor revisions. This command streams content for hashing and reports stable source author IDs, UTC times, labels and sizes.
 
 For a canonical document URL, use `--document-url <https-file-url>` instead of the drive and item IDs. The inventory resolves the path only among libraries on the configured source site.
 
-For a new source app with zero password credentials, `scripts/initialize-source-secret.ps1 -Instance devtestspmove -ResourceGroup <group> -SubscriptionId <id>` issues the first credential with a 90-day lifetime and invokes the secret deployment in the same process. Run after the initial Azure deployment, using an existing source Graph context and destination Azure CLI session. A repeat invocation stops if a password credential exists. If delivery fails after issuance, inspect the Azure deployment and the non-secret credential key ID before any explicit recovery or rotation.
+For an exact filename search, use `--name <filename>`. Duplicate names require the direct document URL. This optional read-only utility is independent of the Worker.
 
-Use `--name testfile001.md` for an exact filename search across accessible folders in the source site's libraries. Duplicate names require the direct document URL. Initial credential setup accepts `-FixtureName testfile001.md` to run the same read-only inventory before releasing the credential from memory.
+## Submitting a copy
 
-## Operator import trial
+Use the authenticated SWA to select both libraries and submit a single document or a library job. The Worker requires the source site, drive and item IDs resolved by the submission. A missing binding cannot silently select a file of the same name elsewhere. Author mappings can come from the approved installation policy and private `jobs/author-map.json`, keyed by source tenant and stable author ID. Resolutions are retained per revision.
 
-Publish the timer worker with `infra/scripts/publish.ps1 -Instance devtestspmove -ResourceGroup <group> -FunctionName <function>`. For both Worker and Frontend, the default subscription must match the instance unless you specify `-SubscriptionId <instance-subscription-id>`. This option requires the same Azure CLI account and destination tenant. The script validates the deployment record and passes the chosen subscription to each resource operation without changing the CLI default.
+The Worker stages encrypted snapshots in SharePoint-provisioned storage, records the import ID and schedules a delayed status check. Each delivery uses the saved cursor. A lost acknowledgement requires review. Never reset `dispatching` to `requested` or resubmit that package. Import progress and a bounded set of counters suffice for normal operation. Do not retrieve provider traces, authorization codes or tokens.
 
-The timer worker polls the private storage container `spmove-trial`. Only a trusted destination operator may submit the trial through the storage management plane. The request names one source file, one destination site, a new UUID, and the submitter object ID and UPN obtained from the operator's authenticated Graph session.
+Storage defaults to private endpoints only. The `devtestspmove` parameter file allows one operator IP for authenticated access. All other public traffic is denied. Remove `storageOperatorIp` on an authorized deployment to return to private endpoints only. The SWA works with either configuration.
 
-The worker writes source inventory, per-version fallback resolutions and import intent to the private jobs container. It stages individual versions and XML files, uploads encrypted snapshots into separate SharePoint-provisioned containers and records the import ID before polling. A crash with phase `dispatching` requires reconciliation. Never reset that phase to `requested`. A confirmed failed import may be investigated by polling the same ID again; a deliberate fresh test uses a new UUID and a new destination folder.
+## Browser cutover and acceptance
 
-Storage defaults to private endpoints only. The `devtestspmove` parameter file allows one operator IP for authenticated diagnostics. All other public traffic is denied. Remove `storageOperatorIp` and redeploy to return to private endpoints only. The legacy single-file trial script requires this private-only setting. The SWA library workflow works with either configuration.
+Schedule an approved cutover after the new deployment and PostDeploy checks. Keep the existing private job containers, delegated sessions, destination claims, controls and checkpoints intact. Use a single installation administrator for the policy upgrade in the existing destination Azure CLI session.
 
-Use `infra/scripts/start-trial.ps1` with the instance, its private storage account, the exact destination site URL and the source filename. The command creates an initial job and refuses an existing control record. Inspect the record's phase and import ID using `az storage container-rm show`. For author conversions the worker reads the optional private blob `jobs/author-map.json`, keyed by source tenant ID and stable source author ID. Each mapping contains the destination object ID (`id`) and login (`login`). The worker persists per-revision choices under the job UUID.
+### Prepare installation defaults
 
-For a one-document trial with a specific author conversion, pass -SourceAuthorLogin, -DestinationAuthorLogin and -DestinationAuthorId to start-trial.ps1. The source login can be a full address or its local part when it uniquely identifies a version author on that document. The operator checks the destination login and object ID against Graph. The worker verifies the mapping against the site, saves the job-specific conversion and records the fallback for other authors. Each new job uses a fresh destination folder.
+For an **existing installation**, use the retained entrypoint without a user argument.
 
-## Browser trial
+```powershell
+./infra/scripts/register-operator.ps1 -Instance devtestspmove
+```
 
-Use the built-in Microsoft sign-in provider. An operator invites the intended destination UPN to the SWA role migrationoperator. After acceptance, run register-operator.ps1 with the tenant-bound instance, SWA name, storage account, source and destination sites, and the verified destination user object ID and UPN. An optional AuthorMapJob refers to a reviewed, private job mapping to reuse. The operator script binds the SWA user identifier to the Entra account. Publish the frontend with publish.ps1 -Component Frontend. The linked backend authenticates the SWA, and the UI filters private job records by the submitter's Entra object ID.
+This command validates the deployment, hostname, subscription and existing private `spmove-ui` policy. It preserves the exact origin, source and destination site defaults and reviewed author mapping. It converts the old invitation directory to a deduplicated `legacyOwners` list of tenant and object IDs for historical ownership checks. Login labels confer no ownership. A conflicting installation, site or owner record requires review. The previous invitation-based API loses access when this policy is upgraded. Keep users signed out until both components are ready.
+
+For a **fresh installation**, supply both approved site defaults once. The source hostname must match the source site in `predeploy.json`. An optional `-AuthorMapJob` can reference a previously reviewed private job mapping.
+
+```powershell
+$source = Read-Host 'Approved source SharePoint site URL'
+$destination = Read-Host 'Approved destination SharePoint site URL'
+./infra/scripts/register-operator.ps1 -Instance devtestspmove -SourceSiteUrl $source -DestinationSiteUrl $destination
+```
+
+Both paths use management-plane access to the private policy container. Expect `ConfigurationVerified = True`. The next unchanged run returns `PolicyUpdated = False`. Do not register individual users in storage. Entra assignments control access.
+
+### Publish compatible consumers first
+
+Use the existing subscription and the reviewed deployment record. The publishing script temporarily removes the Entra setup inputs and any previous website deployment token from the process environment. Dependency installation skips npm lifecycle scripts. Only the SWA deployment step receives its freshly requested token. The script restores the original environment when it exits, including on failure.
+
+The Worker package includes the API, timers and queue consumers. Wait for old consumers to drain and confirm the parent index and private controls have been reconciled. Ambiguous historical ownership remains blocked for review.
+
+```powershell
+$d = Get-Content -Raw -LiteralPath ./infra/instances/devtestspmove/deployment.json | ConvertFrom-Json
+./infra/scripts/publish.ps1 -Instance devtestspmove -ResourceGroup $d.resourceGroup -FunctionName $d.functionName -Component Worker -SubscriptionId $d.subscriptionId
+```
+
+### Switch to federated settings
+
+On an existing installation, wait for the compatible Worker to replace every previous instance. Run the following deployment in the maintenance window. It removes the previous destination reference from the Function settings and keeps job actions disabled. The credential and its vault entry stay intact. The policy migration and publication can interrupt access, so keep users signed out through the frontend upgrade.
+
+```powershell
+./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext -ApplicationOnly
+```
+
+Check the new handoff and linked backend authentication. A preparation record with `keepLegacyDestinationReference` set to `true` prevents both frontend publication and selection activation. If the federation tests fail, keep job actions disabled and troubleshoot the identity bindings. Do not remove any credentials.
+
+### Publish the frontend
+
+```powershell
+$d = Get-Content -Raw -LiteralPath ./infra/instances/devtestspmove/deployment.json | ConvertFrom-Json
+./infra/scripts/publish.ps1 -Instance devtestspmove -ResourceGroup $d.resourceGroup -FunctionName $d.functionName -Component Frontend -SubscriptionId $d.subscriptionId
+```
+
+The public SWA configuration contains an unresolved issuer marker. Publication binds the built copy to the verified destination tenant and directs SWA CLI to that exact output. Use the script for publication. The reserved `/api/roles` callback converts Entra user roles to `spmoveoperator` and `spmoveadministrator`. API requests require both the linked SWA principal and the private current assignment. The administrative GET rule precedes the remaining operator routes. Both static delegated return pages accept a code-only fragment, clear it and relay it by same-origin POST under the operator session. They use no-store, no-referrer and a restrictive content security policy.
+
+### Roll out library selection
+
+The private installation policy starts with selection hidden. An ordinary upgrade preserves the current setting, including an explicit pause. After the compatible API, Worker and frontend have passed acceptance and older consumers have drained, use the same installer to select an approved setting.
+
+```powershell
+./infra/scripts/register-operator.ps1 -Instance devtestspmove -Selection Preview
+```
+
+| Selection | Effect |
+| --- | --- |
+| `Preview` | Allow browsing and scoped inventory with confirmation |
+| `Direct` | Also allow one-time direct selections |
+| `Profiles` | Also allow private saved profiles and matching change feeds |
+| `Off` | Hide selection for new requests and let compatible consumers finish existing work |
+| `Paused` | Suspend open selected work and let accepted stop and completion decisions settle. Whole-library work continues |
+
+Verify `ConfigurationVerified` and the returned `Selection` value. Resume from a pause by explicitly choosing the previous mode. Preserve private selection evidence and profile checkpoints during rollback. Keep compatible consumers available for accepted decisions and outstanding imports. No user role or SharePoint grant changes with this setting.
+
+### Publish destination selection
+
+Use the existing installation and delegated permissions. No new environment variables, role assignments, site grants, consent, secrets or Entra callbacks are part of this release. Publish the compatible Worker first and verify that `create_destination_library`, `destination_folders` and `create_destination_folder` are registered. Publish the frontend after the existing delivery checks. Follow [Choose the destination](../process.md#choose-the-destination) with an approved test site. Open and select a folder again after refreshing the library list. Prepare test objects only when the operator explicitly requests them. Creating a folder starts no copy.
+
+For rollback, hide the selection controls by restoring the prior frontend first. Keep a compatible Worker and private storage until every folder-bound job, pending preview, outstanding package and cleanup has settled. Older Workers cannot safely execute those jobs. Keep the reservation and control records intact. Root jobs retain their existing key format and require no conversion.
+
+### Verify the approved test installation
+
+The [SWA Functions hosting table](https://learn.microsoft.com/en-us/azure/static-web-apps/apis-functions) does not explicitly list the existing Flex Consumption plan. Verify the link, the internal callback and direct access restrictions on that plan before allowing users to sign in. A failed check blocks cutover.
+
+1. Read the Function's [authentication settings without secrets](https://learn.microsoft.com/en-us/rest/api/appservice/web-apps/get-auth-settings-v-2-without-secrets?view=rest-appservice-2025-03-01) after linking and after redeployment. Verify HTTPS, platform authentication, `requireAuthentication`, `Return401`, no excluded paths and only the linked SWA provider enabled. Verify anonymous and forged requests directly to the Function fail with 401. Confirm external POSTs to the role callback cannot change bindings through either host.
+2. Use real browser sessions for two operators, an administrator and a roleless account. Verify a fresh sign-in offers account selection, `/.auth/me` and the API agree, administrator-only results disappear on switch or fresh sign-in after removal, and an invitation alone grants no access. Exercise each delegated callback and site ownership check. Test destination code exchange and silent renewal with the legacy secret unavailable to the test process. Keep the original secret and vault entry intact.
+3. Record only sanitized results. Include the installation, check, status and time. Exclude user details, tokens, cookies, codes and callback bodies. Keep the deployment and runtime acceptance results distinct.
+4. Only after compatible consumers have fully replaced older versions and reconciliation is complete, opt in to job actions on the authorized installation. The deployment may restart the host. The scoped update retains any existing warm capacity.
+
+```powershell
+./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext -ApplicationOnly -EnableJobActions
+```
+
+Each resource deployment sets `SPMOVE_JOB_ACTIONS` to `false` unless explicitly enabled. The Worker accepts only lowercase `true`. Both templates emit literal strings. The application-only deployment checks the exact value without displaying application settings. Recheck backend authentication after deployment. Exercise pause and resume on a separate authorized job, then a confirmed stop through settlement, archive and restoration with concurrent viewers. For rollback, omit `-EnableJobActions`, retain all accepted decisions and finish reconciliation with compatible consumers. Never reinstall a consumer that can ignore an accepted stop. See the [operator process](../process.md) for permitted actions.
+
+Microsoft guidance consulted on 14 December 2026 included [custom SWA authentication and managed identity](https://learn.microsoft.com/en-us/azure/static-web-apps/authentication-custom), [SWA API principals](https://learn.microsoft.com/en-us/azure/static-web-apps/user-information), [route ordering](https://learn.microsoft.com/en-us/azure/static-web-apps/configuration), [linked Functions](https://learn.microsoft.com/en-us/azure/static-web-apps/functions-bring-your-own), [provider settings](https://learn.microsoft.com/en-us/azure/templates/microsoft.web/2024-04-01/sites/config), [MSAL confidential clients](https://learn.microsoft.com/en-us/python/api/msal/msal.application.confidentialclientapplication?view=msal-py-latest) and [managed identity federation](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-config-app-trust-managed-identity). Azure MCP Best Practices was unavailable. Offline tests use the locked MSAL version and a simulated transport. Real login, linked-backend rejection and federation still require deployed verification.
 
 The browser receives a durable job ID. A timer enqueues active job IDs. Workers claim a per-job container lease, renew it during transfer and condition state changes on its lease and ETag. Private revision blocks can resume at their first missing byte range. An acknowledged import is polled by its existing import ID. A missing acknowledgement triggers readback against the immutable file GUID, the original revision inventory and the author resolution report. An inconclusive readback stops after ten attempts. Verified jobs release their temporary content, manifests and snapshots. Failed jobs retain them for seven days. The job reports remain private.
 
@@ -69,7 +193,7 @@ The `devtestspmove` instance selects `workerUpdateStrategy = 'RollingUpdate'`. T
 
 Check the effective setting with `az functionapp update-strategy config show` and verify the host and new queue activity after publishing. Active and new versions can overlap. A deployment acknowledgement does not show that every earlier instance has drained. See [Flex Consumption update strategies](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-site-updates), checked 2026-12-14.
 
-For a sustained transfer, the optional `-WarmTransfer` switch on `scripts/deploy.ps1` keeps one 2 GB Flex instance ready for each of `process_job`, `copy_download`, `copy_package` and `copy_import`. The operator's package limits and SharePoint backoff still apply. The four instances incur baseline charges while idle. Check regional pricing and preview the infrastructure changes before a trial. Deploy the same instance without the switch to return to on-demand scaling. Publishing code alone leaves this choice unchanged.
+For a sustained transfer, the optional `-WarmTransfer` switch on `scripts/deploy.ps1` keeps one 2 GB Flex instance ready for each of `process_job`, `copy_download`, `copy_package` and `copy_import`. The operator's package limits and SharePoint backoff still apply. The four instances incur baseline charges while idle. Check regional pricing and preview the infrastructure changes before enabling this option. Deploy the same instance without the switch to return to on-demand scaling. Publishing code alone leaves this choice unchanged.
 
 To compare the effects, use equivalent hour-long windows and record queue admission to upload start, import coverage from completed SharePoint events, document mix and accepted bytes. An invocation count alone cannot establish continuous import. See [Flex Consumption scaling and billing](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-plan) and [configuring always-ready counts](https://learn.microsoft.com/en-us/azure/azure-functions/flex-consumption-how-to#set-always-ready-instance-counts), checked 2026-12-13.
 

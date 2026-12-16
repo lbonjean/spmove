@@ -10,7 +10,7 @@ from library_inventory import compatible
 import replacement
 from source_inventory import GRAPH, segment, transfer_opener
 from staging_names import notebook
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def source_matches(job, source, row):
@@ -108,7 +108,7 @@ def overlap_prefix(job,source,rows,check_target,pool,deadline,probe):
                 raise
             error.close()
             return False
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code not in ("HTTP400","HTTP403","HTTP404","DestinationParentMismatch"):
                 raise
             return False
@@ -197,7 +197,7 @@ def skip_prefix(job, progress, rows, settings, source, deadline):
                 raise
             error.close()
             return False
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code not in ("HTTP400", "HTTP403", "HTTP404", "DestinationParentMismatch"):
                 raise
             return False

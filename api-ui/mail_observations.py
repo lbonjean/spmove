@@ -55,7 +55,7 @@ class Reusable(dict):
         self.etag = etag
 
     def recheck(self, package, projected):
-        # A failed pilot or a partial selection cannot refresh the shared record.
+        # A failed sample or a partial selection cannot refresh the shared record.
         keys = list(self)
         if not projected or projected.keys() != self.keys() - {keys[0], keys[len(keys)//2], keys[-1]}:
             return None
@@ -87,6 +87,7 @@ def buffer_only(child, reader, url, size):
 def eligible(package, reader, rows, parent):
     from graph_metadata import Reader
     from import_clock import mail_group
+    from selection_scope import selected
     state = package.state
     job = package.job_owner
     work = package.progress["package"]
@@ -94,6 +95,7 @@ def eligible(package, reader, rows, parent):
             or reader.source.side != "source" or getattr(reader.source, "_validated_drive", None)
             != (state["sourcesite"], state["sourcedrive"]) or not parent or len(rows) < MIN_MAIL
             or job.state.get("limit") or job.state.get("kind") != "library"
+            or selected(job.state)
             or job.state.get("sync") != "current" or job.state.get("versionmode") != "current"
             or state.get("trustImport") is not True or state.get("sync") != "current"
             or state.get("versionmode") != "current" or not package.guard

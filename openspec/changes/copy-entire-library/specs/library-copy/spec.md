@@ -64,7 +64,7 @@ The system SHALL offer unlimited documents or a positive document limit and full
 
 ### Requirement: Selected revision fidelity
 
-The system SHALL preserve relative paths and verify selected source content, UTC timestamps and resolved authors. Full-history copies SHALL preserve available revision labels and history. Current-only copies SHALL transfer only the current source revision and preserve existing destination history. Unlimited copies SHALL also preserve empty folders.
+The system SHALL preserve relative paths and verify selected source content, UTC timestamps and resolved authors. Full-history copies SHALL preserve available revision labels and history. Current-only copies SHALL transfer only the current source revision and preserve existing destination history. Unlimited copies SHALL also preserve empty folders. The explicit import trust requirement defines the limited exception for observed metadata differences on new files.
 
 #### Scenario: Only the current draft is selected
 
@@ -99,7 +99,7 @@ For each selected folder, the system SHALL inventory its source attributes read-
 
 ### Requirement: Direct current copy
 
-The operator SHALL be able to start an unlimited current-only copy after confirming both libraries, without waiting for a full inventory or revision preview. The worker SHALL process and checkpoint a bounded page before reading the next, preserve empty folders and relative paths, and verify each published document. Existing preview and trial flows SHALL remain available.
+The operator SHALL be able to start an unlimited current-only copy after confirming both libraries, without waiting for a full inventory or revision preview. The worker SHALL process and checkpoint a bounded page before reading the next, preserve empty folders and relative paths, and verify each published document. Preview and single-document submission through the SWA SHALL remain available.
 
 #### Scenario: First page
 
@@ -135,7 +135,7 @@ The worker SHALL verify a separate staged import before moving any proven old co
 
 ### Requirement: Aggregate reporting
 
-The operator report SHALL show counts of selected, created, updated, skipped, conflicted and failed documents and the volume written in MB or GB. The report SHALL omit individual file rows. Transferred volume SHALL count each successfully written revision once.
+The operator report SHALL show counts of selected, created, updated, skipped, conflicted and failed documents and the volume written in MB or GB. The aggregate report SHALL count service-confirmed discrepancies separately from hashed and metadata-only matches. Individual files SHALL appear in a separate review tab. Transferred volume SHALL count each successfully written revision once.
 
 #### Scenario: All selected documents already match
 
@@ -177,7 +177,7 @@ A full-history preview SHALL offer both full history and current-only at confirm
 
 ### Requirement: Bounded asynchronous direct copy
 
-The service SHALL pipeline eligible direct copies through download, packaging, import, delayed status and verification queues. It SHALL preserve the source read-only rule, existing target protections, version selection, private checkpoints and verified-only publication. Messages SHALL contain only opaque identifiers. Concurrent packages SHALL have disjoint members, isolated staging, bounded concurrency and shared throttling.
+The service SHALL pipeline eligible direct copies through download, packaging, import, delayed status and verification queues. It SHALL preserve the source read-only rule, existing target protections, version selection, private checkpoints and the publication checks of the selected assurance mode. Messages SHALL contain only opaque identifiers. Concurrent packages SHALL have disjoint members, isolated staging, bounded concurrency and shared throttling.
 
 #### Scenario: An accepted import continues asynchronously
 - **WHEN** SharePoint returns a migration job ID
@@ -204,7 +204,7 @@ The SWA SHALL let the submitting operator choose independent limits for concurre
 
 ### Requirement: Explicit current-only spot checks
 
-The job owner MAY opt into random SHA-256 spot checks for new current-only files following a successful SharePoint import. The default SHALL remain full verification. For each import package the worker SHALL draw one member at random per started group of 100 before verification, persist the draw and run full checks on these members first. Partial, unacknowledged, historical and replacement imports SHALL require full checks.
+The job owner MAY opt into random SHA-256 spot checks for new current-only files following a successful SharePoint import. When neither trust nor sampling is selected, the Worker SHALL perform full verification. For each import package the worker SHALL draw one member at random per started group of 100 before verification, persist the draw and run full checks on these members first. Partial, unacknowledged, historical and replacement imports SHALL require full checks.
 
 #### Scenario: A package contains OneNote components
 - **WHEN** a current-only package contains OneNote sections, indices or temporary components
@@ -229,11 +229,9 @@ The job owner MAY opt into random SHA-256 spot checks for new current-only files
 - **WHEN** the content marker is missing or changes during publication, or the move acknowledgement was lost
 - **THEN** require full destination readback before recording success
 
-#### Scenario: An operator reviews a recovered incomplete read
-- **WHEN** exactly one stopped draw was incomplete and the original file subsequently passed full verification and guarded publication
-- **AND** all original package members were fully verified and created
-- **THEN** permit a private operator review bound to the exact stop marker revision to restore the existing sampling choice
-- **AND** retain the original evidence and invalidate the review on any new stop
+#### Scenario: A failed sample remains closed
+- **WHEN** a later delivery sees the durable sampling failure marker
+- **THEN** it keeps sampling disabled for the job and never reopens a closed result to restore sampling
 
 ### Requirement: Keep imports moving and diagnose closed failures
 
@@ -371,21 +369,73 @@ The worker SHALL prioritize continuous SharePoint imports within the owner ceili
 - **AND** keep deletion observations and continue processing other source IDs
 
 ### Requirement: Explicit import and metadata trust
-The owner SHALL be able to select import and metadata trust for a direct current, changes or history job at submission or during execution. This explicit choice supersedes the content comparison and sampling requirements for newly admitted work only. The default SHALL remain full content verification. The system SHALL distinguish metadata-only creations and updates from hashed results.
+The SWA SHALL preselect import and metadata trust for new direct current, changes and history jobs. The owner MAY change the mode before submission or during execution for newly admitted work only. The system SHALL distinguish metadata-only creations and updates from hashed results.
+
+#### Scenario: Confirm a new direct job
+- **WHEN** an operator reviews a direct job before submission
+- **THEN** show the selected verification mode and indicate when content checks are omitted
+- **AND** allow the operator to cancel and clear the trust option
+- **AND** preserve the verification settings of existing jobs
+
+#### Scenario: Neither verification option is selected
+- **WHEN** a request specifies neither trust nor sampling
+- **THEN** perform full content verification
 
 #### Scenario: An acknowledged import in metadata mode
 - **WHEN** an import finishes successfully in this mode
 - **THEN** omit document hashing, random checks and destination content downloads, including retries
-- **AND** require the expected identity, version count, sizes, authors, timestamps and history labels, with conditional publication and stable final identity and ETag
+- **AND** check identity, count, sizes, authors, timestamps and revision labels with conditional publication and stable final evidence
+- **AND** report eligible discrepancies only under the following new-file conditions
+
+#### Scenario: A newly imported file differs only in observed metadata
+- **WHEN** the selected direct copy has an unambiguous matching SharePoint JobEnd with zero errors, no preceding service failure and no conflicting member count
+- **AND** a new file has an observed size, time, author or revision-list discrepancy while the source, staging assignment, target path and final identity checks hold
+- **THEN** retain the successful creation, count the discrepancy separately and record it for manual review
+- **AND** allow remaining files to continue without replaying this import or downloading its content
+- **AND** never grant a future replacement or skip on the strength of the advisory result alone
 
 #### Scenario: Incomplete evidence
-- **WHEN** the service reports errors, completion is ambiguous, or the metadata differs
+- **WHEN** completion is ambiguous, the service reports an error, a required read fails or the expected file identity cannot be established
 - **THEN** withhold success and keep existing failures visible without silently falling back to content downloads
 
 #### Scenario: Protect previous copies
 - **WHEN** a later pass encounters an existing destination file
 - **THEN** preserve independent edits and unknown files and require a matching source-bound baseline
 - **AND** do not represent earlier metadata-only evidence as a digest in a strict pass
+- **AND** never relax the checks for replacements, retries of a closed result or a conflicting publication
+
+### Requirement: One review row per affected file
+
+New library jobs SHALL write a private `SpmoveFileLog` entry for each confirmed copy with a metadata discrepancy, failure, conflict or indeterminate file result. The key SHALL combine the job with the stable source item identity. Each row SHALL contain the relative source path, outcome, allowlisted reason and available comparison fields and byte counts. Rows MUST exclude credentials, service messages, storage locations and access links.
+
+#### Scenario: An operator inspects an issue during or after copying
+- **WHEN** the submitter or an installation administrator opens **Bestandslogboek**
+- **THEN** the service checks the actual parent and viewer and returns a bounded page of affected files
+- **AND** the viewer can compare the source, staged and final sizes when available, without triggering repair
+- **AND** other operators cannot read the log
+
+#### Scenario: A file has several differences
+- **WHEN** one source file has both a size and an author discrepancy or the same delivery is repeated
+- **THEN** the job retains one row for that source identity with its observed fields
+- **AND** an unaffected file or an ordinary folder attribute warning produces no file row
+
+#### Scenario: No historical data migration
+- **WHEN** an earlier library job lacks the new log marker or a later page reports an already closed failure
+- **THEN** no old result is imported into the new table and no closed file is reopened
+
+### Requirement: Logging independent of copy progress
+
+An independent timer SHALL project only changed issue summaries and the associated private results. A table outage MUST NOT delay or change copy processing, settlement or the main job checkpoint. Projected batches SHALL be idempotent and advance a separate cursor only after success.
+
+#### Scenario: A table transaction times out after writing
+- **WHEN** the projector loses confirmation of a batch
+- **THEN** the next delivery replaces the same rows for the same job and the operator can see that projection is pending
+- **AND** the copy continues without another SharePoint import or destination download
+
+#### Scenario: A package reports an issue before its result is merged
+- **WHEN** the parent summary includes the issue but the matching package evidence has not yet been saved
+- **THEN** keep the projection pending until the result is available
+- **AND** read only bound assignments without consuming their queue messages or changing job controls
 
 ### Requirement: Durable publication rates
 The SWA SHALL show decimal GB per hour and documents per minute over the entire direct job and the past hour using elapsed wall time and successful creations and updates.

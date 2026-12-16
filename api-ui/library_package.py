@@ -5,8 +5,10 @@ from urllib.error import HTTPError
 from urllib.parse import quote
 from uuid import UUID, uuid5
 
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
+import destination_location
 import library_document
+import selection_scope
 from copy_timing import timed
 from copy_pressure import width
 from staging_names import notebook
@@ -105,7 +107,7 @@ def current_candidates(rows,accept=lambda row: True,limit=CURRENT_ITEMS):
     return accepted
 
 
-class Package(Trial):
+class Package(DocumentImport):
     def __init__(self, state, job, progress):
         super().__init__(state, job.blobs, job.credential)
         self.guard = getattr(job, "guard", None)
@@ -113,9 +115,11 @@ class Package(Trial):
         self.lanes = width(job.state)
         self.timing = progress.get("sync",{}).get("timing")
         self.job_owner = job
+        destination_location.check_import(job.state, state)
         self.members = []
         for identity in progress["package"]["ids"]:
-            child = Trial(progress["outcomes"][identity]["import"], job.blobs, job.credential)
+            child = DocumentImport(progress["outcomes"][identity]["import"], job.blobs, job.credential)
+            destination_location.check_import(job.state, child.state)
             child.guard = self.guard
             if (state["phase"] == "preparing" and state.get("versionmode") == "current"
                     and getattr(job,"next_files",None)):
@@ -136,7 +140,14 @@ class Package(Trial):
                 child.read_back(record,recovering=True)
         elif pending:
             from staging_index import attach
-            attach(self,pending)
+            if not self.state.get("copyflow"):
+                attach(self,pending)
+            if (self.state.get("serviceConfirmed") is True or vars(self).get("service_confirmed") is True):
+                for _, member in pending:
+                    result = self.progress["outcomes"][member.state["sourceitem"]]
+                    if (not result.get("previous") and not self.state.get("partial")
+                            and self.state.get("importid") and member.state.get("package") == self.state["job"]):
+                        member.service_confirmed = True
             # Only after JobEnd. Each child has its own HTTP opener and evidence
             # prefix. The lease owner alone updates the durable checkpoint.
             lanes = vars(self).get("lanes",4)
@@ -196,7 +207,7 @@ def verify_member(child):
         child.read_back(record,recovering=False)
         if vars(child).get("used_listing") is True:
             result["listed"]=True
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code != "HTTP404" or child.operation != "destination-item":
             raise
         if getattr(child,"partial_import",False) is True:
@@ -216,11 +227,12 @@ def verify_member(child):
             raise
         record("failed",error="UnstableStagingRead")
     if result.get("phase") not in ("verified","mismatch","failed"):
-        raise TrialError("IncompletePackageReadback")
+        raise ImportFailure("IncompletePackageReadback")
     return result
 
 
 def start(job, progress, rows, *, limit=None,skip_existing=False):
+    from job_gate import check
     minimum=1 if limit is not None else 2
     if len(rows) < minimum:
         return False
@@ -231,6 +243,7 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
         probe=absence_probe(job,rows,progress["folders"])
 
     def absent(row):
+        check(job)
         if row["id"] in progress["outcomes"] or (probe and planning_paused(job)):
             return False
         parent = row["path"].rpartition("/")[0]
@@ -243,7 +256,7 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
                 return False
             if not job.optional_item(row["path"]):
                 return True
-        except TrialError as error:
+        except ImportFailure as error:
             if error.code not in ("HTTP400","HTTP403","DestinationParentMismatch"):
                 raise
         if skip_existing:
@@ -275,6 +288,10 @@ def start(job, progress, rows, *, limit=None,skip_existing=False):
 
 
 def initialize(job,progress,members):
+    if selection_scope.selected(job.state):
+        source = vars(job).get("scope_source") if not job.state.get("sync") else None
+        for row in members:
+            selection_scope.member(job,row,current=source)
     context=library_document.import_context(job.state)
     ids = [row["id"] for row in members]
     key = str(uuid5(UUID(job.job), "package/" + members[0].get("workid", ids[0])))
@@ -284,15 +301,17 @@ def initialize(job,progress,members):
         state = dict(context, job=child, parent=job.job, kind="library-document", phase="preparing",
                      sourceitem=identity, sourceetag=row["etag"], encodedfile="yes",
                      file=quote(row["path"].split("/")[-1],safe=""), package=key)
+        selection_scope.bind_child(job,row,state)
         state.pop("cleaned",None)
         state.pop("ratewindow",None)
-        if vars(job).get("transfer_limits",{}).get("trustImport") is True:
+        if state.get("copyflow") or vars(job).get("transfer_limits",{}).get("trustImport") is True:
             state["trustImport"]=True
         progress["outcomes"][identity] = {"child":child, "import":state}
     progress["package"] = {"ids":ids, "child":key}
 
 
-def advance(job, progress):
+def advance(job, progress, *, reviewed=None):
+    selection_scope.inline(job,progress,reviewed)
     package = progress["package"]
     outcomes = progress["outcomes"]
     initial = dict(outcomes[package["ids"][0]]["import"], job=package["child"], phase="requested")
@@ -300,7 +319,7 @@ def advance(job, progress):
         with timed(progress.get("sync",{}).get("timing"),"package"):
             state = library_document.advance(job, progress, package, initial,
                 factory=lambda state:Package(state,job,progress))
-    except (ValueError, HTTPError, TrialError) as error:
+    except (ValueError, HTTPError, ImportFailure) as error:
         # Split only before durable dispatch. Keep the old evidence and never
         # reuse member identities or staging folders for a different manifest.
         if (package.get("import",{}).get("phase") != "preparing" or "batch" not in progress
@@ -308,7 +327,7 @@ def advance(job, progress):
             raise
         if isinstance(error,HTTPError) and error.code in (403,404,409):
             error.close()
-        elif isinstance(error,TrialError) and error.code == "SourceChangedSincePreview":
+        elif isinstance(error,ImportFailure) and error.code == "SourceChangedSincePreview":
             pass
         elif str(error) not in ("Revision size changed or transfer was incomplete","Source file changed during inventory"):
             raise
@@ -400,6 +419,10 @@ def publish_ready(job,progress,rows,*,source_window=None):
     if len(chosen)<2:
         return False
 
+    if "destfolder" in job.state:
+        from destination_location import verify_parent
+        for directory in {row["path"].rpartition("/")[0] for row in chosen}:
+            verify_parent(job, directory, progress["folders"][directory]["id"])
     source = job.source()
     for row in chosen:
         outcomes[row["id"]]["publishing"] = True
@@ -408,7 +431,7 @@ def publish_ready(job,progress,rows,*,source_window=None):
     metrics = {row["id"]:{} for row in chosen}
     from dispatch_check import publication_window
     with timed(progress["sync"].get("timing"),"pubsourcegroup"):
-        observations=publication_window(source,job.state["sourcedrive"],progress,candidates,chosen,
+        observations={} if job.state.get("copyflow") else publication_window(source,job.state["sourcedrive"],progress,candidates,chosen,
                                         source_window if source_window is not None else {})
     used={}
 
@@ -419,9 +442,14 @@ def publish_ready(job,progress,rows,*,source_window=None):
         state = result["import"]
         worker = LibraryJob(job.state,job.blobs,job.credential)
         worker.guard = job.guard
+        if "destfolder" in job.state:
+            worker.verified_parents = vars(job).get("verified_parents", {})
+        if selection_scope.selected(job.state):
+            worker.scope = job.scope
+        worker.first_placement = bool(job.state.get("copyflow"))
         worker.publication_times = metrics[identity]
         worker.publication_index = vars(job).get("publication_index")
-        worker.version_probe = vars(job).get("version_probe")
+        worker.version_checks = vars(job).get("version_checks")
         worker._source = source.independent_reader()
         worker.source_publication=observations.get(identity)
         if source_window is not None and state.get("trustImport") is True:

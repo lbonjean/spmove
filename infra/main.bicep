@@ -10,6 +10,10 @@ param sourceSiteId string
 param storageOperatorIp string = ''
 param deployRbac bool = false
 param deploySecrets bool = false
+@description('Keep the legacy runtime reference during infrastructure preparation for a still-deployed password-based Worker.')
+param keepLegacyDestinationReference bool = false
+@description('Enable job actions only after all older consumers have drained and the instance is reconciled.')
+param enableJobActions bool = false
 @description('Keep one billed Flex instance ready on each queue from coordination through import. Disable after the transfer.')
 param warmTransfer bool = false
 @description('Use RollingUpdate for compatible Worker releases that can share queue and checkpoint formats.')
@@ -21,13 +25,18 @@ param sourceClientSecret string = ''
 param destinationDelegatedClientSecret string = ''
 
 var suffix = uniqueString(resourceGroup().id, instance)
-var trial = 'spmove-${suffix}'
+var resourceStem = 'spmove-${suffix}'
 resource identity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
-  name: 'id-${trial}'
+  name: 'id-${resourceStem}'
   location: location
 }
+// This identity proves SWA sign-in only. It receives no Worker or storage permissions.
+resource swaIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2023-01-31' = {
+  name: 'id-swa-${resourceStem}'
+  location: staticSiteLocation
+}
 resource network 'Microsoft.Network/virtualNetworks@2024-05-01' = {
-  name: 'vnet-${trial}'
+  name: 'vnet-${resourceStem}'
   location: location
   properties: {
     addressSpace: { addressPrefixes: ['10.46.0.0/24'] }
@@ -103,7 +112,7 @@ module fileLog 'modules/file-log.bicep' = {
   }
 }
 resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
-  name: 'kv-${trial}'
+  name: 'kv-${resourceStem}'
   location: location
   properties: {
     tenantId: tenant().tenantId
@@ -159,21 +168,21 @@ resource vaultAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = if (
   }
 }
 resource plan 'Microsoft.Web/serverfarms@2024-04-01' = {
-  name: 'plan-${trial}'
+  name: 'plan-${resourceStem}'
   location: location
   kind: 'functionapp'
   sku: { name: 'FC1', tier: 'FlexConsumption' }
   properties: { reserved: true }
 }
 module monitoring 'modules/monitoring.bicep' = {
-  name: 'monitoring-${trial}'
-  params: { trial: trial, location: location }
+  name: 'monitoring-${resourceStem}'
+  params: { resourceStem: resourceStem, location: location }
 }
 resource insights 'Microsoft.Insights/components@2020-02-02' existing = {
-  name: 'appi-${trial}'
+  name: 'appi-${resourceStem}'
 }
 resource worker 'Microsoft.Web/sites@2024-04-01' = {
-  name: 'func-${trial}'
+  name: 'func-${resourceStem}'
   location: location
   kind: 'functionapp,linux'
   tags: { 'hidden-link: /app-insights-resource-id': insights.id }
@@ -219,13 +228,17 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
         { name: 'AzureWebJobsStorage__credential', value: 'managedidentity' }
         { name: 'AzureWebJobsStorage__clientId', value: identity.properties.clientId }
         { name: 'AZURE_CLIENT_ID', value: identity.properties.clientId }
+        { name: 'SPMOVE_INSTANCE', value: instance }
+        { name: 'SPMOVE_JOB_ACTIONS', value: enableJobActions ? 'true' : 'false' }
         { name: 'SOURCE_TENANT_ID', value: sourceTenantId }
         { name: 'SOURCE_CLIENT_ID', value: sourceClientId }
         { name: 'SOURCE_SITE_ID', value: sourceSiteId }
         { name: 'DESTINATION_TENANT_ID', value: tenant().tenantId }
         { name: 'DESTINATION_DELEGATED_CLIENT_ID', value: destinationDelegatedClientId }
         { name: 'SOURCE_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/source-client-secret)' }
-        { name: 'DESTINATION_DELEGATED_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/destination-delegated-client-secret)' }
+        ...(keepLegacyDestinationReference ? [
+          { name: 'DESTINATION_DELEGATED_CLIENT_SECRET', value: '@Microsoft.KeyVault(SecretUri=${vault.properties.vaultUri}secrets/destination-delegated-client-secret)' }
+        ] : [])
       ]
     }
   }
@@ -233,18 +246,54 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
   dependsOn: [monitoring, endpoints, containers, fileLog, assignments, secret, destinationSecret]
 }
 resource swa 'Microsoft.Web/staticSites@2024-04-01' = {
-  name: 'swa-${trial}'
+  name: 'swa-${resourceStem}'
   location: staticSiteLocation
   sku: { name: 'Standard', tier: 'Standard' }
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: { '${swaIdentity.id}': {} }
+  }
   properties: {}
+}
+resource swaSettings 'Microsoft.Web/staticSites/config@2024-04-01' = {
+  parent: swa
+  name: 'appsettings'
+  properties: {
+    DESTINATION_DELEGATED_CLIENT_ID: destinationDelegatedClientId
+    OVERRIDE_USE_MI_FIC_ASSERTION_CLIENTID: swaIdentity.properties.clientId
+  }
 }
 resource backend 'Microsoft.Web/staticSites/linkedBackends@2024-04-01' = {
   parent: swa
   name: 'worker'
   properties: { backendResourceId: worker.id, region: location }
 }
+// Linking creates the platform provider. Read its own registration after the link
+// instead of substituting the Entra app ID used for browser sign-in.
+resource linkedAuth 'Microsoft.Web/sites/config@2025-03-01' existing = {
+  parent: worker
+  name: 'authsettingsV2'
+}
+module backendProtection 'modules/linked-backend-auth.bicep' = {
+  name: 'linked-auth-${resourceStem}'
+  params: {
+    workerName: worker.name
+    linkedClientId: linkedAuth.properties.identityProviders.azureStaticWebApps.registration.clientId
+  }
+  dependsOn: [backend]
+}
+output deployedInstance string = instance
+output subscriptionId string = subscription().subscriptionId
 output destinationTenantId string = tenant().tenantId
+output delegatedClientId string = destinationDelegatedClientId
 output workerPrincipalId string = identity.properties.principalId
 output workerClientId string = identity.properties.clientId
+output workerIdentityResourceId string = identity.id
+output swaPrincipalId string = swaIdentity.properties.principalId
+output swaClientId string = swaIdentity.properties.clientId
+output swaIdentityResourceId string = swaIdentity.id
+output staticSite string = swa.name
+output functionName string = worker.name
+output storageAccount string = storage.name
 output siteHostname string = swa.properties.defaultHostname
 output vaultUri string = vault.properties.vaultUri

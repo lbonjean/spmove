@@ -3,6 +3,22 @@ import {readFileSync} from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
 
+const selectionSource=readFileSync(new URL('../src/selection-tree.ts',import.meta.url),'utf8')
+const selectionModule=ts.transpileModule(selectionSource,{compilerOptions:{module:ts.ModuleKind.ES2022,target:ts.ScriptTarget.ES2022}}).outputText
+const {choose,selectionIndex}=await import('data:text/javascript;base64,'+Buffer.from(selectionModule).toString('base64'))
+const cases=JSON.parse(readFileSync(new URL('./selection-cases.json',import.meta.url),'utf8'))
+const entry=id=>({drive:cases.drive,id,...cases.entries[id]})
+for(const example of cases.cases){
+  test(example.name,()=>{
+    const rules=example.steps.reduce((old,[id,include])=>choose(old,entry(id),include),[])
+    assert.deepEqual(rules,example.rules.map(([id,include])=>({...entry(id),include})))
+    for(const id of Object.keys(cases.entries)){
+      const expected=example.mixed.includes(id)?'mixed':example.included.includes(id)?'checked':'unchecked'
+      assert.equal(selectionIndex(rules).state(entry(id)),expected,id)
+    }
+  })
+}
+
 const source = readFileSync(new URL('../src/library-form.ts',import.meta.url),'utf8');
 const compiled = ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ES2022}}).outputText;
 const {downloadDetail,failureDetail,reportedCauses,libraryOptions,volume,libraryProgress,transferLimits,publicationRate,transferRows} = await import('data:text/javascript;base64,'+Buffer.from(compiled).toString('base64'));
@@ -83,12 +99,30 @@ test('tree scan never uses the document limit as a percentage denominator', () =
   assert.equal(libraryProgress({phase:'preview',selected:'0'}).percent,100)
 })
 
+test('selected jobs ignore whole-library hints until a selected total is available',()=>{
+  const selected={scopeformat:'1',phase:'inventorying',stage:'tree',itemhint:'500',scanned:'10'}
+  const inventory=libraryProgress(selected)
+  assert.equal(inventory.percent,null)
+  assert.equal(inventory.detail,'10 documenten gevonden')
+  assert.equal(libraryProgress({...selected,scopeformat:undefined}).percent,2)
+  const direct={...selected,phase:'preparing',stage:'sync',created:'8',updated:'2',deleted:'35'}
+  assert.equal(libraryProgress({...direct,copyflow:'folders'}).heading,'Kopie in uitvoering')
+  assert.deepEqual(libraryProgress(direct),{heading:'Selectie synchroniseren',detail:'10 documenten verwerkt',percent:null,active:true})
+  assert.equal(libraryProgress({...direct,verification:{checked:2,total:5,finished:0}}).percent,null)
+  assert.equal(libraryProgress({...direct,phase:'completed'}).percent,100)
+  assert.equal(libraryProgress({...selected,stage:'versions',selected:'20'}).percent,50)
+  assert.equal(libraryProgress({...selected,phase:'requested'}).detail,'0 documenten verwerkt')
+})
+
 test('copy progress counts terminal outcomes, not attempts or written bytes', () => {
   const job={phase:'preparing',selected:'10',created:'2',updated:'1',skipped:'2',conflicted:'1',failed:'1'}
   assert.equal(libraryProgress(job).percent,70)
   assert.equal(libraryProgress({...job,phase:'completed',created:'5'}).percent,100)
   assert.equal(libraryProgress({phase:'requested',selected:'10',scanned:'10'}).percent,0)
   assert.equal(libraryProgress({phase:'preparing',selected:'0'}).percent,null)
+  for(const selected of [undefined,'0','100']){
+    assert.equal(libraryProgress({phase:'preparing',created:'250',selected}).detail,'250 documenten verwerkt')
+  }
   for(const phase of ['failed','indeterminate']) assert.equal(libraryProgress({phase}),null)
 })
 

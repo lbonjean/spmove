@@ -8,9 +8,11 @@ import folder_metadata
 import graph_metadata
 import library_document
 import library_package
+import selection_scope
+from selection_rules import digest
 from library_inventory import revisions, revision_metadata, compatible
 from source_inventory import GRAPH, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 SIZE = 64
 KINDS = ("documents", "folders")
@@ -154,17 +156,20 @@ def read_page(job, source, index, kind, offset, columns, pool, progress):
                 previous = partial["rows"].get(row["id"])
                 if previous and previous["path"] == row["path"]:
                     rows[i] = previous
-        groups = dense_folders(rows) if kind == "documents" else {}
+        # A collection read for a dense set of isolated files could enumerate
+        # siblings beneath an explicit exclusion. Check those files by ID.
+        groups = dense_folders(rows) if kind=="documents" and not selection_scope.selected(job.state) else {}
         mode = job.state["versionmode"]
 
         def read(row):
             warnings = {}
+            selection_scope.member(job,row,folder=kind=="folders")
             if kind == "documents":
                 if row["path"].rpartition("/")[0] in groups:
                     row["versions"] = revision_metadata(source, drive, row, mode)
                 else:
                     row["versions"] = preview_versions(source, drive, row, mode)
-            else:
+            elif not row.get("shell"):
                 row["attributes"] = folder_metadata.snapshot(source, drive, row, columns, warnings)
             return warnings
 
@@ -196,7 +201,7 @@ def read_page(job, source, index, kind, offset, columns, pool, progress):
                 grouped = group_count - len(missing)
                 progress["groupverified"] = progress.get("groupverified", 0) + grouped
                 progress["groupdirect"] = progress.get("groupdirect", 0) + len(missing)
-        except (OSError, TrialError):
+        except (OSError, ImportFailure):
             if running:
                 wait(running)
             if kind == "documents":
@@ -206,7 +211,7 @@ def read_page(job, source, index, kind, offset, columns, pool, progress):
         page = {"rows": rows, "warnings": warnings}
         job.report(name, page)
     if len(page["rows"]) != min(index["pageSize"], index[kind] - offset):
-        raise TrialError("IncompleteEnumeration")
+        raise ImportFailure("IncompleteEnumeration")
     progress.pop("partial", None)
     return page
 
@@ -240,10 +245,12 @@ def preview(job, source, index, progress, save):
                 if kind == "folders" and columns is None:
                     try:
                         columns = folder_metadata.schema(source, job.state["sourcesite"], job.state["sourcedrive"])
-                    except (TrialError, ValueError, OSError):
+                    except (ImportFailure, ValueError, OSError):
                         columns = {}
                         folder_metadata.warning(progress["warnings"], "", "*", "schema", "SourceFolderSchemaUnavailable")
                 page = read_page(job, metadata, index, kind, totals[kind], columns, pool, progress)
+                if selection_scope.selected(job.state):
+                    totals.setdefault("inventorypages",{})[f"{kind}/{totals[kind]}"] = digest(page["rows"])
                 if kind == "documents":
                     for row in page["rows"]:
                         versions = row["versions"]
@@ -264,10 +271,11 @@ def preview(job, source, index, progress, save):
                      currentbytes=str(totals["currentbytes"]), selectedbytes=str(totals["bytes"]), retries="0", retryafter="")
     settings = job.settings()
     if not int(settings["EffectiveBasePermissions"]["Low"]) & (1 << 30):
-        raise TrialError("DestinationFullControlRequired")
+        raise ImportFailure("DestinationFullControlRequired")
     frozen = dict(index, **totals)
     job.report("library-inventory.json", frozen)
-    save("preview", stage="preview", scanned=str(index["documents"]), selected=str(index["documents"]),
+    save("preview", stage="preview", **selection_scope.inventory_marker(job,frozen),
+         scanned=str(index["documents"]), selected=str(index["documents"]),
          available=str(index["available"]), foldercount=str(index["folders"]),
          selectedbytes=str(totals["bytes"]), versioncount=str(totals["versions"]),
          warnings=str(totals["warnings"] + len(progress["warnings"])),
@@ -287,13 +295,26 @@ def parent_target(job, progress, path):
     return progress["folders"][parent]
 
 
+def inventory_rows(job, frozen, kind, offset):
+    rows = job.saved(f"inventory/{kind}/{offset}.json")["rows"]
+    if len(rows) != min(frozen["pageSize"], frozen[kind] - offset):
+        raise ImportFailure("IncompleteEnumeration")
+    if selection_scope.selected(job.state):
+        if frozen.get("inventorypages",{}).get(f"{kind}/{offset}")!=digest(rows):
+            raise ImportFailure("InvalidSelection")
+        for row in rows:
+            selection_scope.member(job,row,folder=kind=="folders")
+    return rows
+
+
 def prepare_folders(job, frozen, progress, save, deadline, reader):
     from source_inventory import GRAPH, segment
+    from job_gate import check
     cursor = progress["copy"]
     if "" not in progress["folders"]:
         root = job.optional_item("")
         if not root or "folder" not in root:
-            raise TrialError("DestinationRootUnavailable")
+            raise ImportFailure("DestinationRootUnavailable")
         progress["folders"][""] = {"id": root["id"], "created": False}
         job.checkpoint(progress)
     if cursor["folders"] == frozen["folders"]:
@@ -301,31 +322,31 @@ def prepare_folders(job, frozen, progress, save, deadline, reader):
     source = job.source()
     try:
         columns = folder_metadata.schema(reader, job.state["destsite"], job.state["destdrive"])
-    except (TrialError, ValueError):
+    except (ImportFailure, ValueError):
         columns = {}
         folder_metadata.warning(progress["warnings"], "", "*", "schema", "DestinationFolderSchemaUnavailable")
     while cursor["folders"] < frozen["folders"]:
+        check(job, force=True)
         offset = cursor["folders"]
-        rows = job.saved(f"inventory/folders/{offset}.json")["rows"]
-        if len(rows) != min(frozen["pageSize"], frozen["folders"] - offset):
-            raise TrialError("IncompleteEnumeration")
+        rows = inventory_rows(job,frozen,"folders",offset)
         for i, folder in enumerate(rows):
             if i < cursor.get("within", 0):
                 continue
             if time.monotonic() >= deadline:
                 return False
             path = folder["path"]
+            selection_scope.member(job,folder,folder=True,current=vars(job).get("scope_source"))
             parent_target(job, progress, path)
             found = source.metadata(GRAPH + "/drives/" + segment(job.state["sourcedrive"]) +
                                     "/items/" + segment(folder["id"]) + "?$select=eTag")
             if found["eTag"] != folder["etag"]:
-                raise TrialError("SourceFolderChangedSincePreview")
+                raise ImportFailure("SourceFolderChangedSincePreview")
             if path not in progress["folders"]:
                 if not job.prepare_folder(progress, path):
                     return False
                 job.checkpoint(progress)
             target = progress["folders"][path]
-            if not target.get("blocked"):
+            if not target.get("blocked") and not folder.get("shell"):
                 folder_metadata.apply(job, job.state["destdrive"], folder, target, columns, progress["warnings"])
             job.report(folder_key(path), target)
             cursor["within"] = i + 1
@@ -352,6 +373,7 @@ def archive(job, progress, kind, offset):
 
 
 def copy(job, frozen, progress, save, reader):
+    from job_gate import check
     deadline = time.monotonic() + 100
     progress["inline"] = True
     cursor = progress.setdefault("copy", dict(documents=0, folders=0, created=0, skipped=0,
@@ -360,14 +382,14 @@ def copy(job, frozen, progress, save, reader):
         return
     outcomes = progress.setdefault("outcomes", {})
     while cursor["documents"] < frozen["documents"]:
+        check(job, force=True)
         offset = cursor["documents"]
-        rows = job.saved(f"inventory/documents/{offset}.json")["rows"]
-        if len(rows) != min(frozen["pageSize"], frozen["documents"] - offset):
-            raise TrialError("IncompleteEnumeration")
+        rows = inventory_rows(job,frozen,"documents",offset)
         rows = selected_rows(rows, job.state["versionmode"])
         for position, row in enumerate(rows):
+            check(job)
             if "package" in progress:
-                if not library_package.advance(job, progress):
+                if not library_package.advance(job, progress, reviewed=rows):
                     job.summary(save, frozen, progress)
                     return
             if outcomes.get(row["id"], {}).get("outcome") == "indeterminate":
@@ -377,9 +399,10 @@ def copy(job, frozen, progress, save, reader):
                 continue
             if time.monotonic() >= deadline:
                 return
+            selection_scope.member(job,row,current=vars(job).get("scope_source"))
             parent_target(job, progress, row["path"])
             if row["id"] not in outcomes and library_package.start(job, progress, rows[position:]):
-                if not library_package.advance(job, progress):
+                if not library_package.advance(job, progress, reviewed=rows):
                     job.summary(save, frozen, progress)
                     return
                 if outcomes[row["id"]].get("outcome"):

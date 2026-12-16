@@ -38,6 +38,14 @@
 - [x] 5.3 Publish in the test group and observe overlapping packages, progress and errors on the existing SWA job.
 - [x] 5.4 Expose independent transfer ceilings in the SWA, test live changes and protect settings against other owners and stale edits.
 - [x] 5.5 Measure and tune verified destination publications over full hours during the ITCE rehearsal. Use 50 decimal GB/hour as a benchmark and continue improving beyond it when capacity permits. Prioritize keeping SharePoint imports active. Preserve existing file protections and report limiting factors.
-- [x] 5.6 Test and activate optional current-only random destination hashing in the published SWA. Verify sampled and metadata-only counts separately and require full checks before relying on a metadata-only baseline.
+- [x] 5.6 Test and activate optional current-only random destination hashing in the published SWA. Verify sampled and metadata-only counts separately, keep a stopped sample closed and require full checks before relying on a metadata-only baseline.
 - [x] 5.7 Replace browser rates with durable hourly and job averages and test the independent import and metadata option, including conflicts, errors and history.
 - [x] 5.8 Preserve closed failures for diagnosis, avoid automatic file repair and reserve a submission lane when verification has a backlog.
+
+## 6. Keep copying and report affected files
+
+- [x] 6.1 Test new direct imports with explicit zero-error SharePoint completion, an observed metadata difference and stable file identity. Count advisory creations separately. Reject missing or contradictory evidence, service errors, unsafe paths and attempts to relax replacement checks.
+- [x] 6.2 Project new file issues to SpmoveFileLog independently of copying. Test one row per item, transaction replay, late counts, bounded progress, fairness, idle summaries, failed table calls and exclusion of unmarked jobs and previously closed results.
+- [x] 6.3 Show a paged, read-only Bestandslogboek tab for the owner and installation administrators. Test authorized and denied reads, pending updates, operator changes and narrow screens with the local browser fixture.
+- [x] 6.4 Remove experimental ordering, upload comparisons, extra diagnostic reads, automatic repairs and obsolete entry points. Exercise the remaining deterministic paths, protections and legacy restoration obligations offline.
+- [ ] 6.5 After the current workload drains and the upgrade is approved, run a new isolated test job. Verify the Worker's scoped table access, one row per affected file, continued copying when log projection is delayed, separate administrator and owner views, and no rows for earlier jobs.

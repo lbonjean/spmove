@@ -7,10 +7,46 @@ import history_exclusions as exclusions
 import library_sync as sync
 from library_job import LibraryJob
 from test_library_copy import Blobs,settings
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class HistoryExclusionTests(TestCase):
+    def test_selected_prior_runs_are_isolated_by_owner_pair_profile_and_normalized_rules(self):
+        from selection_fixtures import direct_job
+        from selection_scope import control_record
+        prior=direct_job([("doc",True)],blobs=self.blobs)
+        progress=prior.progress()
+        progress.update(sync=sync.start(prior))
+        sync.resolve_page(prior,progress["sync"],progress)
+        documents=progress["batch"]["documents"]
+        prior.state.update(phase="completed",ended="2026-12-13T05:00:00+00:00",failed="1",conflicted="0")
+        prior.checkpoint(dict(sync=dict(page=1,mode="current",end="private",failed=1,conflicted=0,scopedigest=prior.state["scopedigest"]),
+                              scopedigest=prior.state["scopedigest"]))
+        prior.report("sync/results/0.json",dict(documents=documents,
+                     outcomes=dict(doc=dict(outcome="failed"))))
+        self.listing([control_record(prior.state)])
+        history=direct_job([("doc",True)],sync="history",blobs=self.blobs)
+        whole=LibraryJob({key:value for key,value in history.state.items() if not key.startswith("scope")},self.blobs,Mock())
+        self.assertIsNone(exclusions.latest(whole))
+        from selection_rules import digest
+        different_profile=dict(id=str(uuid4()),revision=1,digest=digest(prior.scope.rules))
+        for options in (dict(choices=[("projects",True)]),dict(choices=[("doc",True)],profile=different_profile)):
+            self.assertIsNone(exclusions.latest(direct_job(sync="history",blobs=self.blobs,**options)))
+        self.listing([control_record(prior.state),dict(whole.state,phase="completed",ended="2026-12-14T05:00:00+00:00",
+                                                      failed="0",conflicted="0")])
+        self.assertEqual(exclusions.latest(history)["job"],prior.job)
+        index=exclusions.latest(history)
+        index["scopedigest"]="0"*64
+        with self.assertRaisesRegex(ImportFailure,"InvalidPriorCopy"):
+            exclusions.load(history,dict(sync=dict(page=0,mode="history",exclusions=index)))
+        history.process_document=Mock()
+        with patch("folder_metadata.schema",return_value={}):
+            history.step(Mock())
+        history.process_document.assert_not_called()
+        self.assertEqual(history.source().versioned,[])
+        self.assertEqual(history.progress()["sync"]["failed"],1)
+        self.assertEqual(history.saved("sync/results/0.json")["outcomes"]["doc"]["reason"],"PreviouslyClosed")
+
     def setUp(self):
         self.blobs=Blobs()
         self.state=dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",phase="requested",
@@ -38,6 +74,19 @@ class HistoryExclusionTests(TestCase):
         self.blobs.list_containers=Mock(return_value=[
             SimpleNamespace(metadata=m,name="spmove-job-"+m["job"]) for m in rows])
 
+    def test_history_exclusion_index_is_specific_to_the_verified_folder(self):
+        self.job.state.update(destfolder="team", destpath="Team")
+        self.assertIsNone(exclusions.latest(self.job))
+        self.old.update(destfolder="other", destpath="Other")
+        self.assertIsNone(exclusions.latest(self.job))
+        self.old.update(destfolder="team", destpath="Team")
+        self.prior.state.update(self.old)
+        self.prior.checkpoint(dict(sync=dict(page=2,mode="current",end="private",failed=1,conflicted=1),
+                                   location={"destfolder":"team","destpath":"Team"}))
+        from job_control import control_record
+        self.listing([control_record(self.old)])
+        self.assertEqual(exclusions.latest(self.job)["job"],self.old["job"])
+
     def test_only_same_operator_library_pair_and_latest_completed_full_pass(self):
         later=dict(self.old,job=str(uuid4()),ended="2026-12-13T04:30:00+00:00",failed="0",conflicted="0")
         for change in ([{key:"other"} for key in exclusions.BINDING]+
@@ -59,18 +108,8 @@ class HistoryExclusionTests(TestCase):
         self.assertEqual(set(saved["sync"]["exclusions"]["items"]),{"a","b"})
         self.job.source.assert_not_called()
         index["expected"]["failed"]=9
-        with self.assertRaisesRegex(TrialError,"InvalidPriorCopy"):
+        with self.assertRaisesRegex(ImportFailure,"InvalidPriorCopy"):
             exclusions.load(self.job,progress)
-
-    def test_only_a_restored_dedicated_current_pass_supplies_parser_scope(self):
-        self.job.state["destname"]="dedicated"
-        self.old.update(destname="dedicated",sealedpackage="sealed",parserretry="done",
-                        parserrestore="done",parsercontinuation="active")
-        self.assertEqual(exclusions.latest(self.job)["parserOrigin"],self.old["job"])
-        for change in (dict(destname="different"),dict(sealedpackage=""),dict(parserretry=""),
-                       dict(parserrestore="pending"),dict(parsercontinuation="external")):
-            with patch.dict(self.old,change):
-                self.assertNotIn("parserOrigin",exclusions.latest(self.job))
 
     def test_closed_only_successor_does_not_change_the_destination_parser(self):
         self.job.state["destname"]="dedicated"
@@ -79,12 +118,12 @@ class HistoryExclusionTests(TestCase):
         root="https://graph.microsoft.com/v1.0/drives/src/root/delta"
         self.job.source.return_value.metadata.return_value={"value":[dict(id="a"),dict(id="b")],
                                                           "@odata.deltaLink":root+"?done"}
-        with patch("parser_trial.parser") as parser:
+        with patch("destination_settings.restore_parser") as parser:
             self.job.step(Mock())
             parser.assert_not_called()
         self.job.process_document.assert_not_called()
 
-    def test_parser_state_is_durable_before_the_first_history_queue_notification(self):
+    def test_history_admission_never_reopens_a_previous_temporary_setting(self):
         self.job.state["destname"]="dedicated"
         self.old.update(destname="dedicated",sealedpackage="sealed",parserretry="done",
                         parserrestore="done",parsercontinuation="active")
@@ -100,10 +139,10 @@ class HistoryExclusionTests(TestCase):
             return bool(desired)
         with (patch.object(sync,"resolve_page",side_effect=page),
               patch.object(sync.history_packages,"plan",return_value=True),
-              patch("parser_trial.parser",side_effect=setting),
+              patch("destination_settings.restore_parser",side_effect=setting),
               patch.object(sync.pipeline_parent,"reconcile",side_effect=lambda *_: timeline.append("queue"))):
             self.job.step(save)
-        self.assertEqual(timeline,["observe","starting","change","active","queue"])
+        self.assertEqual(timeline,["queue"])
 
     def test_full_history_does_not_fetch_revisions_or_repair_even_when_renamed(self):
         source=self.job.source.return_value

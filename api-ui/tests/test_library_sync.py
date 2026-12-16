@@ -8,7 +8,81 @@ import library_sync as sync
 import replacement
 from library_job import LibraryJob
 from test_library_copy import Blobs, settings
-from trial_import import TrialError
+from document_import import ImportFailure
+from selection_fixtures import direct_job
+
+
+class SelectedSyncTests(TestCase):
+    def test_selected_destination_protection_preserves_unrelated_and_changed_files(self):
+        for destination,expected in ((dict(id="external",eTag="own"),"conflicted"),
+                                     (dict(id="mine",eTag="modified"),"conflicted"),
+                                     (dict(id="mine",eTag="same"),"skipped")):
+            with self.subTest(destination=destination):
+                job=direct_job([("doc",True)])
+                job.optional_item=Mock(side_effect=lambda path:destination if path.endswith(".md") else {"id":"root","folder":{}})
+                row=dict(id="doc",path="Projects/Read  me.md")
+                job.baseline_blob(row).upload_blob(json.dumps(dict(sourceetag="tag-doc",destinationid="mine",
+                                                                     destinationetag="same")).encode())
+                with patch("folder_metadata.schema",return_value={}),patch("library_document.advance") as submit, \
+                        patch.object(job,"publish") as publish:
+                    job.step(Mock())
+                self.assertEqual(job.progress()["sync"][expected],1)
+                submit.assert_not_called()
+                publish.assert_not_called()
+
+    def test_selected_stream_starts_on_first_page_and_prunes_before_versions(self):
+        for mode in ("current","history"):
+            with self.subTest(mode=mode):
+                job=direct_job([("projects",True),("archive",False),("keep",True)],sync=mode)
+                graph=job.source()
+                first,second=graph.projects_pages()
+                rows=[]
+                def process(row,progress):
+                    if row["id"]=="doc":
+                        self.assertIn(first,graph.reads)
+                        self.assertNotIn(second,graph.reads)
+                    rows.append(row)
+                    progress["outcomes"][row["id"]]=dict(outcome="created",written=3)
+                job.process_document=process
+                save=Mock()
+                with patch("folder_metadata.schema",return_value={}),patch("folder_metadata.snapshot",return_value={}) as snapshot:
+                    job.step(save)
+                self.assertEqual({r["id"] for r in rows},{"doc","late","keep"})
+                self.assertEqual(len(rows),3)
+                self.assertEqual([len(r["versions"]) for r in rows],[2 if mode=="history" else 1]*3)
+                self.assertCountEqual(graph.versioned,["doc","late","keep"] if mode=="history" else [])
+                self.assertNotIn("archive",graph.listed)
+                self.assertEqual([c.args[2]["id"] for c in snapshot.call_args_list],["projects"])
+                self.assertEqual(save.call_args.args,("completed",))
+                summary=save.call_args.kwargs
+                self.assertEqual([summary[k] for k in ("created","failed","skipped","checkpoint")],["3","0","0",""])
+                self.assertNotIn("graph.microsoft",str(job.progress()))
+                self.assertFalse(any("/delta" in url for url in graph.reads))
+                with self.assertRaisesRegex(ImportFailure,"InvalidSelection"):
+                    sync.cursor_blob(job)
+
+    def test_selected_cursor_restarts_and_rejects_missing_or_foreign_evidence(self):
+        from selection_scope import load
+        first=direct_job([("projects",True),("archive",False)])
+        graph=first.source()
+        graph.projects_pages()
+        progress=first.progress()
+        progress.update(sync=sync.start(first))
+        with patch("selection_pages.CHUNK",1):
+            sync.resolve_page(first,progress["sync"],progress)
+        link=progress["batch"]["next"]
+        cursor=dict(progress["sync"],link=link,page=1)
+        second=LibraryJob(first.state,first.blobs,first.credential)
+        second.guard=Mock()
+        second.source=first.source
+        load(second,verify=True)
+        saved=second.progress()
+        sync.resolve_page(second,cursor,saved)
+        self.assertEqual([r["id"] for r in saved["batch"]["documents"]],["late"])
+        self.assertIn("end",saved["batch"])
+        for change in (dict(link="0"*64),dict(link="https://invalid"),dict(mode="history"),dict(scopedigest="1"*64)):
+            with self.assertRaises(ImportFailure):
+                sync.resolve_page(second,dict(cursor,**change),saved)
 
 
 class SyncTests(TestCase):
@@ -65,7 +139,7 @@ class SyncTests(TestCase):
         self.job.state["sync"]="history"
         self.assertEqual(sync.start(self.job)["link"],self.url)
         self.job.state.update(sync="changes",destdrive="other")
-        with self.assertRaisesRegex(TrialError,"FullSyncRequired"):
+        with self.assertRaisesRegex(ImportFailure,"FullSyncRequired"):
             sync.start(self.job)
 
     def test_protect_cursor_on_conflict_expiration_and_foreign_link(self):
@@ -79,10 +153,10 @@ class SyncTests(TestCase):
             self.assertFalse(sync.promote(self.job,dict(cursor,**{key:1})))
             self.assertEqual(sync.start(self.job)["link"],state["end"])
         self.source.metadata.side_effect=HTTPError(self.url,410,"",{},None)
-        with self.assertRaisesRegex(TrialError,"DeltaExpired"):
+        with self.assertRaisesRegex(ImportFailure,"DeltaExpired"):
             sync.read_delta(self.source,"src",cursor)
         for url in ("https://other.invalid",self.url.replace("src","other"),self.url+"/../../delta"):
-            with self.assertRaisesRegex(TrialError,"InvalidDeltaLink"):
+            with self.assertRaisesRegex(ImportFailure,"InvalidDeltaLink"):
                 sync.checked_link("src",url)
         self.assertEqual(sync.start(self.job)["link"],state["end"])
 
@@ -229,7 +303,7 @@ class SyncTests(TestCase):
 
     def test_precondition_failure_when_parking_is_a_conflict(self):
         progress,child=self.publish_setup()
-        self.job.request.side_effect=[self.new,TrialError("HTTP412")]
+        self.job.request.side_effect=[self.new,ImportFailure("HTTP412")]
         self.job.publish(self.row,progress,child,self.old)
         self.assertEqual(progress["outcomes"]["doc"]["outcome"],"conflicted")
         self.assertEqual(progress["outcomes"]["doc"]["conflictStage"],"parkHTTP412")
@@ -238,7 +312,7 @@ class SyncTests(TestCase):
     def test_failed_publication_restores_an_empty_path_conditionally(self):
         progress,child=self.publish_setup()
         self.job.request.side_effect=[self.new,dict(id="old",eTag="saved",parentReference={"id":"staging"},
-            name="previous-child.docx"),TrialError("HTTP412"),{}]
+            name="previous-child.docx"),ImportFailure("HTTP412"),{}]
         self.job.optional_item.return_value=None
         self.job.publish(self.row,progress,child,self.old)
         self.assertEqual(self.job.request.call_args.args[0],"restore-verified-copy")
@@ -254,7 +328,7 @@ class SyncTests(TestCase):
         self.job.state["sync"]="changes"
         self.assertEqual(sync.start(self.job)["mode"],"history")
         self.source.metadata.return_value={"value":[],"@odata.nextLink":self.url}
-        with self.assertRaisesRegex(TrialError,"IncompleteDelta"):
+        with self.assertRaisesRegex(ImportFailure,"IncompleteDelta"):
             sync.read_delta(self.source,"src",initial)
 
     def test_api_checks_operator_origin_grants_and_checkpoint_before_queueing(self):
@@ -263,10 +337,11 @@ class SyncTests(TestCase):
         from contextlib import contextmanager
         import operator_api
         origin="https://operator.test"
-        operator={"tenant":"target","upn":"user@example.test","id":"operator"}
-        policy={"origin":origin,"operators":{"operator":operator}}
-        self.blobs.create_container("spmove-ui",{"policy":json.dumps(policy)})
-        principal=dict(identityProvider="aad",userId="operator",userDetails=operator["upn"],userRoles=["authenticated"])
+        from overview_fixture import configure, login, OWNER, Store
+        from job_control import control_state
+        policy = configure(self)
+        self.blobs = Store(policy)
+        principal = login(self.blobs)
         req=Mock(method="POST",route_params={"action":"sync"},headers={
             "Origin":"https://other.invalid","X-MS-CLIENT-PRINCIPAL":base64.b64encode(json.dumps(principal).encode()).decode()})
         data=dict(source="https://source.sharepoint.com/sites/test",destination=self.state["site"],
@@ -278,7 +353,7 @@ class SyncTests(TestCase):
         @contextmanager
         def clients():
             yield self.blobs,Mock()
-        with patch.dict(os.environ,DESTINATION_TENANT_ID="target",SOURCE_TENANT_ID="source",SOURCE_CLIENT_ID="reader",
+        with patch.dict(os.environ,SOURCE_TENANT_ID="source",SOURCE_CLIENT_ID="reader",
                         AZURE_CLIENT_ID="writer",SOURCE_CLIENT_SECRET="fixture"), patch("operator_api.clients",clients), \
                 patch("operator_api.verified_sites",return_value=(Mock(),Mock(),sites)) as verify, \
                 patch("operator_api.grant_plans",return_value=[{"ready":False}]) as grants, \
@@ -298,7 +373,7 @@ class SyncTests(TestCase):
             self.assertEqual(response.status_code,202)
             job=json.loads(response.get_body())["job"]
             state=self.blobs.controls["spmove-job-"+job].metadata
-            self.assertEqual((state["phase"],state["sync"],state["submitter"]),("requested","current","operator"))
+            self.assertEqual((control_state(state)["phase"],state["sync"],state["submitter"]),("requested","current",OWNER))
             grant.assert_not_called()
 
     def test_partial_folder_counts_are_reported_without_private_values(self):
@@ -313,45 +388,28 @@ class SyncTests(TestCase):
         self.assertEqual(result["pagedocs"],"1")
         self.assertNotIn("private-file-name",str(result))
 
-    def test_denied_folder_probe_reads_only_root_and_pending_path(self):
-        import sync_recovery
-        self.job.progress=Mock(return_value=dict(sync=sync.start(self.job),warnings={},folders={"":self.root},
-            batch={"folders":[{"path":"private/foo"}],"documents":[]}))
-        self.job.optional_item.side_effect=[self.root,TrialError("HTTP403")]
-        result=sync_recovery.probe(self.job)
-        self.assertEqual(result["pathcheck"],"denied")
-        self.assertNotIn("private",str(result))
-        self.assertEqual(self.job.optional_item.call_count,2)
-        failed=dict(self.state,phase="failed",stage="sync",operation="destination-path",error="HTTP403")
-        self.assertTrue(sync_recovery.due(failed))
-        self.assertFalse(sync_recovery.due(dict(failed,**result)))
 
     def test_denied_path_rechecks_parent_and_never_treats_denial_as_absence(self):
         self.job = LibraryJob(self.state,self.blobs,Mock())
         parent={"id":"p","folder":{}}
         child={"id":"child","parentReference":{"id":"p"}}
-        self.job.request=Mock(side_effect=[TrialError("HTTP403"),parent,child])
+        self.job.request=Mock(side_effect=[ImportFailure("HTTP403"),parent,child])
         self.assertEqual(self.job.optional_item("folder/a #"),child)
         self.assertIn("/items/p:/a%20%23?",self.job.request.call_args.args[1])
-        self.job.request.side_effect=[TrialError("HTTP403"),parent,TrialError("HTTP403")]
-        with self.assertRaisesRegex(TrialError,"HTTP403"):
+        self.job.request.side_effect=[ImportFailure("HTTP403"),parent,ImportFailure("HTTP403")]
+        with self.assertRaisesRegex(ImportFailure,"HTTP403"):
             self.job.optional_item("folder/a #")
-        self.job.request.side_effect=[TrialError("HTTP403"),parent,TrialError("HTTP404")]
+        self.job.request.side_effect=[ImportFailure("HTTP403"),parent,ImportFailure("HTTP404")]
         self.assertIsNone(self.job.optional_item("folder/a #"))
 
     def test_denied_branch_is_recorded_and_blocks_checkpoint_only(self):
         progress=dict(sync=sync.start(self.job),folders={"":self.root},warnings={})
-        self.job.prepare_folder=Mock(side_effect=TrialError("HTTP403"))
+        self.job.prepare_folder=Mock(side_effect=ImportFailure("HTTP403"))
         sync.ensure_folder(self.job,progress,"denied/sub")
         self.job.prepare_folder.assert_called_once()
         self.assertTrue(progress["folders"]["denied/sub"]["blocked"])
         self.assertFalse(sync.promote(self.job,progress["sync"]))
 
-    def test_difference_report_omits_file_names_and_unknown_fields(self):
-        import sync_recovery
-        self.job.progress=Mock(return_value=dict(batch={"documents":[self.row]},outcomes={
-            "doc":{"import":{"phase":"mismatch","fields":"bytes,sha256,private"}}}))
-        self.assertEqual(sync_recovery.differences(self.job.progress()),"bytes=1,docx=1,sha256=1")
 
     def test_completed_package_isolates_locked_readback_and_preserves_verified_members(self):
         from library_package import Package
@@ -367,24 +425,6 @@ class SyncTests(TestCase):
         with self.assertRaises(HTTPError):
             Package.read_back(package,self.save,recovering=True)
 
-    def test_retry_preserves_prior_evidence_and_never_resubmits_pending_package(self):
-        import sync_recovery
-        child=str(uuid4())
-        progress=dict(sync={},batch={"documents":[self.row]},outcomes={
-            "doc":{"import":{"job":child,"phase":"mismatch","fields":"sha256"},"outcome":"failed"}},
-            package={"ids":["doc"]})
-        self.job.report=Mock()
-        self.job.checkpoint=Mock()
-        with self.assertRaisesRegex(TrialError,"PendingPackage"):
-            sync_recovery.retry_mismatches(self.job,progress)
-        del progress["package"]
-        sync_recovery.retry_mismatches(self.job,progress)
-        self.assertNotIn("doc",progress["outcomes"])
-        self.assertNotEqual(self.row["workid"],"doc")
-        self.assertEqual(self.job.report.call_count,2)
-        progress["outcomes"]["doc"]={"import":{"phase":"mismatch","fields":"sha256"}}
-        sync_recovery.retry_mismatches(self.job,progress)
-        self.job.checkpoint.assert_called_once()
 
     def test_unstable_staging_never_publishes_or_obscures_other_errors(self):
         from library_package import Package
@@ -419,44 +459,7 @@ class SyncTests(TestCase):
         self.assertEqual(self.row["workid"],"doc/individual")
         self.job.checkpoint.assert_called_once()
 
-    def test_live_edit_refresh_requires_same_path_identity_and_never_replays_publishing(self):
-        import sync_recovery
-        self.job.report=Mock()
-        self.job.checkpoint=Mock()
-        failed=dict(outcome="failed",reason="SourceChangedSincePreview")
-        progress=dict(sync=sync.start(self.job),outcomes={"doc":failed})
-        self.source.metadata.return_value=dict(id="another",eTag="fresh",file={})
-        self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
-        self.job.checkpoint.assert_not_called()
-        self.source.metadata.return_value=dict(id="doc",eTag="fresh",file={})
-        with patch("library_batches.revisions",return_value=[dict(bytes=3)]) as revisions:
-            for flag in ("publishing","previous"):
-                failed[flag]=True
-                self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
-                del failed[flag]
-            revisions.assert_not_called()
-            self.assertTrue(sync_recovery.refresh_changed(self.job,progress,self.row))
-            self.assertEqual(self.row["etag"],"fresh")
-            self.assertTrue(progress["outcomes"]["doc"]["retrying"])
-            progress["outcomes"]["doc"]=failed
-            self.assertFalse(sync_recovery.refresh_changed(self.job,progress,self.row))
-            revisions.assert_called_once()
 
-    def test_sealed_edit_is_carried_once_without_counting_twice(self):
-        import sync_recovery
-        self.job.checkpoint=Mock()
-        self.job.saved=Mock(return_value=dict(documents=[self.row],outcomes={"doc":dict(
-            outcome="failed",reason="SourceChangedSincePreview")}))
-        cursor=dict(sync.start(self.job),page=2,failed=17,issue="SourceChangedSincePreview,mismatch")
-        progress=dict(sync=cursor,batch={"documents":[]},outcomes={},warnings={})
-        for i in range(2):
-            sync_recovery.recover_first_page_edits(self.job,progress)
-        self.job.saved.assert_called_once_with("sync/results/0.json")
-        self.job.checkpoint.assert_called_once()
-        self.assertEqual(len(progress["batch"]["documents"]),1)
-        self.assertEqual(cursor["failed"],16)
-        sync.report(self.save,progress)
-        self.assertEqual(self.save.call_args.kwargs["failed"],"17")
 
     def test_large_direct_page_roundtrip_legacy_json_and_conditional_writes(self):
         from azure.core.exceptions import ResourceModifiedError
@@ -583,7 +586,7 @@ class SyncTests(TestCase):
         self.new.update(sharepointIds=dict(listItemUniqueId=guid))
         item=dict(self.new,name="file.docx",file={},parentReference=dict(id="staging",driveId="dst"))
         self.job.publication_index={"file.docx":item}
-        self.job.request.side_effect=TrialError("HTTP412")
+        self.job.request.side_effect=ImportFailure("HTTP412")
         self.job.publish(dict(self.row,versions=[dict(bytes=3)]),progress,child,None)
         self.job.request.assert_called_once()
         call=self.job.request.call_args
@@ -831,7 +834,7 @@ class DirectDeltaTests(TestCase):
     def test_foreign_folder_is_never_reused_as_a_parent(self):
         self.source.metadata.side_effect=[self.page([dict(id="dir"),self.item]),
             dict(id="dir",name="wrong",folder={},parentReference=dict(id="base",driveId="elsewhere"))]
-        with self.assertRaisesRegex(sync.TrialError,"UnexpectedSourceIdentity"):
+        with self.assertRaisesRegex(sync.ImportFailure,"UnexpectedSourceIdentity"):
             sync.resolve_page(self.job,self.cursor,{})
         self.job.checkpoint.assert_not_called()
 
@@ -1059,6 +1062,30 @@ class DirectDeltaTests(TestCase):
                 sync.resolve_page(self.job,self.cursor,progress)
             self.assertNotIn("batch",progress)
             self.job.checkpoint.assert_not_called()
+
+    def test_history_stop_during_refill_does_not_checkpoint_or_start_another_version_list(self):
+        from threading import Event
+        from job_control import Stopping
+        stopped=Event()
+        observed=self.history_folder(32,lambda files,n:dict(value=files))
+        normal=self.source.metadata.side_effect
+        reads=[]
+        def metadata(url):
+            if url.endswith("/versions"):
+                reads.append(True)
+                stopped.set()
+            return normal(url)
+        def check(job,**kwargs):
+            if stopped.is_set():
+                raise Stopping
+        self.source.metadata.side_effect=metadata
+        progress={}
+        with patch("library_sync.job_gate.check",side_effect=check),self.assertRaises(Stopping):
+            sync.resolve_page(self.job,self.cursor,progress)
+        self.assertNotIn("batch",progress)
+        self.assertEqual(observed,[0])
+        self.assertTrue(1<=len(reads)<=4)
+        self.job.checkpoint.assert_not_called()
 
     def test_history_late_page_error_does_not_commit_earlier_versions(self):
         observed=self.history_folder(32,lambda files,n:dict(value=files))

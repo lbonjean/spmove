@@ -145,7 +145,7 @@ def version_counter(extension):
 
 
 def published_versions(package,reader,scanned,buffered,listing=None):
-    """Keep the pilots and observations within one parent and file type."""
+    """Keep the samples and observations within one parent and file type."""
     if (package.state.get("trustImport") is not True or len(buffered)<64
             or package.job_owner.state.get("sync")!="current" or package.state.get("versionmode")!="current"
             or any(member.state.get("trustImport") is not True for member in package.members)):

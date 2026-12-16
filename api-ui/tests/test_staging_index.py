@@ -5,7 +5,7 @@ from uuid import uuid4
 from library_package import verify_member
 from source_inventory import GRAPH
 from staging_index import attach, listing, take_observation
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 class StagingIndexTests(TestCase):
@@ -16,7 +16,7 @@ class StagingIndexTests(TestCase):
         self.items=[dict(id=str(n),name=f"{n}.txt",file={},size=3,eTag="v1",cTag="content",
                          parentReference=dict(id="folder",driveId="dst"),
                          sharepointIds=dict(listItemUniqueId=str(uuid4()))) for n in range(249)]
-        self.children=[Trial(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",
+        self.children=[DocumentImport(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",
                                   versionmode="current",file=item["name"],package="pkg"),Mock(),Mock())
                        for item in self.items]
         self.pending=[({},child) for child in self.children]
@@ -38,34 +38,13 @@ class StagingIndexTests(TestCase):
         self.assertIn("/items/folder/children?",child.request.call_args.args[1])
         self.assertNotIn("~",child.request.call_args.args[1])
         child.state["stagedid"]="other"
-        with self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+        with self.assertRaisesRegex(ImportFailure,"StagedIdentityMismatch"):
             staged_by_name(child,intent)
         for change in ({"parentReference":{"id":"else","driveId":"dst"}},{"sharepointIds":{}},
                        {"name":"FILE~1.cab"},{"remoteItem":{"id":"other"}}):
             child.request.return_value={"value":[dict(item,**change)]}
             self.assertIsNone(staged_by_name(child,intent))
 
-    def test_number_observation_requires_complete_guid_binding_and_original_order(self):
-        from uuid import UUID,uuid5
-        from staging_index import observe_numbers
-        members=self.pending[:8]
-        work=dict(firstNumber=880,ids=[str(n) for n in range(8)])
-        self.package.progress={"package":work}
-        index={}
-        for n,(_,child) in enumerate(members):
-            child.state["sourceitem"]=str(n)
-            identity=str(uuid5(UUID(child.job),child.state["file"]))
-            index[n]={"sharepointIds":dict(listItemId=str(880+n+(100 if n==5 else 0)),listItemUniqueId=identity)}
-        observe_numbers(self.package,members[:-1],index)
-        observe_numbers(self.package,list(reversed(members)),index)
-        for change in (dict(listItemUniqueId=str(uuid4())),dict(listItemId="880"),dict(listItemId="bad")):
-            with patch.dict(index[1]["sharepointIds"],change):
-                observe_numbers(self.package,members,index)
-        self.assertNotIn("renumbered",work)
-        observe_numbers(self.package,members,dict(reversed(index.items())))
-        self.assertEqual(work["renumbered"],1)
-        self.assertEqual((work["lowestNumber"],work["highestNumber"],work["outsideRange"]),(880,985,1))
-        self.assertEqual(work["ids"],[str(n) for n in range(8)])
 
     def test_paged_folder_read_never_transfers_unverified_identity_or_aliases(self):
         self.package.request.side_effect=[{"value":self.items[:200],"@odata.nextLink":self.next},
@@ -92,8 +71,8 @@ class StagingIndexTests(TestCase):
             self.package.request=Mock(return_value=page)
             self.assertEqual(listing(self.package),{})
             self.package.request.assert_called_once()
-        self.package.request=Mock(side_effect=TrialError("HTTP429"))
-        with self.assertRaises(TrialError):
+        self.package.request=Mock(side_effect=ImportFailure("HTTP429"))
+        with self.assertRaises(ImportFailure):
             attach(self.package,self.pending)
         self.package.state["partial"]=True
         attach(self.package,self.pending)
@@ -110,7 +89,7 @@ class StagingIndexTests(TestCase):
         child.report=Mock()
         child.request=Mock(return_value=dict(self.items[0],eTag="fresh"))
         self.package.request.return_value={"value":self.items}
-        with patch("trial_import.inventory") as read:
+        with patch("document_import.inventory") as read:
             attach(self.package,self.pending)
             read.return_value={"revisions":[dict(row,sha256="b"*64)]}
             result=verify_member(child)
@@ -182,7 +161,7 @@ class StagingIndexTests(TestCase):
                        dict(sharepointIds=dict(listItemUniqueId=str(uuid4()))),dict(size=4),
                        dict(file=None),dict(remoteItem={}),dict(folder={}),dict(eTag="")):
             job.request.return_value=dict(current,**change)
-            with self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+            with self.assertRaisesRegex(ImportFailure,"StagedIdentityMismatch"):
                 current_media(job,child,intent,row)
         job.request.reset_mock()
         for change in (dict(sync="history"),dict(trustImport=False),dict(stagedid=""),dict(phase="failed")):
@@ -200,10 +179,10 @@ class StagingIndexTests(TestCase):
         row=dict(path="sub/0.mp4",id="item",versions=[dict(bytes=3)])
         current=dict(self.items[0],name="0.mp4",eTag="v2")
         for response,kind in ((dict(current,eTag="v3"),"metadata"),(dict(current,cTag="new"),"content"),
-                              (dict(current,id="other"),"identity"),(TrialError("HTTP404"),"unavailable")):
+                              (dict(current,id="other"),"identity"),(ImportFailure("HTTP404"),"unavailable")):
             outcome={}
             progress=dict(inline=True,folders={"sub":{"id":"final"}},outcomes={"item":outcome})
-            job.request=Mock(side_effect=[current,TrialError("HTTP412"),response])
+            job.request=Mock(side_effect=[current,ImportFailure("HTTP412"),response])
             job.publish(row,progress,child,None)
             self.assertEqual(outcome["moveObservation"],kind)
             self.assertEqual(outcome["outcome"],"conflicted")

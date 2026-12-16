@@ -18,7 +18,7 @@ from library_package import Package, initialize
 from pipeline_steps import download
 from source_inventory import SourceGraph
 from test_library_copy import Blobs
-from trial_import import TrialError, verify_before_dispatch
+from document_import import ImportFailure, verify_before_dispatch
 
 
 @patch.dict(os.environ, SOURCE_TENANT_ID="tenant")
@@ -287,7 +287,7 @@ class MailObservationTests(TestCase):
                              [dict(label="1.0", utc="2026-01-02T03:04:05+00:00", bytes=3,
                                    authorId="example-author", trustImport=True)])
         self.items[347]["eTag"] = "other"
-        with self.assertRaisesRegex(TrialError, "SourceChangedSincePreview"):
+        with self.assertRaisesRegex(ImportFailure, "SourceChangedSincePreview"):
             verify_before_dispatch(self.owner._source, package.members, package.progress)
 
     def test_missing_or_changed_live_projection_does_not_authorize_a_stale_revision(self):
@@ -513,6 +513,21 @@ class MailObservationTests(TestCase):
         self.assertEqual(package.progress["package"]["pausedMailWrite"],"unavailable")
         self.assertEqual(download(package),0)
         self.assertEqual(len(self.bodies),456)
+
+    def test_selective_assignment_cannot_read_or_rebuild_a_whole_folder_fingerprint(self):
+        package = self.package()
+        rows = {r["id"]:r for r in package.progress["batch"]["documents"]}
+        reader = Reader(self.owner.source())
+        selection = dict(scopeformat="1",scopekey="a"*64,scopedigest="b"*64)
+        for marker in (selection, *({k:v} for k,v in selection.items())):
+            with patch.dict(self.owner.state,marker):
+                self.assertIsNone(observations.eligible(package,reader,rows,"folder"))
+        with patch.dict(self.owner.state,selection):
+            self.assertEqual(download(package),0)
+        self.assertEqual(len(self.reads),4)
+        self.assertEqual(sorted(self.versions),[0,114,227])
+        self.blob.download_blob.assert_not_called()
+        self.blob.upload_blob.assert_not_called()
 
     def test_restricted_selection_and_held_work_never_read_the_optional_blob(self):
         package = self.package()

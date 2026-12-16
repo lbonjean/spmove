@@ -3,7 +3,7 @@ import json
 from azure.core.exceptions import ResourceNotFoundError
 
 from source_inventory import GRAPH, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def single_label(job, row, existing, proof):
@@ -76,6 +76,9 @@ def matching_proofs(job,row,existing,skip_probe):
 
 def classify(job, row, existing, outcome, *, skip_probe=None):
     """Only direct synchronization can replace a baseline. No matches by name alone."""
+    if job.state.get("copyflow"):
+        outcome.update(outcome="conflicted", reason="ExistingDestinationUnverified")
+        return
     mode = job.state["versionmode"]
     direct = bool(job.state.get("sync"))
     for scope,proof in matching_proofs(job,row,existing,skip_probe):
@@ -84,7 +87,7 @@ def classify(job, row, existing, outcome, *, skip_probe=None):
             # Compare the live target to its original source digest first.
             from copy import copy
             from uuid import UUID, uuid5
-            from trial_import import Trial
+            from document_import import DocumentImport
             # The manifest assigned this GUID to exactly one child and leaf.
             # Refuse a damaged reference before comparing any other inventory.
             try:
@@ -101,7 +104,7 @@ def classify(job, row, existing, outcome, *, skip_probe=None):
                 return
             reader=copy(job)
             reader.state=dict(job.state,versionmode=scope)
-            child=Trial(dict(reader.state,job=str(child_id)),job.blobs,job.credential)
+            child=DocumentImport(dict(reader.state,job=str(child_id)),job.blobs,job.credential)
             child.guard=getattr(job,"guard",None)
             child.state["trustImport"]=vars(job).get("transfer_limits",{}).get("trustImport") is True
             try:
@@ -146,9 +149,9 @@ def park(job, progress, row, existing, intent):
         return
     if existing is None and previous.get("moving"):
         # Lost acknowledgement. Do not infer the ETag from a possibly edited backup.
-        raise TrialError("BackupMoveUncertain")
+        raise ImportFailure("BackupMoveUncertain")
     if not existing or (existing["id"], existing.get("eTag")) != (previous["id"], previous["etag"]):
-        raise TrialError("DestinationChangedBeforePublish")
+        raise ImportFailure("DestinationChangedBeforePublish")
     previous["moving"] = True
     job.checkpoint(progress)
     name = "previous-" + outcome["child"]
@@ -160,7 +163,7 @@ def park(job, progress, row, existing, intent):
                         method="PATCH", etag=previous["etag"])
     if (moved.get("id") != previous["id"] or not moved.get("eTag") or moved.get("name") != name
             or moved.get("parentReference", {}).get("id") != intent["folderId"]):
-        raise TrialError("BackupMoveUncertain")
+        raise ImportFailure("BackupMoveUncertain")
     previous["parked"] = moved["eTag"]
     job.checkpoint(progress)
 
@@ -170,6 +173,8 @@ def restore(job, progress, row):
     if not previous.get("parked") or job.optional_item(row["path"]) is not None:
         return
     parent, _, name = row["path"].rpartition("/")
+    from destination_location import verify_parent
+    verify_parent(job, parent, progress["folders"][parent]["id"])
     job.request("restore-verified-copy", item_url(job, previous) + "?@microsoft.graph.conflictBehavior=fail",
                 {"parentReference":{"id":progress["folders"][parent]["id"]}, "name":name},
                 method="PATCH", etag=previous["parked"])
@@ -181,10 +186,10 @@ def finish(job, progress, row, existing):
     outcome = progress["outcomes"][row["id"]]
     previous = outcome["previous"]
     if not previous.get("parked") or previous["id"] == existing["id"]:
-        raise TrialError("BackupMoveUncertain")
+        raise ImportFailure("BackupMoveUncertain")
     try:
         job.request("recycle-verified-backup", item_url(job, previous), method="DELETE", etag=previous["parked"])
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code != "HTTP404":
             raise
     outcome["outcome"] = "updated"

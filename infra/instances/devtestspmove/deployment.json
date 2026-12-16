@@ -2,10 +2,18 @@
   "instance": "devtestspmove",
   "sourceTenantId": "c49ed456-5b96-40d7-b0a9-018e2e631e07",
   "destinationTenantId": "4d47c882-a02f-47b6-9335-89ea4dd168e8",
+  "destinationDelegatedClientId": "89043e56-b073-4bda-9271-fe65fa5c485b",
   "subscriptionId": "b36d7c89-0bae-4170-8907-ff075eae1dea",
   "resourceGroup": "2026-12-testspmove-rg",
   "workerPrincipalId": "e918fb48-1600-4c78-9b8c-5062c8d9b14c",
   "workerClientId": "baf970ad-9a6c-4af1-9245-5aee6a52cbc3",
   "siteHostname": "proud-grass-031bde403.3.azurestaticapps.net",
-  "vaultUri": "https://kv-spmove-bw2sh6xkibqgm.vault.azure.net/"
+  "vaultUri": "https://kv-spmove-bw2sh6xkibqgm.vault.azure.net/",
+  "workerIdentityResourceId": "/subscriptions/b36d7c89-0bae-4170-8907-ff075eae1dea/resourceGroups/2026-12-testspmove-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-spmove-bw2sh6xkibqgm",
+  "swaPrincipalId": "6121885a-c328-4a38-ab15-fcf2567768c5",
+  "swaClientId": "f7def9a7-c04c-48cc-853a-21f02a6c2ed6",
+  "swaIdentityResourceId": "/subscriptions/b36d7c89-0bae-4170-8907-ff075eae1dea/resourceGroups/2026-12-testspmove-rg/providers/Microsoft.ManagedIdentity/userAssignedIdentities/id-swa-spmove-bw2sh6xkibqgm",
+  "staticSite": "swa-spmove-bw2sh6xkibqgm",
+  "functionName": "func-spmove-bw2sh6xkibqgm",
+  "storageAccount": "stspmovebw2sh6xkibqgm"
 }

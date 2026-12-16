@@ -4,7 +4,7 @@ from uuid import uuid4
 
 from library_job import LibraryJob
 from source_inventory import GRAPH
-from trial_import import TrialError
+from document_import import ImportFailure
 import replacement
 from test_library_copy import Blobs
 
@@ -23,7 +23,7 @@ class ExistingTildeTests(TestCase):
     def test_follow_up_pass_resolves_by_parent_and_id_but_rejects_an_unowned_file(self):
         for mode in ("history","changes"):
             self.job.state["sync"]=mode
-            self.job.request=Mock(side_effect=[TrialError("HTTP404"),self.folder,
+            self.job.request=Mock(side_effect=[ImportFailure("HTTP404"),self.folder,
                 {"value":[],"@odata.nextLink":self.page},{"value":[self.item]},self.folder,self.item])
             item=self.job.optional_item(self.path)
             self.assertEqual(item,self.item)
@@ -41,18 +41,18 @@ class ExistingTildeTests(TestCase):
                           [{"value":[dict(self.item,parentReference=dict(id="other",driveId="d!"))]}],
                           [{"value":[self.item]},dict(id="new",folder={})],
                           [{"value":[self.item]},self.folder,dict(self.item,id="other")],
-                          [{"value":[self.item]},self.folder,TrialError("HTTP404")]):
-            self.job.request=Mock(side_effect=[TrialError("HTTP404"),self.folder,*responses])
-            with self.assertRaisesRegex(TrialError,"DestinationParentMismatch"):
+                          [{"value":[self.item]},self.folder,ImportFailure("HTTP404")]):
+            self.job.request=Mock(side_effect=[ImportFailure("HTTP404"),self.folder,*responses])
+            with self.assertRaisesRegex(ImportFailure,"DestinationParentMismatch"):
                 self.job.optional_item(self.path)
             self.assertTrue(all("elsewhere" not in c.args[1] for c in self.job.request.call_args_list))
 
     def test_complete_absence_and_provider_backoff_remain_distinct(self):
-        self.job.request=Mock(side_effect=[TrialError("HTTP404"),self.folder,{"value":[]}])
+        self.job.request=Mock(side_effect=[ImportFailure("HTTP404"),self.folder,{"value":[]}])
         self.assertIsNone(self.job.optional_item(self.path))
-        self.job.request=Mock(side_effect=[TrialError("HTTP404"),self.folder,TrialError("HTTP429")])
-        with self.assertRaisesRegex(TrialError,"HTTP429"):
+        self.job.request=Mock(side_effect=[ImportFailure("HTTP404"),self.folder,ImportFailure("HTTP429")])
+        with self.assertRaisesRegex(ImportFailure,"HTTP429"):
             self.job.optional_item(self.path)
-        self.job.request=Mock(side_effect=TrialError("HTTP404"))
+        self.job.request=Mock(side_effect=ImportFailure("HTTP404"))
         self.assertIsNone(self.job.optional_item("dir/setup.cab"))
         self.job.request.assert_called_once()

@@ -20,7 +20,9 @@ type PhaseTotals = {packages:number, files:number, bytes:number}
 type Transfer = {stages:Record<typeof phases[number][0],PhaseTotals>,folderhold:boolean}
 
 export type ProgressJob = {
+  copyflow?: 'whole'|'folders'
   phase: string
+  scopeformat?: string
   transfer?: Transfer
   stage?: string
   scanned?: string
@@ -107,6 +109,12 @@ export function libraryProgress(job: ProgressJob) {
   const terminal = phase === 'completed' || phase === 'preview'
   const inventory = phase === 'inventorying' || phase === 'inventory-requested'
   const active = inventory || phase === 'requested' || phase === 'preparing'
+  if (phase==='paused' || phase==='pausing') {
+    const done=[job.created, job.updated, job.skipped, job.conflicted, job.failed].reduce<number>((n,v)=>n+Number(v||0),0)
+    return {heading:phase==='paused'?'Voortgang bij pauze':'Lopende imports afronden',
+      detail:number.format(done)+(total>=done && total>0?' van '+number.format(total):'')+' documenten verwerkt',
+      percent:total>0?Math.min(100,Math.floor(100*done/total)):null, active:false}
+  }
   if (!terminal && !active) return null
   if (inventory && job.stage === 'folders' || phase === 'preparing' && job.stage === 'folders') {
     const folders = Number(job.foldercount || 0)
@@ -117,7 +125,7 @@ export function libraryProgress(job: ProgressJob) {
   }
   if (inventory && job.stage !== 'versions') {
     const folders = job.scannedfolders == null ? '' : ' · ' + count(job.scannedfolders) + ' mappen'
-    const hint = Number(job.itemhint || 0)
+    const hint = job.scopeformat ? 0 : Number(job.itemhint || 0)
     const found = Number(job.scanned || 0) + Number(job.scannedfolders || 0)
     const usable = hint > 0 && found <= hint
     const suffix = usable ? ' · indicatie ' + number.format(hint) + ' items incl. mappen' : ''
@@ -131,19 +139,22 @@ export function libraryProgress(job: ProgressJob) {
     if (phase === 'preparing' && verification && verification.total > 0) {
       const {checked,total,finished} = verification
       const publishing = checked === total
-      const step = publishing ? 'Afhandeling' : 'Controle'
+      const step = job.copyflow ? 'Plaatsing' : publishing ? 'Afhandeling' : 'Controle'
       const processed = publishing ? finished : checked
       return {heading: step + ' van actieve pakketten',
         detail: number.format(processed) + ' van ' + number.format(total) + ' documenten · hele opdracht ' + number.format(done) + ' verwerkt',
-        percent: Math.floor(100 * processed / total), active}
+        percent: job.scopeformat ? null : Math.floor(100 * processed / total), active}
     }
-    return {heading: terminal ? 'Synchronisatie verwerkt' : 'Synchronisatie in uitvoering',
+    const heading = job.copyflow ? terminal ? 'Kopie verwerkt' : 'Kopie in uitvoering' :
+      job.scopeformat ? terminal ? 'Selectie verwerkt' : 'Selectie synchroniseren' :
+      terminal ? 'Synchronisatie verwerkt' : 'Synchronisatie in uitvoering'
+    return {heading,
       detail: number.format(done) + ' documenten verwerkt', percent: terminal ? 100 : null, active}
   }
   const heading = inventory ? 'Versies inventariseren' : phase === 'preview' ? 'Inventarisatie voltooid' :
     phase === 'requested' ? 'Kopie in wachtrij' : phase === 'completed' ? 'Verwerking voltooid' : 'Kopie in uitvoering'
   const percent = terminal ? 100 : total > 0 ? Math.min(99, Math.floor(100 * done / total)) : null
-  const detail = number.format(done) + ' van ' + number.format(total) + ' documenten ' +
+  const detail = number.format(done) + (total >= done && job.selected != null ? ' van ' + number.format(total) : '') + ' documenten ' +
     (inventory || phase === 'preview' ? 'geïnventariseerd' : 'verwerkt')
   return {heading, detail, percent, active}
 }

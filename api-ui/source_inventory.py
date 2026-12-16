@@ -1,4 +1,4 @@
-"""Read one trial file using app-only Graph access. Output only version metadata."""
+"""Read one source file using app-only Graph access. Output only version metadata."""
 import argparse
 import hashlib
 from functools import cache
@@ -80,9 +80,12 @@ class SourceGraph:
         reader.token = self.token
         reader._validated_drive = getattr(self,"_validated_drive",None)
         reader.pressure = getattr(self,"pressure",None)
+        reader.read_boundary = getattr(self, "read_boundary", None)
         return reader
 
     def open(self, url, offset=0, *, length_probe=False, interval=None):
+        if boundary := getattr(self, "read_boundary", None):
+            boundary()
         if not url.startswith(GRAPH + "/"):
             raise ValueError("Unexpected Graph URL")
         request = urllib.request.Request(url)
@@ -192,7 +195,7 @@ def locate_document(graph, site_id, document_url):
     for drive in graph.collection(f"{GRAPH}/sites/{segment(site_id)}/drives?$select=id,webUrl"):
         root = urllib.parse.urlsplit(drive["webUrl"])
         prefix = urllib.parse.unquote(root.path).rstrip("/") + "/"
-        if root.netloc.lower() == doc.netloc.lower() and path.startswith(prefix):
+        if root.netloc.lower() == doc.netloc.lower() and path[:len(prefix)].lower() == prefix.lower():
             matches.append((drive["id"], path[len(prefix):]))
     if len(matches) != 1:
         raise ValueError("Document URL does not identify a configured source library")
@@ -230,31 +233,6 @@ def find_document(graph, site_id, name):
     if not matches:
         raise ValueError("Source document not found in the accessible libraries")
     return matches[0]
-
-
-def find_acceptance_fixture(graph, site_id):
-    """Inspect only metadata in the default Documenten library and stop at the first match."""
-    drive = graph.metadata(f"{GRAPH}/sites/{segment(site_id)}/drive?$select=id,name")
-    if drive["name"] != "Documenten":
-        raise ValueError("Unexpected source library")
-    base = f"{GRAPH}/drives/{segment(drive['id'])}"
-    folders = ["root"]
-    inspected = 0
-    while folders:
-        for item in graph.collection(base + "/" + folders.pop() + "/children?$select=id,name,folder,file,remoteItem"):
-            if "remoteItem" in item:
-                continue
-            path = "items/" + segment(item["id"])
-            if "folder" in item:
-                folders.append(path)
-            elif "file" in item:
-                inspected += 1
-                versions = list(graph.collection(base + "/" + path + "/versions?$select=id,lastModifiedBy"))
-                authors = {v.get("lastModifiedBy", {}).get("user", {}).get("id") for v in versions}
-                if (len(versions) >= 3 and len(authors - {None}) >= 2
-                        and any(not v["id"].endswith(".0") for v in versions)):
-                    return {"inspected": inspected, "candidate": item["name"]}
-    return {"inspected": inspected, "candidate": None}
 
 
 def revision_author(version):
@@ -336,8 +314,11 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
         versions = list(islice(stream, 1)) if mode == "current" else list(stream)
     if not versions or len({v["id"] for v in versions}) != len(versions):
         raise ValueError("Missing or duplicate source revisions")
+    boundary = getattr(graph, "read_boundary", None)
     rows = []
     for index, version in enumerate(versions):
+        if boundary:
+            boundary()
         label = version["id"]
         if index == 0 and version["size"] != before["size"]:
             raise RevisionSizeMismatch(before_content=True)
@@ -373,6 +354,8 @@ def read_revisions(graph,item,before,mode,*,buffer=None,current_blocks=None,trus
         small=trusted_source and version["size"]<=4*source_ranges.MIB
         with (source_ranges.open_small(graph,url,version["size"]) if small else graph.open(url)) as content:
             while chunk := content.read(1024 * 1024):
+                if boundary and current_blocks is None:
+                    boundary()
                 if digest is not None:
                     digest.update(chunk)
                 size += len(chunk)

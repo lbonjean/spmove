@@ -1,8 +1,8 @@
 """One delivery's initial observations of an acknowledged import folder."""
-from uuid import UUID, uuid5
+from uuid import UUID
 
 from source_inventory import GRAPH, children_page, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 MEDIA=(".jpg",".jpeg",".png",".avi",".mp4",".mov",".mts",".m2ts")
@@ -20,17 +20,17 @@ def current_media(job,child,intent,row):
             or intent["driveId"]!=state.get("destdrive") or intent["driveId"]!=job.state.get("destdrive")):
         return None
     item=job.request("read-staged-file",GRAPH+"/drives/"+segment(intent["driveId"])+"/items/"+
-                     segment(state["stagedid"])+"?$select=id,name,eTag,cTag,size,file,parentReference,sharepointIds,remoteItem,folder")
+                     segment(state["stagedid"])+"?$select=id,name,eTag,cTag,size,file,parentReference,sharepointIds,remoteItem,folder,package,deleted,malware,publication")
     if (not isinstance(item,dict) or item.get("id")!=state["stagedid"] or item.get("name")!=name
             or not isinstance(item.get("parentReference"),dict)
             or item["parentReference"].get("id")!=intent["folderId"]
             or item["parentReference"].get("driveId")!=intent["driveId"]
             or not isinstance(item.get("sharepointIds"),dict) or item.get("remoteItem") is not None
             or "folder" in item or item.get("size")!=row["versions"][0]["bytes"]):
-        raise TrialError("StagedIdentityMismatch")
+        raise ImportFailure("StagedIdentityMismatch")
     child.staged_observation=item
     if take_observation(child,intent) is None:
-        raise TrialError("StagedIdentityMismatch")
+        raise ImportFailure("StagedIdentityMismatch")
     return item
 
 
@@ -50,7 +50,7 @@ def move_observation(job,staged,intent):
         if item.get("size")!=staged.get("size") or item["cTag"]!=staged["cTag"]:
             return "content"
         return "metadata" if item["eTag"]!=staged["eTag"] else "unchanged"
-    except (TrialError,URLError,TimeoutError,ConnectionError,ValueError,TypeError,KeyError,AttributeError):
+    except (ImportFailure,URLError,TimeoutError,ConnectionError,ValueError,TypeError,KeyError,AttributeError):
         return "unavailable"
 
 
@@ -62,7 +62,7 @@ def listing(package):
 
 def folder_listing(package,drive,folder):
     root = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(folder) + "/children"
-    url = root + "?$select=id,name,parentReference,eTag,cTag,size,sharepointIds,file,remoteItem,folder&$top=249"
+    url = root + "?$select=id,name,parentReference,eTag,cTag,size,sharepointIds,file,remoteItem,folder,package,deleted,malware,publication&$top=249"
     index, seen, ids = {}, set(), set()
     for _ in range(3):
         if not children_page(root,url) or url in seen:
@@ -97,40 +97,8 @@ def staged_by_name(child,intent):
     child.staged_observation=items.get(name)
     item=take_observation(child,intent)
     if item and child.state.get("stagedid") and item["id"]!=child.state["stagedid"]:
-        raise TrialError("StagedIdentityMismatch")
+        raise ImportFailure("StagedIdentityMismatch")
     return item
-
-
-def observe_numbers(package,pending,index):
-    """Measure reassignment only on a complete staging set bound by file GUIDs."""
-    work=vars(package).get("progress",{}).get("package",{})
-    first=work.get("firstNumber")
-    if (type(first) is not int or first<=0 or len(pending)!=len(work.get("ids",[]))
-            or len(index)!=len(pending) or "renumbered" in work):
-        return
-    try:
-        numbers={}
-        for item in index.values():
-            identity=item["sharepointIds"]
-            number=int(identity["listItemId"])
-            if number<=0:
-                return
-            numbers[UUID(identity["listItemUniqueId"])]=number
-        if len(set(numbers.values()))!=len(pending):
-            return
-        changed=0
-        for offset,(_,child) in enumerate(pending):
-            if child.state.get("sourceitem")!=work["ids"][offset]:
-                return
-            changed+=numbers[uuid5(UUID(child.job),child.state["file"])]!=first+offset
-    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):
-        return
-    # Record only aggregate bounds for a complete, GUID-bound observation.
-    # A changed integer within the reservation differs from spill into a peer.
-    if numbers:
-        work.update(renumbered=changed,lowestNumber=min(numbers.values()),
-                    highestNumber=max(numbers.values()),
-                    outsideRange=sum(not first<=n<first+len(pending) for n in numbers.values()))
 
 
 def attach(package, pending):
@@ -143,11 +111,10 @@ def attach(package, pending):
         return
     try:
         index = listing(package)
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code not in ("HTTP400","HTTP403","HTTP404","HTTP410"):
             raise
         return
-    observe_numbers(package,pending,index)
     for _,child in pending:
         if vars(child).get("metadata_only") or child.state["file"].lower().endswith((".one",".onetoc2",".onetemp")):
             continue
@@ -188,7 +155,7 @@ def publication_index(package, progress):
         return {}
     try:
         return listing(package)
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code not in ("HTTP400","HTTP403","HTTP404","HTTP410"):
             raise
         return {}

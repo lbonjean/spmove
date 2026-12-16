@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from azure.core import MatchConditions
 from azure.core.exceptions import ResourceExistsError, ResourceModifiedError, ResourceNotFoundError
+import job_control
 
 DEFAULT = {"download": 2, "upload": 10}
 MAXIMUM = {"download": 8, "upload": 10}
@@ -47,14 +48,20 @@ def update(blobs, account, data):
             or not isinstance(data["job"],str) or not isinstance(data["revision"],str)):
         raise ValueError("Ongeldige opdrachtinstellingen.")
     key = str(UUID(data["job"]))
-    state = control_properties(blobs, blobs.get_container_client("spmove-job-" + key)).metadata
+    state = job_control.control_state(control_properties(blobs, blobs.get_container_client("spmove-job-" + key)).metadata)
     if (state.get("job") != key or state.get("submitter") != account["id"]
             or state.get("kind") != "library" or state.get("sync") not in ("current","changes","history")):
         raise PermissionError
-    if state.get("phase") not in ("requested","preparing"):
+    decision = job_control.load(blobs, state)
+    if (state.get("phase") not in ("requested","preparing") or decision["status"] != "open"
+            or not job_control.can_stop(state, decision)):
         raise ValueError("Deze opdracht is niet meer actief.")
     if validate(data["limits"]).get("sampling") and state["sync"]!="current":
         raise ValueError("Steekproeven zijn alleen beschikbaar bij de eerste kopie van huidige versies.")
+    if state.get("copyflow"):
+        if data["limits"].get("sampling"):
+            raise ValueError("Steekproeven zijn niet beschikbaar bij deze kopie.")
+        data["limits"]["trustImport"] = True
     previous, etag = load(blobs, key)
     if previous["revision"] != data["revision"]:
         raise ResourceModifiedError("Stale settings")

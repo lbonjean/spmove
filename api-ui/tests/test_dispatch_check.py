@@ -3,7 +3,7 @@ from unittest.mock import Mock
 from urllib.error import HTTPError
 
 from source_inventory import GRAPH
-from trial_import import TrialError,verify_before_dispatch
+from document_import import ImportFailure,verify_before_dispatch
 
 
 class DispatchCheckTests(TestCase):
@@ -56,7 +56,7 @@ class DispatchCheckTests(TestCase):
         self.assertEqual(self.work["sourcecheck"],dict(requests=2,matched=197))
         self.assertEqual(self.source.metadata.call_count,4)
         self.source.metadata.side_effect=lambda url: (dict(eTag="new") if "/items/100?" in url else fetch(url))
-        with self.assertRaisesRegex(TrialError,"SourceChangedSincePreview") as error:
+        with self.assertRaisesRegex(ImportFailure,"SourceChangedSincePreview") as error:
             verify_before_dispatch(self.source,self.members,self.progress)
         self.assertEqual(error.exception.member_index,100)
 
@@ -84,7 +84,7 @@ class DispatchCheckTests(TestCase):
         for row in self.progress["batch"]["documents"][:8]:
             row["parentcount"]=999
         self.source.metadata.side_effect=[dict(value=self.items[:7]),dict(eTag="changed")]
-        with self.assertRaisesRegex(TrialError,"SourceChangedSincePreview") as error:
+        with self.assertRaisesRegex(ImportFailure,"SourceChangedSincePreview") as error:
             verify_before_dispatch(self.source,self.members[:8],self.progress)
         self.assertEqual(error.exception.member_index,7)
         self.assertEqual(self.work["sourcecheck"],dict(requests=1,matched=7))
@@ -144,7 +144,7 @@ class DispatchCheckTests(TestCase):
         self.assertEqual(self.work["sourcecheck"],dict(requests=0,matched=0))
         self.members[3].state["trustImport"]=True
         self.source.metadata.side_effect=[{"value":self.items[:-1]},dict(eTag="new")]
-        with self.assertRaisesRegex(TrialError,"SourceChangedSincePreview"):
+        with self.assertRaisesRegex(ImportFailure,"SourceChangedSincePreview"):
             verify_before_dispatch(self.source,self.members,self.progress)
 
     def test_incomplete_listing_obeys_request_budget_and_never_approves_partial_hits(self):

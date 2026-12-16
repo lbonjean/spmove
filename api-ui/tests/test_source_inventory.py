@@ -157,6 +157,8 @@ class InventoryTests(unittest.TestCase):
         graph = Libraries()
         self.assertEqual(locate_document(graph, "site", "https://example.test/Shared%20Documents/folder/A%23B.docx"),
                          ("lib", "doc"))
+        self.assertEqual(locate_document(graph, "site", "https://example.test/SHARED%20documents/folder/A%23B.docx"),
+                         ("lib", "doc"))
         with self.assertRaises(ValueError):
             locate_document(graph, "site", "https://other.test/Shared%20Documents/folder/A%23B.docx")
 

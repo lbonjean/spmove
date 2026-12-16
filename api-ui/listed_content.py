@@ -96,8 +96,8 @@ class Listing:
             if not self.active and candidate and candidate[1]==identity(path):
                 self.confirmed.add(url)
 
-    def activate(self,pilots):
-        if (len(pilots)!=3 or self.confirmed!={self.content(k) for k in pilots}
+    def activate(self,samples):
+        if (len(samples)!=3 or self.confirmed!={self.content(k) for k in samples}
                 or self.ambiguous or len(self.paths)<61
                 or monotonic()>=self.deadline):
             self.clear()

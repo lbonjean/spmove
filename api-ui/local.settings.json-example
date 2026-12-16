@@ -3,15 +3,22 @@
   "Values": {
     "FUNCTIONS_WORKER_RUNTIME": "python",
     "AzureWebJobsStorage": "UseDevelopmentStorage=true",
-    "AzureWebJobsStorage__accountName": "exampletrialstorage",
+    "AzureWebJobsStorage__accountName": "examplespmovestorage",
+    "SPMOVE_INSTANCE": "example",
+    "SPMOVE_JOB_ACTIONS": "false",
     "SOURCE_TENANT_ID": "00000000-0000-0000-0000-000000000001",
     "SOURCE_CLIENT_ID": "00000000-0000-0000-0000-000000000002",
-    "SOURCE_SITE_ID": "example.sharepoint.com,site-guid,web-guid",
     "SOURCE_CLIENT_SECRET": "",
     "DESTINATION_TENANT_ID": "00000000-0000-0000-0000-000000000004",
     "DESTINATION_DELEGATED_CLIENT_ID": "00000000-0000-0000-0000-000000000005",
-    "DESTINATION_DELEGATED_CLIENT_SECRET": "",
     "AZURE_CLIENT_ID": "00000000-0000-0000-0000-000000000003",
-    "AzureWebJobs.process_trial.Disabled": "true"
+    "AzureWebJobs.dispatch_jobs.Disabled": "true",
+    "AzureWebJobs.project_file_logs.Disabled": "true",
+    "AzureWebJobs.process_job.Disabled": "true",
+    "AzureWebJobs.copy_download.Disabled": "true",
+    "AzureWebJobs.copy_package.Disabled": "true",
+    "AzureWebJobs.copy_import.Disabled": "true",
+    "AzureWebJobs.copy_status.Disabled": "true",
+    "AzureWebJobs.copy_verify.Disabled": "true"
   }
 }

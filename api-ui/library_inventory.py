@@ -1,5 +1,5 @@
 """Read-only, deterministic library selection. No source mutation methods exist here."""
-from source_inventory import GRAPH, segment, utc_instant, revision_identity, version_pages
+from source_inventory import GRAPH, children_page, segment, utc_instant, revision_identity, version_pages
 
 
 def options(mode, limit):
@@ -30,9 +30,99 @@ def component(name):
     return name
 
 
-def start_scan(drive):
-    return {"base": GRAPH + "/drives/" + segment(drive), "pending": [["root", "", []]],
+def start_scan(drive, rules=None):
+    scan = {"base": GRAPH + "/drives/" + segment(drive), "pending": [["root", "", []]],
             "next": None, "seen": [], "documents": 0, "parts": []}
+    if rules is not None:
+        from selection_rules import digest
+        # A re-inclusion is an independent root. No children read is needed
+        # for the excluded folder that contains it.
+        scan.update(scope=digest(rules.rules),identities={},paths={},
+                    pending=[dict(id=r["id"],seed=True) for r in reversed(rules.rules) if r["include"]])
+    return scan
+
+
+def selected_page(source, scan, rules):
+    """Read one selected folder page or a bounded group of isolated files."""
+    from selection_rules import FIELDS, digest
+    from document_import import ImportFailure
+    if (scan.get("scope")!=digest(rules.rules) or source.base!=scan["base"]
+            or source.drive!=rules.drive):
+        raise ImportFailure("InvalidSelection")
+    pending = scan["pending"]
+    rows, children, additions, paths = [], [], {}, {}
+
+    def admit(entry, shell=False):
+        if not entry["path"]:
+            return False
+        key, path = entry["id"], "/".join(entry["path"])
+        signature = digest([path,entry["ancestors"],entry["kind"],entry["etag"]])
+        previous = additions.get(key) or scan["identities"].get(key)
+        occupied = paths.get(path.casefold()) or scan["paths"].get(path.casefold())
+        if previous and previous!=signature or occupied and occupied!=key:
+            raise ImportFailure("AmbiguousLibraryContents")
+        if previous:
+            return False
+        if not entry["etag"]:
+            raise ImportFailure("IncompleteEnumeration")
+        additions[key], paths[path.casefold()] = signature,key
+        details = {"ancestors":entry["ancestors"]}
+        if shell:
+            details["shell"] = True
+        if entry["kind"]=="file":
+            details["size"] = entry.get("size")
+        rows.append([key,path,entry["etag"],entry["kind"]=="folder",details])
+        return True
+
+    consumed = 0
+    next_link, seen = None, []
+    for head in reversed(pending):
+        entry = source.resolve(head["id"])
+        if consumed and entry["kind"]!="file":
+            break
+        if not rules.matches(entry):
+            raise ImportFailure("SelectionReviewRequired")
+        if head.get("seed"):
+            for key in entry["ancestors"]:
+                ancestor = source.resolve(key)
+                admit(ancestor, shell=not rules.matches(ancestor))
+            admit(entry)
+        elif head["path"]!=entry["path"] or head["ancestors"]!=entry["ancestors"]:
+            raise ImportFailure("SelectionReviewRequired")
+        consumed += 1
+        if entry["kind"]=="file":
+            if not head.get("seed") or scan.get("next"):
+                raise ImportFailure("InvalidSelection")
+            if consumed==100:
+                break
+            continue
+
+        route = source.base + "/items/" + segment(entry["id"]) + "/children"
+        url = scan["next"] or route + "?$select=" + FIELDS + "&$top=100"
+        if not children_page(route,url) or url in scan["seen"]:
+            raise ImportFailure("IncompleteEnumeration")
+        reply = source.read(url)
+        if not isinstance(reply.get("value"),list) or len(reply["value"])>100:
+            raise ImportFailure("IncompleteEnumeration")
+        for item in reply["value"]:
+            child = source.child(entry,item)
+            if rules.matches(child) and admit(child) and child["kind"]=="folder":
+                children.append(dict(id=child["id"],path=child["path"],ancestors=child["ancestors"]))
+        if "@odata.nextLink" in reply:
+            next_link = reply["@odata.nextLink"]
+            seen = [*scan["seen"],url]
+            if not children_page(route,next_link) or next_link in seen:
+                raise ImportFailure("IncompleteEnumeration")
+            children.append(dict(id=entry["id"],path=entry["path"],ancestors=entry["ancestors"]))
+        break
+    # Keep the caller's cursor intact until the complete page is safe.
+    del pending[-consumed:]
+    pending.extend(children)
+    scan.update(next=next_link,seen=seen)
+    scan["identities"].update(additions)
+    scan["paths"].update(paths)
+    scan["documents"] += sum(not row[3] for row in rows)
+    return rows
 
 
 def scan_page(graph, scan):
@@ -102,13 +192,16 @@ def scan_group(graph, scan, pool):
 def select_tree(rows, limit):
     """Validate identities across all pages before applying a deterministic cap."""
     documents, folders, ids, paths = [], [], set(), set()
-    for identity, path, etag, folder in rows:
+    for identity, path, etag, folder, *extra in rows:
         key = path.casefold()
         if identity in ids or key in paths:
             raise ValueError("AmbiguousLibraryContents")
         ids.add(identity)
         paths.add(key)
-        (folders if folder else documents).append({"id":identity, "path":path, "etag":etag})
+        row = dict(id=identity,path=path,etag=etag)
+        if extra:
+            row.update(extra[0])
+        (folders if folder else documents).append(row)
     del ids, paths
     documents.sort(key=lambda row: (row["path"], row["id"]))
     total = len(documents)

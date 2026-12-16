@@ -12,7 +12,7 @@ from graph_metadata import Reader
 from library_package import Package
 from pipeline_steps import download
 import test_mail_observations
-from trial_import import verify_before_dispatch
+from document_import import verify_before_dispatch
 
 
 class AdvisoryMailTests(TestCase):

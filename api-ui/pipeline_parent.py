@@ -6,6 +6,7 @@ from uuid import UUID
 from azure.core.exceptions import AzureError,ResourceExistsError,ResourceNotFoundError
 
 import library_package
+import job_gate
 from copy_timing import timed
 import history_packages
 import import_clock
@@ -13,9 +14,9 @@ import failure_index
 import pipeline_buffer as buffer
 import pipeline_store as store
 from pipeline_steps import selected as selected_members, selection_valid
-from revision_diagnostics import refresh_candidates
+from revision_preflight import record_drift, refresh_candidates
 from staging_names import notebook
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def can_split(job,row):
@@ -116,6 +117,8 @@ def check_selection(job,progress,scratch,rows):
             del scratch["outcomes"][key]
             continue
         scratch["outcomes"][key]["import"]["sourceetag"]=row["etag"]
+        if "scopeitem" in scratch["outcomes"][key]["import"]:
+            scratch["outcomes"][key]["import"]["scopeitem"]["etag"]=row["etag"]
         kept.append(key)
         size+=amount
     if not kept:
@@ -129,73 +132,12 @@ def check_selection(job,progress,scratch,rows):
     return True
 
 
-def choose_order(job,progress,group):
-    """Test a fixed number of new groups before changing the normal order."""
-    cursor=progress["sync"]
-    limits=vars(job).get("transfer_limits",{})
-    if (job.state.get("sync")!="current" or cursor.get("mode")!="current"
-            or limits.get("trustImport") is not True or limits.get("upload",1)<2
-            or "upgrades" in group or not 64<=len(group["ids"])<=library_package.CURRENT_ITEMS
-            or cursor.get("orderStopped")):
-        return
-    probes=cursor.setdefault("orderProbes",{})
-    if len(probes)<3:
-        probes.setdefault(group["child"],"waiting")
-    if probes.get(group["child"])=="waiting" or (len(probes)==3 and set(probes.values())=={"confirmed"}):
-        group["highestFirst"]=True
-        return
-    # A previous package may advance SharePoint's list counter while the
-    # next one is being prepared. Test separation independently of the
-    # original order gate, only after an observed occupied file number.
-    error=cursor.get("lastimporterror",{})
-    if (len(probes)==3 and "held" in probes.values() and "waiting" not in probes.values()
-            and group["child"] not in probes and error.get("checked") and error.get("errors")==1
-            and error.get("absent")==1 and error.get("number")=="file"
-            and error.get("position")==1 and error.get("files")==error.get("matched")
-            and type(error.get("matched")) is int and error["matched"]>0
-            and error.get("members")==error["matched"]+1):
-        trial=cursor.setdefault("spacingProbes",{})
-        if len(trial)<3:
-            trial.setdefault(group["child"],"waiting")
-        if trial.get(group["child"])=="waiting":
-            group.update(highestFirst=True,spacedOrder=True)
-
-
-def observe_order(cursor,data):
-    """A missing or reassigned pilot ID prevents wider use in this job."""
-    local=data["local"]
-    work=local["package"]
-    probes=cursor.get("orderProbes",{})
-    key=data["key"]
-    spaced=cursor.get("spacingProbes",{})
-    if key in spaced:
-        probes=spaced
-    if key not in probes and not work.get("highestFirst"):
-        return
-    state=work.get("import",{})
-    clock=data.get("serviceClock",{})
-    if (data["step"]!="done" or state.get("phase")!="verified" or not state.get("importid")
-            or state.get("error") or state.get("partial") or not clock.get("JobEnd")
-            or clock.get("ambiguous") or work.get("highestFirst") is not True):
-        cursor["orderStopped"]=True
-    if key in probes:
-        clean=(not cursor.get("orderStopped") and type(work.get("renumbered")) is int
-               and work["renumbered"]==0 and not work.get("deferred")
-               and (key not in spaced or work.get("numberGap")==buffer.MAX_PACKAGES)
-               and (not clock.get("issue") or clock.get("notices")=={"warning+none":1})
-               and state.get("trustImport") is True and work["child"]==key
-               and len(work["ids"])==len(local["outcomes"])>=64
-               and set(work["ids"])==local["outcomes"].keys()
-               and all(o.get("outcome")=="created" and o.get("contentverified")=="metadata"
-                       and not o.get("previous") for o in local["outcomes"].values()))
-        probes[key]="confirmed" if clean else "held"
-
-
 def plan(job,progress,rows):
     """Choose disjoint chunks before any worker can publish. Existing targets stay serial."""
     if (not getattr(job,"pipeline_enabled",False) or "package" in progress or "pipeline" in progress
             or not rows or job.state.get("limited")):
         return False
+    job_gate.check(job)
     if rows[0].get("serial"):
         if not can_split(job,rows[0]) or rows[0]["id"] in progress["outcomes"]:
             return False
@@ -246,8 +188,6 @@ def plan(job,progress,rows):
             break
     if not selected:
         return False
-    for group in selected:
-        choose_order(job,progress,group)
     progress["pipeline"]=selected
     job.checkpoint(progress)
     return True
@@ -261,19 +201,19 @@ def adopt(job,progress):
             or state.get("phase")!="submitted" or not state.get("importid")
             or job.state.get("limited")):
         return
-    from trial_import import Trial
+    from document_import import DocumentImport
     from pipeline_worker import bound
     UUID(state["importid"])
     group=dict(ids=work["ids"],child=work["child"])
     if state["job"]!=group["child"] or state.get("parent")!=job.job:
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     data=initial(job,progress,group)
     data["step"]="status"
     data["local"]["package"]=work
     data["local"]["outcomes"]={k:progress["outcomes"][k] for k in group["ids"]}
     if not bound(job,data,group["child"]):
-        raise TrialError("PackageIdentityMismatch")
-    target=Trial(state,job.blobs,job.credential).saved("target.json")
+        raise ImportFailure("PackageIdentityMismatch")
+    target=DocumentImport(state,job.blobs,job.credential).saved("target.json")
     store.reserve(job,int(target["itemNumber"])+len(group["ids"]),0)
     # The existing page is the outbox until the status record has been created.
     progress["adopted"]=data
@@ -300,6 +240,7 @@ def reserve_ordinary(pending):
 def refill(job,progress,*,look_ahead=False,pending=()):
     """Fill a free slot without touching the parent cursor or a peer's staging."""
     from library_sync import ensure_folder
+    job_gate.check(job, force=True)
     if any("upgrades" in group for group in progress["pipeline"]):
         return False
     prepared=duplicates=unprepared=oversize=0
@@ -411,8 +352,6 @@ def refill(job,progress,*,look_ahead=False,pending=()):
     # A previous scan may have been empty while singletons were in flight.
     # A successful selection invalidates that result for the next refill.
     progress.pop("refillblocked",None)
-    if not splitting:
-        choose_order(job,progress,scratch["package"])
     progress["pipeline"].append(scratch["package"])
     job.checkpoint(progress)
     return True
@@ -472,7 +411,7 @@ def initial(job,progress,group):
         from download_ahead import candidate
         if (len(rows)!=1 or job.state.get("sync")!="current" or "upgrades" in group
                 or not candidate(rows[0],progress["sync"])):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         parents=set()
     local=dict(inline=True,folders={p:progress["folders"][p] for p in parents},
                batch=dict(documents=rows),outcomes={},warnings={},
@@ -481,17 +420,11 @@ def initial(job,progress,group):
     if len(rows)==1 and rows[0].get("omission"):
         local["outcomes"][rows[0]["id"]]["retrying"]="failed"
     if local["package"] != dict(ids=group["ids"],child=group["child"]):
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     if group.get("downloadAhead"):
         local["package"]["parentPending"]=True
     elif "upgrades" in group:
         local["package"]["historyStaging"]=True
-    elif progress["sync"].get("orderTrial")==group["child"] and job.state.get("sync")=="current":
-        local["package"]["orderTrial"]=True
-    elif group.get("highestFirst") is True and job.state.get("sync")=="current":
-        local["package"]["preferredOrder"]=True
-        if group.get("spacedOrder") is True and group["child"] in progress["sync"].get("spacingProbes",{}):
-            local["package"]["spacedOrder"]=True
     data=dict(parent=job.job,key=group["child"],step="download",due=0,local=local)
     # Only a new assignment gets this hint. The coordinator creates its
     # record conditionally and never adds the hint when reloading one.
@@ -640,6 +573,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     """Only the coordinator writes the parent. A missed send is retried by the timer."""
     from library_sync import report
     from library_document import retain
+    job_gate.check(job, force=True)
+    import selection_scope
     started=monotonic()
     first_pass=deadline is None
     if first_pass:
@@ -669,7 +604,8 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
                 or (data["step"] in ("download","package","prepared")
                     and bool(data["local"]["package"].get("parentPending"))!=bool(group.get("downloadAhead")))
                 or not selection_valid(data["local"],group["ids"])):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
+        selection_scope.assignment(job,data,progress)
         if data["step"]=="uncertain" and job.state.get("dispatchseal"):
             from package_continuation import withhold_index
             withhold_index(job,progress,data)
@@ -692,6 +628,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         from package_continuation import withhold_failed_status
         withhold_failed_status(job,progress,states)
     stages=",".join(d["step"] for d in states)
+    job_gate.release(job, *(d["key"] for d in states if d["step"] in ("done", "staged")))
     import_clock.record(progress["sync"],states)
     signals=[d["limited"] for d in states if d.get("limited")]
     until=store.deadline(job)
@@ -709,7 +646,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         progress["sync"]["importwindow"]=dict(limit=1,success=0)
         progress.pop("refillblocked",None)
     details=dict(pipelineerrors=",".join(d.get("error","") or "-" for d in states))
-    details["pipelinecheck"]=",".join(d.get("diagnosis","-") for d in states)[:500]
     details["packagepolls"]=",".join(str(d.get("polls",0)) for d in states)
     details["importevent"]=",".join(d["local"]["package"].get("import",{}).get("lastevent","-") for d in states)
     if until:
@@ -734,10 +670,11 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             continue
         merged=True
         local=data["local"]
-        observe_order(cursor,data)
         if local["package"].get("sampleFailure"):
             cursor["sampledstopped"]="yes"
         retain(job,local["package"])
+        if local["package"].get("deferred"):
+            record_drift(cursor, local["batch"]["documents"], local["package"]["deferred"])
         for key,reason in local["package"].get("deferred",{}).items():
             retain(job,local["outcomes"][key])
             progress["outcomes"][key]=dict(local["outcomes"][key],outcome="failed",reason=reason)
@@ -775,7 +712,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             progress["outcomes"].update(local["outcomes"])
             progress["warnings"].update(local["warnings"])
         else:
-            raise TrialError("UnexpectedPackageState")
+            raise ImportFailure("UnexpectedPackageState")
         cursor["queuedpackages"]=cursor.get("queuedpackages",0)+1
         cursor["queuedpolls"]=cursor.get("queuedpolls",0)+data.get("polls",0)
     if pending:
@@ -789,6 +726,7 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
             buffer.release(job,pending,limit,verify_limit,progress=progress)
         # Notify new work before spending time resolving another page.
         notified=progress.setdefault("notified",{})
+        job_gate.check(job, force=True)
         for data in pending:
             stage,key=data["step"],data["key"]
             if stage in store.STAGES and data["due"]<=time() and (key,stage) not in busy:
@@ -799,21 +737,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
         if not cooling and len(remaining)==len(pending):
             schedule_probe(job,progress,pending)
             schedule_range_review(job,progress,pending,limit,verify_limit)
-        if first_pass and not cooling and not job.state.get("limited") and not vars(job).get("destination_paused"):
-            from import_diagnostics import review
-            from notebook_check import inspect_stopped_section
-            review(job,progress)
-            if not vars(job).get("transfer_limits",{}).get("trustImport"):
-                inspect_stopped_section(job,progress)
-            from publication_audit import audit, inspect_metadata
-            inspect_metadata(job,progress)
-            if not vars(job).get("transfer_limits",{}).get("trustImport"):
-                audit(job,progress)
-            if not download_paused:
-                from revision_diagnostics import inspect_closed,inspect_deferred
-                inspect_closed(job,progress)
-                if not vars(job).get("transfer_limits",{}).get("trustImport"):
-                    inspect_deferred(job,progress)
         if (not vars(job).get("download_paused") and not vars(job).get("destination_paused")
                 and len(remaining)<buffer.MAX_PACKAGES and sum(d["step"]=="download" for d in pending)<buffer.download_limit(job)
                 and sum(d["step"]=="package" for d in pending)<3
@@ -879,9 +802,6 @@ def reconcile(job,progress,save,*,pages_read=0,deadline=None):
     progress.pop("adopted",None)
     del progress["pipeline"]
     job.queue_coordinator=False
-    if not cooling and not job.state.get("limited"):
-        from import_diagnostics import review
-        review(job,progress)
     job.checkpoint(progress)
     report(save,progress,pipelinestages="",**details)
     return False

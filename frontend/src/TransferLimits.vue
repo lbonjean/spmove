@@ -3,7 +3,7 @@ import {ref,watch} from 'vue'
 import Button from 'primevue/button'
 import {transferLimits,type Limits} from './library-form'
 
-const props=defineProps<{value:Limits,allowSampling?:boolean,save?:(value:Limits)=>Promise<void>}>()
+const props=defineProps<{value:Limits,service?:boolean,allowSampling?:boolean,save?:(value:Limits)=>Promise<void>}>()
 const emit=defineEmits<{change:[value:Limits]}>()
 const draft=ref({...props.value})
 const dirty=ref(false),saving=ref(false),message=ref(''),problem=ref('')
@@ -42,12 +42,12 @@ async function apply(){
    <label>Upload en import in SharePoint (1–10)
     <input required type="number" min="1" max="10" step="1" v-model.number="draft.upload" @input="edit"/>
    </label>
-   <label class="sampling">
+   <label v-if="!service" class="sampling">
     <input type="checkbox" v-model="draft.trustImport" @change="draft.sampling=false;edit()"/>
     Vertrouw op import en metadata
     <small>Geen inhoudshashes, steekproeven of downloads uit de doelbibliotheek. Bij gelijke metadata kunnen inhoudsverschillen onopgemerkt blijven.</small>
    </label>
-   <label v-if="allowSampling && !draft.trustImport" class="sampling">
+   <label v-if="!service && allowSampling && !draft.trustImport" class="sampling">
     <input type="checkbox" v-model="draft.sampling" @change="edit"/>
     Steekproef bij nieuwe bestanden
     <small>Per importpakket één willekeurige SHA-256-controle per begonnen groep van 100. Overige bestanden worden op identiteit, grootte, versie, auteur en tijdstip gecontroleerd.</small>

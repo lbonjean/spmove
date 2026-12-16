@@ -3,7 +3,7 @@ from copy import copy
 from hashlib import sha256
 import json
 from math import ceil
-from trial_import import TrialError
+from document_import import ImportFailure
 from time import time
 
 from copy_pressure import RECOVERY_SECONDS
@@ -231,7 +231,9 @@ def long_wait_only(job,states,now):
         work=data["local"]["package"]
         state=work.get("import",{})
         clock=data.get("serviceClock",{})
-        diagnosis=data.get("diagnosis","")
+        report=data.get("serviceReport",{})
+        received=report.get("received")
+        event=report.get("event")
         key=state.get("importid")
         if (state.get("phase")!="submitted" or not key or key in seen
                 or state.get("trustImport") is not True or state.get("versionmode")!="current"
@@ -242,15 +244,19 @@ def long_wait_only(job,states,now):
                 or not now-90<data.get("lastPollAt",0)<=now or data.get("terminalObservedAt")
                 or not clock.get("JobQueued") or clock.get("JobEnd") or clock.get("ambiguous")
                 or (clock.get("issue") and clock.get("notices")!={"warning+none":1})
-                or not isinstance(diagnosis,str) or not diagnosis or data.get("statusReview")!=diagnosis):
+                or data.get("statusReview") or state.get("serviceerror") or report.get("retries") or report.get("sqlWaitMs")
+                or type(received) not in (int,float) or not data["submittedAt"]<=received<=now-LONG_WAIT_SECONDS
+                or not report.get("stamp") or event!=state.get("lastevent")
+                or event not in ("JobQueued","JobStart","JobProgress")):
             return False
-        events,_,count=diagnosis.rpartition("+present")
-        have,_,total=count.partition("of")
-        labels=set(events.split("+"))
-        if (not have.isdecimal() or total!=str(len(work["ids"])) or int(have)>=len(work["ids"])
-                or not labels.issubset({"JobQueued","JobStart","JobProgress","JobWarning"})
-                or "JobQueued" not in labels or state.get("lastevent") not in labels
-                or state.get("lastevent") not in ("JobQueued","JobStart","JobProgress")):
+        # The existing poll records a new receipt time whenever SharePoint
+        # reports progress. Only a stable, incomplete service receipt qualifies.
+        # Never replay the event stream or enumerate a live staging folder.
+        if event=="JobProgress":
+            created=report.get("created")
+            if type(created) is not int or not 0<=created<len(work["ids"]):
+                return False
+        elif report["stamp"]!=clock.get(event) or event=="JobQueued" and clock.get("JobStart"):
             return False
         seen.add(key)
     return bool(seen) and len(seen)==occupied(states)
@@ -263,7 +269,6 @@ def withheld(cursor):
 
 def capacity(job,cursor,states,*,shared_until=0):
     """Probe acknowledged imports separately from verified publications."""
-    from section_lock import changed_after_import
     window=cursor.setdefault("importwindow",dict(limit=2,success=0))
     verify=cursor.setdefault("verifywindow",dict(limit=2,success=0))
     now=int(time())
@@ -302,8 +307,7 @@ def capacity(job,cursor,states,*,shared_until=0):
                 or local.get("package",{}).get("import",{}).get("partial")
                 or local.get("package",{}).get("sampleFailure")):
             if (outcomes and not vars(job).get("destination_paused") and not vars(job).get("download_paused")
-                    and (isolated_precondition(data,outcomes,now)
-                         or changed_after_import(data,outcomes,now))):
+                    and isolated_precondition(data,outcomes,now)):
                 hold=True
                 continue  # A stronger stop on another package still takes priority.
             # Do not cancel work already accepted by SharePoint.
@@ -392,7 +396,7 @@ def digest(records):
 
 
 def stub(value,fingerprint):
-    keys=("outcome","written","contentverified","sampled")
+    keys=("outcome","written","contentverified","sampled","observation")
     return dict({k:value[k] for k in keys if k in value},evidence=fingerprint)
 
 
@@ -422,16 +426,16 @@ def complete_results(job,outcomes):
     result=dict(outcomes)
     for fingerprint in {r["evidence"] for r in outcomes.values() if "evidence" in r}:
         if not isinstance(fingerprint,str) or len(fingerprint)!=64 or any(c not in "0123456789abcdef" for c in fingerprint):
-            raise TrialError("JobEvidenceChanged")
+            raise ImportFailure("JobEvidenceChanged")
         records=job.saved("sync/completed/"+fingerprint+".json")
         if digest(records)!=fingerprint:
-            raise TrialError("JobEvidenceChanged")
+            raise ImportFailure("JobEvidenceChanged")
         for key,value in records.items():
             if result.get(key)!=stub(value,fingerprint):
-                raise TrialError("JobEvidenceChanged")
+                raise ImportFailure("JobEvidenceChanged")
             result[key]=value
     if any("evidence" in r for r in result.values()):
-        raise TrialError("JobEvidenceChanged")
+        raise ImportFailure("JobEvidenceChanged")
     return result
 
 
@@ -471,13 +475,16 @@ def seal_creations(job,progress):
     if any(v.get("outcome")!="created" or v.get("previous") or v.get("import",{}).get("phase")!="verified"
            or v["import"].get("cleaned")!="yes" or type(v.get("written")) is not int or v["written"]<0
            for v in records.values()):
-        raise TrialError("JobEvidenceChanged")
+        raise ImportFailure("JobEvidenceChanged")
     page=cursor["page"]
     job.guard()
     job.report(f"sync/results/{page}.json",dict(outcomes=records,documents=rows,folders=[],removed=[],warnings={}))
     review=cursor.get("review",{})
     if not review.get("incomplete") and review.get("next")==page:
-        review["next"]+=1  # Only new successful creations, no prior failures.
+        if any(v.get("observation") for v in records.values()):
+            review["pages"].append(page)
+        review["next"]+=1
+    cursor["reported"]=cursor.get("reported",0)+sum(bool(v.get("observation")) for v in records.values())
     cursor["page"]+=1
     cursor["created"]+=len(records)
     cursor["writtenbytes"]+=sum(v["written"] for v in records.values())
@@ -515,6 +522,7 @@ def outstanding(progress,imported):
 
 def extend(job,progress,pending=()):
     from library_sync import resolve_page
+    from job_gate import check
     batch=progress["batch"]
     if (job.state.get("sync")!="current" or vars(job).get("download_paused")
             or "next" not in batch or batch.get("aheadreason")
@@ -522,6 +530,7 @@ def extend(job,progress,pending=()):
         return False
     if len(batch["documents"])>=2000 and outstanding(progress,completed_imports(pending))>=2000:
         return False
+    check(job, force=True)
     reader=copy(job)
     reader.checkpoint=lambda _: None
     reader.lookahead=True
@@ -673,6 +682,8 @@ def readback_ready(data,now):
 def release(job,pending,limit,verify_limit=2,*,progress=None):
     """Admit only prepared imports, counting accepted and uncertain submissions."""
     from staging_allocation import Admission
+    from job_gate import check
+    check(job, force=True)
     allocation=Admission(job,pending,backlog=progress)
     parent_progress=progress
     if len(pending)>=MAX_PACKAGES or any(d["step"] in ("download","package") for d in pending):
@@ -718,8 +729,10 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             current=store.read(blob)
             if current["step"]!=stage:
                 continue
+            if stage != "readback":
+                check(job, force=True)
             if stage=="prepared" and current["key"]!=data["key"]:
-                raise TrialError("PackageIdentityMismatch")
+                raise ImportFailure("PackageIdentityMismatch")
             if stage=="readback":
                 if not readback_ready(current,now):
                     continue
@@ -735,7 +748,7 @@ def release(job,pending,limit,verify_limit=2,*,progress=None):
             else:
                 work=current["local"]["package"]
                 if bool(work.get("parentPending"))!=bool(data["local"]["package"].get("parentPending")):
-                    raise TrialError("PackageIdentityMismatch")
+                    raise ImportFailure("PackageIdentityMismatch")
                 if work.get("parentPending"):
                     if (parent_progress is None or allocation.older or vars(job).get("defer_folders")
                             or vars(job).get("destination_paused") or job.state.get("limited")

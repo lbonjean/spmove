@@ -9,17 +9,19 @@ from checkpoint import InventoryBlocks
 import buffered_content
 import download_check
 import transfer_pause
+import job_gate
 from copy_pressure import RECOVERY_SECONDS
 from copy_timing import add,timed
 from graph_metadata import readers
-from import_clock import LONG_WAIT_SECONDS
 from library_package import CURRENT_ITEMS, Package, first_publication, publish_ready
 from source_inventory import GRAPH,RevisionSizeMismatch,inventory,segment,validate_drive
-from trial_import import SMALL_BLOB, TrialError
+from document_import import SMALL_BLOB, ImportFailure
 
 
 def download(package):
     source=package.job_owner.source()
+    if gate := job_gate.of(package):
+        source.read_boundary = gate.check
     mode=package.state["versionmode"]
     work=package.progress["package"]
     pressure=getattr(source,"pressure",None)
@@ -30,7 +32,7 @@ def download(package):
             not isinstance(paused,dict) or set(paused)-set(work["ids"]) or set(resumed)&set(paused) or
             (paused and (mode!="current" or package.state.get("trustImport") is not True)) or
             any(status not in ("staged",*MEMBER_ERRORS) for status in resumed.values())):
-        raise TrialError("InvalidPackageStage")
+        raise ImportFailure("InvalidPackageStage")
     scanned = {}
     if mode=="current" and package.job_owner.state.get("sync")=="current":
         if not resumed:
@@ -72,7 +74,7 @@ def download(package):
             rows=child.saved("inventory.json")
         except ResourceNotFoundError:
             if item in paused and (item not in scanned or item in buffered or item in block_items):
-                raise TrialError("InvalidPackageStage")
+                raise ImportFailure("InvalidPackageStage")
             if item in buffered:
                 return read_buffered(child,reader,item)
             blocks=InventoryBlocks(revision_blob(0),child.guard,uploads) if mode=="current" else None
@@ -111,7 +113,7 @@ def download(package):
             child.guard()
             child.report("inventory.json",rows)
         if (rows["siteId"],rows["driveId"],rows["itemId"])!=(site,drive,item):
-            raise TrialError("PackageIdentityMismatch")
+            raise ImportFailure("PackageIdentityMismatch")
         base=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(item)
         for i,row in enumerate(rows["revisions"]):
             url=base+("/content" if not i else "/versions/"+segment(row["label"])+"/content")
@@ -152,19 +154,19 @@ def download(package):
             with timed(package.timing,"versionprojection"):
                 listing=bind.listing if bind else None
                 hints=download_check.published_versions(package,metadata,scanned,buffered,listing)
-            pilots={}
+            samples={}
             if hints:
                 # Read three actual payloads with the ordinary versions API.
                 # Their results retain their original manifest positions.
                 keys=list(hints)
                 chosen={keys[0],keys[len(keys)//2],keys[-1]}
                 children=[m for m in package.members if m.state["sourceitem"] in chosen]
-                pilots={child.state["sourceitem"]:result for child,result in
+                samples={child.state["sourceitem"]:result for child,result in
                         zip(children,pool.map(isolated,children),strict=True)}
-                if (set(pilots)==chosen and all(isinstance(value,dict)
+                if (set(samples)==chosen and all(isinstance(value,dict)
                         and download_check.compare_version(hints[key],value)=="match"
-                        for key,value in pilots.items())):
-                    projected={key:value for key,value in hints.items() if key not in pilots}
+                        for key,value in samples.items())):
+                    projected={key:value for key,value in hints.items() if key not in samples}
                     # The three controls ran the normal lookup and all returned
                     # new, independently checked payloads. Never skip a probe
                     # on a resumed read, a block transfer or an ordinary peer.
@@ -177,7 +179,7 @@ def download(package):
                 listing.clear()
             def remaining(child):
                 key=child.state["sourceitem"]
-                return pilots[key] if key in pilots else isolated(child)
+                return samples[key] if key in samples else isolated(child)
             results=list(pool.map(remaining,package.members))
             if first_reads:
                 # A quota pause can leave eligible children untouched. Count
@@ -189,7 +191,7 @@ def download(package):
             if (bind and projected and None in results and not interrupted
                     and bind.defer_group(results,hints,projected)):
                 # No inventory for the deferred messages exists yet. The next
-                # delivery must repeat the pilots and observe live revisions.
+                # delivery must repeat the samples and observe live revisions.
                 work["downloaded"]={k:v for k,v in zip(work["ids"],results,strict=True) if v=="staged"}
                 return max(1,pressure.advisory_until-time())
             download_check.finish(package,metadata,results,pool,projected,hints=hints,
@@ -276,7 +278,7 @@ def prepare(package):
             expected=planned[child.state["sourceitem"]]
             if len(versions)!=len(expected) or any(row[k]!=actual[k]
                     for row,actual in zip(expected,versions) for k in fields):
-                raise TrialError("SourceChangedSincePreview")
+                raise ImportFailure("SourceChangedSincePreview")
 
 
 def cleanup_current(job,progress,*,original=None):
@@ -434,6 +436,7 @@ def single_lane_clear(job,pressure):
     import json
     import pipeline_store as store
     from job_worker import control_properties
+    import job_control
     pressure.check(force=True)
     if vars(pressure).get("publish_until",0)>time():
         return False
@@ -445,7 +448,7 @@ def single_lane_clear(job,pressure):
         # Never clear a pressure marker here. Require a later owner sample
         # with just one publisher and no pending restriction on either side.
         control=job.blobs.get_container_client("spmove-job-"+job.job)
-        latest=control_properties(job.blobs,control).metadata
+        latest=job_control.control_state(control_properties(job.blobs,control).metadata)
         if (not latest or latest.get("job")!=job.job or latest.get("phase")!="preparing"
                 or latest.get("kind")!="library" or latest.get("sync")!="current"
                 or latest.get("versionmode")!="current" or latest.get("limited") or latest.get("retryafter")
@@ -457,7 +460,7 @@ def single_lane_clear(job,pressure):
         details=json.loads(latest.get("diagnostics") or "{}")
         return (isinstance(details,dict) and not details.get("flowpause")
                 and sample>int(job.state["downloadsample"]) and 0<=time()-sample<=150)
-    except (AzureError,KeyError,TypeError,ValueError,OSError):
+    except (AzureError,KeyError,TypeError,ValueError,OSError,job_control.Unavailable):
         return False
 
 
@@ -585,21 +588,8 @@ def first_status_delay(job,data,progress):
     return 15
 
 
-def review_due(job,data,state):
-    """Spend one scheduled poll on a comparison with the first event page."""
-    submitted=data.get("submittedAt")
-    diagnosis=data.get("diagnosis") or ""
-    return (data["polls"]>=15 and type(submitted) in (float,int) and 0<submitted<=time()-LONG_WAIT_SECONDS
-            and bool(diagnosis) and "unavailable" not in diagnosis and "unknown" not in diagnosis
-            and "statusReview" not in data and not data.get("error") and not data.get("pollFault")
-            and job.state.get("sync")=="current" and state.get("trustImport") is True
-            and state.get("versionmode")=="current" and not state.get("partial") and not state.get("error")
-            and bool(state.get("importid")) and state.get("cursor") not in (0,"0","",None)
-            and state.get("lastevent") in ("JobQueued","JobStart","JobProgress","JobWarning"))
-
-
 def blob_lanes(job,data,progress):
-    """Compare Azure concurrency on small mail while keeping the source read cap."""
+    """Bound Azure concurrency separately from the source read cap."""
     from import_clock import mail_group
     work=progress["package"]
     if (job.state.get("sync")!="current" or job.state.get("limited")
@@ -612,15 +602,13 @@ def blob_lanes(job,data,progress):
             or any(not row.get("etag") or not 0<=row["versions"][0]["bytes"]<=SMALL_BLOB
                    for row in progress["batch"]["documents"])):
         return 4
-    # The package UUID is bound to the immutable assignment in the queue
-    # consumer. Compare six and eight transfers only at position three.
-    if data["admitted"]<=2 or (data["admitted"]==3 and work["child"][-1] in "02468ace"):
-        return 8
-    return 6
+    # Leave additional connections for status and publication as more imports overlap.
+    return 8 if data["admitted"] <= 2 else 6
 
 
 def advance(job,data,save):
     from job_worker import cleanup
+    import selection_scope
     progress=selected(data["local"])
     work=progress["package"]
     fresh=data.pop("newDownload",None) is True and set(work)=={"ids","child"}
@@ -641,11 +629,17 @@ def advance(job,data,save):
         save(data)
 
     step=data["step"]
+    if selection_scope.selected(job.state):
+        selection_scope.assignment(job,data)
+        if step=="download" or step=="import" and state["phase"]=="preparing":
+            selection_scope.current_members(job,(outcomes[key]["import"] for key in work["ids"]))
+        elif step=="verify":
+            selection_scope.load(job,verify=True)
     if work.get("parentPending") and step not in ("download","package"):
-        raise TrialError("InvalidPackageStage")
+        raise ImportFailure("InvalidPackageStage")
     if step=="download":
         if state["phase"]!="preparing" or work.get("deferred") or state.get("importid"):
-            raise TrialError("InvalidPackageStage")
+            raise ImportFailure("InvalidPackageStage")
         if (fresh and job.state.get("sync")=="current" and not job.state.get("limited")
                 and not any(data.get(k) for k in ("downloadPauses","downloadFault","attempts","error","limited"))):
             from import_clock import mail_group
@@ -689,32 +683,20 @@ def advance(job,data,save):
             if "firstStatusDelay" not in data:
                 data["firstStatusDelay"]=first_status_delay(job,data,progress)
             return "status",data["firstStatusDelay"]
-        raise TrialError("MissingImportId")
+        raise ImportFailure("MissingImportId")
     if step=="status":
         if state["phase"]=="submitted":
             package.status_only=True
             package.service_clock=data.setdefault("serviceClock",{})
             package.service_report=data.setdefault("serviceReport",{})
-            rows=progress["batch"]["documents"]
-            package.section_status=(not data.get("terminalObservedAt") and job.state.get("sync")=="current"
-                                    and state.get("trustImport") is True
-                                    and state.get("versionmode")=="current" and len(rows)==1
-                                    and rows[0]["path"].casefold().endswith(".one")
-                                    and work["ids"]==[rows[0]["id"]] and not work.get("deferred")
-                                    and not work.get("historyStaging"))
             data["polls"]=data.get("polls",0)+1
-            if review_due(job,data,state):
-                # Do not advance the real cursor or interpret this as an acknowledgement.
-                data["statusReview"]=diagnose_wait(package)
-                data["lastPollAt"]=time()
-                return "status",60
             package.verify(update)
             if state["phase"]=="submitted":
                 data["lastPollAt"]=time()
         if state["phase"]=="submitted":
-            if data["polls"]>=4 and not data.get("diagnosis"):
-                data["diagnosis"]=diagnose_wait(package)
             return "status",60
+        if state["phase"]=="indeterminate":
+            return "uncertain",0
         if state["phase"]=="failed":
             # SharePoint reports package totals. Only JobEnd with a positive
             # partial count permits independent checks of new current files.
@@ -730,15 +712,11 @@ def advance(job,data,save):
                 result.update(outcome="failed",reason=state.get("error","PackageImportFailed"))
             return "done",0
         if state["phase"]!="imported":
-            raise TrialError("UnexpectedPackageState")
-        from section_lock import initial_delay, observe_section
-        delay=initial_delay(job,data,progress,time())
-        if delay and vars(package).get("section_status") is True:
-            observe_section(package,data,time)
-            delay=max(0,data["sectionReadyAt"]-time())
-        return "readback",delay
+            raise ImportFailure("UnexpectedPackageState")
+        from section_lock import initial_delay
+        return "readback",initial_delay(job,data,progress,time())
     if step!="verify":
-        raise TrialError("InvalidPackageStage")
+        raise ImportFailure("InvalidPackageStage")
     if data.get("sectionReadyAt",0)>time():
         return "readback",max(0,data["sectionReadyAt"]-time())
     if not state.get("trustImport") and state["phase"]=="imported" and not any(r.get("omission") for r in progress["batch"]["documents"]):
@@ -757,20 +735,15 @@ def advance(job,data,save):
                     and o["import"].get("trustImport") is True for o in outcomes.values())):
         for member in package.members:
             member.confirmed_current_import=True
-        if (len(package.members)==1 and data.get("sectionReadyAt")
-                and data.get("serviceReport",{}).get("sectionFiles")==1
-                and not data.get("sectionLock") and not data.get("attempts")
-                and progress["batch"]["documents"][0]["path"].casefold().endswith(".one")):
-            package.members[0].section_versions=True
     if state["phase"] in ("imported","dispatching"):
         with timed(package.timing,"verifyread"):
             package.read_back(update,recovering=state["phase"]=="dispatching")
     if state["phase"]!="verified":
-        raise TrialError("IncompletePackageReadback")
+        raise ImportFailure("IncompletePackageReadback")
     for pos,key in enumerate(work["ids"]):
         child=outcomes[key]["import"]
         if child["phase"] not in ("failed","mismatch","verified"):
-            raise TrialError("IncompletePackageReadback")
+            raise ImportFailure("IncompletePackageReadback")
         if child["phase"]=="failed" and child.get("error")=="StagedItemNotFound":
             outcomes[key].update(outcome="failed",reason="StagedItemNotFound")
         child["lastInPackage"]=pos==len(work["ids"])-1
@@ -785,16 +758,16 @@ def advance(job,data,save):
         # the parent. Queue verification never publishes an upgrade.
         if (job.state.get("sync")!="history" or state.get("versionmode")!="history"
                 or not state.get("importid") or state.get("partial")):
-            raise TrialError("InvalidPackageStage")
+            raise ImportFailure("InvalidPackageStage")
         return "staged",0
     with timed(package.timing,"verifypublish"):
         from staging_index import publication_index
-        job.publication_index=publication_index(package,progress)
+        job.publication_index={} if state.get("copyflow") else publication_index(package,progress)
         if (job.state.get("sync")=="current" and state.get("versionmode")=="current"
                 and state.get("importid") and state.get("trustImport") is True and not state.get("partial")
                 and state.get("cleaned")=="yes" and len(work["ids"])>=64):
             from threading import Lock
-            job.version_probe=(Lock(),work.setdefault("expandedCheck",{}))
+            job.version_checks=(Lock(),work.setdefault("expandedCheck",{}))
         import section_lock
         if section_lock.eligible(job,data,progress):
             job.section_delivery=data
@@ -808,93 +781,14 @@ def advance(job,data,save):
             finally:
                 del job.section_delivery
         elif data.get("sectionLock") and not all(item.get("outcome") for item in outcomes.values()):
-            raise TrialError("InvalidPackageStage")
+            raise ImportFailure("InvalidPackageStage")
         else:
             delay=publish(job,progress)
         if delay:
             return "verify",delay
     # Inspect the actual record sent to storage, including filtered packages.
     # Never replay a move or announce completion without all terminal results.
-    if any(not data["local"]["outcomes"][key].get("outcome") for key in work["ids"]):
+    unresolved = (None, "indeterminate") if state.get("copyflow") else (None,)
+    if any(data["local"]["outcomes"][key].get("outcome") in unresolved for key in work["ids"]):
         return "uncertain",0
     return "done",0
-
-
-def observed_members(package):
-    """Bound the diagnostic to one package, rejecting incomplete or foreign pages."""
-    from uuid import UUID,uuid5
-    from source_inventory import children_page
-    drive=package.state["destdrive"]
-    folder=package.saved("folder.json")["id"]
-    root=GRAPH+"/drives/"+segment(drive)+"/items/"+segment(folder)+"/children"
-    url=root+"?$select=id,parentReference,sharepointIds&$top=249"
-    expected={str(uuid5(UUID(child.job),child.state["file"])) for child in package.members}
-    if len(expected)!=len(package.members) or len(expected)>CURRENT_ITEMS:
-        raise ValueError("InvalidPackageMembers")
-    seen,found,items=set(),set(),set()
-    for _ in range(3):
-        if not children_page(root,url) or url in seen:
-            break
-        seen.add(url)
-        page=package.request("import-members",url)
-        if not isinstance(page.get("value"),list):
-            break
-        for item in page["value"]:
-            ref=item.get("parentReference") or {}
-            identity=str(UUID(item["sharepointIds"]["listItemUniqueId"]))
-            if (ref.get("driveId")!=drive or ref.get("id")!=folder
-                    or not item.get("id") or item["id"] in items or identity in found
-                    or identity not in expected):
-                raise ValueError("UnexpectedStagingMember")
-            found.add(identity)
-            items.add(item["id"])
-        if "@odata.nextLink" not in page:
-            return f"present{len(found)}of{len(expected)}"
-        url=page["@odata.nextLink"]
-    raise ValueError("IncompleteStagingObservation")
-
-
-def diagnose_wait(package):
-    """Classify a long-running import. Never publish from observations alone."""
-    import json
-    from uuid import UUID
-    import re
-    job_id=str(UUID(package.state["importid"]))
-    flags=set()
-    reading_events=True
-    try:
-        result=package.request("migration-progress",package.site+
-            f"/_api/site/GetMigrationJobProgress(jobId='{job_id}',nextToken=0)")
-        reading_events=False
-        payload=result.get("GetMigrationJobProgress",result)
-        logs=payload["Logs"]
-        if isinstance(logs,dict):
-            logs=logs["results"]
-        for raw in logs:
-            event=json.loads(raw) if isinstance(raw,str) else raw
-            kind=event.get("Event")
-            if str(UUID(str(event.get("JobId"))))!=job_id:
-                raise ValueError("UnexpectedMigrationJob")
-            if kind in ("JobQueued","JobStart","JobProgress","JobEnd","JobWarning","JobError","JobFatalError","JobPostponed"):
-                flags.add(kind)
-            if kind in ("JobWarning","JobError","JobFatalError"):
-                message=str(event.get("Message") or event.get("ErrorMessage") or "").lower()
-                message=re.sub(r"https?://\S+|\S+@\S+"," ",message)
-                for word in ("version","author","permission","duplicate","already exists","throttl",
-                             "timeout","retry","content type","user","field","onenote","locked","checkout",
-                             "schema","conflict","not found","size","metadata","virus","invalid","mapping"):
-                    if word in message:
-                        flags.add(word.replace(" ","-"))
-                code=str(event.get("ErrorCode",""))
-                if re.fullmatch(r"-?\d{1,10}",code):
-                    flags.add("code"+code)
-        flags.add(observed_members(package))
-    except (TrialError,HTTPError) as error:
-        if error.code in (429,503,"HTTP429","HTTP503") or (reading_events and error.code in (500,"HTTP500")):
-            raise
-        if isinstance(error,HTTPError):
-            error.close()
-        flags.add("unavailable")
-    except (ValueError,TypeError,KeyError,AttributeError,OSError,ResourceNotFoundError):
-        flags.add("unknown")
-    return "+".join(sorted(flags))[:240]

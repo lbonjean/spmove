@@ -13,7 +13,7 @@ import pipeline_worker as worker
 from library_job import LibraryJob
 from library_sync import start
 from test_library_copy import Blobs
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
@@ -33,12 +33,12 @@ class PrivateDownloadTests(unittest.TestCase):
                         versions=[dict(bytes=size*1_000_000)]) for n,size in enumerate((700,8600,2000,3100,950))]
         self.progress=dict(sync=dict(start(job),largesuccess=3),batch=dict(documents=self.rows,folders=[],removed=[]),
                            folders={"":{"id":"root"}},warnings={},outcomes={},pipeline=[])
-        text="JobProgress+JobQueued+JobStart+JobWarning+present146of249"
+        report=dict(event="JobProgress",received=time()-995,stamp="t",created=146)
         package=dict(ids=list(range(249)),firstNumber=900,
                      **{"import":dict(phase="submitted",importid=str(uuid4()),versionmode="current",
                                       lastevent="JobProgress",trustImport=True)})
         self.waiting=dict(key=str(uuid4()),step="status",protectNumbers=True,stagingOpened=True,attempts=0,
-                          submittedAt=time()-1200,lastPollAt=time()-11,polls=17,statusReview=text,diagnosis=text,
+                          submittedAt=time()-1200,lastPollAt=time()-11,polls=17,serviceReport=report,
                           pressurecounts={"download-source-info-low":2,"download-source-content-low":2},
                           serviceClock=dict(JobQueued="queued",JobStart="started",issue=True,notices={"warning+none":1}),
                           local=dict(package=package))
@@ -150,7 +150,7 @@ class PrivateDownloadTests(unittest.TestCase):
         self.assertEqual(data["step"],"prepared")
         self.job.request.assert_not_called()
         with patch("pipeline_steps.Package.submit") as submit:
-            with self.assertRaisesRegex(TrialError,"InvalidPackageStage"):
+            with self.assertRaisesRegex(ImportFailure,"InvalidPackageStage"):
                 steps.advance(self.job,dict(data,step="import"),Mock())
             submit.assert_not_called()
         self.job.observed_list_id=1148
@@ -184,7 +184,7 @@ class PrivateDownloadTests(unittest.TestCase):
         for field in ("path","etag","workid","deltaparent"):
             progress=deepcopy(self.progress)
             progress["batch"]["documents"][1][field]="changed"
-            with self.assertRaisesRegex(TrialError,"PackageIdentityMismatch"):
+            with self.assertRaisesRegex(ImportFailure,"PackageIdentityMismatch"):
                 buffer.release(self.job,[data],1,progress=progress)
         self.job.request.assert_not_called()
 

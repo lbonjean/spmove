@@ -12,7 +12,7 @@ import pipeline_store as store
 from library_job import LibraryJob
 from library_package import Package
 from test_library_copy import Blobs,settings
-from trial_import import Trial,TrialError
+from document_import import DocumentImport,ImportFailure
 
 
 class HistoryPackagesTests(TestCase):
@@ -135,7 +135,7 @@ class HistoryPackagesTests(TestCase):
         self.job.checkpoint(self.progress)
         with patch.object(sync,"claim_destination"),patch.object(sync,"promote"),patch.object(
                 sync,"apply_folders",return_value=True),patch.object(parent,"plan") as new,patch.object(
-                sync.library_package,"start") as start,patch.object(Trial,"submit") as submit:
+                sync.library_package,"start") as start,patch.object(DocumentImport,"submit") as submit:
             sync.run(self.job,Mock())
             new.assert_not_called()
             start.assert_not_called()
@@ -199,7 +199,7 @@ class HistoryPackagesTests(TestCase):
                 local["outcomes"]["2"]["child"]=str(uuid4())
             if change=="changed-mode":
                 local["outcomes"]["1"]["import"]["trustImport"]=False
-            with self.assertRaises(TrialError):
+            with self.assertRaises(ImportFailure):
                 history.merge(self.job,self.progress,bad)
             self.assertFalse(self.progress["outcomes"])
 
@@ -215,9 +215,9 @@ class HistoryPackagesTests(TestCase):
         self.assertEqual(progress["outcomes"]["2"]["outcome"],"failed")
         self.assertEqual(progress["outcomes"]["0"]["previous"],dict(id="old-0",etag="original"))
         self.targets[self.rows[0]["path"]]["eTag"]="edited"
-        with patch("job_worker.cleanup"),patch.object(Trial,"saved",return_value={
+        with patch("job_worker.cleanup"),patch.object(DocumentImport,"saved",return_value={
                 "target":{"fileId":"staged"},"folderId":"staging","name":"file 0.docx"}),patch.object(
-                Trial,"submit") as submit:
+                DocumentImport,"submit") as submit:
             self.job.process_document(self.rows[0],progress)
             submit.assert_not_called()
         self.assertEqual(progress["outcomes"]["0"]["outcome"],"conflicted")
@@ -231,10 +231,10 @@ class HistoryPackagesTests(TestCase):
         data=parent.initial(self.job,self.progress,self.progress["pipeline"][0])
         data["step"]="package"
         versions=deepcopy(self.rows[0]["versions"])
-        with patch.object(Trial,"prepare_source",return_value=({"revisions":versions},{})),patch.object(
+        with patch.object(DocumentImport,"prepare_source",return_value=({"revisions":versions},{})),patch.object(
                 Package,"submit") as submit:
             versions[1]["utc"]="changed"
-            with self.assertRaisesRegex(TrialError,"SourceChangedSincePreview"):
+            with self.assertRaisesRegex(ImportFailure,"SourceChangedSincePreview"):
                 steps.advance(self.job,data,Mock())
             versions[1]["utc"]="time"
             self.assertEqual(steps.advance(self.job,data,Mock()),("prepared",0))
@@ -267,8 +267,8 @@ class HistoryPackagesTests(TestCase):
             self.assertEqual(self.job.revalidate.call_count,2)
             self.assertEqual(kwargs["etag"],"backup")
         self.job.request=Mock(side_effect=request)
-        with patch("job_worker.cleanup"),patch.object(Trial,"saved",return_value=intent),patch.object(
-                Trial,"submit") as submit:
+        with patch("job_worker.cleanup"),patch.object(DocumentImport,"saved",return_value=intent),patch.object(
+                DocumentImport,"submit") as submit:
             self.job.process_document(row,self.progress)
             submit.assert_not_called()
         self.assertEqual(calls,["read-staged-file","park-verified-copy","publish-new-file","recycle-verified-backup"])

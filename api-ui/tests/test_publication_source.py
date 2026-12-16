@@ -10,7 +10,7 @@ from dispatch_check import publication_group,fresh_publication
 from library_job import LibraryJob
 from library_package import publish_ready
 from pipeline_steps import publish as publish_queue
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class PublicationSourceTests(TestCase):
@@ -248,7 +248,7 @@ class PublicationSourceTests(TestCase):
         def path(name):
             if name=="dir/224.eml":
                 target.set()
-                raise TrialError("HTTP403")
+                raise ImportFailure("HTTP403")
         def metadata(reader,url):
             i=int(url.split("?")[0].rsplit("/",1)[1])
             if i==224:
@@ -346,7 +346,7 @@ class PublicationSourceTests(TestCase):
             raise HTTPError("",429,"",{},None)
         def path(name):
             failed.set()
-            raise TrialError("HTTP403")
+            raise ImportFailure("HTTP403")
         pressure.source_reads.metadata.side_effect=metadata
         with patch.object(LibraryJob,"optional_item",side_effect=path),patch.object(LibraryJob,"publish") as moves:
             with self.assertRaises(LocalBackoff):

@@ -11,49 +11,49 @@ from graph_refusal import BUSY_CODES,category
 from pipeline_worker import SharedPressure,retry
 import pipeline_store as store
 from source_inventory import GRAPH
-from trial_import import Trial,TrialError
+from document_import import DocumentImport,ImportFailure
 
 
 class PublicationPauseTests(TestCase):
     def setUp(self):
-        self.trial=Trial(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test"),Mock(),Mock())
-        self.trial.http=Mock()
-        self.trial.credential.get_token.return_value.token="local-placeholder"
+        self.importer=DocumentImport(dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test"),Mock(),Mock())
+        self.importer.http=Mock()
+        self.importer.credential.get_token.return_value.token="local-placeholder"
         self.data=dict(step="verify",local=dict(package={"import":{"phase":"verified"}},
                       outcomes={"one":{"outcome":"created"},"two":{},"three":{"outcome":"conflicted"}}))
 
     def refuse(self,status=503,delay="125",operation="publish-new-file",etag="tag",method="PATCH",
                publishing=True,body=None,url=GRAPH+"/drives/d/items/i"):
-        pressure=SharedPressure(self.trial)
+        pressure=SharedPressure(self.importer)
         pressure.publishing=publishing
-        self.trial.guard=Mock(pressure=pressure)
+        self.importer.guard=Mock(pressure=pressure)
         raw=body if body is not None else json.dumps(
             {"error":{"code":"generalException","message":"private","innerError":{
                 "code":"ServiceNotAvailable","innererror":{"code":"sensitive","requestId":"private"}}}}).encode()
-        self.trial.http.open.side_effect=HTTPError(url,status,"private",{"Retry-After":delay},BytesIO(raw))
-        with self.assertRaises(TrialError) as raised:
-            self.trial.request(operation,url,method=method,etag=etag)
+        self.importer.http.open.side_effect=HTTPError(url,status,"private",{"Retry-After":delay},BytesIO(raw))
+        with self.assertRaises(ImportFailure) as raised:
+            self.importer.request(operation,url,method=method,etag=etag)
         self.assertEqual(raised.exception.code,"HTTP"+str(status))
         return raised.exception,pressure
 
     def test_move_reports_only_fixed_codes_counts_and_delays(self):
         error,pressure=self.refuse()
         with patch.object(store,"throttle",return_value=412) as throttle:
-            retry(self.trial,self.data,error,pressure)
-            throttle.assert_called_once_with(self.trial,125)
+            retry(self.importer,self.data,error,pressure)
+            throttle.assert_called_once_with(self.importer,125)
         self.assertEqual(self.data["publicationPause"],dict(
             status=503,reason="serviceNotAvailable",retryAfter=125,finished=1,progress=None,wait=125))
         self.assertEqual((self.data["step"],self.data["due"],self.data["attempts"]),("verify",412,1))
         self.assertNotIn("private",json.dumps(self.data))
         self.assertNotIn("sensitive",json.dumps(self.data))
-        self.trial.http.open.assert_called_once()
+        self.importer.http.open.assert_called_once()
 
     def test_verify_categories_do_not_expose_details_or_change_retry_policy(self):
-        for error,category in ((TrialError("HTTP502"),"HTTP502"),(BrokenPipeError("private"),"BrokenPipeError"),
-                               (TrialError("private"),"Other")):
+        for error,category in ((ImportFailure("HTTP502"),"HTTP502"),(BrokenPipeError("private"),"BrokenPipeError"),
+                               (ImportFailure("private"),"Other")):
             data=dict(self.data)
             with patch("pipeline_worker.time",return_value=100):
-                retry(self.trial,data,error,SharedPressure(self.trial))
+                retry(self.importer,data,error,SharedPressure(self.importer))
             self.assertEqual((data["step"],data["error"],data["verifyFault"],data["due"]),
                              ("verify","StageError",category,115))
             self.assertNotIn("private",json.dumps(data))
@@ -64,8 +64,8 @@ class PublicationPauseTests(TestCase):
         with self.assertRaises(LocalBackoff) as sibling:
             pressure.check()
         with patch.object(store,"throttle",return_value=540) as throttle:
-            retry(self.trial,self.data,sibling.exception,pressure)
-            throttle.assert_called_once_with(self.trial,240)
+            retry(self.importer,self.data,sibling.exception,pressure)
+            throttle.assert_called_once_with(self.importer,240)
         self.assertEqual(self.data["publicationPause"],dict(
             status=429,reason="activityLimitReached",retryAfter=12,finished=1,progress=1,wait=240))
         self.assertEqual(self.data["attempts"],3)
@@ -75,8 +75,8 @@ class PublicationPauseTests(TestCase):
             self.data.update(attempts=0,publicationPause={"finished":"private"})
             error,pressure=self.refuse(delay=delay,body=b'{"error":{"code":"private"}}')
             with patch.object(store,"throttle",return_value=900) as throttle:
-                retry(self.trial,self.data,error,pressure)
-                throttle.assert_called_once_with(self.trial,total)
+                retry(self.importer,self.data,error,pressure)
+                throttle.assert_called_once_with(self.importer,total)
             self.assertEqual(self.data["publicationPause"],dict(
                 status=503,reason="unknown",retryAfter=None,finished=1,progress=None,
                 wait=total if total<=86400 else None))
@@ -89,7 +89,7 @@ class PublicationPauseTests(TestCase):
     def test_only_capture_current_conditional_graph_publication(self):
         for change in (dict(operation="read-staged-file"),dict(method="GET"),dict(etag=None),
                        dict(status=403),dict(status=423),dict(publishing=False),
-                       dict(url=self.trial.site+"/_api/web")):
+                       dict(url=self.importer.site+"/_api/web")):
             with self.subTest(change=change):
                 _,pressure=self.refuse(**change)
                 self.assertNotIn("move_refusal",vars(pressure))

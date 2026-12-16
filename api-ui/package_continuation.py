@@ -4,14 +4,17 @@ from urllib.parse import quote
 from uuid import UUID
 
 from azure.core import MatchConditions
+import job_control
 from library_job import LibraryJob, claim_key
 from pipeline_buffer import digest, MAX_PACKAGES
 from pipeline_store import read, record
 from pipeline_worker import bound
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def eligible(state):
+    if state.get("copyflow"):
+        return False  # Never close unconfirmed files as failures.
     return after_review(state) or (state.get("kind")=="library" and state.get("sync")=="current"
             and state.get("phase")=="failed" and state.get("error")=="IncompletePackage"
             and state.get("stage")=="sync" and state.get("versionmode")=="current" and state.get("ended")
@@ -57,7 +60,7 @@ def pollable(data,*,withhold=False):
 def withhold_failed_status(job,progress,states):
     """Keep acknowledged but unverifiable imports private and charged to the ceiling."""
     cursor=progress["sync"]
-    if job.state.get("sync")!="current" or cursor.get("mode")!="current":
+    if job.state.get("copyflow") or job.state.get("sync")!="current" or cursor.get("mode")!="current":
         return
     failed=[d for d in states if d["step"]=="uncertain" and d.get("pollFault")=="HTTP500"]
     if not failed:
@@ -66,13 +69,13 @@ def withhold_failed_status(job,progress,states):
     rows={r["id"]:r for r in progress["batch"]["documents"]}
     acknowledged=set(held)
     if len(rows)!=len(progress["batch"]["documents"]):
-        raise TrialError("PackageIdentityMismatch")
+        raise ImportFailure("PackageIdentityMismatch")
     for data in states:
         service=data["local"]["package"].get("import",{})
         if service.get("importid"):
             identity=str(UUID(service["importid"]))
             if identity in acknowledged:
-                raise TrialError("PackageIdentityMismatch")
+                raise ImportFailure("PackageIdentityMismatch")
             acknowledged.add(identity)
     for data in failed:
         local=data["local"]
@@ -85,7 +88,7 @@ def withhold_failed_status(job,progress,states):
         seal=digest(data)
         if job.state.get("withheldseal","").startswith(data["key"]+"/") and (
                 job.state["withheldseal"]!=data["key"]+"/"+seal):
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
         # Only the parent copy changes. Never edit or enqueue the package
         # record, publish a member or use an unconfirmed file as a baseline.
         held[str(UUID(service["importid"]))]=dict(key=data["key"],seal=seal,count=len(local["package"]["ids"]))
@@ -102,13 +105,13 @@ def resume_poll(job,blob,data):
     if data.get("statusReview"):
         return data
     if (seal!=data["key"]+"/"+digest(data) or not pollable(data) or not bound(job,data,data["key"])):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     with locked(blob) as lease:
         if not lease:
             return None
         _,persist=lease
         if read(blob)!=data:
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
         job.guard()
         data["statusReview"]=dict(seal=digest(data),attempts=data.get("attempts",0),
                                   polls=data["polls"],error=data.get("error",""))
@@ -132,7 +135,7 @@ def missing_staging(data):
             or service.get("phase")!="imported" or service.get("sync")!="current"
             or service.get("versionmode")!="current" or service.get("trustImport") is not True
             or service.get("error") or service.get("partial") or service.get("cleaned")):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     missing=[]
     verified=set()
     for key in work["ids"]:
@@ -141,16 +144,16 @@ def missing_staging(data):
         if (result.get("outcome") or result.get("reason") or result.get("previous")
                 or result.get("publishing") or result.get("moveobserved") or "written" in result
                 or child.get("trustImport") is not True or child.get("cleaned") or child.get("error")):
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
         if (child.get("phase")=="verified" and child.get("assurance")=="metadata"
                 and child.get("destinationetag") and child.get("stagedid") and child["stagedid"] not in verified):
             verified.add(child["stagedid"])
         elif child.get("phase")=="preparing" and not child.get("stagedid") and not child.get("destinationetag"):
             missing.append(key)
         else:
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
     if not missing or not verified:
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     return missing
 
 
@@ -162,7 +165,7 @@ def resume_staging(job,blob,data):
     if data["step"]!="uncertain" or not seal.startswith(data["key"]+"/"):
         return data
     if seal!=data["key"]+"/"+digest(data) or not bound(job,data,data["key"]):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     check_dispatch(job,dict(data,step="readback"),set(),status_only=True)
     missing=missing_staging(data)
     with locked(blob) as lease:
@@ -170,7 +173,7 @@ def resume_staging(job,blob,data):
             return None
         _,persist=lease
         if read(blob)!=data:
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
         job.guard()
         job.report("sync/unconfirmed/"+seal+".json",data)
         data["readbackReview"]=dict(seal=digest(data),count=len(missing),error="HTTP404")
@@ -192,20 +195,20 @@ def missing_results(job,data):
             or state.get("phase")!="verified" or state.get("cleaned")!="yes"
             or state.get("trustImport") is not True or state.get("partial") or not state.get("importid")
             or state.get("versionmode")!="current" or not bound(job,data,data["key"])):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     missing=[]
     for key in work["ids"]:
         result=local["outcomes"][key]
         child=result["import"]
         if (result.get("previous") or child.get("trustImport") is not True
                 or child["phase"] not in ("verified","mismatch","failed")):
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
         if not result.get("outcome"):
             if "written" in result or result.get("reason"):
-                raise TrialError("IncompletePackage")
+                raise ImportFailure("IncompletePackage")
             missing.append(key)
         elif result["outcome"] not in ("failed","created","conflicted"):
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
     return missing
 
 
@@ -213,10 +216,10 @@ def check_context(job,data,*,strict):
     service=data["local"]["package"].get("import",{})
     if (service.get("job")!=data["key"] or service.get("parent")!=job.job
             or any(service.get(k)!=job.state[k] for k in ("site","sourcedrive","destdrive","versionmode"))):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     if strict and any(service.get(k)!=job.state.get(k) for k in
                            ("submitter","sourcesite","destsite","sourcetenant","desttenant")):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
 
 
 def check_index(job,data):
@@ -235,7 +238,7 @@ def check_index(job,data):
             or len(rows)!=1 or not rows[0]["path"].casefold().endswith(".onetoc2")
             or len(rows[0]["versions"])!=1 or rows[0].get("omission") or "priorpage" in rows[0]
             or work["ids"]!=[rows[0]["id"]] or not bound(job,data,data["key"])):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     result=local["outcomes"][rows[0]["id"]]
     child=result["import"]
     if (set(result)!={"child","import"} or child.get("phase")!="preparing"
@@ -246,7 +249,7 @@ def check_index(job,data):
             or any(k in child for k in ("importid","cursor","lastevent","error","partial","cleaned",
                                         "stagedid","destinationetag","assurance"))
             or service!=dict(child,job=data["key"],phase="dispatching")):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
 
 
 def withhold_index(job,progress,data):
@@ -263,7 +266,7 @@ def withhold_index(job,progress,data):
             or row["id"] in progress["outcomes"] or cursor.get("withheldDispatches")
             or any(v.get("key")==data["key"] for v in cursor.get("withheldImports",{}).values())
             or [g["child"] for g in progress["pipeline"] if row["id"] in g["ids"]]!=[data["key"]]):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     cursor["withheldDispatches"]={data["key"]:dict(seal=fingerprint,count=1)}
     data.update(step="withheld",dispatchUnconfirmed=True)
 
@@ -295,7 +298,7 @@ def check_dispatch(job,data,acknowledged,*,status_only=False,allow_locked=False)
     check_context(job,data,strict=status_only or allow_locked)
     if phase=="preparing" and stage in ("download","package","ready","prepared","import","fallback"):
         if service.get("importid") or data.get("submittedAt"):
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
         return
     # A worker can persist the service response before changing its queue stage.
     allowed={"import":("submitted",),"status":("submitted","imported","failed"),
@@ -305,13 +308,13 @@ def check_dispatch(job,data,acknowledged,*,status_only=False,allow_locked=False)
     elif allow_locked and phase=="verified" and locked_peer(job,data):
         allowed["readback"]=("verified",)
     if phase not in allowed.get(stage,()):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     try:
         identity=UUID(str(service.get("importid")))
     except ValueError:
-        raise TrialError("IncompletePackage") from None
+        raise ImportFailure("IncompletePackage") from None
     if not identity.int or identity in acknowledged:
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     acknowledged.add(identity)
 
 
@@ -324,11 +327,11 @@ def inspect(job,*,status_only=False,withhold=False):
     groups=progress.get("pipeline",[])
     if (not progress.get("inline") or progress.get("package") or progress["sync"]["mode"]!="current"
             or not 1<=len(groups)<=MAX_PACKAGES):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     documents=progress["batch"]["documents"]
     rows={r["id"]:r for r in documents}
     if len(rows)!=len(documents):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     seen=set(progress["outcomes"])
     acknowledged={UUID(k) for k in progress["sync"].get("withheldImports",{})}
     seal=None
@@ -338,14 +341,14 @@ def inspect(job,*,status_only=False,withhold=False):
         ids=group["ids"]
         if (not bound(job,data,group["child"]) or seen.intersection(ids) or "upgrades" in group
                 or local["batch"]["documents"]!=[rows[key] for key in ids]):
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
         if status_only and data["step"] not in ("uncertain","prepared","readback","done","fallback"):
-            raise TrialError("IncompletePackage")
+            raise ImportFailure("IncompletePackage")
         if (status_only and withhold and data["step"]=="uncertain"
                 and local["package"]["import"].get("phase")=="dispatching"):
             if (seal or job.state.get("dispatchseal") or progress["sync"].get("withheldDispatches")
                     or any(v.get("key")==data["key"] for v in progress["sync"].get("withheldImports",{}).values())):
-                raise TrialError("IncompletePackage")
+                raise ImportFailure("IncompletePackage")
             check_index(job,data)
             seal=("dispatch/"+data["key"]+"/"+digest(data),1)
             seen.update(ids)
@@ -357,32 +360,33 @@ def inspect(job,*,status_only=False,withhold=False):
         seen.update(ids)
         if staging:
             if seal or job.state.get("readbackseal"):
-                raise TrialError("IncompletePackage")
+                raise ImportFailure("IncompletePackage")
             seal=("readback/"+data["key"]+"/"+digest(data),len(missing_staging(data)))
         elif status_only and data["step"]=="uncertain":
             if (seal or not pollable(data,withhold=withhold) or (withhold and
                     job.state.get("statusseal")!=data["key"]+"/"+data.get("statusReview",{}).get("seal",""))):
-                raise TrialError("IncompletePackage")
+                raise ImportFailure("IncompletePackage")
             seal=(data["key"]+"/"+digest(data),len(local["package"]["ids"]))
         if data["step"]=="done" and any(not local["outcomes"][k].get("outcome") for k in local["package"]["ids"]):
             if seal or status_only:
-                raise TrialError("IncompletePackage")
+                raise ImportFailure("IncompletePackage")
             seal=(digest(data),len(missing_results(job,data)))
     if not seal or not seal[1]:
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     return seal
 
 
 def close_unconfirmed(job,data):
     """Only the coordinator's in-memory copy changes. Retain the original sealed record."""
     if not job.state.get("sealedpackage") or digest(data)!=job.state["sealedpackage"]:
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
     for key in missing_results(job,data):
         data["local"]["outcomes"][key].update(outcome="failed",reason="UnconfirmedPublication")
 
 
 def continue_remaining(blobs,credential,account,payload):
     from job_worker import control_properties
+    import selection_scope
     if (not isinstance(payload,dict) or set(payload) not in ({"job"},{"job","statusOnly"})
             or ("statusOnly" in payload and payload["statusOnly"] is not True)
             or not isinstance(payload["job"],str)):
@@ -390,14 +394,20 @@ def continue_remaining(blobs,credential,account,payload):
     key=str(UUID(payload["job"]))
     control=blobs.get_container_client("spmove-job-"+key)
     props=control_properties(blobs,control)
-    state=props.metadata
+    state=job_control.control_state(props.metadata)
     if state.get("job")!=key or state.get("submitter")!=account["id"]:
         raise PermissionError
     status_only=status_eligible(state)
     if bool(status_only)!=payload.get("statusOnly",False) or not (eligible(state) or status_only):
-        raise TrialError("IncompletePackage")
+        raise ImportFailure("IncompletePackage")
+    decision=job_control.load(blobs,state)
+    if decision["stop"] or decision["archived"] or decision["status"] not in ("open","review"):
+        raise ImportFailure("IncompletePackage")
     with control.acquire_lease(lease_duration=60) as lease:
         job=LibraryJob(state,blobs,credential)
+        if selection_scope.paused(blobs,state):
+            raise ImportFailure("SelectionUnavailable")
+        selection_scope.load(job, verify=True)
         withhold=after_review(state)
         fingerprint,count=inspect(job,status_only=status_only or withhold,withhold=withhold)
         # A stale request or expired lease cannot overwrite a concurrent transition.
@@ -412,11 +422,12 @@ def continue_remaining(blobs,credential,account,payload):
                 updated["withheldseal"]=fingerprint
             else:
                 updated["statusseal"]=fingerprint
-            if state.get("parserrestore")=="done" and state.get("parsercontinuation")=="active":
-                updated["parsercontinuation"]=""
+            updated.pop("parsercontinuation",None)
         else:
             updated.update(sealedpackage=fingerprint,unconfirmed=str(count))
-        control.set_container_metadata(updated,lease=lease,etag=props.etag,match_condition=MatchConditions.IfNotModified)
+        job_control.resume(blobs,state)
+        control.set_container_metadata(job_control.control_record(updated),lease=lease,etag=props.etag,
+                                       match_condition=MatchConditions.IfNotModified)
     if status_only:
         return dict(job=key,statusOnly=True)
     return dict(job=key,unconfirmed=count)

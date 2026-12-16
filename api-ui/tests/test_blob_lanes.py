@@ -7,7 +7,7 @@ from uuid import uuid4
 from azure.core.exceptions import ResourceModifiedError
 from copy_pressure import Pressure, LocalBackoff
 from pipeline_steps import blob_lanes
-from trial_import import (SMALL_BLOB, Trial, TrialError, azure_width, prepared_evidence,
+from document_import import (SMALL_BLOB, DocumentImport, ImportFailure, azure_width, prepared_evidence,
                           save_intents, setup_with_evidence, stage_current)
 
 
@@ -15,7 +15,7 @@ class ParallelPreparationTests(TestCase):
     def setUp(self):
         state=dict(job=str(uuid4()),site="https://target.sharepoint.com/sites/test",phase="preparing",
                    sync="current",versionmode="current",trustImport=True)
-        package=self.package=Trial(state,Mock(),Mock())
+        package=self.package=DocumentImport(state,Mock(),Mock())
         package.prepared_package=True
         package.guard=Mock(pressure=Pressure())
         package.blob_lanes=6
@@ -49,14 +49,14 @@ class ParallelPreparationTests(TestCase):
                 return {"EnableVersioning":True}
             if operation=="provision-import-containers":
                 self.assertEqual(sorted(completed),list(range(len(package.members))))
-                raise TrialError("ReachedProvision")
+                raise ImportFailure("ReachedProvision")
             return {}
         package.destination_drive=drive
         package.request=request
         for i,member in enumerate(package.members):
             member.saved.side_effect=lambda name,i=i:get_record(i,name)
-        with patch("trial_import.SourceGraph"),patch.dict("os.environ",SOURCE_TENANT_ID="s",
-                SOURCE_CLIENT_ID="id",SOURCE_CLIENT_SECRET="unused"),self.assertRaisesRegex(TrialError,"ReachedProvision"):
+        with patch("document_import.SourceGraph"),patch.dict("os.environ",SOURCE_TENANT_ID="s",
+                SOURCE_CLIENT_ID="id",SOURCE_CLIENT_SECRET="unused"),self.assertRaisesRegex(ImportFailure,"ReachedProvision"):
             package.submit(Mock())
         self.assertTrue(0<package.timing["evidenceoverlap"]<=package.timing["evidence"])
         self.assertTrue(all(m.saved.call_count==2 for m in package.members))
@@ -107,8 +107,8 @@ class ParallelPreparationTests(TestCase):
         def fail():
             self.assertTrue(started.wait(4))
             release.set()
-            raise TrialError("VersioningDisabled")
-        with self.assertRaisesRegex(TrialError,"VersioningDisabled"):
+            raise ImportFailure("VersioningDisabled")
+        with self.assertRaisesRegex(ImportFailure,"VersioningDisabled"):
             self.prepare(fail)
         self.assertTrue(done.is_set())
         self.assertNotIn("evidence",self.package.timing)
@@ -149,7 +149,8 @@ class BlobLaneTests(TestCase):
         self.assertEqual(lanes(),4)
 
     def test_first_five_azure_transfers_use_stable_groups_without_increasing_graph_capacity(self):
-        for last,expected in (("2",[8,8,8,6,6,4]),("d",[8,8,6,6,6,4])):
+        expected=[8,8,6,6,6,4]
+        for last in ("2","d"):
             with patch.dict(self.work,child=self.work["child"][:-1]+last):
                 for position,desired in enumerate(expected,1):
                     with patch.dict(self.data,admitted=position):
@@ -227,11 +228,11 @@ class BlobLaneTests(TestCase):
             blob.create_snapshot.return_value=dict(snapshot=str(i))
             blob.download_blob.return_value.size=1
             child.stage_private.side_effect=private
-            child.stage_content=Trial.stage_content.__get__(child)
+            child.stage_content=DocumentImport.stage_content.__get__(child)
             child.saved.side_effect=lambda name,i=i:saved(i,name)
             members.append(child)
         prepared=prepared_evidence(members,workers=workers)
-        with patch("trial_import.upload_encrypted",side_effect=upload):
+        with patch("document_import.upload_encrypted",side_effect=upload):
             result=stage_current(Mock(job="p"),members,prepared,source,Mock(),b"",dict(id="dst"),workers=workers)
         self.assertEqual((peak,starts,current),(4,workers,0))
         self.assertEqual([r[2] for r in result],list(range(workers)))
@@ -245,9 +246,9 @@ class BlobLaneTests(TestCase):
     def test_changed_immutable_evidence_still_blocks_six_lane_submission(self):
         members=[Mock(job=str(i)) for i in range(12)]
         documents=[(dict(name=c.job),) for c in members]
-        members[3].report.side_effect=TrialError("ManifestCheckpointMismatch")
-        with self.assertRaisesRegex(TrialError,"ManifestCheckpointMismatch"):
+        members[3].report.side_effect=ImportFailure("ManifestCheckpointMismatch")
+        with self.assertRaisesRegex(ImportFailure,"ManifestCheckpointMismatch"):
             save_intents(members,documents,"drive","folder","site",parallel=True,workers=6)
-        members[3].saved.side_effect=TrialError("JobEvidenceChanged")
-        with self.assertRaisesRegex(TrialError,"JobEvidenceChanged"):
+        members[3].saved.side_effect=ImportFailure("JobEvidenceChanged")
+        with self.assertRaisesRegex(ImportFailure,"JobEvidenceChanged"):
             prepared_evidence(members,workers=6)

@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from inventory_cancel import request_stop, requested
 from job_worker import run_job
+from control_fixture import enroll
 from test_library_copy import Blobs, LibraryJob
 
 
@@ -17,6 +18,7 @@ class CancellationTests(unittest.TestCase):
                           site="https://target.sharepoint.com/sites/test", sourcetenant="source",
                           desttenant="target", sourcedrive="src", destdrive="dst")
         self.control = self.blobs.get_container_client("spmove-job-"+self.data["job"])
+        enroll(self, self.blobs, self.state)
         self.control.metadata = self.state
 
     @contextmanager
@@ -54,3 +56,22 @@ class CancellationTests(unittest.TestCase):
             run_job(self.data["job"])
         self.assertEqual(self.control.metadata["phase"], "cancelled")
         self.assertNotIn("compatible", self.control.metadata)
+
+
+class AdministrativeCancellationTests(unittest.TestCase):
+    def test_inventory_accepts_owner_cancel_and_administrator_stop_without_foreign_access(self):
+        from overview_fixture import Store, configure, login, request
+        import job_overview
+        store = Store(configure(self))
+        owner, other = login(store), login(store, str(uuid4()), label="other@example.test")
+        administrator = login(store, str(uuid4()), "Administrator", label="admin@example.test")
+        first = store.add(phase="inventorying")
+        second = store.add(phase="inventory-requested")
+        job_overview.reconcile(store, store.list_containers())
+        first_id = dict(job=first.metadata["job"])
+        self.assertEqual(request(store, other, "cancel", first_id)[0], 403)
+        for _ in range(2):
+            self.assertEqual(request(store, owner, "cancel", first_id)[0], 202)
+        second_id = dict(job=second.metadata["job"], revision=0, key=str(uuid4()))
+        self.assertEqual(request(store, administrator, "stop", second_id)[0], 202)
+        self.assertEqual({row["phase"] for row in request(store, owner)[1]["jobs"]}, {"stopping"})

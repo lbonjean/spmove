@@ -1,4 +1,4 @@
-"""Resolve a trial document's authors before any import request is dispatched."""
+"""Resolve a document's authors before any import request is dispatched."""
 import time
 from uuid import UUID
 

@@ -22,13 +22,13 @@ const detail=computed(()=>downloadDetail(props.job))
    </li>
   </ol>
   <small>Het volume telt hele pakketten. Voor de pakketten bij SharePoint is de eindstatus nog onbekend.</small>
-  <small v-if="job.awaitingverification">Bij publicatie {{job.awaitingverification===1?'wacht 1 pakket':('wachten '+job.awaitingverification+' pakketten')}} nog op controle.</small>
+  <small v-if="job.awaitingverification">Bij publicatie {{job.awaitingverification===1?'wacht 1 pakket':('wachten '+job.awaitingverification+' pakketten')}} nog op {{job.copyflow?'plaatsing':'controle'}}.</small>
   <small v-if="job.importlimit && Number(job.importlimit)<limits.upload">Momenteel zijn {{job.importlimit}} van de {{limits.upload}} ingestelde importplaatsen beschikbaar.</small>
   <small v-if="job.transfer?.folderhold===true">De worker wacht met nieuwe mappen tot SharePoint de gereserveerde lijstnummers heeft verwerkt.</small>
  </div>
  <template v-else>
   <p>Actieve pakketten · download {{job.downloadactive || 0}} van {{limits.download}} · upload en import {{job.importactive || 0}} van {{limits.upload}}</p>
-  <p v-if="job.submitted!=null">Pakketten · upload en indiening {{job.uploading}} · bij SharePoint ingediend, wachtend op eindstatus {{job.submitted}} · wachtend op controle {{job.awaitingverification}}</p>
+  <p v-if="job.submitted!=null">Pakketten · upload en indiening {{job.uploading}} · bij SharePoint ingediend, wachtend op eindstatus {{job.submitted}} · wachtend op {{job.copyflow?'plaatsing':'controle'}} {{job.awaitingverification}}</p>
   <small>De downloadteller omvat alle documenten in een pakket tot het hele pakket is opgehaald.</small>
  </template>
  <p v-if="detail" class="queue">{{detail}}</p>

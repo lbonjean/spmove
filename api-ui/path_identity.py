@@ -1,6 +1,6 @@
 """Verify an acknowledged item's location without putting its leaf in a URL."""
 from source_inventory import GRAPH, children_page, segment
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 def anchored_item(job, path, item_id, folder_id, guid):
@@ -17,7 +17,7 @@ def anchored_item(job, path, item_id, folder_id, guid):
            + "?$select=id,name,eTag,cTag,size,file,folder,remoteItem,deleted,sharepointIds,parentReference")
     try:
         item = job.request("destination-identity", url)
-    except TrialError as error:
+    except ImportFailure as error:
         if error.code == "HTTP404":
             return None, "missing"
         raise
@@ -39,7 +39,7 @@ def existing_tilde(job, path):
     drive = job.state["destdrive"]
     parent = folder.get("id")
     if not parent or "folder" not in folder or folder.get("remoteItem"):
-        raise TrialError("DestinationParentMismatch")
+        raise ImportFailure("DestinationParentMismatch")
     root = GRAPH + "/drives/" + segment(drive) + "/items/" + segment(parent) + "/children"
     url = root + "?$select=id,name,sharepointIds,parentReference&$top=999"
     seen = set()
@@ -54,13 +54,13 @@ def existing_tilde(job, path):
         for item in reply["value"]:
             leaf = item.get("name")
             if not isinstance(leaf,str):
-                raise TrialError("DestinationParentMismatch")
+                raise ImportFailure("DestinationParentMismatch")
             if leaf.casefold() != name.casefold():
                 continue
             ref = item.get("parentReference") or {}
             if (candidate or leaf != name or ref.get("driveId") != drive or ref.get("id") != parent
                     or not item.get("id") or not (item.get("sharepointIds") or {}).get("listItemUniqueId")):
-                raise TrialError("DestinationParentMismatch")
+                raise ImportFailure("DestinationParentMismatch")
             candidate = item
         if "@odata.nextLink" not in reply:
             if candidate is None:
@@ -71,4 +71,4 @@ def existing_tilde(job, path):
             break
         url = reply["@odata.nextLink"]
     # Never infer vacancy from a malformed, partial or changing folder.
-    raise TrialError("DestinationParentMismatch")
+    raise ImportFailure("DestinationParentMismatch")

@@ -12,7 +12,7 @@ from pipeline_steps import advance
 from staging_allocation import (Admission, large_parent, next_parent, resume_parents, staged_peer,
                                 validate_folder, waiting_for_numbers)
 from test_library_copy import Blobs
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 @patch("test_library_copy.Blob.acquire_lease",create=True,new=Mock())
@@ -46,12 +46,12 @@ class AllocationTests(unittest.TestCase):
         dense,small,waiting=self.assigned(),self.assigned(1),self.assigned(3)
         calls=[]
         def create(op,url,body):
-            self.assertEqual(op,"create-trial-folder")
+            self.assertEqual(op,"create-staging-folder")
             self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
             self.assertTrue(url.endswith("/drives/dst/root/children"))
             calls.append(body["name"])
             return dict(id=str(uuid4()),webUrl=self.job.site+"/library/"+body["name"])
-        with patch.object(Trial,"request",side_effect=create),patch.object(store,"send") as send:
+        with patch.object(DocumentImport,"request",side_effect=create),patch.object(store,"send") as send:
             release(self.job,[dense,small,waiting],2)
             send.assert_not_called()
             self.assertEqual(calls,["spmove-"+d["key"] for d in (dense,small)])
@@ -59,7 +59,7 @@ class AllocationTests(unittest.TestCase):
                 self.assertEqual(record["step"],"import")
                 self.assertTrue(record["stagingOpened"])
                 self.assertTrue(record["local"]["package"]["folderReady"])
-                owner=Trial(record["local"]["package"]["import"],self.job.blobs,self.job.credential)
+                owner=DocumentImport(record["local"]["package"]["import"],self.job.blobs,self.job.credential)
                 self.assertEqual(owner.staging_folder("dst",create=False),owner.saved("folder.json"))
             release(self.job,[dense,small,waiting],3)
             self.assertEqual(len(calls),2)
@@ -110,15 +110,15 @@ class AllocationTests(unittest.TestCase):
         leader,peer=self.assigned(),self.staged(stage)
         folders=[]
         def create(op,url,body=None):
-            if op=="resolve-trial-folder":
+            if op=="resolve-staging-folder":
                 self.assertIsNone(body)
                 self.assertTrue(url.endswith("/drives/dst/items/f2?$select=id,sharepointIds"))
                 return dict(id="f2",sharepointIds=dict(listItemId="32"))
-            self.assertEqual(op,"create-trial-folder")
+            self.assertEqual(op,"create-staging-folder")
             self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
             folders.append(body["name"])
             return dict(id="f"+str(len(folders)),webUrl=self.job.site+"/library/"+body["name"])
-        with patch.object(Trial,"request",side_effect=create),patch.object(store,"send") as send:
+        with patch.object(DocumentImport,"request",side_effect=create),patch.object(store,"send") as send:
             release(self.job,[leader,peer],2)
             send.assert_not_called()
         self.assertEqual(folders,["spmove-"+v["key"] for v in (leader,peer)])
@@ -150,7 +150,7 @@ class AllocationTests(unittest.TestCase):
         first,peer=self.open_pair("download")
         waiting=self.assigned()
         pending=[first,waiting,peer]
-        with patch.object(Trial,"request") as request:
+        with patch.object(DocumentImport,"request") as request:
             release(self.job,pending,1)
             self.assertEqual(peer["step"],"prepared")
             self.job.destination_paused=True
@@ -171,7 +171,7 @@ class AllocationTests(unittest.TestCase):
         first,peer=self.open_pair()
         pending=[first,peer]
         work=first["local"]["package"]
-        with patch.object(Trial,"request") as request:
+        with patch.object(DocumentImport,"request") as request:
             for other in (dict(first,step="import"),dict(first,reservedPeer="other"),
                           dict(first,pollFault="HTTP500"),dict(first,limited="quota"),
                           dict(first,serviceClock={"ambiguous":True}),dict(first,serviceClock={"issue":True})):
@@ -195,10 +195,10 @@ class AllocationTests(unittest.TestCase):
             del state["partial"]
             peer["reservedFolder"]="other"
             self.persist(peer)
-            with self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+            with self.assertRaisesRegex(ImportFailure,"StagedIdentityMismatch"):
                 release(self.job,pending,3)
-            with patch.object(Trial,"saved",side_effect=store.ResourceNotFoundError()):
-                with self.assertRaisesRegex(TrialError,"MissingStagingFolder"):
+            with patch.object(DocumentImport,"saved",side_effect=store.ResourceNotFoundError()):
+                with self.assertRaisesRegex(ImportFailure,"MissingStagingFolder"):
                     release(self.job,pending,3)
             request.assert_not_called()
 
@@ -227,13 +227,13 @@ class AllocationTests(unittest.TestCase):
         record=store.record(self.job.blobs,self.job.job,peer["key"])
         def busy(blob):
             return nullcontext(None) if blob is record else lock(blob)
-        with patch.object(store,"locked",side_effect=busy),patch.object(Trial,"staging_folder") as create:
+        with patch.object(store,"locked",side_effect=busy),patch.object(DocumentImport,"staging_folder") as create:
             release(self.job,[leader,peer],3)
             create.assert_called_once_with("dst")
             self.assertNotIn("reservedPeer",leader)
         leader=self.assigned()
         self.persist(dict(peer,step="fallback"))
-        with patch.object(Trial,"staging_folder") as create:
+        with patch.object(DocumentImport,"staging_folder") as create:
             release(self.job,[leader,peer],2)
             create.assert_called_once_with("dst")
             self.assertNotIn("reservedFor",peer)
@@ -246,14 +246,14 @@ class AllocationTests(unittest.TestCase):
         self.assertFalse(staged_peer(peer))
         folders=[]
         def create(op,url,body=None):
-            if op=="resolve-trial-folder":
+            if op=="resolve-staging-folder":
                 self.assertTrue(url.endswith("/drives/dst/items/f3?$select=id,sharepointIds"))
                 return dict(id="f3",sharepointIds=dict(listItemId="32"))
-            self.assertEqual(op,"create-trial-folder")
+            self.assertEqual(op,"create-staging-folder")
             self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
             folders.append(body["name"])
             return dict(id="f"+str(len(folders)),webUrl=self.job.site+"/library/"+body["name"])
-        with patch.object(Trial,"request",side_effect=create):
+        with patch.object(DocumentImport,"request",side_effect=create):
             release(self.job,pending,2)
         self.assertEqual(folders,["spmove-"+v["key"] for v in (first,leader,peer)])
         self.assertEqual([d["step"] for d in pending],["import","import","prepared","prepared","prepared"])
@@ -268,7 +268,7 @@ class AllocationTests(unittest.TestCase):
         work["import"].update(phase="submitted",importid=str(uuid4()))
         self.persist(leader)
         self.job.observed_list_id=42
-        with patch.object(Trial,"request") as request:
+        with patch.object(DocumentImport,"request") as request:
             release(self.job,pending,4)
             self.assertEqual(peer["step"],"prepared")
             release(self.job,pending[1:],2)
@@ -286,7 +286,7 @@ class AllocationTests(unittest.TestCase):
             peer.pop(field)
             self.assertFalse(staged_peer(peer,ready=True))
         self.job.download_paused=True
-        with patch.object(Trial,"staging_folder") as create:
+        with patch.object(DocumentImport,"staging_folder") as create:
             leader,other,waiting=self.assigned(),self.assigned(),self.assigned()
             release(self.job,[leader,other,waiting],2)
             self.assertEqual(create.call_count,2)
@@ -315,8 +315,8 @@ class AllocationTests(unittest.TestCase):
     def test_fill_last_slot_after_prior_number_range_without_admitting_a_third_import(self):
         prior,leader,peer=self.mail_wave()
         original=store.encoded(prior)
-        with patch.object(Trial,"staging_folder",side_effect=[{"id":"one"},{"id":"two"}]) as create, \
-                patch.object(Trial,"request",return_value=dict(id="two",sharepointIds=dict(listItemId="329"))), \
+        with patch.object(DocumentImport,"staging_folder",side_effect=[{"id":"one"},{"id":"two"}]) as create, \
+                patch.object(DocumentImport,"request",return_value=dict(id="two",sharepointIds=dict(listItemId="329"))), \
                 patch.object(store,"send") as send:
             self.job.observed_list_id=326
             release(self.job,[prior,leader,peer],2)
@@ -339,7 +339,7 @@ class AllocationTests(unittest.TestCase):
         self.assertEqual(work["firstNumber"],330)
         work["import"].update(phase="submitted",importid=str(uuid4()))
         self.persist(leader)
-        with patch.object(Trial,"staging_folder",return_value={"id":"two"}) as folder:
+        with patch.object(DocumentImport,"staging_folder",return_value={"id":"two"}) as folder:
             release(self.job,[prior,leader,peer],2)
             release(self.job,[leader,peer],1)
             folder.assert_not_called()
@@ -375,8 +375,8 @@ class AllocationTests(unittest.TestCase):
             prior,leader,peer=self.mail_wave()
             if not mail:
                 peer=self.assigned(228)
-            with patch.object(Trial,"staging_folder",return_value={"id":"spare"}) as folder, \
-                    patch.object(Trial,"request",return_value=dict(id="spare",sharepointIds=dict(listItemId="327"))):
+            with patch.object(DocumentImport,"staging_folder",return_value={"id":"spare"}) as folder, \
+                    patch.object(DocumentImport,"request",return_value=dict(id="spare",sharepointIds=dict(listItemId="327"))):
                 release(self.job,[prior,leader,peer],2)
                 self.assertEqual(folder.call_count,2 if mail else 1)
                 self.assertEqual(leader["step"],"import")
@@ -386,11 +386,11 @@ class AllocationTests(unittest.TestCase):
 
     def test_generic_notice_requires_recent_repeated_evidence_before_a_reserved_admission(self):
         first,peer=self.open_pair()
-        label="JobProgress+JobQueued+JobStart+JobWarning+present34of64"
+        report=dict(event="JobProgress",received=time()-950,stamp="t",created=34)
         first.update(serviceClock=dict(JobQueued="queued",JobStart="started",issue=True,notices={"warning+none":1}),
-                     submittedAt=time()-1000,polls=15,lastPollAt=time()-10,diagnosis=label,statusReview=label)
+                     submittedAt=time()-1000,polls=15,lastPollAt=time()-10,serviceReport=report)
         first["local"]["package"]["import"]["lastevent"]="JobProgress"
-        with patch.object(Trial,"request") as request:
+        with patch.object(DocumentImport,"request") as request:
             for change in (dict(polls=14),dict(statusReview="changed"),dict(lastPollAt=time()-100),
                            dict(serviceReport={"retries":1}),dict(serviceReport={"sqlWaitMs":1})):
                 release(self.job,[dict(first,**change),peer],2)
@@ -405,7 +405,7 @@ class AllocationTests(unittest.TestCase):
 
     def test_no_reservation_without_spare_capacity_or_with_two_prepared_imports(self):
         peer=self.staged()
-        with patch.object(Trial,"staging_folder") as create:
+        with patch.object(DocumentImport,"staging_folder") as create:
             release(self.job,[self.assigned(),peer],1)
             self.assertEqual(create.call_count,1)
             release(self.job,[self.assigned(),peer,self.assigned()],3)
@@ -416,9 +416,9 @@ class AllocationTests(unittest.TestCase):
         for item in (dict(id="f2",sharepointIds=dict(listItemId="0")),dict(id="f2"),
                      dict(id="different",sharepointIds=dict(listItemId="35"))):
             first,peer=self.assigned(),self.staged()
-            with patch.object(Trial,"staging_folder",return_value=dict(id="f2")), \
-                    patch.object(Trial,"request",return_value=item), \
-                    self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+            with patch.object(DocumentImport,"staging_folder",return_value=dict(id="f2")), \
+                    patch.object(DocumentImport,"request",return_value=item), \
+                    self.assertRaisesRegex(ImportFailure,"StagedIdentityMismatch"):
                 release(self.job,[first,peer],2)
             self.assertEqual(first["step"],"prepared")
             self.assertNotIn("reservedPeer",first)
@@ -429,7 +429,7 @@ class AllocationTests(unittest.TestCase):
         blob=self.persist(peer)
         for changes in (dict(parent=str(uuid4())),dict(key=str(uuid4()))):
             blob.upload_blob(store.encoded(dict(peer,**changes)),overwrite=True)
-            with patch.object(Trial,"staging_folder") as create,self.assertRaisesRegex(TrialError,"PackageIdentityMismatch"):
+            with patch.object(DocumentImport,"staging_folder") as create,self.assertRaisesRegex(ImportFailure,"PackageIdentityMismatch"):
                 release(self.job,[first,peer],2)
             create.assert_called_once_with("dst")
             self.assertEqual(first["step"],"prepared")
@@ -463,10 +463,10 @@ class AllocationTests(unittest.TestCase):
             self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
             calls.append((op,body["name"]))
             return dict(id=str(uuid4()),name=body["name"],webUrl=self.job.site+"/library/"+body["name"])
-        with patch.object(Trial,"request",side_effect=create):
+        with patch.object(DocumentImport,"request",side_effect=create):
             release(self.job,[first,second],2,progress=progress)
         self.assertEqual(calls,[("create-library-folder","new"),
-            ("create-trial-folder","spmove-"+first["key"]),("create-trial-folder","spmove-"+second["key"])])
+            ("create-staging-folder","spmove-"+first["key"]),("create-staging-folder","spmove-"+second["key"])])
         self.assertTrue(progress["folders"]["new"]["created"])
         self.job.checkpoint.assert_called_once_with(progress)
         self.assertTrue(self.job.defer_folders)
@@ -477,7 +477,7 @@ class AllocationTests(unittest.TestCase):
         first=self.assigned()
         def pause(*_):
             self.job.destination_paused=True
-        with patch("library_sync.ensure_folder",side_effect=pause) as ensure,patch.object(Trial,"staging_folder") as open_:
+        with patch("library_sync.ensure_folder",side_effect=pause) as ensure,patch.object(DocumentImport,"staging_folder") as open_:
             release(self.job,[first],1,progress=progress)
             self.assertEqual(first["step"],"prepared")
             open_.assert_not_called()
@@ -503,7 +503,7 @@ class AllocationTests(unittest.TestCase):
             self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
             calls.append(body["name"])
             return dict(name=body["name"],id=str(uuid4()),webUrl=self.job.site+"/library/"+body["name"])
-        with patch.object(Trial,"request",side_effect=create):
+        with patch.object(DocumentImport,"request",side_effect=create):
             release(self.job,[first],2,progress=progress)
         self.assertEqual(calls,["new","media","spmove-"+first["key"]])
         self.assertEqual(self.job.checkpoint.call_count,2)
@@ -545,7 +545,7 @@ class AllocationTests(unittest.TestCase):
             self.assertEqual(body["@microsoft.graph.conflictBehavior"],"fail")
             calls.append(body["name"])
             return dict(name=body["name"],id=str(uuid4()),webUrl=self.job.site+"/library/"+body["name"])
-        with patch.object(Trial,"request",side_effect=create):
+        with patch.object(DocumentImport,"request",side_effect=create):
             release(self.job,[first],2,progress=progress)
         self.assertEqual(calls,["media","spmove-"+first["key"]])
         self.assertTrue(first["waitingParentReady"])
@@ -570,7 +570,7 @@ class AllocationTests(unittest.TestCase):
         first=self.assigned()
         self.job.checkpoint=Mock()
         self.job.optional_item=Mock(return_value=None)
-        with patch.object(Trial,"staging_folder"),patch.object(Trial,"request",return_value={
+        with patch.object(DocumentImport,"staging_folder"),patch.object(DocumentImport,"request",return_value={
                 "id":"new","name":"media"}) as create:
             release(self.job,[first,dict(step="download",local={})],2,progress=progress)
         create.assert_called_once()
@@ -634,7 +634,7 @@ class AllocationTests(unittest.TestCase):
         pending=[first,prior,dict(step="download",local={})]
         self.job.checkpoint=Mock()
         self.job.optional_item=Mock(return_value=dict(id="existing",name="media",folder={}))
-        with patch.object(Trial,"staging_folder") as create:
+        with patch.object(DocumentImport,"staging_folder") as create:
             release(self.job,pending,2,progress=progress)
             self.job.optional_item.assert_not_called()
             create.assert_not_called()
@@ -676,7 +676,7 @@ class AllocationTests(unittest.TestCase):
                 pending.append(dict(step="verify",local=dict(package={"import":{"phase":"dispatching"}})))
             if condition=="fewer-successes":
                 progress["sync"]["largesuccess"]=1
-            with self.subTest(condition=condition),patch.object(Trial,"staging_folder"), \
+            with self.subTest(condition=condition),patch.object(DocumentImport,"staging_folder"), \
                     patch("library_sync.ensure_folder") as ensure, \
                     patch.object(self.job,"download_paused",condition=="quota",create=True), \
                     patch.dict(self.job.transfer_limits,download=1 if condition=="one" else 2,
@@ -696,7 +696,7 @@ class AllocationTests(unittest.TestCase):
                 progress["folders"][path]=dict(id="confirmed")
                 if condition=="pressure":
                     job.destination_paused=True
-            with self.subTest(condition=condition),patch.object(Trial,"staging_folder"), \
+            with self.subTest(condition=condition),patch.object(DocumentImport,"staging_folder"), \
                     patch("library_sync.ensure_folder",side_effect=ensure) as prepare, \
                     patch("staging_allocation.monotonic",side_effect=[50,52 if condition=="slow" else 50]), \
                     patch.object(self.job,"destination_paused",False,create=True), \
@@ -749,14 +749,14 @@ class AllocationTests(unittest.TestCase):
         self.job.destination_paused=False
         wave=Admission(self.job,[dense])
         for changes in (dict(parent=str(uuid4())),dict(key=str(uuid4())),dict(step="import")):
-            with self.assertRaisesRegex(TrialError,"PackageIdentityMismatch"):
+            with self.assertRaisesRegex(ImportFailure,"PackageIdentityMismatch"):
                 wave.open(dict(dense,**changes),Mock())
         self.job.destination_drive.assert_not_called()
         self.job.settings.return_value=dict(EnableVersioning=False)
-        with self.assertRaisesRegex(TrialError,"VersioningDisabled"):
+        with self.assertRaisesRegex(ImportFailure,"VersioningDisabled"):
             wave.open(dense,Mock())
-        owner=Trial(dense["local"]["package"]["import"],self.job.blobs,self.job.credential)
-        with self.assertRaisesRegex(TrialError,"MissingStagingFolder"):
+        owner=DocumentImport(dense["local"]["package"]["import"],self.job.blobs,self.job.credential)
+        with self.assertRaisesRegex(ImportFailure,"MissingStagingFolder"):
             owner.staging_folder("dst",create=False)
 
     def test_initial_folder_requires_unchanged_root_name_item_drive_and_no_children(self):
@@ -768,8 +768,8 @@ class AllocationTests(unittest.TestCase):
         validate_folder(key,root,proof,item)
         for changes in (dict(id="other"),dict(name="other"),dict(webUrl="other"),dict(remoteItem={}),
                         dict(folder={}),dict(folder=dict(childCount=1)),dict(parentReference=dict(driveId="src"))):
-            with self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+            with self.assertRaisesRegex(ImportFailure,"StagedIdentityMismatch"):
                 validate_folder(key,root,proof,dict(item,**changes))
         for path in (root["webUrl"]+"/other/"+name,"https://other.invalid/Shared Documents/"+name):
-            with self.assertRaisesRegex(TrialError,"StagedIdentityMismatch"):
+            with self.assertRaisesRegex(ImportFailure,"StagedIdentityMismatch"):
                 validate_folder(key,root,dict(proof,webUrl=path),dict(item,webUrl=path))

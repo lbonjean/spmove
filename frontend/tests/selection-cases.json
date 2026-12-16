@@ -1,0 +1,64 @@
+{
+  "drive": "src",
+  "entries": {
+    "root":     {"kind":"folder","ancestors":[],"path":[]},
+    "projects": {"kind":"folder","ancestors":["root"],"path":["Projects"]},
+    "archive":  {"kind":"folder","ancestors":["root","projects"],"path":["Projects","Archive"]},
+    "keep":     {"kind":"file","ancestors":["root","projects","archive"],"path":["Projects","Archive","Keep.pdf"]},
+    "omit":     {"kind":"file","ancestors":["root","projects","archive"],"path":["Projects","Archive","Omit.pdf"]},
+    "doc":      {"kind":"file","ancestors":["root","projects"],"path":["Projects","Read  me.md"]},
+    "other":    {"kind":"file","ancestors":["root"],"path":["Other.pdf"]},
+    "empty":    {"kind":"folder","ancestors":["root"],"path":["Empty"]}
+  },
+  "cases": [
+    {
+      "name":"Root with an exception",
+      "steps":[["root",true],["archive",false]],
+      "rules":[["root",true],["archive",false]],
+      "mixed":["root","projects"],
+      "included":["root","projects","doc","other","empty"]
+    },
+    {
+      "name":"Projects except Archive with Keep.pdf re-included",
+      "steps":[["projects",true],["archive",false],["keep",true]],
+      "rules":[["projects",true],["archive",false],["keep",true]],
+      "mixed":["root","projects","archive"],
+      "included":["projects","keep","doc"]
+    },
+    {
+      "name":"Reset excluded descendants while collapsed",
+      "steps":[["projects",true],["archive",false],["keep",true],["projects",true]],
+      "rules":[["projects",true]],
+      "mixed":["root"],
+      "included":["projects","archive","keep","omit","doc"]
+    },
+    {
+      "name":"Clearing the parent also removes earlier inclusions",
+      "steps":[["other",true],["projects",true],["archive",false],["keep",true],["projects",false]],
+      "rules":[["other",true]],
+      "mixed":["root"],
+      "included":["other"]
+    },
+    {
+      "name":"All visible files checked and no implicit folder choice",
+      "steps":[["keep",true],["doc",true]],
+      "rules":[["doc",true],["keep",true]],
+      "mixed":["root","projects","archive"],
+      "included":["keep","doc"]
+    },
+    {
+      "name":"Remove redundant choices under a whole folder",
+      "steps":[["projects",true],["doc",true],["empty",true]],
+      "rules":[["empty",true],["projects",true]],
+      "mixed":["root"],
+      "included":["projects","archive","keep","omit","doc","empty"]
+    },
+    {
+      "name":"Clear all",
+      "steps":[["root",true],["archive",false],["keep",true],["root",false]],
+      "rules":[],
+      "mixed":[],
+      "included":[]
+    }
+  ]
+}

@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 from checkpoint import InventoryBlocks
 from source_ranges import RevisionSizeMismatch
 from transfer_pause import pause, restore
-from trial_import import TrialError
+from document_import import ImportFailure
 
 
 class TransferPauseTests(TestCase):
@@ -57,7 +57,7 @@ class TransferPauseTests(TestCase):
     def test_deferred_read_is_pinned_to_the_initial_file_etag_and_child(self):
         record=pause(self.child,self.row,self.reader,self.error)
         for key in ("child","site","drive","package","item","etag","size","used"):
-            with self.assertRaisesRegex(TrialError,"InvalidPackageStage"):
+            with self.assertRaisesRegex(ImportFailure,"InvalidPackageStage"):
                 restore(self.child,self.row,InventoryBlocks(self.blob,Mock()),dict(record,**{key:"other"}))
         for offset in (-1,3,True,16):
             with self.assertRaisesRegex(ValueError,"Invalid source checkpoint"):

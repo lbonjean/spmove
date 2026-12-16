@@ -12,7 +12,7 @@ from history_checks import candidates, skip_prefix
 from library_job import LibraryJob
 import replacement
 import test_history_packages as fixtures
-from trial_import import Trial, TrialError
+from document_import import DocumentImport, ImportFailure
 
 
 class HistoryReadTests(TestCase):
@@ -58,7 +58,7 @@ class HistoryReadTests(TestCase):
             return self.case.targets[path]
 
         self.job.optional_item.side_effect = lookup
-        with patch.object(Trial, "submit") as submit, patch("replacement.park") as park:
+        with patch.object(DocumentImport, "submit") as submit, patch("replacement.park") as park:
             self.assertFalse(self.case.plan())
             self.assertEqual(len(threads), 3)
             self.assertEqual(list(self.progress["outcomes"]), [row["id"] for row in self.rows])
@@ -87,8 +87,8 @@ class HistoryReadTests(TestCase):
             return dict(value=[dict(id="1.0", size=3, lastModifiedDateTime="2026-01-01T00:00:00Z",
                                     lastModifiedBy=dict(user=dict(id="other" if "old-1/" in url else "dest")))])
 
-        with patch.object(Trial, "saved", side_effect=evidence.__getitem__), patch.object(
-                Trial, "request", side_effect=versions) as verify:
+        with patch.object(DocumentImport, "saved", side_effect=evidence.__getitem__), patch.object(
+                DocumentImport, "request", side_effect=versions) as verify:
             self.assertTrue(self.check())
             self.assertEqual(verify.call_count, 3)
             self.assertEqual(self.job.optional_item.call_count, 6)
@@ -134,13 +134,13 @@ class HistoryReadTests(TestCase):
             expanded=dict(item,versions=[dict(version)],**{"@microsoft.graph.downloadUrl":"private-hint"})
             return alter(path,expanded) if alter else expanded
         self.job.optional_item.side_effect=lookup
-        saved=self.enterContext(patch.object(Trial,"saved",side_effect=evidence.__getitem__))
-        verified=self.enterContext(patch.object(Trial,"request",return_value=dict(value=[version])))
+        saved=self.enterContext(patch.object(DocumentImport,"saved",side_effect=evidence.__getitem__))
+        verified=self.enterContext(patch.object(DocumentImport,"request",return_value=dict(value=[version])))
         return saved,verified
 
     def test_combine_only_the_second_path_and_revision_read_after_three_independent_matches(self):
         saved,versions=self.trusted_prefix()
-        with patch("replacement.park") as park,patch.object(Trial,"submit") as submit:
+        with patch("replacement.park") as park,patch.object(DocumentImport,"submit") as submit:
             self.assertTrue(self.check())
             park.assert_not_called()
             submit.assert_not_called()
@@ -185,7 +185,7 @@ class HistoryReadTests(TestCase):
             return target(path,expand_versions=expand_versions)
         self.read.side_effect=observe
         self.job.optional_item.side_effect=destination
-        with patch("replacement.park",side_effect=AssertionError),patch.object(Trial,"submit",side_effect=AssertionError):
+        with patch("replacement.park",side_effect=AssertionError),patch.object(DocumentImport,"submit",side_effect=AssertionError):
             self.assertTrue(self.check())
         self.assertEqual(calls,Counter(row["id"] for row in self.rows))
         self.assertEqual(list(self.progress["outcomes"]),[r["id"] for r in self.rows])
@@ -195,7 +195,7 @@ class HistoryReadTests(TestCase):
     def test_changed_source_discards_the_lookahead_and_stops_before_later_rows(self):
         self.trusted_prefix()
         original=self.read.side_effect
-        for error in (None,HTTPError("private",404,"gone",{},None),TrialError("HTTP403")):
+        for error in (None,HTTPError("private",404,"gone",{},None),ImportFailure("HTTP403")):
             def confirm(src,url):
                 if "/4?" in url:
                     if error:
@@ -354,10 +354,10 @@ class HistoryReadTests(TestCase):
     def test_quota_rejection_during_a_combined_check_never_commits_partial_results(self):
         def pressure(path,item):
             if path==self.rows[6]["path"]:
-                raise TrialError("HTTP429")
+                raise ImportFailure("HTTP429")
             return item
         self.trusted_prefix(pressure)
-        with self.assertRaisesRegex(TrialError,"HTTP429"):
+        with self.assertRaisesRegex(ImportFailure,"HTTP429"):
             self.check()
         self.assertEqual(self.progress["outcomes"],{})
         self.assertNotIn("historyExpansion",self.progress["sync"])
@@ -438,14 +438,14 @@ class HistoryReadTests(TestCase):
         self.job.optional_item.assert_not_called()
 
     def test_stop_on_quota_or_lease_loss_and_never_promote_partial_wave(self):
-        for error in (HTTPError("private",429,"wait",{},None), TrialError("HTTP503")):
+        for error in (HTTPError("private",429,"wait",{},None), ImportFailure("HTTP503")):
             self.read.side_effect = error
             with self.assertRaises(type(error)):
                 self.check()
             self.assertFalse(self.progress["outcomes"])
         self.read.side_effect = lambda src, url: self.source.metadata.side_effect(url)
-        self.job.guard.side_effect=[None,TrialError("Lost")]
-        with self.assertRaises(TrialError):
+        self.job.guard.side_effect=[None,ImportFailure("Lost")]
+        with self.assertRaises(ImportFailure):
             self.check()
         self.assertFalse(self.progress["outcomes"])
 
