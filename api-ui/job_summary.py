@@ -174,7 +174,7 @@ def snapshot(blobs, state, last_changed, control):
     item = _personal(blobs, state)
     if state.get("copyflow"):
         item["copyflow"] = state["copyflow"]
-    if control["stop"] or control["archived"] or phase in ("stopping", *job_control.STOPPED, *job_control.PAUSES):
+    if control["stop"] or control["archived"] or control.get("release") or phase in ("stopping", *job_control.STOPPED, *job_control.PAUSES):
         for key in ("continueRemaining", "continueStatus", "limits"):
             item.pop(key, None)
     item.update(phase=phase, revision=control["revision"], archived=control["archived"],
@@ -186,6 +186,13 @@ def snapshot(blobs, state, last_changed, control):
                 sourcename=_label(item.get("sourcename")), destname=_label(item.get("destname")),
                 sourceTenant=_tenant(state.get("sourcetenant")), destinationTenant=control["tenant"],
                 lastchange=last_changed.isoformat())
+    if control.get("release"):
+        if control["audit"] != control["release"]:
+            item["released"] = True
+    elif phase == "review" and control["archived"]:
+        from review_release import available
+        if available(blobs, state, control):
+            item["canRelease"] = True
     if item["canArchive"] and phase == "review" and len(control["pending"]) == 1:
         item["canReadReceipt"] = True
     if state.get("kind") == "library" and state.get("filelog") == "1":
@@ -217,6 +224,8 @@ def overview(item):
         result["versionmode"] = item["versionmode"]
     if item.get("stage") in ("sync", "versions", "folders", "tree"):
         result["stage"] = item["stage"]
+    if item.get("released") is True:
+        result["released"] = True
     if item.get("canReadReceipt") is True:
         result["canReadReceipt"] = True
     if item.get("previewClosed") is True:

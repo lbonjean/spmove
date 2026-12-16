@@ -21,7 +21,7 @@ STOPPED = ("stopped", "cancelled")
 PAUSES = ("pausing", "paused")
 DRAINING = ("stopping", "pausing")
 STATUSES = ("open", "stopping", *PAUSES, *STOPPED, "review", "completing", "final")
-ACTIONS = ("stop", "cancel", "archive", "unarchive", "pause", "resume")
+ACTIONS = ("stop", "cancel", "archive", "unarchive", "pause", "resume", "release")
 
 
 class Unavailable(Exception):
@@ -173,7 +173,7 @@ def _valid_event(value: dict, event: dict) -> bool:
     return (isinstance(event, dict) and event.get("job") == value["job"]
             and event.get("action") in ACTIONS
             and event.get("actor") == _id(event["actor"])
-            and (event["action"] not in ("pause", "resume") or event["actor"] == value["submitter"])
+            and (event["action"] not in ("pause", "resume", "release") or event["actor"] == value["submitter"])
             and event.get("key") == str(UUID(event["key"]))
             and datetime.fromisoformat(event["at"]).tzinfo is not None
             and type(event.get("revision")) is int and 0 < event["revision"] <= value["revision"])
@@ -207,6 +207,19 @@ def _valid_result(value: dict) -> bool:
             and not immutable.intersection(k.casefold() for k in result["changes"]))
 
 
+def _valid_release(value: dict) -> bool:
+    event = value.get("release")
+    if event is None:
+        return not (value["audit"] and value["audit"].get("action") == "release")
+    claim = event["reservation"]
+    return (value["status"] == "review" and not value["stop"] and value.get("copyflow")
+            and value["pending"] and all(kind == "pipeline" for kind in value["pending"].values())
+            and _valid_event(value, event) and event["action"] == "release"
+            and set(claim) == {"path", "etag"} and isinstance(claim["path"], str)
+            and type(claim["etag"]) in (str, int) and bool(claim["etag"])
+            and (not value["audit"] or value["audit"]["action"] != "release" or value["audit"] == event))
+
+
 def _valid_archive(value: dict) -> bool:
     if "archivePhase" not in value:
         return not value["archived"] or value["status"] in (*STOPPED, "final")
@@ -229,7 +242,7 @@ def _validate(binding: dict, value: dict) -> None:
                 or ("location" in value) != ("location" in binding)
                 or status not in STATUSES or type(value["revision"]) is not int or value["revision"] < 0
                 or type(value["archived"]) is not bool or not isinstance(value["pending"], dict)
-                or not _valid_archive(value)
+                or not _valid_archive(value) or not _valid_release(value)
                 or (status in ("final", "paused", *STOPPED) and value["pending"])
                 or not _valid_pause(value) or not _valid_result(value)
                 or ("confirmed" in value and value["confirmed"] not in ("history", "current"))
@@ -294,18 +307,21 @@ def _history(blobs, job: str, key: str):
     return blobs.get_blob_client("jobs", f"job-control-history/v1/{job}/{key}.json")
 
 
-def _flush(blobs, value: dict) -> bool:
+def _flush(blobs, state: dict, value: dict) -> bool:
     event = value["audit"]
     if not event:
         return False
     _write_once(_history(blobs, value["job"], event["key"]), event)
+    if event["action"] == "release":
+        from review_release import finish
+        finish(blobs, state, event)
     value["audit"] = None
     return True
 
 
 def flush(blobs, state: dict) -> dict:
     """Replay an interrupted outbox write under its original idempotency key."""
-    return _change(blobs, state, lambda value: _flush(blobs, value))
+    return _change(blobs, state, lambda value: _flush(blobs, state, value))
 
 
 def _claim_owner(blobs, state: dict) -> str | None:
@@ -459,7 +475,7 @@ def _idle_archive_phase(state: dict, control: dict) -> str | None:
 def can_archive(state: dict, control: dict, *, blobs=None) -> bool:
     if control["status"] in ("open", "review"):
         # A restore only makes the original warning visible, even after evidence expires.
-        if control["status"] == "review" and control["archived"]:
+        if control["status"] == "review" and (control["archived"] or control.get("release")):
             return True
         return _idle_archive_phase(state, control) is not None or review_imports.closed(blobs, state, control)
     if control["pending"] or unresolved(state):
@@ -544,12 +560,12 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
     except (TypeError, ValueError, AttributeError):
         raise Conflict from None
     stopping = action in ("stop", "cancel")
-    if action in ("cancel", "pause", "resume") and (
+    if action in ("cancel", "pause", "resume", "release") and (
             state.get("kind") != "library" or _id(state.get("submitter")) != actor):
         raise PermissionError
 
     def apply(value):
-        flushed = _flush(blobs, value)
+        flushed = _flush(blobs, state, value)
         try:
             previous = _json(_history(blobs, value["job"], key).download_blob())
         except ResourceNotFoundError:
@@ -566,11 +582,21 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
             if (previous.get("action") != action or previous.get("actor") != actor
                     or previous.get("job") != value["job"]
                     or (action in ("archive", "unarchive") and value["archived"] != (action == "archive"))
+                    or (action == "release" and (previous != value.get("release")
+                                                 or previous["revision"] != revision + 1))
                     or (action == "pause" and value.get("pause", {}).get("event") != previous)
                     or (action == "resume" and value["revision"] != previous["revision"])):
                 raise Conflict
             return flushed
-        if stopping:
+        if action == "release":
+            from review_release import reservation
+            if revision != value["revision"]:
+                raise Conflict
+            claim = reservation(blobs, state, value)
+            if claim is None:
+                raise Conflict
+            lease.renew()
+        elif stopping:
             if value["stop"] or value["status"] in ("completing", "final", *STOPPED):
                 return flushed
             if not can_stop(state, value) or (action == "cancel" and state.get("phase") not in INVENTORY):
@@ -595,7 +621,10 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
         if stopping or action == "pause":
             _protect(blobs, state)
             _protect_legacy_children(blobs, state)
-        if stopping:
+        if action == "release":
+            event["reservation"] = claim
+            value["release"] = event
+        elif stopping:
             value.pop("pause", None)
             closed = (state["phase"] == "preview" and not value.get("confirmed")
                       and not value["pending"] and not _claimed(blobs, state))
@@ -616,7 +645,20 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
                 value.pop("archivePhase", None)
         return True
 
-    value = _change(blobs, state, apply)
+    if action == "release":
+        from job_worker import control_properties
+        parent = blobs.get_container_client("spmove-job-" + state["job"])
+        try:
+            with parent.acquire_lease(lease_duration=60) as lease:
+                if control_state(control_properties(blobs, parent).metadata) != state:
+                    raise Conflict
+                value = _change(blobs, state, apply)
+        except HttpResponseError as error:
+            if error.status_code in (409, 412):
+                raise Conflict from None
+            raise
+    else:
+        value = _change(blobs, state, apply)
     return flush(blobs, state) if value["audit"] else value
 
 
@@ -636,7 +678,7 @@ def confirm(blobs, state: dict) -> dict:
 def resume(blobs, state: dict) -> dict:
     """Called under the owner lease after checking the exact retained package evidence."""
     def apply(value):
-        if (value["stop"] or value["archived"] or value["status"] not in ("review", "open")
+        if (value["stop"] or value["archived"] or value.get("release") or value["status"] not in ("review", "open")
                 or any(kind != "pipeline" for kind in value["pending"].values())):
             raise Conflict
         if value["status"] == "open":

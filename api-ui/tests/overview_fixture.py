@@ -6,7 +6,7 @@ from datetime import datetime, timezone
 import json
 from types import SimpleNamespace
 from unittest.mock import patch, Mock
-from uuid import uuid4
+from uuid import UUID, uuid4, uuid5
 
 import azure.functions as func
 from azure.core.exceptions import ResourceModifiedError
@@ -161,19 +161,32 @@ def ended_review(store, policy, *, counts=None):
                        sourcedrive="other-drive", sourcesite="source-id", importactive="1",
                        pipelinestages="uncertain", ended=datetime.now(timezone.utc).isoformat())
     state = parent.metadata.copy()
-    job, key = state["job"], str(uuid4())
+    job = state["job"]
+    ids = [str(i) for i in range(8)]
+    key = str(uuid5(UUID(job), "package/" + ids[0]))
     control = job_control.initialize(store, state)
     parent.metadata = job_control.control_record(state)
     claim_destination(store, state)
     control["pending"] = {key: "pipeline"}
     target = job_control._record(store, job)
     job_control._save(target, control, etag=target.etag)
-    service = dict(state, job=key, parent=job, kind="library-document", importid=str(uuid4()),
+    rows = [dict(id=i, workid=i, path="folder/" + i, etag="a") for i in ids]
+    outcomes = {}
+    for i in ids:
+        child = str(uuid5(UUID(job), i))
+        service = dict(state, job=child, parent=job, package=key, kind="library-document",
+                       sourceitem=i, sourceetag="a", phase="preparing")
+        outcomes[i] = {"child": child, "import": service}
+    service = dict(outcomes[ids[0]]["import"], job=key, phase="indeterminate", importid=str(uuid4()),
                    error="ImportConfirmationRequired", cursor="123")
     stamp = "2026-01-01T10:00:00.000"
-    package = dict(key=key, parent=job, step="uncertain",
-                   local=dict(package={"child": key, "import": service, "ids": [str(i) for i in range(8)]}),
+    local = dict(package={"child": key, "import": service, "ids": ids}, outcomes=outcomes,
+                 batch=dict(documents=rows), sync=dict(mode="history"), inline=True)
+    package = dict(key=key, parent=job, step="uncertain", local=local, polls=2, submittedAt=123,
                    serviceClock={"JobEnd": stamp}, serviceReport={"event": "JobEnd", "stamp": stamp})
+    progress = dict(inline=True, outcomes={}, pipeline=[dict(child=key, ids=ids)],
+                    batch=local["batch"], sync=local["sync"])
+    store.get_blob_client("jobs", job + "/library-progress.json").upload_blob(encoded(progress))
     if counts is not None:
         package["serviceReport"]["endCounts"] = counts
     record(store, job, key).upload_blob(encoded(package))

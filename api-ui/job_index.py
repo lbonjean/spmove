@@ -16,7 +16,7 @@ import job_control
 import job_summary
 
 
-ARCHIVE_POLICY = "3"
+ARCHIVE_POLICY = "4"
 
 
 class Unavailable(Exception):

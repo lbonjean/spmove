@@ -143,7 +143,10 @@ class DestinationSetup(OperatorFixture):
         self.assertTrue(all(len(c.args)==2 for c in self.dest.request.call_args_list))
         key=claim_key(dict(desttenant=self.account["tenant"],destdrive="dst"))
         self.blobs.get_blob_client("jobs",key).upload_blob(b"reserved")
-        self.send(create_destination_folder,409,self.new)
+        reply=self.send(create_destination_folder,409,self.new)
+        self.assertEqual(reply["operation"], "destination-reserved")
+        self.assertIn("Reservering vrijgeven", reply["message"])
+        self.assertNotIn(key, str(reply))
 
     def test_delegated_transport_restricts_post_shape_and_side(self):
         client=DelegatedSite.__new__(DelegatedSite)

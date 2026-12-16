@@ -90,6 +90,7 @@ def list_jobs(blobs, account, policy, action, query):
     for item in items:
         if not job_control.enabled():
             item.update(canArchive=False, canStop=False, canPause=False, canResume=False)
+            item.pop("canRelease", None)
     identity = dict(scope, id=viewer, label=account["upn"], administrator=account["administrator"])
     result = dict(jobs=items, total=len(selected), filters=options, continuation=next_page,
                   viewer=identity, view=action, checked=checked)

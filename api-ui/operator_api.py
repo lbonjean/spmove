@@ -240,7 +240,10 @@ def _destination_command(req: func.HttpRequest, command: str):
                 except ResourceNotFoundError:
                     pass
                 else:
-                    return response({"message": "Deze doelbibliotheek is nog gereserveerd voor een kopie."}, 409)
+                    return response({"operation": "destination-reserved", "message":
+                                     "Deze doelbibliotheek is gereserveerd. Kies in Mijn opdrachten de optie "
+                                     "‘Gearchiveerde opdrachten tonen’. De indiener kan daar een beëindigde "
+                                     "import vrijgeven via ‘Reservering vrijgeven’ als dat veilig kan."}, 409)
                 return response(destination_setup.folder(destination, data), 201)
             return response({}, 404)
     except destination_setup.AlreadyExists:
@@ -302,7 +305,7 @@ def operator_route(req: func.HttpRequest):
                 return response(selection_browse.children(blobs, account, source, destination, sites, data))
             if req.method=="POST" and action in selection_profiles.ACTIONS and capability=="profiles":
                 return response(profile_request(action,blobs,account,policy,req.get_json()))
-            if req.method != "POST" or action not in ("continue", "limits", "sync", "file-log", "import-receipt", "pause", "resume", "cancel", "stop", "archive", "counts", "libraries", "grants", "submit", "preview", "confirm"):
+            if req.method != "POST" or action not in ("continue", "limits", "sync", "file-log", "import-receipt", "pause", "resume", "release", "cancel", "stop", "archive", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
             if not isinstance(data, dict):
@@ -315,7 +318,9 @@ def operator_route(req: func.HttpRequest):
                 scope = data.pop("scope")
                 if not isinstance(scope,dict):
                     raise ImportFailure("InvalidSelection")
-            if action in ("stop", "archive", "cancel", "pause", "resume"):
+            if action == "release" and req.headers.get("X-SPMove-Viewer") != account["id"]:
+                raise PermissionError
+            if action in ("stop", "archive", "cancel", "pause", "resume", "release"):
                 return manage_job(blobs, account, policy, action, data)
             if action in ("continue", "limits", "file-log", "import-receipt", "confirm"):
                 state, decision = job_overview.authorize(blobs, account, policy, data.get("job"),
@@ -333,7 +338,7 @@ def operator_route(req: func.HttpRequest):
                 if action == "file-log":
                     from file_log import read_page
                     return response(read_page(blobs, credential, dict(state, phase=job_control.phase(state, decision)), data))
-                if decision["stop"] or decision["archived"] or decision["status"] in job_control.PAUSES:
+                if decision["stop"] or decision["archived"] or decision.get("release") or decision["status"] in job_control.PAUSES:
                     raise job_control.Conflict
             if action == "continue":
                 try:
@@ -515,6 +520,8 @@ def operator_route(req: func.HttpRequest):
             job_overview.create_job(blobs, state)
             return response({"job":state["job"]}, 202)
     except (job_control.Conflict, job_control.Stopping):
+        if action == "release":
+            return response({"message":"De reservering kon niet veilig worden vrijgegeven. Vernieuw het overzicht en controleer de opdracht."},409)
         return response({"message":"De opdracht of de lijst is intussen gewijzigd. Vernieuw het overzicht."}, 409)
     except (job_index.Unavailable, job_control.Unavailable):
         return response({"message":"Het overzicht of de bediening is tijdelijk niet beschikbaar."}, 503)
