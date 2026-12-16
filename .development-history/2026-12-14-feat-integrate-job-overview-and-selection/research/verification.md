@@ -72,6 +72,8 @@ Task 5.5 distinguishes an active submission from a reservation kept after ShareP
 
 The local two-viewer Playwright test reads the counters once, archives from the owner's small-screen view and restores from the administrator's view. The warning survives. The Worker tests check that the claim, pending references, package, parent and outcome stay intact. They also cover missing submissions, stale revisions, cross-owner access, malformed responses, duplicate end events and previously indexed reviews. These tests use synthetic jobs. They do not change a live job.
 
+The 16 December test release passed 1,126 Worker tests, 55 frontend tests, both browser scenarios and strict validation of all six active changes. The test Worker reported 15 functions and the published SWA assets matched the build. Both protected overview routes rejected unauthenticated reads. The existing session showed the archive action. One read through the Worker returned eight distinct files, 36 creations, zero errors and one warning. A local comparison with the saved package reproduced the former rejection and accepted those totals with the new rule. Both reviews remained visible, and the original reservation, job revision and placement counters stayed unchanged. No live archive, restore, retry or placement was performed.
+
 ## Remaining acceptance
 
 1. Keep the approved [handoff](../../../infra/delegated-app-handoff.md) for future deployments. The [function-based roles callback](https://learn.microsoft.com/en-us/azure/static-web-apps/assign-roles-microsoft-graph) is documented as preview. Verify silent destination renewal without the old secret and check access from a fresh session after an authorized role change.
