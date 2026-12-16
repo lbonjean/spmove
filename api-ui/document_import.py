@@ -556,13 +556,8 @@ class DocumentImport:
             raise ImportFailure("InvalidUserSystemId")
         return {"id": object_id, "login": user["LoginName"], "systemId": puid}
 
-    def verify(self, save):
-        job_id = str(UUID(self.state["importid"]))
-        cursor = int(self.state.get("cursor", "0"))
-        # A legacy checkpoint may predate event tracking. Replay its event
-        # stream once, never the submission, to recover the last known state.
-        if cursor and self.state.get("lastevent")=="pending" and not self.state.get("eventreplay"):
-            cursor = 0
+    def migration_events(self, job_id: str, cursor: int) -> tuple[dict, list[dict]]:
+        """Read a single status page. This never updates or resubmits an import."""
         with timed(getattr(self,"timing",None),"poll"):
             progress = self.request("migration-progress", self.site + f"/_api/site/GetMigrationJobProgress(jobId='{job_id}',nextToken={cursor})")
         # The service returns a list of serialized migration event records.
@@ -574,6 +569,16 @@ class DocumentImport:
         events = [event for event in events if "JobId" not in event or str(UUID(str(event["JobId"]))) == job_id]
         if logs and not events:
             raise ImportFailure("UnexpectedMigrationJob")
+        return payload, events
+
+    def verify(self, save):
+        job_id = str(UUID(self.state["importid"]))
+        cursor = int(self.state.get("cursor", "0"))
+        # A legacy checkpoint may predate event tracking. Replay its event
+        # stream once, never the submission, to recover the last known state.
+        if cursor and self.state.get("lastevent")=="pending" and not self.state.get("eventreplay"):
+            cursor = 0
+        payload, events = self.migration_events(job_id, cursor)
         if "service_clock" in vars(self):
             from import_clock import observe
             observe(self.service_clock,job_id,events,report=vars(self).get("service_report"))

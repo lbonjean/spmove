@@ -16,6 +16,9 @@ import job_control
 import job_summary
 
 
+ARCHIVE_POLICY = "3"
+
+
 class Unavailable(Exception):
     """The last complete index scan is missing, invalid or too old."""
 
@@ -154,7 +157,7 @@ def _properties(blob):
 
 
 def persist(blobs, props, state, control, *, progress=False):
-    """Condense and conditionally replace a parent snapshot, with no reads of child data."""
+    """Refresh the parent summary. Only terminal reviews inspect retained package receipts."""
     blob = blobs.get_blob_client("jobs", path(control, control["submitter"], control["job"]))
     changed = props.last_modified
     for _ in range(3):
@@ -170,7 +173,7 @@ def persist(blobs, props, state, control, *, progress=False):
                     and time() - int(saved.get("published", 0)) < 15):
                 return False
         item = job_summary.snapshot(blobs, state, changed, control)
-        metadata = dict(archivepolicy="2", payload=_encode(item), changed=str(int(changed.timestamp())), published=str(int(time())),
+        metadata = dict(archivepolicy=ARCHIVE_POLICY, payload=_encode(item), changed=str(int(changed.timestamp())), published=str(int(time())),
                         revision=str(control["revision"]), status=control["status"], phase=state["phase"],
                         parentetag=str(props.etag).strip('"'), outstanding=str(len(control["pending"])))
         # Share the existing conditional write. The log timer can skip unchanged

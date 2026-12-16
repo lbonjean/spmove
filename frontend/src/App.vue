@@ -3,6 +3,7 @@ import {nextTick, computed, defineAsyncComponent, ref, reactive, onMounted, onUn
 import {Jobs, type JobRow, type JobChange, type View, type Filter} from './job-overview'
 import {targetFields,type DestinationFolder,type DestinationLibrary} from './destination'
 import JobDetails from './JobDetails.vue'
+import ImportReceipt from './ImportReceipt.vue'
 import JobHeading from './JobHeading.vue'
 import JobToolbar from './JobToolbar.vue'
 import Button from 'primevue/button'
@@ -440,6 +441,7 @@ onUnmounted(()=>{
    @decide="action=>run(()=>decide(j,action))"/>
  <JobDetails :key="[listing.viewer?.id,listing.view,j.job].join('/')" :job="j" :api="api">
  <template v-if="j.kind==='library'">
+  <ImportReceipt v-if="j.canReadReceipt" :key="j.revision" :job="j" :api="api" />
   <strong v-if="!j.copyflow && j.scopeformat">Geselecteerde bestanden en mappen</strong>
   <p v-if="j.copyflow">{{j.copyflow==='whole'?'1-op-1-kopie':'Deelkopie'}} · {{j.versionmode==='history'?'Alle versies':'Alleen de huidige versie'}} · {{j.scannedfolders || 0}} mappen</p>
   <p v-else-if="j.sync">{{syncLabels[j.sync]}} · {{j.scannedfolders || 0}} mappen · {{j.deleted || 0}} {{j.scopeformat?'verwijderd of buiten de selectie geplaatst':'verwijderingen aan de bron'}}</p>

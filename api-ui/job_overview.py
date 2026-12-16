@@ -87,8 +87,8 @@ def _unchanged(props, indexed, decision):
     if indexed is None or decision is None:
         return False
     saved = indexed.metadata
-    if saved.get("archivepolicy") != "2" and (saved.get("phase") == "preview" or
-            (saved.get("phase") == "completed" and saved.get("status") == "review")):
+    if (saved.get("archivepolicy") != job_index.ARCHIVE_POLICY
+            and (saved.get("phase") == "preview" or saved.get("status") == "review")):
         return False
     return (saved.get("payload") and saved.get("parentetag") == str(props.etag).strip('"')
             and decision.get("audit") == "done"

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import Button from 'primevue/button'
-import {phaseLabel, stopLabel, type JobRow, type JobChange} from './job-overview'
+import {phaseLabel, reviewMessage, stopLabel, type JobRow, type JobChange} from './job-overview'
 
 defineProps<{job:JobRow & {file?:string}, administrative:boolean, busy:boolean, checked:number}>()
 const emit=defineEmits<{decide:[action:JobChange]}>()
@@ -25,7 +25,7 @@ const format=(value:string)=>new Date(value).toLocaleString('nl-BE', {dateStyle:
   <p v-if="job.phase==='pausing'" role="status">Er starten geen nieuwe imports. Zodra de lopende imports zijn afgerond, kun je hervatten.</p>
   <p v-if="job.phase==='paused'" role="status">De voortgang is opgeslagen. De doelbibliotheek blijft gereserveerd.</p>
   <p v-if="job.phase==='stopping'" role="status">De Worker stopt nieuw werk en volgt eerder ingediende imports verder op.</p>
-  <p v-if="['review','indeterminate'].includes(job.phase)" role="alert">Het resultaat is onzeker. Controleer de openstaande acties voordat je de bestemming opnieuw gebruikt.</p>
+  <p v-if="['review','indeterminate'].includes(job.phase)" class="review">{{reviewMessage(job)}}</p>
   <p v-if="job.remaining">{{job.remaining==='unknown'?'Aantal onverwerkte documenten onbekend.':'Nog niet verwerkt · '+job.remaining}}</p>
   <div v-if="job.canStop || job.canArchive || job.canPause || job.canResume" class="actions">
     <Button v-if="job.canPause && !administrative" type="button" label="Pauzeren" outlined size="small"
@@ -40,6 +40,7 @@ const format=(value:string)=>new Date(value).toLocaleString('nl-BE', {dateStyle:
 </template>
 
 <style scoped>
+.review{padding:.75rem 1rem;border-inline-start:3px solid #aa5a15;background:#fff7ed;color:#713f12}
 .job-title,.actions{display:flex;gap:.45rem .9rem;align-items:center;flex-wrap:wrap}
 h3{margin:0 auto 0 0;font-size:1.05rem}
 .location,.owner{margin:.5rem 0 0}

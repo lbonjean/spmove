@@ -302,7 +302,7 @@ def operator_route(req: func.HttpRequest):
                 return response(selection_browse.children(blobs, account, source, destination, sites, data))
             if req.method=="POST" and action in selection_profiles.ACTIONS and capability=="profiles":
                 return response(profile_request(action,blobs,account,policy,req.get_json()))
-            if req.method != "POST" or action not in ("continue", "limits", "sync", "file-log", "pause", "resume", "cancel", "stop", "archive", "counts", "libraries", "grants", "submit", "preview", "confirm"):
+            if req.method != "POST" or action not in ("continue", "limits", "sync", "file-log", "import-receipt", "pause", "resume", "cancel", "stop", "archive", "counts", "libraries", "grants", "submit", "preview", "confirm"):
                 return response({}, 404)
             data = req.get_json()
             if not isinstance(data, dict):
@@ -317,9 +317,19 @@ def operator_route(req: func.HttpRequest):
                     raise ImportFailure("InvalidSelection")
             if action in ("stop", "archive", "cancel", "pause", "resume"):
                 return manage_job(blobs, account, policy, action, data)
-            if action in ("continue", "limits", "file-log", "confirm"):
+            if action in ("continue", "limits", "file-log", "import-receipt", "confirm"):
                 state, decision = job_overview.authorize(blobs, account, policy, data.get("job"),
-                                                         supervision=action == "file-log")
+                                                         supervision=action in ("file-log", "import-receipt"))
+                if action == "import-receipt":
+                    from review_imports import receipt
+                    if set(data) != {"job", "revision"} or type(data.get("revision")) is not int:
+                        raise ValueError("Ongeldig verzoek voor importtellers.")
+                    if data["revision"] != decision["revision"]:
+                        raise job_control.Conflict
+                    totals = receipt(blobs, credential, policy, state, decision)
+                    if totals is None:
+                        return response({"message": "De eindtellers van deze import zijn niet beschikbaar."}, 409)
+                    return response(totals)
                 if action == "file-log":
                     from file_log import read_page
                     return response(read_page(blobs, credential, dict(state, phase=job_control.phase(state, decision)), data))

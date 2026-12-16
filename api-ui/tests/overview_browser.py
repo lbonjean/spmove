@@ -9,7 +9,7 @@ import file_log
 import job_overview
 import job_control
 import job_worker
-from overview_fixture import login, request
+from overview_fixture import ended_review, login, request
 from selection_fixtures import FixtureDrive
 from worker_stop_fixture import WorkerStopFixture
 from test_file_log import Table
@@ -59,6 +59,11 @@ def exercise(fixture):
         if obj["action"] == "settle":
             job_worker.run_job(fixture.uid)
             result = 200, dict(phase=job_control.phase(fixture.state,fixture.decision()))
+        elif obj["action"] == "ended-review":
+            ended_review(store, fixture.policy, counts=dict(FilesCreated=36, FilesCreatedIrrespectiveOfVersions=8,
+                                                           TotalErrors=0, TotalWarnings=1))
+            job_overview.reconcile(store, store.list_containers())
+            result = 200, {}
         elif obj["action"] == "final-log-row":
             data["documents"]["late"] = dict(id="late", path="Laatste melding.docx")
             data["outcomes"]["late"] = dict(outcome="failed", reason="HTTP403")

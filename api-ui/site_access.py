@@ -16,6 +16,13 @@ from azure.identity import ManagedIdentityCredential
 from source_inventory import GRAPH, segment
 
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Keep delegated requests and review reads on their verified endpoint."""
+
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 class AccessError(Exception):
     def __init__(self, side, operation, code, sign_in=False):
         self.side, self.operation, self.code, self.sign_in = side, operation, code, sign_in
@@ -268,9 +275,6 @@ class DelegatedSite:
             "https://graph.microsoft.com" else "application/json;odata=nometadata",
             "Content-Type": "application/json"})
         # Graph and REST setup requests must never forward delegated tokens across redirects.
-        class NoRedirect(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, *args, **kwargs):
-                return None
         try:
             with urllib.request.build_opener(NoRedirect()).open(request, timeout=60) as result:
                 return json.load(result)

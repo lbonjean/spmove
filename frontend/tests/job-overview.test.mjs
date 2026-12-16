@@ -5,7 +5,7 @@ import ts from 'typescript'
 
 const source=readFileSync(new URL('../src/job-overview.ts',import.meta.url),'utf8')
 const code=ts.transpileModule(source,{compilerOptions:{module:ts.ModuleKind.ES2022,target:ts.ScriptTarget.ES2022}}).outputText
-const {Jobs, stopPrompt, phaseLabel, stopLabel}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'))
+const {Jobs, stopPrompt, phaseLabel, stopLabel, reviewMessage}=await import('data:text/javascript;base64,'+Buffer.from(code).toString('base64'))
 
 const user={id:'a',tenant:'tenant',instance:'one',label:'Operator A',administrator:false}
 const userB={...user,id:'b',label:'Operator B'}
@@ -188,6 +188,27 @@ test('a late decision response after switching accounts cannot restore prior sta
   assert.equal(jobs.pending,false)
   assert.equal(jobs.viewer.id,userB.id)
   assert.deepEqual(jobs.rows,[])
+})
+
+test('manual review explains the shared archive without promising settlement or release',async()=>{
+  const review={...archive,phase:'review'}
+  assert.match(reviewMessage(review),/Archiveren.*iedereen/)
+  assert.match(reviewMessage(review),/reservering/)
+  assert.match(reviewMessage({...review,archived:true}),/Uit archief halen/)
+  assert.match(reviewMessage({...review,phase:'indeterminate',canArchive:false}),/nog niet beschikbaar/)
+  assert.equal(reviewMessage(demo),'')
+  const jobs=new Jobs()
+  await jobs.refresh(async()=>page(user,[review]),op)
+  jobs.archiveFilter(true)
+  await jobs.refresh(async()=>page(user,[review]),op)
+  const send=async(action,body)=>{
+    assert.deepEqual([action,body],['archive',{job:'abc',key:'once',revision:0,archived:true}])
+    return {phase:'review'}
+  }
+  assert.match(await jobs.decide(review,'archive',send,assert.fail,()=>'once'),/Gearchiveerde opdrachten tonen/)
+  const blocked={...review,canArchive:false}
+  await jobs.refresh(async()=>page(user,[blocked]),op)
+  await jobs.decide(blocked,'archive',assert.fail,assert.fail,assert.fail)
 })
 
 test('archive operations send explicit desired state and reuse keys across a lost response',async()=>{

@@ -66,6 +66,12 @@ The 0.11% difference is within measurement noise. This excludes SharePoint, stor
 - New library jobs carry a file log marker. A confirmed [SharePoint import result](https://learn.microsoft.com/en-us/sharepoint/dev/apis/migration-job-progress-api-reference) can make a metadata discrepancy advisory for a new file under import trust. The checks still protect an existing destination, ambiguous or partial results and changed identities. No automatic repair follows an advisory.
 - One Table partition per job and one row key per stable source item make projection repeatable. A failed projection leaves import processing alone. Existing jobs and previously closed failures have no historical backfill.
 
+## Settled reviews in the shared archive
+
+Task 5.5 distinguishes an active submission from a reservation kept after SharePoint issued a matching `JobEnd`. A terminal review can be hidden when all its retained packages have distinct, matched end events and no recovery work. Both the index refresh and the archive action check the evidence. An absent, inconsistent or ambiguous receipt leaves the review visible. Restoring a previously archived review remains possible if the receipt expires.
+
+The local two-viewer Playwright test reads the counters once, archives from the owner's small-screen view and restores from the administrator's view. The warning survives. The Worker tests check that the claim, pending references, package, parent and outcome stay intact. They also cover missing submissions, stale revisions, cross-owner access, malformed responses, duplicate end events and previously indexed reviews. These tests use synthetic jobs. They do not change a live job.
+
 ## Remaining acceptance
 
 1. Keep the approved [handoff](../../../infra/delegated-app-handoff.md) for future deployments. The [function-based roles callback](https://learn.microsoft.com/en-us/azure/static-web-apps/assign-roles-microsoft-graph) is documented as preview. Verify silent destination renewal without the old secret and check access from a fresh session after an authorized role change.

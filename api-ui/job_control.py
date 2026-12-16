@@ -9,6 +9,7 @@ from azure.core.exceptions import HttpResponseError, ResourceExistsError, Resour
 
 
 import destination_location
+import review_imports
 
 CONTROL_PREFIX = "job-controls/v1/"
 LOCATION_PREFIX = "control-destination-v1/"
@@ -209,6 +210,9 @@ def _valid_result(value: dict) -> bool:
 def _valid_archive(value: dict) -> bool:
     if "archivePhase" not in value:
         return not value["archived"] or value["status"] in (*STOPPED, "final")
+    if value["archivePhase"] == "review":
+        return (value["archived"] and value["status"] == "review"
+                and all(kind == "pipeline" for kind in value["pending"].values()))
     if not value["archived"] or value["pending"] or value["stop"]:
         return False
     return ((value["archivePhase"] == "preview" and value["status"] == "open" and not value.get("confirmed"))
@@ -452,9 +456,12 @@ def _idle_archive_phase(state: dict, control: dict) -> str | None:
     return None
 
 
-def can_archive(state: dict, control: dict) -> bool:
+def can_archive(state: dict, control: dict, *, blobs=None) -> bool:
     if control["status"] in ("open", "review"):
-        return _idle_archive_phase(state, control) is not None
+        # A restore only makes the original warning visible, even after evidence expires.
+        if control["status"] == "review" and control["archived"]:
+            return True
+        return _idle_archive_phase(state, control) is not None or review_imports.closed(blobs, state, control)
     if control["pending"] or unresolved(state):
         return False
     if control["status"] == "cancelled" and state.get("phase") == "preview":
@@ -576,7 +583,7 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
                 raise Conflict
             pause_claim(blobs, state, value)
         else:
-            if not can_archive(state, value) or (value["status"] != "review" and _claimed(blobs, state)):
+            if not can_archive(state, value, blobs=blobs) or (value["status"] != "review" and _claimed(blobs, state)):
                 raise Conflict
             if value["archived"] == (action == "archive"):
                 return flushed
@@ -603,6 +610,8 @@ def decide(blobs, state: dict, *, action: str, actor: str, key: str, revision: i
             value["archived"] = action == "archive"
             if value["archived"] and (phase := _idle_archive_phase(state, value)):
                 value["archivePhase"] = phase
+            elif value["archived"] and value["status"] == "review":
+                value["archivePhase"] = "review"
             else:
                 value.pop("archivePhase", None)
         return True

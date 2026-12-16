@@ -29,6 +29,7 @@ export type JobRow = ProgressJob & {
   fileLog?:boolean
   reported?:string
   canArchive:boolean
+  canReadReceipt?:boolean
   previewClosed?:boolean
   remaining?:string
 }
@@ -66,6 +67,13 @@ export const phaseLabels: Record<string,string> = {
 export function phaseLabel(job:JobRow){
   if(job.phase==='cancelled')return job.previewClosed?'Preview gesloten':'Inventarisatie afgebroken'
   return phaseLabels[job.phase] || 'Onbekend'
+}
+
+export function reviewMessage(job:JobRow){
+  if(!['review','indeterminate'].includes(job.phase))return ''
+  if(job.archived)return 'Deze opdracht blijft ter controle staan. Met Uit archief halen maak je ze weer zichtbaar in het standaardoverzicht.'
+  if(!job.canArchive)return 'Het resultaat is onzeker. Archiveren is nog niet beschikbaar. Controleer de openstaande acties voordat je de bestemming opnieuw gebruikt.'
+  return 'Met Archiveren verwijder je de opdracht voor iedereen uit het standaardoverzicht. Het resultaat blijft onzeker. Bestanden en eventuele reserveringen blijven behouden.'
 }
 
 export function stopLabel(job:JobRow){
@@ -266,7 +274,12 @@ export class Jobs<T extends JobRow> {
       const result=await send(action,body)
       if(session!==this.session)return
       this.retry=null
-      if(action==='archive')return body.archived?'Opdracht gearchiveerd.':'De opdracht is weer zichtbaar.'
+      if(action==='archive'){
+        if(!body.archived)return 'De opdracht is weer zichtbaar in het standaardoverzicht.'
+        return this.archived
+          ? 'Opdracht gearchiveerd. Zet ‘Gearchiveerde opdrachten tonen’ uit om ze te verbergen.'
+          : 'Opdracht gearchiveerd.'
+      }
       if(action==='pause' && result.phase==='pausing')return 'Pauze aangevraagd. De lopende imports worden nog afgerond.'
       if(action==='resume' && ['requested','preparing'].includes(result.phase))return 'De kopie gaat verder vanaf de opgeslagen voortgang.'
       if(result.phase==='stopping')return 'Stopverzoek ontvangen. Reeds ingediende imports kunnen nog afronden.'

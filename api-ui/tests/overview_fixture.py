@@ -147,3 +147,34 @@ class Store(Blobs):
         state.update(values)
         self.create_container("spmove-job-" + state["job"], state)
         return self.controls["spmove-job-" + state["job"]]
+
+
+def ended_review(store, policy, *, counts=None):
+    """The service has ended, but the original package still holds the destination."""
+    import job_control
+    from library_job import claim_destination
+    from pipeline_store import encoded, record
+
+    parent = store.add(phase="indeterminate", stage="sync", copyflow="whole", sourcename="Versieproef",
+                       sync="history", versionmode="history", error="ChildImportUncertain",
+                       site=policy["destination"], destsite="site-id", destdrive="drive",
+                       sourcedrive="other-drive", sourcesite="source-id", importactive="1",
+                       pipelinestages="uncertain", ended=datetime.now(timezone.utc).isoformat())
+    state = parent.metadata.copy()
+    job, key = state["job"], str(uuid4())
+    control = job_control.initialize(store, state)
+    parent.metadata = job_control.control_record(state)
+    claim_destination(store, state)
+    control["pending"] = {key: "pipeline"}
+    target = job_control._record(store, job)
+    job_control._save(target, control, etag=target.etag)
+    service = dict(state, job=key, parent=job, kind="library-document", importid=str(uuid4()),
+                   error="ImportConfirmationRequired", cursor="123")
+    stamp = "2026-01-01T10:00:00.000"
+    package = dict(key=key, parent=job, step="uncertain",
+                   local=dict(package={"child": key, "import": service, "ids": [str(i) for i in range(8)]}),
+                   serviceClock={"JobEnd": stamp}, serviceReport={"event": "JobEnd", "stamp": stamp})
+    if counts is not None:
+        package["serviceReport"]["endCounts"] = counts
+    record(store, job, key).upload_blob(encoded(package))
+    return parent, state, control, package

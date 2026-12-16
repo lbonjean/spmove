@@ -229,7 +229,7 @@ class OverviewTests(unittest.TestCase):
             projection = self.store.get_blob_client("jobs", job_index.path(self.policy, OWNER, before["job"]))
             projection.metadata.pop("archivepolicy")
             self.index()
-            self.assertEqual(projection.metadata["archivepolicy"], "2")
+            self.assertEqual(projection.metadata["archivepolicy"], job_index.ARCHIVE_POLICY)
             self.assertEqual(self.change(self.b, "archive", parent, archived=True)[0], 403)
             self.assertEqual(self.change(self.c, "archive", parent, archived=True)[0], 200)
             self.assertEqual(self.listing(self.a)["total"], 1)

@@ -181,11 +181,13 @@ def snapshot(blobs, state, last_changed, control):
                 canStop=job_control.can_stop(state, control),
                 canPause=job_control.can_pause(state, control),
                 canResume=job_control.can_resume(state, control),
-                canArchive=job_control.can_archive(state, control),
+                canArchive=job_control.can_archive(state, control, blobs=blobs),
                 submitter=control["submitter"], submitterLabel=_label(state.get("upn"), control["submitter"]),
                 sourcename=_label(item.get("sourcename")), destname=_label(item.get("destname")),
                 sourceTenant=_tenant(state.get("sourcetenant")), destinationTenant=control["tenant"],
                 lastchange=last_changed.isoformat())
+    if item["canArchive"] and phase == "review" and len(control["pending"]) == 1:
+        item["canReadReceipt"] = True
     if state.get("kind") == "library" and state.get("filelog") == "1":
         item["fileLog"] = True
         item["reported"] = state.get("reported", "0")
@@ -215,6 +217,8 @@ def overview(item):
         result["versionmode"] = item["versionmode"]
     if item.get("stage") in ("sync", "versions", "folders", "tree"):
         result["stage"] = item["stage"]
+    if item.get("canReadReceipt") is True:
+        result["canReadReceipt"] = True
     if item.get("previewClosed") is True:
         result["previewClosed"] = True
     for key in COUNTS:
