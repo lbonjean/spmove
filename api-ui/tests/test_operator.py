@@ -180,6 +180,21 @@ class BoundaryTests(unittest.TestCase):
                 selected(libs,site,url,drive)
         self.assertEqual(selected(libs,site,site+"/Docs","a"),libs)
 
+    def test_site_and_library_links_ignore_case_without_loosening_drive_selection(self):
+        site = "https://src.sharepoint.com/sites/ITCE"
+        libs = [{"id":"DocX","webUrl":site+"/Gedeelde%20%20documenten"},
+                {"id":"other","webUrl":site+"/Other"}]
+        link = "https://SRC.sharepoint.com/sites/itce"
+        self.assertEqual(selected(libs, site, link), libs)
+        direct = link + "/GEDEELDE  DOCUMENTEN/"
+        self.assertEqual(selected(libs, site, direct, "DocX"), libs[:1])
+        with self.assertRaises(ValueError):
+            selected([*libs, {"id":"copy","webUrl":direct}], site, direct)
+        for url, drive in ((direct, "docx"), (direct, "other"), (link+"/Gedeelde documenten", "DocX"),
+                           (link+"/Gedeelde  documenten/child", "DocX"), (link+"?a=b","DocX")):
+            with self.subTest(url=url, drive=drive), self.assertRaises(ValueError):
+                selected(libs, site, url, drive)
+
     def test_retention_uses_terminal_timestamp(self):
         now=datetime.now(timezone.utc)
         self.assertTrue(cleanup_due({"phase":"verified"},now))

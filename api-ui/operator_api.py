@@ -3,7 +3,7 @@ from time import time
 import json
 import os
 import urllib.error
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote
 from uuid import UUID, uuid4, uuid5
 
 import azure.functions as func
@@ -30,7 +30,7 @@ from library_inventory import options
 from library_job import LibraryJob, claim_destination
 from azure.core import MatchConditions
 from site_access import (AccessError, begin_sign_in, finish_sign_in, verified_sites,
-                         tenant_url, grant_plans, establish_grants)
+                         tenant_url, sharepoint_url_key, grant_plans, establish_grants)
 
 ui = func.Blueprint()
 
@@ -59,13 +59,12 @@ def profile_request(action, blobs, account, policy, data):
 
 
 def selected(libs, site, url, drive_id=None):
-    def canonical(value):
-        p = urlsplit(value)
-        if p.scheme != "https" or p.username or p.password or p.query or p.fragment or p.port:
-            raise ValueError("Ongeldige site- of bibliotheeklink.")
-        return p.hostname, unquote(p.path).rstrip("/")
-    pair = canonical(url)
-    allowed = libs if pair == canonical(site) else [d for d in libs if canonical(d["webUrl"]) == pair]
+    pair = sharepoint_url_key(url)
+    allowed = libs
+    if pair != sharepoint_url_key(site):
+        allowed = [d for d in libs if sharepoint_url_key(d["webUrl"]) == pair]
+        if len(allowed) != 1:
+            raise ValueError("Selecteer één bibliotheek binnen de ingestelde site.")
     if not allowed or (drive_id is not None and drive_id not in {d["id"] for d in allowed}):
         raise ValueError("Selecteer een bibliotheek binnen de ingestelde site.")
     return allowed

@@ -40,6 +40,20 @@ class PackageEncryptionTests(unittest.TestCase):
         self.assertEqual(error.exception.code,"JobIdentityConfigurationChanged")
         credential.get_token.assert_not_called()
 
+    def test_destination_site_path_case_preserves_exact_id_and_origin(self):
+        from unittest.mock import Mock
+        from uuid import uuid4
+        state = dict(job=str(uuid4()), site="https://target.sharepoint.com/sites/Trial", destsite="site-ID")
+        worker = DocumentImport(state, Mock(), Mock())
+        response = dict(webUrl="https://target.sharepoint.com/sites/trial/", id="site-ID")
+        worker.request = Mock(return_value=response)
+        self.assertEqual(worker.destination_drive()[0], response)
+        for wrong in (dict(id="site-id"), dict(webUrl="https://other.sharepoint.com/sites/TRIAL"),
+                      dict(webUrl=state["site"]+"-another")):
+            worker.request.return_value = dict(response, **wrong)
+            with self.assertRaisesRegex(ImportFailure, "SiteMismatch"):
+                worker.destination_drive()
+
     def test_missing_source_binding_never_scans_other_libraries(self):
         from unittest.mock import Mock
         from uuid import uuid4

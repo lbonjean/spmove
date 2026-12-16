@@ -29,6 +29,7 @@ from author_resolution import DirectoryUnavailable, resolve_revisions
 from migration_manifest import package_manifests
 from source_inventory import GRAPH, SourceGraph, inventory, segment, transfer_opener
 from version_comparison import compare_selected
+from site_access import sharepoint_url_key
 
 
 class ImportFailure(Exception):
@@ -196,7 +197,11 @@ class DocumentImport:
 
     def destination_drive(self):
         graph_site = self.request("graph-site", GRAPH + "/sites/" + self.origin[8:] + ":" + self.web_path)
-        if graph_site["webUrl"].rstrip("/") != self.site:
+        try:
+            same_site = sharepoint_url_key(graph_site["webUrl"]) == sharepoint_url_key(self.site)
+        except ValueError:
+            raise ImportFailure("SiteMismatch") from None
+        if not same_site:
             raise ImportFailure("SiteMismatch")
         if self.state.get("destsite") and graph_site["id"] != self.state["destsite"]:
             raise ImportFailure("SiteMismatch")

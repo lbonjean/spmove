@@ -77,6 +77,15 @@ class DestinationSetup(OperatorFixture):
         self.assertIn("/lists/"+key+"/drive?",read.args[1])
         self.assertEqual(set(self.blobs.controls), {"spmove-ui"})
 
+    def test_destination_library_creation_accepts_only_site_path_case_changes(self):
+        key = str(uuid4())
+        drive = dict(id="new", name="New docs", driveType="documentLibrary",
+                     webUrl=self.pair["destination"].replace("trial","TRIAL")+"/New%20docs")
+        self.dest.request.side_effect = [dict(id=key, displayName=drive["name"]), drive]
+        data = dict(self.library, destination=self.pair["destination"].replace("trial","Trial"))
+        self.assertEqual(self.send(create_destination_library, 201, data)["library"]["id"], "new")
+        self.assertEqual(self.dest.request.call_count, 2)
+
     def test_existing_library_and_lost_write_never_repeat_creation(self):
         self.send(create_destination_library, 409, dict(self.library,name="TARGET"))
         self.dest.request.assert_not_called()

@@ -55,6 +55,8 @@ A selects **Uit archief halen** on the archived card. Both default views show th
 
 ## Choose the destination
 
+Use direct HTTPS SharePoint links without query parameters or fragments. SPMove accepts differences in letter case in site and library paths. Preserve spaces, including consecutive ones. The Worker uses the URL returned by Microsoft Graph and checks the selected site and drive IDs independently.
+
 1. Enter the two site links and choose **Bibliotheken ophalen**. Sign in to each tenant when prompted. Select the source library and an existing **Doelbibliotheek**. To create a document library, use the destination **site** link, choose **Nieuwe bibliotheek**, enter one name and choose **Bibliotheek aanmaken**. After verification the new library is selected at **Hoofdmap**. This action works even if no destination libraries were listed.
 2. For **1-op-1-kopie** the library root is fixed. For **Deelkopie** choose **Map kiezen** and explicitly select the root or a folder. Open a folder, use the path to return to an ancestor and choose **Deze map kiezen**. Use **Meer mappen laden** when available, including after pages that only contained files. **Annuleren** keeps the previous choice.
 3. To create a subfolder, open its parent and choose **Nieuwe map**. Check the displayed parent, enter a single name and choose **Map aanmaken**. SPMove selects the new folder after verification. Repeat one level at a time for a deeper path. A library reserved by another copy cannot be used for manual folder creation.

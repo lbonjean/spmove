@@ -195,7 +195,7 @@ def locate_document(graph, site_id, document_url):
     for drive in graph.collection(f"{GRAPH}/sites/{segment(site_id)}/drives?$select=id,webUrl"):
         root = urllib.parse.urlsplit(drive["webUrl"])
         prefix = urllib.parse.unquote(root.path).rstrip("/") + "/"
-        if root.netloc.lower() == doc.netloc.lower() and path.startswith(prefix):
+        if root.netloc.lower() == doc.netloc.lower() and path[:len(prefix)].lower() == prefix.lower():
             matches.append((drive["id"], path[len(prefix):]))
     if len(matches) != 1:
         raise ValueError("Document URL does not identify a configured source library")

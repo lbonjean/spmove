@@ -283,6 +283,22 @@ class SiteAccessTests(unittest.TestCase):
         with self.assertRaises(AccessError):
             site.resolve(self.selection["source"],self.policy["source"])
 
+    def test_site_path_casing_keeps_graph_url_and_rejects_another_site(self):
+        for side, host in (("source", "src"), ("destination", "dst")):
+            site = self.site()
+            site.side = side
+            origin = f"https://{host}.sharepoint.com"
+            request = origin + "/sites/itce/"
+            actual = origin + "/sites/ITCE"
+            site.request.return_value = {"id": host + ".sharepoint.com,site,web", "webUrl": actual}
+            self.assertEqual(site.resolve(request, self.policy[side])["webUrl"], actual)
+            site.request.assert_called_once_with("resolve-site",
+                "https://graph.microsoft.com/v1.0/sites/" + host + ".sharepoint.com:/sites/itce")
+            for other in ("/sites/ITCE2", "/teams/ITCE", "/sites/ITCE/archive", "/sites/IT%20CE"):
+                with self.subTest(side=side, other=other), self.assertRaises(AccessError) as error:
+                    site.resolve(origin + other, self.policy[side])
+                self.assertEqual(error.exception.code, "SiteMismatch")
+
     def test_library_link_resolves_to_containing_site_only_on_not_found(self):
         site = self.site()
         site.request.side_effect = [AccessError("source","resolve-site","HTTP404"),

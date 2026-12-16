@@ -4,7 +4,7 @@ from uuid import UUID
 
 from destination_location import reserved, resolve, validate, validate_name
 from selection_browse import folder_page, identity, item_kind
-from site_access import AccessError, site_url
+from site_access import AccessError, sharepoint_url_key
 from source_inventory import GRAPH, segment
 
 
@@ -60,7 +60,7 @@ def _create(destination, operation, url, body):
 
 
 def library(destination, site: dict, existing: list, data: dict) -> dict:
-    if site_url(data["destination"]) != site_url(site["webUrl"]):
+    if sharepoint_url_key(data["destination"]) != sharepoint_url_key(site["webUrl"]):
         raise ValueError("Gebruik de link van de doelsite om een bibliotheek aan te maken.")
     name = data["name"]
     if any(d["name"].casefold() == name.casefold() for d in existing):
@@ -75,8 +75,8 @@ def library(destination, site: dict, existing: list, data: dict) -> dict:
         if result.get("displayName") != name:
             raise Unconfirmed
         drive = destination.request("created-library", url + "/" + key + "/drive?$select=id,name,webUrl,driveType")
-        host, path = site_url(site["webUrl"])
-        actual, child = site_url(drive["webUrl"])
+        host, path = sharepoint_url_key(site["webUrl"])
+        actual, child = sharepoint_url_key(drive["webUrl"])
         if (drive["driveType"] != "documentLibrary" or drive["name"] != name or actual != host
                 or not child.startswith(path + "/") or any(d["id"] == drive["id"] for d in existing)):
             raise Unconfirmed

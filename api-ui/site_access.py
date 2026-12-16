@@ -34,6 +34,12 @@ def site_url(value):
     return parsed.hostname, "/" + "/".join(parts) if parts != [""] else ""
 
 
+def sharepoint_url_key(value: str) -> tuple[str, str]:
+    """Compare decoded site and library paths only. Keep the Graph URL and IDs intact."""
+    host, path = site_url(value)
+    return host, path.lower()
+
+
 def tenant_url(value, configured):
     host, path = site_url(value)
     if host != site_url(configured)[0]:
@@ -296,7 +302,7 @@ class DelegatedSite:
                     raise
                 path = path.rsplit("/", 1)[0]
         actual = tenant_url(site["webUrl"], configured).rstrip("/")
-        if actual != ("https://" + host + "/".join(segment(p) for p in path.split("/"))).rstrip("/"):
+        if sharepoint_url_key(actual) != (host, path.lower()):
             raise AccessError(self.side, "resolve-site", "SiteMismatch")
         if site["id"].split(",")[0].lower() != host:
             raise AccessError(self.side, "resolve-site", "TenantMismatch")
