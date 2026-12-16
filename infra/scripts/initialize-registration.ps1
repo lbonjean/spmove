@@ -80,7 +80,7 @@ function Get-RegistrationObject {
 function Initialize-Registration {
     [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSUseShouldProcessForStateChangingFunctions', '', Justification='Internal step of explicitly selected Entra PreDeploy initialization.')]
     [CmdletBinding()]
-    param($Record, $Binding)
+    param($Record, $Binding, [switch]$GraphReadOnly)
 
     $graph = 'https://graph.microsoft.com/v1.0'
     $clientId = $Binding.ClientId
@@ -90,6 +90,7 @@ function Initialize-Registration {
     $app = Get-RegistrationObject -Uri ($uri + $select)
     if (!$app) {
         if ($ClientId) { throw 'The selected application was not found. Check the client ID and tenant.' }
+        if ($GraphReadOnly) { throw 'Application missing. Register a single-tenant app in Entra and rerun with -ClientId and -GraphReadOnly.' }
         $body = @{displayName=$Binding.DisplayName; signInAudience='AzureADMyOrg'}
         $null = Invoke-MgGraphRequest -Method PATCH -Uri $uri -Headers @{Prefer='create-if-missing'} -ContentType 'application/json' -Body ($body | ConvertTo-Json)
         $app = Get-RegistrationObject -Uri ($uri + $select)
@@ -106,6 +107,7 @@ function Initialize-Registration {
     $expected = $Record[$Binding.PrincipalField]
     if (!$sp) {
         if ($expected) { throw 'The recorded service principal is missing. Review the existing installation.' }
+        if ($GraphReadOnly) { throw 'The service principal is missing. Verify the enterprise application in Entra before retrying.' }
         $created = Invoke-MgGraphRequest -Method POST -Uri "$graph/servicePrincipals" -ContentType 'application/json' -Body (@{appId=$app.appId} | ConvertTo-Json)
         if (!(Test-RegistrationId -Value $created.id) -or $created.appId -ne $app.appId) { throw 'Unexpected service principal creation response.' }
         $expected = $created.id

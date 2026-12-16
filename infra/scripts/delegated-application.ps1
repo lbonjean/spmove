@@ -5,6 +5,7 @@ function Get-DestinationAppRolePlan {
     if ($null -eq $Application.appRoles) { throw 'Missing app role declarations. Review the destination registration.' }
     $roles = @($Application.appRoles)
     $ids = @{}
+    $missing = @()
     # Keep any existing compatible IDs, including roles that already have assignments.
     $defaults = [ordered]@{
         Operator='1ae63d45-b4fa-5450-b709-799fae6adfac'
@@ -26,6 +27,7 @@ function Get-DestinationAppRolePlan {
             $ids[$value] = $role.id
         } else {
             if (!$AddMissing) { throw "Missing destination app role $value. Run destination PreDeploy." }
+            $missing += $value
             $ids[$value] = $defaults[$value]
             $description = if ($value -eq 'Operator') { 'Submit and manage personal migration jobs.' }
                            else { 'Manage personal jobs and supervise, stop and archive jobs for this installation.' }
@@ -38,7 +40,7 @@ function Get-DestinationAppRolePlan {
         @{id=$role.id;value=$role.value;displayName=$role.displayName;description=$role.description
           isEnabled=$role.isEnabled;allowedMemberTypes=@($role.allowedMemberTypes)}
     }
-    return @{Ids=$ids;Roles=@($writable);Changed=($roles.Count -ne @($Application.appRoles).Count)}
+    return @{Ids=$ids;Roles=@($writable);Changed=($missing.Count -gt 0);Missing=$missing}
 }
 
 function Get-MissingDestinationTrust {
@@ -81,12 +83,14 @@ function Set-DelegatedApplication {
         [Parameter(Mandatory)][string]$InstancePath,
         [Parameter(Mandatory)][System.Collections.IDictionary]$Handoff,
         [string]$PreviousJson,
+        [switch]$GraphReadOnly,
         [switch]$CreateClientSecret
     )
     $ErrorActionPreference = 'Stop'
     $graph = 'https://graph.microsoft.com/v1.0'
     $handoffPath = Join-Path $InstancePath 'predeploy.json'
     $source = $Side -eq 'Source'
+    if ($GraphReadOnly -and $CreateClientSecret) { throw '-GraphReadOnly cannot issue a client secret.' }
     if ($CreateClientSecret -and (!$source -or $Phase -ne 'PreDeploy')) {
         throw '-CreateClientSecret requires -Phase PreDeploy and -Side Source.'
     }
@@ -121,6 +125,8 @@ function Set-DelegatedApplication {
     if ($source) { $wanted += @{resource='00000003-0000-0000-c000-000000000000'; type='Role'; name='Sites.Selected'} }
     $required = @($app.requiredResourceAccess | Where-Object { $_ })
     $changed = $false
+    # Describe the same differences that drive the update, without returning a Graph payload.
+    $instructions = @()
     foreach ($need in $wanted) {
         $resourceUri = "$graph/servicePrincipals(appId='$($need.resource)')"
         $resource = Invoke-MgGraphRequest -Method GET -Uri ($resourceUri + '?$select=oauth2PermissionScopes,appRoles')
@@ -135,7 +141,10 @@ function Set-DelegatedApplication {
         }
         if (!($row.resourceAccess | Where-Object { $_.id -eq $need.id -and $_.type -eq $need.type })) {
             if ($Phase -eq 'PostDeploy') { throw "Missing $($need.name). Run PreDeploy for this side first." }
-            $row.resourceAccess = @($row.resourceAccess) + @{id=$need.id; type=$need.type}
+            $apiName = if ($need.resource -eq '00000003-0000-0000-c000-000000000000') { 'Microsoft Graph' } else { 'SharePoint' }
+            $kind = if ($need.type -eq 'Scope') { 'Delegated' } else { 'Application' }
+            $instructions += "API permissions > $apiName > $kind > $($need.name)"
+            if (!$GraphReadOnly) { $row.resourceAccess = @($row.resourceAccess) + @{id=$need.id; type=$need.type} }
             $changed = $true
         }
     }
@@ -146,6 +155,9 @@ function Set-DelegatedApplication {
         $body = @{}
         if ($changed) { $body.requiredResourceAccess = $required }
         if (!$source -and $rolePlan.Changed) {
+            foreach ($value in $rolePlan.Missing) {
+                $instructions += "App roles > Users/Groups > Value = $value (enabled)"
+            }
             $body.appRoles = $rolePlan.Roles
             $changed = $true
         }
@@ -182,7 +194,11 @@ function Set-DelegatedApplication {
         }
         $redirects = @($app.web.redirectUris | Where-Object { $_ })
         foreach ($uri in $callbacks) {
-            if ($uri -cnotin $redirects) { $redirects += $uri; $changed = $true }
+            if ($uri -cnotin $redirects) {
+                $instructions += "Authentication > Web > Redirect URI = $uri"
+                $redirects += $uri
+                $changed = $true
+            }
         }
         $body = @{web=@{redirectUris=$redirects}}
         if (!$source) {
@@ -193,6 +209,7 @@ function Set-DelegatedApplication {
             }
             $previousAccessTokens = $implicit.enableAccessTokenIssuance
             if (!$implicit.enableIdTokenIssuance) {
+                $instructions += 'Authentication > Web > Enable ID tokens and preserve the access token setting'
                 $body.web.implicitGrantSettings = @{
                     enableIdTokenIssuance=$true
                     enableAccessTokenIssuance=$previousAccessTokens
@@ -201,8 +218,21 @@ function Set-DelegatedApplication {
             }
         }
     }
+    if ($GraphReadOnly -and ($changed -or $missingTrusts.Count)) {
+        foreach ($trust in $missingTrusts) {
+            $instructions += "Federated credentials > Name = $($trust.name), Issuer = $($trust.issuer), Subject = $($trust.subject), Audience = $($trust.audiences[0])"
+        }
+        throw ("Missing settings in Entra for $Side app $clientId. Complete these in the portal and rerun the same command.`n - " + ($instructions -join "`n - "))
+    }
     if ($changed) {
-        $null = Invoke-MgGraphRequest -Method PATCH -Uri $appUri -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 20)
+        try {
+            $null = Invoke-MgGraphRequest -Method PATCH -Uri $appUri -ContentType 'application/json' -Body ($body | ConvertTo-Json -Depth 20)
+        } catch {
+            if ([int]$_.Exception.Response.StatusCode -eq 403) {
+                throw ("Graph denied the $Side application update (HTTP 403). Configure these settings in Entra and rerun with -GraphReadOnly.`n - " + ($instructions -join "`n - "))
+            }
+            throw
+        }
     }
     foreach ($trust in $missingTrusts) {
         $null = Invoke-MgGraphRequest -Method POST -Uri $trustUri -ContentType 'application/json' -Body ($trust | ConvertTo-Json)

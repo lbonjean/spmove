@@ -154,6 +154,39 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
         Should -Invoke Invoke-MgGraphRequest -Times 0 -Exactly
     }
 
+    It 'lists the manual PostDeploy settings and verifies portal changes without graph writes' {
+        $null = & $entry @run
+        $run.Phase = 'PostDeploy'
+        $failure = { & $entry @run -GraphReadOnly } | Should -Throw '*Missing settings*' -PassThru
+        $message = $failure.Exception.Message
+        $callback = "https://fixture.azurestaticapps.net/auth/$Side/callback"
+        $message.Contains($callback) | Should -BeTrue
+        $message | Should -Not -Match 'existing.example.test|password|secretText'
+        $fixture.App.web.redirectUris += $callback
+        if ($Side -eq 'destination') {
+            $website = 'https://fixture.azurestaticapps.net/.auth/login/aad/callback'
+            $message.Contains($website) | Should -BeTrue
+            $message | Should -Match 'Enable ID tokens'
+            $fixture.App.web.redirectUris += $website
+            $fixture.App.web.implicitGrantSettings.enableIdTokenIssuance = $true
+            # Missing trusts alone must also block all writes.
+            { & $entry @run -GraphReadOnly } | Should -Throw '*Federated credentials*'
+            foreach ($workload in 'swa','worker') {
+                $subject = $fixture.Deployment[$workload + 'PrincipalId']
+                $message.Contains($subject) | Should -BeTrue
+                $fixture.Trusts += @{name="spmove-test-$workload"; issuer="https://login.microsoftonline.com/$ExpectedTenant/v2.0"
+                    subject=$subject; audiences=@('api://AzureADTokenExchange')}
+            }
+        } else {
+            $message | Should -Not -Match 'Federated credentials|Enable ID tokens|/.auth/login'
+        }
+        $result = & $entry @run -GraphReadOnly
+        $result.ConfigurationVerified | Should -BeTrue
+        $result.ApplicationUpdated | Should -BeFalse
+        # Only the preceding writable PreDeploy PATCH was allowed.
+        Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -ne 'GET' } -Times 1 -Exactly
+    }
+
     It 'persists registration IDs during PreDeploy and adds the deployed callback during PostDeploy' {
         $first = & $entry @run
         $first.WebCallback | Should -BeNullOrEmpty

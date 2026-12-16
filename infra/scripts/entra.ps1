@@ -10,10 +10,12 @@ param(
     [switch]$Initialize,
     [string]$SourceSiteId,
     [guid]$ClientId,
+    [switch]$GraphReadOnly,
     [switch]$CreateClientSecret
 )
 
 $ErrorActionPreference = 'Stop'
+if ($GraphReadOnly -and $CreateClientSecret) { throw '-GraphReadOnly cannot issue a client secret.' }
 if ($CreateClientSecret -and ($Phase -ne 'PreDeploy' -or $Side -ne 'Source')) {
     throw '-CreateClientSecret requires -Phase PreDeploy and -Side Source.'
 }
@@ -81,10 +83,11 @@ if (!$context -or $operatorTenant -ne $expectedTenant.ToString()) {
     throw "An existing Graph session in the $Side tenant $expectedTenant is required."
 }
 if ($Initialize) {
-    Initialize-Registration -Record $record -Binding $binding
+    Initialize-Registration -Record $record -Binding $binding -GraphReadOnly:$GraphReadOnly
 }
 . (Join-Path $PSScriptRoot 'delegated-application.ps1')
-$result = Set-DelegatedApplication -Phase $Phase -Side $Side -InstancePath $instancePath -Handoff $record -PreviousJson $previousJson -CreateClientSecret:$CreateClientSecret
+$result = Set-DelegatedApplication -Phase $Phase -Side $Side -InstancePath $instancePath -Handoff $record `
+    -PreviousJson $previousJson -GraphReadOnly:$GraphReadOnly -CreateClientSecret:$CreateClientSecret
 if ($Initialize) {
     New-InstanceParameterFile -InstancePath $instancePath -Instance $Instance
 }

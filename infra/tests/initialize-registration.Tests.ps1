@@ -73,6 +73,7 @@ Describe 'First installation and interrupted trial recovery' {
                 if (!$app -or $app.appId -ne $Matches[1]) { Invoke-FailedTestRequest -Status 404 }
                 if ($Method -eq 'GET') { return $app }
                 if ($Method -eq 'PATCH') {
+                    if ($fixture.DenyAppUpdate) { Invoke-FailedTestRequest -Status 403 }
                     $patch = $Body | ConvertFrom-Json -AsHashtable
                     if ($patch.Keys | Where-Object { $_ -notin 'requiredResourceAccess','appRoles' }) { throw 'Unexpected app update' }
                     if ($patch.requiredResourceAccess -and !$fixture.IgnorePermissions) { $app.requiredResourceAccess = $patch.requiredResourceAccess }
@@ -131,6 +132,65 @@ Describe 'First installation and interrupted trial recovery' {
         $fixture.Tenant = $source
         (& $entry @start).ApplicationUpdated | Should -BeFalse
         $fixture.Writes.Count | Should -Be 6
+        (Get-FileHash $record).Hash | Should -BeExactly $before
+    }
+
+    It 'diagnoses only missing portal settings and binds the same client after manual setup without Graph writes' {
+        $null = & $entry @start
+        $before = (Get-FileHash $record).Hash
+        $fixture.Tenant = $destination
+        $fixture.Writes = @()
+        $portal = Get-TestRegistration -Key ''
+        $portal.uniqueName = $null
+        $portal.appRoles = @(@{id=[guid]::NewGuid().ToString();value='Operator';allowedMemberTypes=@('User');isEnabled=$true})
+        $scopes = $fixture.Resource.oauth2PermissionScopes
+        $portal.requiredResourceAccess = @(
+            @{resourceAppId='00000003-0000-0000-c000-000000000000';resourceAccess=@(@{id=$scopes[0].id;type='Scope'})}
+        )
+        $fixture.Apps[$destination] = $portal
+        $fixture.Principals[$destination] = Get-TestPrincipal -Application $portal -Tenant $destination
+        $check = @{Phase='PreDeploy';Side='Destination';Initialize=$true;Instance=$instance;ClientId=$portal.appId;GraphReadOnly=$true}
+        $failure = { & $entry @check } | Should -Throw '*Missing settings*' -PassThru
+        $message = $failure.Exception.Message
+        $message | Should -Match 'Microsoft Graph > Delegated > Sites.FullControl.All'
+        $message | Should -Match 'SharePoint > Delegated > AllSites.FullControl'
+        $message | Should -Match 'Users/Groups > Value = Administrator'
+        $message | Should -Not -Match 'Operator|User.Read|Sites.Selected'
+        (Get-FileHash $record).Hash | Should -BeExactly $before
+
+        $portal.appRoles += @{id=[guid]::NewGuid().ToString();value='Administrator';allowedMemberTypes=@('User');isEnabled=$true}
+        $portal.requiredResourceAccess[0].resourceAccess += @{id=$scopes[1].id;type='Scope'}
+        $portal.requiredResourceAccess += @{resourceAppId='00000003-0000-0ff1-ce00-000000000000';resourceAccess=@(@{id=$scopes[2].id;type='Scope'})}
+        $result = & $entry @check
+        $result.ConfigurationVerified | Should -BeTrue
+        $result.ApplicationUpdated | Should -BeFalse
+        $result.UserRoleIds.Administrator | Should -Be $portal.appRoles[1].id
+        $fixture.Writes.Count | Should -Be 0
+        (Get-Content -Raw -LiteralPath $record | ConvertFrom-Json).destinationDelegatedClientId | Should -BeExactly $portal.appId
+    }
+
+    It 'never creates an app, a principal or a secret during a read-only Graph check' {
+        { & $entry @start -GraphReadOnly -CreateClientSecret } | Should -Throw '*cannot issue*'
+        { & $entry @start -GraphReadOnly } | Should -Throw '*Application missing*'
+        $fixture.Apps[$source] = Get-TestRegistration -Key $trialKey
+        { & $entry @start -GraphReadOnly } | Should -Throw '*service principal is missing*'
+        $fixture.Writes.Count | Should -Be 0
+        Test-Path -LiteralPath $record | Should -BeFalse
+        Test-Path -LiteralPath "$folder/main.bicepparam" | Should -BeFalse
+    }
+
+    It 'identifies the intended settings when Graph denies the application PATCH' {
+        $null = & $entry @start
+        $before = (Get-FileHash $record).Hash
+        $fixture.Tenant = $destination
+        $fixture.Writes = @()
+        $fixture.DenyAppUpdate = $true
+        $app = Get-TestRegistration -Key ''
+        $fixture.Apps[$destination] = $app
+        $fixture.Principals[$destination] = Get-TestPrincipal -Application $app -Tenant $destination
+        { & $entry -Phase PreDeploy -Side Destination -Initialize -Instance $instance -ClientId $app.appId } |
+            Should -Throw '*HTTP 403*GraphReadOnly*Sites.FullControl.All*User.Read*AllSites.FullControl*Operator*Administrator*'
+        $fixture.Writes.Count | Should -Be 1
         (Get-FileHash $record).Hash | Should -BeExactly $before
     }
 

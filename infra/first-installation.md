@@ -2,7 +2,7 @@
 
 Use this guide for a new instance or an interrupted trial. For a deployed installation use the [upgrade procedure](README.md#upgrade-an-existing-browser-installation). Run PowerShell 7 from the repository root. Exchange reviewed, non-secret files under `infra/instances/<instance>/` through version control. Never commit credentials, session material or raw Graph responses.
 
-Each Entra administrator uses an existing Microsoft.Graph.Authentication session in their own tenant. A token supplied by the approved sign-in command works in the same PowerShell process. If the context lacks a tenant ID, Graph must return the expected organization ID. Microsoft lists delegated `Application.ReadWrite.All` for [application upsert](https://learn.microsoft.com/en-us/graph/api/application-upsert?view=graph-rest-1.0) and [service principal creation](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-post-serviceprincipals?view=graph-rest-1.0). The account must also be authorized to manage these objects. The script never signs in, activates roles, grants consent or assigns access.
+Each Entra administrator uses an existing Microsoft.Graph.Authentication session in their own tenant. A token supplied by the approved sign-in command works in the same PowerShell process. If the context lacks a tenant ID, Graph must return the expected organization ID. Microsoft lists delegated `Application.ReadWrite.All` for [application upsert](https://learn.microsoft.com/en-us/graph/api/application-upsert?view=graph-rest-1.0) and [service principal creation](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-post-serviceprincipals?view=graph-rest-1.0). The account must also be authorized to manage these objects. For a portal-managed registration, use [read-only Graph verification](#portal-managed-destination) with existing read access. The script never signs in, activates roles, grants consent or assigns access.
 
 ## 1. Source administrator prepares the reader
 
@@ -32,6 +32,22 @@ $instance = Read-Host 'Instance name from the source handoff'
 ```
 
 Return the verified summary and updated `predeploy.json` to the deployment owner. Check the distinct destination client, application object and principal IDs, the three delegated permissions and both user roles `Operator` and `Administrator`. The two administrators handle their respective consent decisions separately. The destination administrator assigns approved users through Entra. No destination password is required.
+
+### Portal-managed destination
+
+If you created the single-tenant app in Entra, use this **alternative to step 2**. The registration owner can configure the app in the portal. The PowerShell session needs access to [read the app](https://learn.microsoft.com/en-us/graph/api/application-get?view=graph-rest-1.0) and [read service principals](https://learn.microsoft.com/en-us/graph/api/serviceprincipal-get?view=graph-rest-1.0). The delegated permission listed for both reads is `Application.Read.All`.
+
+- Under **API permissions**, declare Microsoft Graph `User.Read` and `Sites.FullControl.All` and SharePoint `AllSites.FullControl`. All three are delegated.
+- Under **App roles**, create two enabled roles for **Users/Groups**. Use the exact values `Operator` and `Administrator`. Existing compatible role IDs are preserved. User assignments and admin consent are separate.
+
+```powershell
+$instance = Read-Host 'Instance name from the source handoff'
+$clientId = Read-Host 'Destination application (client) ID'
+./infra/scripts/entra.ps1 -Phase PreDeploy -Side Destination -Initialize -GraphReadOnly `
+    -Instance $instance -ClientId $clientId | Format-List
+```
+
+`-GraphReadOnly` permits only Graph GET requests. It cannot issue a secret. If settings are missing, complete the listed entries in the portal and repeat the same command. A successful PreDeploy saves the verified IDs locally and creates a missing parameter file. Expect `ConfigurationVerified = True` and `ApplicationUpdated = False`. Keep using `-GraphReadOnly` for the corresponding PostDeploy in step 4 to list and verify the callbacks, Web ID-token setting and federated credentials.
 
 ## 3. Azure owner deploys to the destination
 
