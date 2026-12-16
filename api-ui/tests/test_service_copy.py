@@ -3,15 +3,17 @@ from unittest import TestCase
 from unittest.mock import Mock, patch
 
 import file_log
+import import_receipt
 import job_control
 import job_summary
 import library_sync
+import pipeline_steps
 import replacement
 import test_destination_location as locations
 import test_import_receipt as receipts
-from document_import import ImportFailure
+from document_import import DocumentImport, ImportFailure
 from library_job import LibraryJob
-from library_package import Package
+from library_package import Package, initialize
 from selection_fixtures import OperatorFixture
 from test_library_copy import settings
 from test_selection_rules import choice, fixture_items
@@ -139,13 +141,97 @@ class ServiceCopy(TestCase):
         self.poll(dict(Event="JobWarning"), dict(self.end, TotalRetryCount=1))
         self.assertTrue(self.packet["serviceConfirmed"])
 
+    def test_separate_document_count_for_history_without_weakening_partial_checks(self):
+        end = dict(self.end, FilesCreated="36", FilesCreatedIrrespectiveOfVersions="8", TotalWarnings="1")
+        self.assertTrue(import_receipt.confirmed(self.packet, end, {}, 8))
+        for changes in (dict(FilesCreatedIrrespectiveOfVersions="7"), dict(FilesCreated="7"),
+                        dict(FilesCreatedIrrespectiveOfVersions=True), dict(FilesCreatedIrrespectiveOfVersions=None),
+                        dict(FilesCreatedIrrespectiveOfVersions="broken"), dict(FilesCreated="-1"),
+                        dict(TotalErrors="1")):
+            with self.subTest(changes=changes):
+                self.assertFalse(import_receipt.confirmed(self.packet, dict(end, **changes), {}, 8))
+        self.assertFalse(import_receipt.confirmed(self.packet, dict(self.end, FilesCreated=36), {}, 8))
+        self.assertFalse(import_receipt.confirmed(dict(self.packet, copyflow=None), end, {}, 8))
+        self.assertFalse(import_receipt.confirmed(dict(self.packet, sync="current", versionmode="current"), end, {}, 8))
+
+    def test_history_status_and_placement_count_documents_once_across_queue_deliveries(self):
+        self.job.state["copyflow"] = "folders"
+        rows = [dict(id=str(n), path=f"book/{n}.txt", etag="source-tag",
+                     versions=[dict(bytes=3) for _ in range(count)])
+                for n, count in enumerate([1, 1, 1, 1, 1, 7, 9, 15])]
+        progress = dict(inline=True, outcomes={}, folders=self.progress["folders"],
+                        batch=dict(documents=rows), warnings={}, sync=dict(mode="history", timing={}))
+        initialize(self.job, progress, rows)
+        work = progress["package"]
+        work["import"] = dict(progress["outcomes"]["0"]["import"], job=work["child"],
+                              phase="submitted", importid=self.end["JobId"])
+        data = dict(key=work["child"], local=progress, step="status")
+        self.job.guard = Mock(pressure=None)
+        self.job.source = Mock()
+        end = dict(self.end, FilesCreated="36", FilesCreatedIrrespectiveOfVersions="8", TotalWarnings="1",
+                   Message="private", Url="private")
+        warning = dict(JobId=end["JobId"], Event="JobWarning", Message="private")
+        with patch.object(Package, "request", side_effect=[dict(Logs=[warning], NextToken=123),
+                                                           dict(Logs=[end], NextToken=234)]) as poll:
+            self.assertEqual(pipeline_steps.advance(self.job, data, Mock()), ("status", 60))
+            self.assertEqual(pipeline_steps.advance(self.job, data, Mock())[0], "readback")
+            self.assertEqual(poll.call_count, 2)
+            self.assertIn("nextToken=123", poll.call_args.args[1])
+        self.assertTrue(work["import"]["serviceConfirmed"])
+        self.assertEqual(data["serviceReport"]["endCounts"], dict(FilesCreated=36,
+                         FilesCreatedIrrespectiveOfVersions=8, TotalErrors=0, TotalWarnings=1))
+        self.assertNotIn("private", str(data["serviceReport"]))
+        self.assertFalse(any(o.get("outcome") for o in progress["outcomes"].values()))
+        data["step"] = "verify"
+        moves = []
+
+        def intent(member, key):
+            self.assertEqual(key, "intent.json")
+            return dict(self.intent, name=member.state["file"], target=dict(fileId=member.job))
+
+        def transfer(worker, operation, url, body=None, **options):
+            if operation == "read-staged-file":
+                name = url.partition(":/")[-1].split("?")[0].split("/")[-1]
+                identity = progress["outcomes"][name.split(".")[0]]["child"]
+                return dict(self.staged, id=identity, name=name, size=3, sharepointIds=dict(listItemUniqueId=identity))
+            self.assertEqual(operation, "publish-new-file")
+            self.assertEqual(options, dict(method="PATCH", etag="before"))
+            self.assertIn("conflictBehavior=fail", url)
+            moves.append(body["name"])
+            return dict(id=url.split("?")[0].split("/")[-1], name=body["name"], size=3,
+                        parentReference=dict(id="final", driveId="drive"))
+
+        with patch.object(DocumentImport, "saved", intent), patch.object(LibraryJob, "request", transfer), \
+                patch("job_worker.cleanup"), patch("staging_allocation.release_empty", return_value=None):
+            for _ in range(2):
+                self.assertEqual(pipeline_steps.advance(self.job, data, Mock()), ("done", 0))
+        self.assertCountEqual(moves, [r["path"].split("/")[-1] for r in rows])
+        self.assertEqual(sum(r["written"] for r in progress["outcomes"].values()), 108)
+
     def test_unattributed_partial_package_is_never_counted_as_a_whole(self):
         other = dict(self.state, sourceitem="other")
         self.progress["package"]["ids"].append("other")
         self.progress["outcomes"]["other"] = {"import":other}
-        self.poll(dict(self.end, FilesCreated=1, TotalErrors=1))
-        self.assertEqual(self.packet["phase"], "indeterminate")
-        self.assertFalse(any(o.get("outcome") for o in self.progress["outcomes"].values()))
+        for changes in (dict(FilesCreated=1), dict(FilesCreated=0, FilesCreatedIrrespectiveOfVersions=1),
+                        dict(FilesCreated=0, FilesCreatedIrrespectiveOfVersions="missing")):
+            with self.subTest(changes=changes), patch.dict(self.packet):
+                self.poll(dict(self.end, TotalErrors=1, **changes))
+                self.assertEqual(self.packet["phase"], "indeterminate")
+                self.assertFalse(any(o.get("outcome") for o in self.progress["outcomes"].values()))
+        self.poll(dict(self.end, TotalErrors=1, FilesCreated=0, FilesCreatedIrrespectiveOfVersions=0))
+        self.assertEqual(self.packet["phase"], "failed")
+
+    def test_end_counts_only_retain_bounded_numbers(self):
+        counts = import_receipt.end_counts(dict(self.end, FilesCreated="private-value",
+                    FilesCreatedIrrespectiveOfVersions=2**32, TotalWarnings=False, Message="private",
+                    Url="private", CorrelationId="private"))
+        self.assertEqual(counts, dict(FilesCreated=None, FilesCreatedIrrespectiveOfVersions=None,
+                                      TotalWarnings=None, TotalErrors=0))
+
+    def test_failed_file_never_records_arbitrary_receipt_text(self):
+        self.poll(dict(self.end, TotalErrors=1, FilesCreated="private-value"))
+        self.assertEqual(self.packet["phase"], "failed")
+        self.assertNotIn("private-value", str(self.packet))
 
     def test_only_confirmed_imports_can_proceed(self):
         self.poll(dict(Event="JobQueued", JobId=self.end["JobId"]))

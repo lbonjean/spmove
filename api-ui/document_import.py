@@ -602,12 +602,20 @@ class DocumentImport:
         if self.state.get("copyflow"):
             # A package total does not identify which members failed.
             members = len(vars(self).get("members", [self]))
-            errors = str(end.get("TotalErrors"))
-            if (len(ends) != 1 or not errors.isascii() or not errors.isdecimal() or len(errors) > 10
-                    or (members > 1 and (failed or errors != "0") and str(end.get("FilesCreated")) != "0")):
+            counts = import_receipt.end_counts(end)
+            if len(ends) == 1 and end.get("JobId") and "service_report" in vars(self):
+                self.service_report["endCounts"] = counts
+            has_errors = failed or counts.get("TotalErrors") != 0
+            if (len(ends) != 1 or not end.get("JobId") or counts.get("TotalErrors") is None
+                    or (members > 1 and has_errors and not import_receipt.none_created(counts))):
                 save("indeterminate", error="ImportConfirmationRequired")
                 return
-        if failed or any(int(e.get("TotalErrors", 0)) for e in ends):
+            if has_errors:
+                created = counts.get("FilesCreated")
+                save("failed", operation="migration-service", error="ImportErrors",
+                     errors=str(counts["TotalErrors"]), files="" if created is None else str(created))
+                return
+        elif failed or any(int(e.get("TotalErrors", 0)) for e in ends):
             save("failed", operation="migration-service", error="ImportErrors",
                  errors=str(end.get("TotalErrors", "")), files=str(end.get("FilesCreated", "")))
             return

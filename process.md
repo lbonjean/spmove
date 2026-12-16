@@ -81,6 +81,8 @@ When enabled, **Mijn selectieprofielen** saves source folder choices for the sig
 
 A submitted import stays pending until SharePoint reports completion. SPMove counts each file and its submitted revision bytes once after successful import and placement at the intended path. A conditional move protects against concurrent writes. A genuine failure affects the corresponding operation. An ambiguous response or unattributed partial result requires review. Preserve staging and reservations until the outcome is known.
 
+For a versioned copy, SharePoint can count multiple revisions of the same file. When the [import receipt](https://learn.microsoft.com/en-us/sharepoint/dev/apis/migration-job-progress-api-reference) includes `FilesCreatedIrrespectiveOfVersions`, SPMove compares this count with the number of submitted documents. A higher `FilesCreated` total is acceptable only for versioned copies with a matching document count. The Worker retains the numeric totals in the private package checkpoint. It makes no additional status request for these counters.
+
 The service result provides no independent guarantee of byte, author or version fidelity. New copies skip destination content downloads, sampling, hashing and independent metadata comparisons. An observed size difference can produce one advisory in the [file log](#review-file-issues). A logging outage does not reverse a successful copy.
 
 ### Legacy profile checkpoint rehearsal

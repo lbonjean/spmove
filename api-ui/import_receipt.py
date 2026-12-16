@@ -1,6 +1,10 @@
 """Bound an advisory metadata difference to a successful SharePoint import."""
 from uuid import UUID
 
+from import_clock import bounded_counter
+
+DOCUMENT_COUNT = "FilesCreatedIrrespectiveOfVersions"
+
 
 # Only observed differences can be advisory. Missing reads, access errors,
 # malformed evidence and a change of identity always require a separate outcome.
@@ -14,6 +18,31 @@ def enabled(state):
             and not state.get("partial") and not state.get("replacement"))
 
 
+def end_counts(end: dict) -> dict:
+    """Keep only bounded counters from the existing poll. Omit messages and links."""
+    return {key: bounded_counter(end[key], 2**31 - 1)
+            for key in ("FilesCreated", DOCUMENT_COUNT, "TotalErrors", "TotalWarnings") if key in end}
+
+
+def none_created(counts):
+    """Only attribute a package error to all members if no file was created."""
+    return counts.get("FilesCreated") == 0 and counts.get(DOCUMENT_COUNT, 0) == 0
+
+
+def _counts_match(state, end, members):
+    # Older receipts may omit one or both counts. Keep their original rules.
+    if not state.get("copyflow") or DOCUMENT_COUNT not in end:
+        created = end.get("FilesCreated")
+        return "FilesCreated" not in end or (type(created) in (int, str) and str(created) == str(members))
+
+    # Versioned imports can report more creations than distinct files.
+    counts = end_counts(end)
+    if counts[DOCUMENT_COUNT] != members:
+        return False
+    created = counts.get("FilesCreated", members)
+    return created == members or (created is not None and created > members and state.get("versionmode") == "history")
+
+
 def confirmed(state, end, clock, members):
     """Require one matched JobEnd with zero errors. No implicit success from missing counters."""
     if (not enabled(state) or not state.get("importid") or not end.get("JobId")
@@ -23,10 +52,7 @@ def confirmed(state, end, clock, members):
     errors = end.get("TotalErrors")
     if type(errors) not in (int, str) or str(errors) != "0":
         return False
-    # Some service versions do not return FilesCreated. A reported partial
-    # result, however, cannot be used to waive any staged size check.
-    created = end.get("FilesCreated")
-    if "FilesCreated" in end and (type(created) not in (int, str) or str(created) != str(members)):
+    if not _counts_match(state, end, members):
         return False
     try:
         return UUID(str(end["JobId"])) == UUID(str(state["importid"]))

@@ -46,7 +46,7 @@ def notice(clock,job_id,issues,ended):
         counts[label]=min(9999,counts.get(label,0)+1)
 
 
-def _counter(value,maximum):
+def bounded_counter(value, maximum):
     if isinstance(value,str) and 0<len(value)<=10 and value.isascii() and value.isdigit():
         value=int(value)
     if type(value) is int and 0<=value<=maximum:
@@ -75,12 +75,12 @@ def observe(clock, job_id, events, *, report=None):
             report.update(stamp=point,received=time(),event=name)
             report.pop("created",None)
             if name=="JobProgress":
-                created=_counter(event.get("FilesCreated"),249)
+                created=bounded_counter(event.get("FilesCreated"),249)
                 if created is not None:
                     report["created"]=created
             for source,field,limit in (("TotalRetryCount","retries",10000),
                     ("WaitTimeOnSqlThrottlingMilliseconds","sqlWaitMs",31*86400000)):
-                value=_counter(event.get(source),limit)
+                value=bounded_counter(event.get(source),limit)
                 if value:
                     report[field]=max(report.get(field,0),value)
         if name not in ("JobQueued","JobStart","JobEnd"):
