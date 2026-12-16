@@ -67,6 +67,8 @@ async function run(){
     }
     if(action==='destination/folder'){
       if(data.target?.id!==parent.id || data.name!=='Proef')return respond({},400)
+      if(actions('destination/folder').length===1)
+        return respond({operation:'destination-reserved',message:'Doelbibliotheek gereserveerd. Kies Reservering vrijgeven.'},409)
       created=true
       return respond({target},201)
     }
@@ -122,8 +124,14 @@ async function run(){
   await click('Nieuwe map')
   await input('Naam nieuwe map').fill('Proef')
   await click('Map aanmaken')
+  await page.getByText(/Doelbibliotheek gereserveerd/).waitFor()
+  assert.equal(await input('Naam nieuwe map').inputValue(),'Proef')
+  assert.equal(await button('Map aanmaken').isEnabled(),true)
+  assert.equal(actions('destination/folder').length,1)
+  await click('Map aanmaken')
   await page.locator('.path strong').getByText(target.path,{exact:true}).waitFor()
-  assert.deepEqual(actions('destination/folder'),[{source,destination,destdrive:library.id,name:'Proef',target:parent}])
+  const folderRequest={source,destination,destdrive:library.id,name:'Proef',target:parent}
+  assert.deepEqual(actions('destination/folder'),[folderRequest,folderRequest])
   await click('Map kiezen')
   await click('Hoofdmap')
   await click('Meer mappen laden')

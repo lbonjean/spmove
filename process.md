@@ -57,6 +57,16 @@ For **Handmatige controle nodig**, use **Archiveren** to remove a settled job fr
 
 When one such package remains, **Importtellers bekijken** shows the available document, creation, error and warning counts. For older jobs without stored totals, pressing the button reads one status page from the destination. An expired or incomplete result may be unavailable. Opening or refreshing the overview makes no SharePoint request for these counters. An import receipt alone cannot confirm placement in the final folder. Reading it leaves the job unchanged.
 
+### Release a reserved library
+
+The reservation covers the entire destination library, including all its folders. Archiving leaves it in place. If you submitted a copy that ended before placement and no longer intend to use those staged files, follow these steps.
+
+1. Open **Mijn opdrachten**. Archive the review if it is still visible in the default list. Select **Gearchiveerde opdrachten tonen**.
+2. Check the destination library and job ID. Use **Importtellers bekijken** when available. Choose **Reservering vrijgeven** and confirm the permanent closure only for the intended review.
+3. Wait for **Reservering vrijgegeven** on the job. The original warning, files, counts and import evidence remain. Restoring visibility cannot resume the job or place staged files. Creating a folder or submitting a new copy requires a separate action.
+
+Only the submitter can release the reservation. An administrator viewing another person's job can see the recorded result. The action requires matching end events for all retained packages of a current whole-library or folder copy, intact assignments and no outstanding placement or recovery. Missing evidence, a lost submission response and active imports keep the destination protected. A reservation conflict on **Map aanmaken** leaves the entered name available for a manual retry after release.
+
 ## Choose the destination
 
 Use direct HTTPS SharePoint links without query parameters or fragments. SPMove accepts differences in letter case in site and library paths. Preserve spaces, including consecutive ones. The Worker uses the URL returned by Microsoft Graph and checks the selected site and drive IDs independently.

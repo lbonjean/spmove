@@ -30,6 +30,8 @@ export type JobRow = ProgressJob & {
   reported?:string
   canArchive:boolean
   canReadReceipt?:boolean
+  canRelease?:boolean
+  released?:boolean
   previewClosed?:boolean
   remaining?:string
 }
@@ -52,7 +54,7 @@ type Page<T> = {
 }
 export type ReadPage<T> = (endpoint:string)=>Promise<Page<T>>
 type StorageChoice = Pick<Storage,'getItem'|'setItem'>
-export type JobChange = 'stop' | 'archive' | 'pause' | 'resume'
+export type JobChange = 'stop' | 'archive' | 'pause' | 'resume' | 'release'
 type Decision = {job:string, key:string, revision:number, archived?:boolean}
 
 export const phaseLabels: Record<string,string> = {
@@ -71,6 +73,8 @@ export function phaseLabel(job:JobRow){
 
 export function reviewMessage(job:JobRow){
   if(!['review','indeterminate'].includes(job.phase))return ''
+  if(job.released)return 'Reservering vrijgegeven. Deze opdracht kan geen bestanden meer plaatsen. Het resultaat blijft ter controle beschikbaar.'
+  if(job.canRelease && job.archived)return 'Deze opdracht reserveert nog de hele doelbibliotheek. Geef de reservering vrij om de bibliotheek opnieuw te gebruiken. De opdracht blijft in het archief.'
   if(job.archived)return 'Deze opdracht blijft ter controle staan. Met Uit archief halen maak je ze weer zichtbaar in het standaardoverzicht.'
   if(!job.canArchive)return 'Het resultaat is onzeker. Archiveren is nog niet beschikbaar. Controleer de openstaande acties voordat je de bestemming opnieuw gebruikt.'
   return 'Met Archiveren verwijder je de opdracht voor iedereen uit het standaardoverzicht. Het resultaat blijft onzeker. Bestanden en eventuele reserveringen blijven behouden.'
@@ -80,6 +84,12 @@ export function stopLabel(job:JobRow){
   if(job.phase==='preview')return 'Preview sluiten'
   if(['inventory-requested','inventorying'].includes(job.phase))return 'Inventarisatie afbreken'
   return 'Stoppen'
+}
+
+export function releasePrompt(job:JobRow){
+  return ['Reservering van de hele doelbibliotheek definitief vrijgeven?',job.destname,
+    'Opdracht '+job.job,'Deze opdracht kan daarna geen bestanden meer plaatsen. Bestaande bestanden blijven behouden.',
+    'De opdracht blijft in het archief. Er start geen kopie.'].join('\n')
 }
 
 export function stopPrompt(job:JobRow){
@@ -260,6 +270,8 @@ export class Jobs<T extends JobRow> {
     if(this.pending || !this.viewer || !this.rows.includes(job))return
     if(action==='stop' && (!job.canStop || !confirm(stopPrompt(job))))return
     if(action==='archive' && !job.canArchive)return
+    if(action==='release' && (this.view!=='jobs'||job.submitter!==this.viewer.id||!job.archived||
+        job.phase!=='review'||job.released||!job.canRelease||!confirm(releasePrompt(job))))return
     if((action==='pause'||action==='resume') && (this.view!=='jobs'||job.submitter!==this.viewer.id||
         !(action==='pause'?job.canPause:job.canResume)))return
     const session=this.session
@@ -274,8 +286,12 @@ export class Jobs<T extends JobRow> {
       const result=await send(action,body)
       if(session!==this.session)return
       this.retry=null
+      if(action==='release')return 'Reservering voor ‘'+job.destname+'’ vrijgegeven. Er is geen kopie gestart.'
       if(action==='archive'){
         if(!body.archived)return 'De opdracht is weer zichtbaar in het standaardoverzicht.'
+        if(!this.archived && job.phase==='review' && !job.released && job.canReadReceipt &&
+           this.view==='jobs' && job.submitter===this.viewer?.id)
+          return 'Opdracht gearchiveerd. Vink ‘Gearchiveerde opdrachten tonen’ aan om te zien of je de reservering kunt vrijgeven.'
         return this.archived
           ? 'Opdracht gearchiveerd. Zet ‘Gearchiveerde opdrachten tonen’ uit om ze te verbergen.'
           : 'Opdracht gearchiveerd.'

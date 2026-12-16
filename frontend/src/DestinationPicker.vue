@@ -75,7 +75,9 @@ async function request(action:'library'|'folder'|'folders', fields:object, apply
   }catch(cause){
     if(controller!==pending)return
     const data=apiError(cause)
-    if(action!=='folders' && (!data || data.status>=500 || data.status===409))uncertain.value=true
+    // A held library blocks the request before SharePoint can receive a write.
+    const reserved=action==='folder' && data?.status===409 && data.operation==='destination-reserved'
+    if(action!=='folders' && !reserved && (!data || data.status>=500 || data.status===409))uncertain.value=true
     error.value=cause instanceof DestinationReplyError ? cause.message : data?.message || (action==='folders'?'De map kon niet worden geopend. Vernieuw de lijst.':
       'Aanmaak niet bevestigd. Controleer eerst of de '+label.value+' al bestaat.')
     if(data && [401,403].includes(data.status) && (data.signInSide || data.operation))

@@ -190,8 +190,41 @@ test('a late decision response after switching accounts cannot restore prior sta
   assert.deepEqual(jobs.rows,[])
 })
 
+test('release requires a confirmed archived review in the owner view and shares no reservation key',async()=>{
+  const review={...archive,phase:'review',archived:true,canRelease:true,revision:7}
+  assert.match(reviewMessage(review),/hele doelbibliotheek/)
+  assert.match(reviewMessage({...review,released:true}),/geen bestanden meer plaatsen/)
+  const jobs=new Jobs()
+  await jobs.refresh(async()=>page(user,[review]),op)
+  await jobs.decide(review,'release',assert.fail,prompt=>{
+    assert.match(prompt,/definitief/)
+    assert.match(prompt,/Doel/)
+    assert.match(prompt,/abc/)
+    return false
+  },assert.fail)
+  const result=await jobs.decide(review,'release',async(action,body)=>{
+    assert.deepEqual([action,body],['release',{job:'abc',key:'once',revision:7}])
+    return {phase:'review'}
+  },()=>true,()=>'once')
+  assert.match(result,/vrijgegeven/)
+  for(const delta of [{archived:false},{released:true},{phase:'preparing'},{canRelease:false}]){
+    const row={...review,...delta}
+    await jobs.refresh(async()=>page(user,[row]),op)
+    await jobs.decide(row,'release',assert.fail,assert.fail,assert.fail)
+  }
+  await jobs.refresh(async()=>page(admin),op)
+  jobs.switchView('all-jobs')
+  await jobs.refresh(async()=>page(admin,[review],all),op)
+  await jobs.decide(review,'release',assert.fail,assert.fail,assert.fail)
+})
+
 test('manual review explains the shared archive without promising settlement or release',async()=>{
   const review={...archive,phase:'review'}
+  const fresh=new Jobs()
+  const held={...review,canReadReceipt:true}
+  await fresh.refresh(async()=>page(user,[held]),op)
+  assert.match(await fresh.decide(held,'archive',async()=>({phase:'review'}),assert.fail,()=>'key'),
+    /Gearchiveerde opdrachten tonen.*reservering/)
   assert.match(reviewMessage(review),/Archiveren.*iedereen/)
   assert.match(reviewMessage(review),/reservering/)
   assert.match(reviewMessage({...review,archived:true}),/Uit archief halen/)

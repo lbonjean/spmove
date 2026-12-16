@@ -27,13 +27,16 @@ const format=(value:string)=>new Date(value).toLocaleString('nl-BE', {dateStyle:
   <p v-if="job.phase==='stopping'" role="status">De Worker stopt nieuw werk en volgt eerder ingediende imports verder op.</p>
   <p v-if="['review','indeterminate'].includes(job.phase)" class="review">{{reviewMessage(job)}}</p>
   <p v-if="job.remaining">{{job.remaining==='unknown'?'Aantal onverwerkte documenten onbekend.':'Nog niet verwerkt · '+job.remaining}}</p>
-  <div v-if="job.canStop || job.canArchive || job.canPause || job.canResume" class="actions">
+  <div v-if="job.canStop || job.canArchive || job.canPause || job.canResume || job.canRelease" class="actions">
     <Button v-if="job.canPause && !administrative" type="button" label="Pauzeren" outlined size="small"
       :disabled="busy" @click="emit('decide','pause')"/>
     <Button v-if="!administrative && job.canResume" type="button" label="Hervatten" size="small"
       :disabled="busy" @click="emit('decide','resume')"/>
     <Button v-if="job.canStop" type="button" :label="stopLabel(job)" severity="danger" outlined size="small"
       :disabled="busy" @click="emit('decide','stop')"/>
+    <Button v-if="!administrative && job.archived && job.canRelease && !job.released"
+      type="button" label="Reservering vrijgeven" size="small" outlined severity="warn"
+      :disabled="busy" @click="emit('decide','release')"/>
     <Button v-if="job.canArchive" type="button" :label="job.archived?'Uit archief halen':'Archiveren'" size="small"
       outlined severity="secondary" :disabled="busy" @click="emit('decide','archive')"/>
   </div>
