@@ -13,4 +13,4 @@
 ## 3. Delivery
 
 - [x] 3.1 Document the action and validate the changes, Worker and UI builds.
-- [ ] 3.2 Publish to the test installation and check the approved release without starting a copy or changing SharePoint content.
+- [x] 3.2 Publish to the test installation and check the approved release without starting a copy or changing SharePoint content.

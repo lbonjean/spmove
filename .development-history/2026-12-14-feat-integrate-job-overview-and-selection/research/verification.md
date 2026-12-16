@@ -74,6 +74,12 @@ The local two-viewer Playwright test reads the counters once, archives from the 
 
 The 16 December test release passed 1,126 Worker tests, 55 frontend tests, both browser scenarios and strict validation of all six active changes. The test Worker reported 15 functions and the published SWA assets matched the build. Both protected overview routes rejected unauthenticated reads. The existing session showed the archive action. One read through the Worker returned eight distinct files, 36 creations, zero errors and one warning. A local comparison with the saved package reproduced the former rejection and accepted those totals with the new rule. Both reviews remained visible, and the original reservation, job revision and placement counters stayed unchanged. No live archive, restore, retry or placement was performed.
 
+## Release of a reviewed destination
+
+The follow-up change `release-reviewed-destination` adds a separate owner decision after archive. The test Worker reported 15 functions. All 1,132 Python and 56 frontend tests passed. Two local Playwright scenarios checked the owner and administrator views, cancellation, confirmation, release visibility, restoration and an explicit folder retry with the entered name preserved. The published JavaScript and stylesheet matched the tested build, including the folder picker. Both anonymous overview requests were denied.
+
+The owner separately approved one test release. To preserve the active browser selection, the signed-in Azure user's object ID and tenant were matched to the original submitter and the tested job control operation ran locally against the test installation. The permanent decision and conditional release were verified against the audit, original assignment records and refreshed overview. No other reservation, historical outcome, SharePoint file or permission was changed. The button was exercised only with local test jobs.
+
 ## Remaining acceptance
 
 1. Keep the approved [handoff](../../../infra/delegated-app-handoff.md) for future deployments. The [function-based roles callback](https://learn.microsoft.com/en-us/azure/static-web-apps/assign-roles-microsoft-graph) is documented as preview. Verify silent destination renewal without the old secret and check access from a fresh session after an authorized role change.
