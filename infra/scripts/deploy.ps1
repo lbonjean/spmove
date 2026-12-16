@@ -40,13 +40,23 @@ if ($previous -and ($previous.subscriptionId -ne $account.id -or $previous.resou
     ($previous.destinationDelegatedClientId -and $previous.destinationDelegatedClientId -ne $source.destinationDelegatedClientId))) {
     throw 'Existing deployment belongs to a different subscription, resource group, instance, registration or tenant pair.'
 }
-if (!$source.sourceTenantId -or !$source.sourceClientId -or
+if ($KeepLegacyDestinationReference -and !$previous) {
+    throw 'Only an existing deployment can retain a legacy Worker reference.'
+}
+if (!$source.sourceTenantId -or !$source.sourceClientId -or !$source.sourceApplicationObjectId -or
     [guid]$source.sourceTenantId -eq [guid]::Empty -or [guid]$source.sourceClientId -eq [guid]::Empty -or
-    $source.sourceTenantId -eq $source.destinationTenantId -or !$source.sourceSiteId) { throw 'Invalid source handoff.' }
+    [guid]$source.sourceApplicationObjectId -eq [guid]::Empty -or
+    $source.sourceTenantId -eq $source.destinationTenantId -or !$source.sourceSiteId) {
+    throw 'Invalid source handoff. Run source Entra PreDeploy before deploying.'
+}
 if (!$source.destinationDelegatedClientId -or !$source.destinationDelegatedApplicationObjectId -or
     $source.destinationDelegatedClientId -eq $source.sourceClientId -or
     [guid]$source.destinationDelegatedClientId -eq [guid]::Empty -or
     [guid]$source.destinationDelegatedApplicationObjectId -eq [guid]::Empty) { throw 'Run destination Entra PreDeploy before deploying the delegated app settings.' }
+$parameterPath = Join-Path $instancePath 'main.bicepparam'
+if (!$ApplicationOnly -and !(Test-Path -LiteralPath $parameterPath -PathType Leaf)) {
+    throw 'Missing main.bicepparam. Restore the instance parameters or run PreDeploy -Initialize.'
+}
 Write-Information -InformationAction Continue "Deploying $Instance in tenant $($account.tenantId), subscription $($account.id), group $ResourceGroup."
 $name = "spmove-$([datetime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
 $inputs = @{
@@ -77,7 +87,6 @@ try {
         }
     }
     foreach ($key in $inputs.Keys) { [Environment]::SetEnvironmentVariable($key, $inputs[$key]) }
-    $parameterPath = Join-Path $instancePath 'main.bicepparam'
     $rbac = $DeployRbac.IsPresent.ToString().ToLowerInvariant()
     $secrets = $DeploySecrets.IsPresent.ToString().ToLowerInvariant()
     $warm = $WarmTransfer.IsPresent.ToString().ToLowerInvariant()

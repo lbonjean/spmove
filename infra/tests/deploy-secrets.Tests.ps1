@@ -33,9 +33,12 @@ Describe 'Bicep secret deployment inputs' {
         $fixture.actual = $fixture.deployment.Clone()
         $record = Join-Path $instancePath 'deployment.json'
         if (Test-Path -LiteralPath $record) { Remove-Item -LiteralPath $record }
+        $parameterPath = Join-Path $instancePath 'main.bicepparam'
+        "using '../../main.bicep'" | Set-Content -LiteralPath $parameterPath
         @{
             instance='test'; sourceTenantId=$sourceTenant;destinationTenantId=$tenant
-            sourceClientId=$sourceClient;sourceSiteId='fixture.sharepoint.com,site,web'
+            sourceClientId=$sourceClient;sourceApplicationObjectId=[guid]::NewGuid().ToString()
+            sourceSiteId='fixture.sharepoint.com,site,web'
             destinationDelegatedClientId=$destinationClient;destinationDelegatedApplicationObjectId=[guid]::NewGuid().ToString()
         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $instancePath 'predeploy.json')
         $parameters=@{Instance='test';ResourceGroup='test-rg';SubscriptionId=[guid]$subscription;NoGhContext=$true}
@@ -225,6 +228,32 @@ Describe 'Bicep secret deployment inputs' {
         (Get-Content $record -Raw | ConvertFrom-Json).keepLegacyDestinationReference | Should -BeNullOrEmpty
     }
 
+    It 'requires both verified registration bindings before handling secrets or deploying' {
+        $path = Join-Path $instancePath 'predeploy.json'
+        $registration = Get-Content -Raw -LiteralPath $path | ConvertFrom-Json -AsHashtable
+        $sourceObject = $registration.sourceApplicationObjectId
+        $registration.Remove('sourceApplicationObjectId')
+        $registration | ConvertTo-Json | Set-Content -LiteralPath $path
+        { & $entry @parameters -DeploySecrets } | Should -Throw '*source Entra PreDeploy*'
+        $registration.sourceApplicationObjectId = $sourceObject
+        $registration.Remove('destinationDelegatedApplicationObjectId')
+        $registration | ConvertTo-Json | Set-Content -LiteralPath $path
+        { & $entry @parameters -DeploySecrets } | Should -Throw '*destination Entra PreDeploy*'
+        Should -Invoke az -ParameterFilter { $Arguments[0] -ne 'account' } -Times 0 -Exactly
+        Should -Invoke Read-Host -Times 0 -Exactly
+    }
+
+    It 'requires local parameters for a full deployment and disallows legacy references on first install' {
+        { & $entry @parameters -KeepLegacyDestinationReference } | Should -Throw '*existing deployment*'
+        Remove-Item -LiteralPath $parameterPath
+        { & $entry @parameters -DeploySecrets } | Should -Throw '*main.bicepparam*'
+        Should -Invoke az -ParameterFilter { $Arguments[0] -ne 'account' } -Times 0 -Exactly
+        Should -Invoke Read-Host -Times 0 -Exactly
+        $fixture.deployment | ConvertTo-Json | Set-Content -LiteralPath $record
+        & $entry @parameters -ApplicationOnly
+        $fixture.captured.arguments -join ' ' | Should -Match 'application\.bicep '
+    }
+
     It 'keeps normal deployments free of secret input and readback' {
         & $entry @parameters
         $guide = Get-Content -Raw (Join-Path $instancePath 'worker-permissions.md')
@@ -249,6 +278,7 @@ Describe 'Bicep secret deployment inputs' {
     }
 
     It 'allows the previous Worker reference during preparation without delivering or reading a vault credential' {
+        $fixture.deployment | ConvertTo-Json | Set-Content -LiteralPath $record
         & $entry @parameters -KeepLegacyDestinationReference
         (Get-Content -Raw -LiteralPath $record | ConvertFrom-Json).keepLegacyDestinationReference | Should -BeTrue
         $fixture.captured.arguments | Should -Contain 'keepLegacyDestinationReference=true'

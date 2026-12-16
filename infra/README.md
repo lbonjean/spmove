@@ -4,6 +4,10 @@ Use PowerShell 7 from the repository root. Directory work requires Microsoft.Gra
 
 The Function, storage and private endpoints use the existing resource group's region. The Standard Static Web App uses West Europe because Static Web Apps is unavailable in Belgium Central. The static site, storage and four private endpoints incur charges. The installation VNet uses `10.46.0.0/24`.
 
+## Install a new instance or resume an interrupted trial
+
+Follow the [first installation guide](first-installation.md). Run Source PreDeploy with `-Initialize` first, then Destination PreDeploy with the same reviewed instance files. The source Graph site ID is sufficient to recover a reader created by the old trial, even after a 403 on site permissions. Entra setup makes no SharePoint requests. Site URLs belong to the separate [installation defaults](#prepare-installation-defaults) step.
+
 ## Upgrade an existing browser installation
 
 Use the [administrator handoff](delegated-app-handoff.md) for copyable commands and the exact devtestspmove IDs. Keep phases separate and exchange the reviewed non-secret files under `infra/instances/<instance>/` through version control. The upgrade reuses the destination registration and requires no new SharePoint grants.
@@ -65,7 +69,7 @@ An authorized readback compares exact UTF-8 input hashes. Treat a red mismatch o
 
 Keep a reviewed `predeploy.json` in the instance directory. It identifies the instance, source and destination tenant IDs, source Graph site ID and two existing client IDs. Use `sourceClientId` for the reader and `destinationDelegatedClientId` for website and destination sign-in. PreDeploy checks and records the application object IDs. For a new instance, use its own handoff and deployment parameters. Do not copy a deployment record from another instance.
 
-In each tenant's existing Graph session, run the corresponding PreDeploy before deploying resources and PostDeploy after checking the deployment record. The selected side is mandatory. The setup script cannot create a registration, consent to permissions, configure site grants or start a copy. The tenant administrator handles consent and user assignments separately. Site access is a separate, explicit SWA operation.
+In each tenant's existing Graph session, run the corresponding PreDeploy before deploying resources and PostDeploy after checking the deployment record. The selected side is mandatory. Only explicit PreDeploy initialization can create a registration. The tenant administrator handles consent and user assignments separately. Site access is a separate, explicit SWA operation.
 
 Keep the IDs of all resources, grants and credentials that belong to an installation. Coordinate any retirement with its owner and check the resource group for shared resources. Removing credentials, permissions, documents or infrastructure requires its own authorization.
 

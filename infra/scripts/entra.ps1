@@ -7,6 +7,9 @@ param(
     [guid]$SourceTenantId,
     [guid]$DestinationTenantId,
     [Parameter(Mandatory)][ValidateSet('Source','Destination')][string]$Side,
+    [switch]$Initialize,
+    [string]$SourceSiteId,
+    [guid]$ClientId,
     [switch]$CreateClientSecret
 )
 
@@ -14,26 +17,58 @@ $ErrorActionPreference = 'Stop'
 if ($CreateClientSecret -and ($Phase -ne 'PreDeploy' -or $Side -ne 'Source')) {
     throw '-CreateClientSecret requires -Phase PreDeploy and -Side Source.'
 }
+if ($Initialize -and $Phase -ne 'PreDeploy') { throw '-Initialize requires PreDeploy.' }
+if (!$Initialize -and ($PSBoundParameters.ContainsKey('ClientId') -or $PSBoundParameters.ContainsKey('SourceSiteId'))) {
+    throw 'Only PreDeploy -Initialize accepts -SourceSiteId or -ClientId.'
+}
+if ($ClientId -eq [guid]::Empty) { throw 'Supply a nonempty application client ID.' }
 $graph = 'https://graph.microsoft.com/v1.0'
 $instancePath = Join-Path $PSScriptRoot "../instances/$Instance"
 $handoffPath = Join-Path $instancePath 'predeploy.json'
-$previous = if (Test-Path -LiteralPath $handoffPath) {
-    Get-Content -Raw -LiteralPath $handoffPath | ConvertFrom-Json
+$deploymentPath = Join-Path $instancePath 'deployment.json'
+$previousJson = $null
+if (Test-Path -LiteralPath $handoffPath) {
+    $previousJson = [IO.File]::ReadAllText($handoffPath)
+    $record = $previousJson | ConvertFrom-Json -AsHashtable
+    if ($record -isnot [System.Collections.IDictionary] -or $record.instance -cne $Instance) {
+        throw 'The selected instance requires a valid predeploy.json.'
+    }
+    if ($PSBoundParameters.ContainsKey('SourceTenantId') -and "$SourceTenantId" -ne $record.sourceTenantId -or
+        $PSBoundParameters.ContainsKey('DestinationTenantId') -and "$DestinationTenantId" -ne $record.destinationTenantId) {
+        throw 'Explicit tenant IDs disagree with the instance handoff.'
+    }
+    if ($PSBoundParameters.ContainsKey('SourceSiteId') -and $SourceSiteId -ne $record.sourceSiteId) {
+        throw 'The source site ID disagrees with the instance handoff.'
+    }
+    $SourceTenantId = [guid]$record.sourceTenantId
+    $DestinationTenantId = [guid]$record.destinationTenantId
+} elseif ($Initialize -and $Side -eq 'Source') {
+    if (Test-Path -LiteralPath $deploymentPath) {
+        throw 'Restore the original predeploy.json for this deployed instance before continuing.'
+    }
+    $record = [ordered]@{
+        instance=$Instance; sourceTenantId="$SourceTenantId"; destinationTenantId="$DestinationTenantId"
+        sourceSiteId=$SourceSiteId
+    }
+} else {
+    throw 'The selected instance requires a valid predeploy.json. Start a new instance with PreDeploy -Side Source -Initialize -SourceTenantId <id> -DestinationTenantId <id> -SourceSiteId <host,siteId,webId>.'
 }
-if (!$previous -or $previous.instance -cne $Instance) { throw 'The selected instance requires a valid predeploy.json.' }
-if ($PSBoundParameters.ContainsKey('SourceTenantId') -and "$SourceTenantId" -ne $previous.sourceTenantId -or
-    $PSBoundParameters.ContainsKey('DestinationTenantId') -and "$DestinationTenantId" -ne $previous.destinationTenantId) { throw 'Explicit tenant IDs disagree with the instance handoff.' }
-$SourceTenantId = [guid]$previous.sourceTenantId
-$DestinationTenantId = [guid]$previous.destinationTenantId
-# Destination role declarations and trusts must target the existing delegated registration.
-if ($Side -eq 'Destination' -and (!$previous.destinationDelegatedClientId -or
-    [guid]$previous.destinationDelegatedClientId -eq [guid]::Empty -or
-    $previous.destinationDelegatedClientId -eq $previous.sourceClientId)) {
-    throw 'A distinct destination app client ID is required in predeploy.json.'
-}
-if ([guid]::Empty -in @($SourceTenantId, $DestinationTenantId) -or $SourceTenantId -eq $DestinationTenantId) {
+if (!$SourceTenantId -or !$DestinationTenantId -or [guid]::Empty -in @($SourceTenantId, $DestinationTenantId) -or $SourceTenantId -eq $DestinationTenantId) {
     throw 'The instance requires distinct, nonempty source and destination tenant IDs.'
 }
+if ($Initialize) {
+    . (Join-Path $PSScriptRoot 'initialize-registration.ps1')
+    $binding = Get-RegistrationBinding -Record $record -Side $Side -ClientId $ClientId -DeploymentPath $deploymentPath
+    if ($CreateClientSecret -and $env:SPMOVE_SOURCE_CLIENT_SECRET) {
+        throw 'SPMOVE_SOURCE_CLIENT_SECRET already contains an input. Use deploy.ps1 -DeploySecrets.'
+    }
+} elseif ($Side -eq 'Destination' -and (!$record.destinationDelegatedClientId -or
+    [guid]$record.destinationDelegatedClientId -eq [guid]::Empty -or
+    $record.destinationDelegatedClientId -eq $record.sourceClientId)) {
+    throw 'A distinct destination app client ID is required in predeploy.json. For a new installation run PreDeploy -Side Destination -Initialize.'
+}
+
+# Verify the selected session before any registration or service principal write.
 $context = Get-MgContext
 $expectedTenant = if ($Side -eq 'Source') { $SourceTenantId } else { $DestinationTenantId }
 $operatorTenant = $context.TenantId
@@ -45,5 +80,12 @@ if ($context -and !$operatorTenant) {
 if (!$context -or $operatorTenant -ne $expectedTenant.ToString()) {
     throw "An existing Graph session in the $Side tenant $expectedTenant is required."
 }
+if ($Initialize) {
+    Initialize-Registration -Record $record -Binding $binding
+}
 . (Join-Path $PSScriptRoot 'delegated-application.ps1')
-Set-DelegatedApplication -Phase $Phase -Side $Side -InstancePath $instancePath -CreateClientSecret:$CreateClientSecret
+$result = Set-DelegatedApplication -Phase $Phase -Side $Side -InstancePath $instancePath -Handoff $record -PreviousJson $previousJson -CreateClientSecret:$CreateClientSecret
+if ($Initialize) {
+    New-InstanceParameterFile -InstancePath $instancePath -Instance $Instance
+}
+$result

@@ -79,12 +79,13 @@ function Set-DelegatedApplication {
         [Parameter(Mandatory)][ValidateSet('PreDeploy','PostDeploy')][string]$Phase,
         [Parameter(Mandatory)][ValidateSet('Source','Destination')][string]$Side,
         [Parameter(Mandatory)][string]$InstancePath,
+        [Parameter(Mandatory)][System.Collections.IDictionary]$Handoff,
+        [string]$PreviousJson,
         [switch]$CreateClientSecret
     )
     $ErrorActionPreference = 'Stop'
     $graph = 'https://graph.microsoft.com/v1.0'
     $handoffPath = Join-Path $InstancePath 'predeploy.json'
-    $handoff = Get-Content -Raw -LiteralPath $handoffPath | ConvertFrom-Json -AsHashtable
     $source = $Side -eq 'Source'
     if ($CreateClientSecret -and (!$source -or $Phase -ne 'PreDeploy')) {
         throw '-CreateClientSecret requires -Phase PreDeploy and -Side Source.'
@@ -149,7 +150,7 @@ function Set-DelegatedApplication {
             $changed = $true
         }
     } else {
-        $deployment = Get-Content -Raw -LiteralPath (Join-Path $InstancePath 'deployment.json') | ConvertFrom-Json
+        $deployment = Get-Content -Raw -LiteralPath (Join-Path $InstancePath 'deployment.json') | ConvertFrom-Json -AsHashtable
         if ($deployment.instance -ne $handoff.instance -or $deployment.sourceTenantId -ne $handoff.sourceTenantId -or
             $deployment.destinationTenantId -ne $handoff.destinationTenantId) { throw 'Deployment and instance tenant handoffs disagree.' }
         $hostname = $deployment.siteHostname
@@ -165,12 +166,12 @@ function Set-DelegatedApplication {
             # Confirm the client, principal and ARM resource binding before trusting either workload.
             $issuer = "https://login.microsoftonline.com/$([guid]$handoff.destinationTenantId)/v2.0"
             $trusts = foreach ($workload in 'swa','worker') {
-                $subject = ([guid]$deployment.($workload + 'PrincipalId')).ToString()
+                $subject = ([guid]$deployment[$workload + 'PrincipalId']).ToString()
                 $principalUri = "$graph/servicePrincipals/$subject" + '?$select=id,appId,servicePrincipalType,alternativeNames'
                 $principal = Invoke-MgGraphRequest -Method GET -Uri $principalUri
                 if ($principal.id -ne $subject -or $principal.servicePrincipalType -cne 'ManagedIdentity' -or
-                    $principal.appId -ne $deployment.($workload + 'ClientId') -or
-                    $deployment.($workload + 'IdentityResourceId') -notin $principal.alternativeNames) {
+                    $principal.appId -ne $deployment[$workload + 'ClientId'] -or
+                    $deployment[$workload + 'IdentityResourceId'] -notin $principal.alternativeNames) {
                     throw "Unexpected deployed identity for $workload. Verify deployment.json and the Graph principal."
                 }
                 @{name="spmove-$($handoff.instance)-$workload";issuer=$issuer;subject=$subject
@@ -239,10 +240,14 @@ function Set-DelegatedApplication {
     if ($Phase -eq 'PreDeploy') {
         # Preserve the existing source-runtime handoff and add only verified non-secret registration IDs.
         $handoff[$objectField] = $verified.id
+        $null = [IO.Directory]::CreateDirectory($InstancePath)
         $tempPath = Join-Path $InstancePath ([IO.Path]::GetRandomFileName())
         try {
             [IO.File]::WriteAllText($tempPath, ($handoff | ConvertTo-Json -Depth 20))
-            [IO.File]::Move($tempPath, $handoffPath, $true)
+            if ($PreviousJson -and [IO.File]::ReadAllText($handoffPath) -cne $PreviousJson) {
+                throw 'predeploy.json changed during setup. Review the newer registration before retrying.'
+            }
+            [IO.File]::Move($tempPath, $handoffPath, [bool]$PreviousJson)
         } finally { [IO.File]::Delete($tempPath) }
     }
     if ($CreateClientSecret) {
@@ -266,6 +271,7 @@ function Set-DelegatedApplication {
         Phase=$Phase; Side=$Side; Instance=$handoff.instance
         TenantId=$(if ($source) { $handoff.sourceTenantId } else { $handoff.destinationTenantId })
         ClientId=$verified.appId; ApplicationObjectId=$verified.id; Application=$verified.displayName
+        ServicePrincipalId=$(if ($source) { $handoff.sourcePrincipalId } else { $handoff.destinationPrincipalId })
         ConfigurationVerified=$true; ApplicationUpdated=$changed; WebCallback=$callback
         WebsiteCallback=$websiteCallback
         WebsiteIdTokensEnabled=$(if ($websiteCallback) { $verified.web.implicitGrantSettings.enableIdTokenIssuance })

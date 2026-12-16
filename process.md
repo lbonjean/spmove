@@ -1,8 +1,10 @@
 # Site access setup
 
+For a new installation or a trial interrupted during site permission lookup, start with the [first installation guide](infra/first-installation.md). Source and Destination each have their own Entra PreDeploy and PostDeploy step. The existing installation upgrade below uses the recorded registration IDs.
+
 ## Sign in and change accounts
 
-This branch requires the [destination application handoff](infra/delegated-app-handoff.md) and the [installation and publication steps](infra/README.md#browser-cutover-and-acceptance) before use. The change affects access to the entire installation. Schedule the switch after existing jobs drain. Keep the existing source application and source permissions unchanged for this upgrade.
+For an upgrade, follow the [destination application handoff](infra/delegated-app-handoff.md) and the [installation and publication steps](infra/README.md#browser-cutover-and-acceptance) before use. The change affects access to the entire installation. Schedule the switch after existing jobs drain. Keep the existing source application and source permissions unchanged for this upgrade.
 
 1. An authorized application administrator runs destination **PreDeploy** on the existing registration. The deployment owner then runs the instance Bicep deployment and hands off the two distinct managed identities. Destination **PostDeploy** verifies both Web callbacks and the two federated trusts. The tenant administrator handles consent and user or group assignments separately. A SWA invitation alone provides no access.
 2. Run `./infra/scripts/register-operator.ps1 -Instance devtestspmove` to upgrade the private installation defaults. A fresh installation also needs the approved site defaults. This sets the installation boundaries and preserves verified former owners and author mapping. Individual sign-ins need no enrollment script.
