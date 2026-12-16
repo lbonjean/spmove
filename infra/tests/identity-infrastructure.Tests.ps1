@@ -105,6 +105,17 @@ Describe 'Compiled SWA and Function identity boundaries' {
         $settings | Should -Not -Match "parameters\('deploySecrets'\)"
     }
 
+    It 'declares only the source secret for deployment' {
+        $template.parameters.Keys | Should -Not -Contain 'destinationDelegatedClientSecret'
+        $parameters = Get-Content -Raw -LiteralPath "$PSScriptRoot/../instances/devtestspmove/main.bicepparam"
+        $parameters | Should -Not -Match 'destinationDelegatedClientSecret|DESTINATION_DELEGATED_CLIENT_SECRET'
+        $credentials = @($template.resources | Where-Object type -eq 'Microsoft.KeyVault/vaults/secrets')
+        $credentials.Count | Should -Be 1
+        $credentials[0].name | Should -Match 'source-client-secret'
+        $credentials[0].properties.value | Should -BeExactly "[parameters('sourceClientSecret')]"
+        $template.parameters.sourceClientSecret.type | Should -BeExactly 'securestring'
+    }
+
     It 'retains only the registration created by linking and rejects every anonymous backend route' {
         $auth = $template.resources | Where-Object { $_.properties.parameters.linkedClientId }
         $auth.dependsOn -join ' ' | Should -Match 'Microsoft.Web/staticSites/linkedBackends'

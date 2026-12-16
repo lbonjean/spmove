@@ -55,11 +55,11 @@ $inputs = @{
     SPMOVE_DESTINATION_DELEGATED_CLIENT_ID=$source.destinationDelegatedClientId
     SPMOVE_SOURCE_SITE_ID=$source.sourceSiteId
     SPMOVE_SOURCE_CLIENT_SECRET=''
+    # Never pass an inherited legacy input to deployment. Restore the caller's environment in finally.
     SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET=''
 }
 $secretInputs = [ordered]@{
     SPMOVE_SOURCE_CLIENT_SECRET='source-client-secret'
-    SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET='destination-delegated-client-secret'
 }
 $expected = @{}
 $original = @{}

@@ -53,18 +53,13 @@ During acceptance use a new controlled library job. Verify that only the owner a
 
 ## Managed secrets during the transition
 
-The source app still uses its existing credential. Both destination flows use managed identity assertions with no password fallback. Until real sign-in and renewal succeed without the destination secret, the legacy deployment switch, both secure inputs, the vault entries and Function references remain available for the controlled transition. The upgrade above leaves `-DeploySecrets` off. Never issue or rotate a destination secret to work around failed federation.
+Both destination flows use managed identity assertions. Only an explicit upgrade with `-KeepLegacyDestinationReference` can preserve the existing versionless reference for an older Worker. That switch never writes a destination password. Leave it off on new installations. Existing credentials and vault entries remain under their owners' control.
 
-For an independently authorized secret deployment only, `-DeploySecrets` still requires **both** inputs. The operator script reads existing process variables or prompts with masked input, then restores its process environment. Bicep writes both declared secrets to the instance vault. The devtestspmove vault is `https://kv-spmove-bw2sh6xkibqgm.vault.azure.net/`. Function references use versionless URIs.
+The only application password input for `-DeploySecrets` is `SPMOVE_SOURCE_CLIENT_SECRET`. Keep the switch off for normal deployments. When delivery is expressly authorized, supply the existing source input securely in the current PowerShell process or use the masked prompt. Deployment sends the secure source parameter to Key Vault as `source-client-secret`. The Function reads it through the versionless `SOURCE_CLIENT_SECRET` reference. The CLI arguments and handoff contain no credential values. The script restores the caller's environment on success and failure.
 
-| Key Vault secret | Operator input | Function setting |
-| --- | --- | --- |
-| source-client-secret | SPMOVE_SOURCE_CLIENT_SECRET | SOURCE_CLIENT_SECRET |
-| destination-delegated-client-secret | SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | DESTINATION_DELEGATED_CLIENT_SECRET |
+To issue a new credential only when authorized, run `./infra/scripts/entra.ps1 -Phase PreDeploy -Instance devtestspmove -Side Source -CreateClientSecret` in the existing source Graph session. A populated input or existing managed credential blocks duplicate issuance. Preserve all earlier credentials and deliver the new value from the same process, then clear the input. The destination side rejects issuance and uses its two managed identity trusts.
 
-Ordinary phases issue no credential. An explicit `-CreateClientSecret` on a delegated PreDeploy remains a separate legacy operation. It holds the one-time value only in the named current-process input. A populated input blocks issuance. Destination issuance also stops on existing credentials. Source issuance preserves prior credentials and refuses a repeat of the same managed name. Clear any expressly supplied secret inputs after authorized delivery. Keep values out of commands, logs, chat, source and handoffs.
-
-Explicit delivery compares exact UTF-8 input hashes against authorized versionless readback. The script distinguishes a mismatch from unverified readback with a red warning. The deployment can complete even when readback is unavailable from outside the private network. Have the authorized owner review warnings without changing vault permissions or networking solely for verification. After the live federation checks, retire the legacy destination input and references in the coordinated follow-up. Credential deletion requires a separate administrator decision.
+An authorized readback compares exact UTF-8 input hashes. Treat a red mismatch or unavailable readback warning as requiring separate operator review. Do not expose the value or widen vault access for verification. A separate owner decision is required to remove any stored credential.
 
 ## Setup for existing registrations
 

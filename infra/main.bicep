@@ -21,8 +21,6 @@ param warmTransfer bool = false
 param workerUpdateStrategy string = 'Recreate'
 @secure()
 param sourceClientSecret string = ''
-@secure()
-param destinationDelegatedClientSecret string = ''
 
 var suffix = uniqueString(resourceGroup().id, instance)
 var resourceStem = 'spmove-${suffix}'
@@ -126,11 +124,6 @@ resource secret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (deploySecre
   parent: vault
   name: 'source-client-secret'
   properties: { value: sourceClientSecret }
-}
-resource destinationSecret 'Microsoft.KeyVault/vaults/secrets@2023-07-01' = if (deploySecrets) {
-  parent: vault
-  name: 'destination-delegated-client-secret'
-  properties: { value: destinationDelegatedClientSecret }
 }
 var services = ['blob', 'queue', 'table', 'vault']
 module endpoints 'modules/private-endpoint.bicep' = [for service in services: {
@@ -242,8 +235,8 @@ resource worker 'Microsoft.Web/sites@2024-04-01' = {
       ]
     }
   }
-  // Secret references use versionless URI strings, so their creation dependency is explicit.
-  dependsOn: [monitoring, endpoints, containers, fileLog, assignments, secret, destinationSecret]
+  // Create the versionless source reference after the source secret. The optional upgrade reference already exists.
+  dependsOn: [monitoring, endpoints, containers, fileLog, assignments, secret]
 }
 resource swa 'Microsoft.Web/staticSites@2024-04-01' = {
   name: 'swa-${resourceStem}'

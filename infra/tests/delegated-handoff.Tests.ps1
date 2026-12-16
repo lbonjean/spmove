@@ -357,29 +357,49 @@ Describe 'Existing-app administrator handoff: <Side>' -ForEach @(
         Should -Invoke Invoke-MgGraphRequest -Times 0 -Exactly
     }
 
-    It 'issues a credential only on explicit request, without removing existing credentials or duplicating on retry' {
-        $inputVariable=if ($Side -eq 'source') { 'SPMOVE_SOURCE_CLIENT_SECRET' } else { 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET' }
-        if ($Side -eq 'source') {
+    if ($Side -eq 'source') {
+        It 'issues only an explicitly requested source credential and preserves existing credentials' {
+            $inputVariable='SPMOVE_SOURCE_CLIENT_SECRET'
             $fixture.App.passwordCredentials=@(@{keyId='legacy-key';displayName='existing-source-credential';endDateTime=[datetimeoffset]::UtcNow.AddDays(30).ToString('o')})
+            $result = & $entry @run -CreateClientSecret
+            $result.ClientSecretCreated | Should -BeTrue
+            $result.HasUnexpiredClientSecret | Should -BeTrue
+            $result.SecretInputVariable | Should -Be $inputVariable
+            [Environment]::GetEnvironmentVariable($inputVariable) | Should -BeExactly 'Synthetic-one-time-credential-123!'
+            ($result | ConvertTo-Json) | Should -Not -Match 'Synthetic-one-time'
+            { & $entry @run -CreateClientSecret } | Should -Throw '*already contains an input*'
+            [Environment]::SetEnvironmentVariable($inputVariable,$null)
+            { & $entry @run -CreateClientSecret } | Should -Throw '*already*'
+            $fixture.App.passwordCredentials.keyId | Should -Contain 'legacy-key'
+            Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Uri -like '*/addPassword' } -Times 1 -Exactly
+            Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -eq 'DELETE' } -Times 0 -Exactly
         }
-        $result = & $entry @run -CreateClientSecret
-        $result.ClientSecretCreated | Should -BeTrue
-        $result.HasUnexpiredClientSecret | Should -BeTrue
-        $result.SecretInputVariable | Should -Be $inputVariable
-        [Environment]::GetEnvironmentVariable($inputVariable) | Should -BeExactly 'Synthetic-one-time-credential-123!'
-        ($result | ConvertTo-Json) | Should -Not -Match 'Synthetic-one-time'
-        { & $entry @run -CreateClientSecret } | Should -Throw '*already contains an input*'
-        [Environment]::SetEnvironmentVariable($inputVariable,$null)
-        { & $entry @run -CreateClientSecret } | Should -Throw '*already*'
-        if ($Side -eq 'source') { $fixture.App.passwordCredentials.keyId | Should -Contain 'legacy-key' }
-        Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Uri -like '*/addPassword' } -Times 1 -Exactly
-        Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -eq 'DELETE' } -Times 0 -Exactly
-    }
 
-    It 'refuses credential creation when the matching input is already available' {
-        $inputVariable=if ($Side -eq 'source') { 'SPMOVE_SOURCE_CLIENT_SECRET' } else { 'SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET' }
-        [Environment]::SetEnvironmentVariable($inputVariable,'Synthetic-existing-input-123!')
-        { & $entry @run -CreateClientSecret } | Should -Throw '*already contains an input*'
-        Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -ne 'GET' } -Times 0 -Exactly
+        It 'refuses credential creation when the matching input is already available' {
+            $env:SPMOVE_SOURCE_CLIENT_SECRET='Synthetic-existing-input-123!'
+            { & $entry @run -CreateClientSecret } | Should -Throw '*already contains an input*'
+            Should -Invoke Invoke-MgGraphRequest -ParameterFilter { $Method -ne 'GET' } -Times 0 -Exactly
+        }
+    } else {
+        It 'rejects destination issuance before making any Graph request' {
+            { & $entry @run -CreateClientSecret } | Should -Throw '*requires -Phase PreDeploy and -Side Source*'
+            Should -Invoke Get-MgContext -Times 0 -Exactly
+            Should -Invoke Invoke-MgGraphRequest -Times 0 -Exactly
+        }
+
+        It 'leaves old credentials alone during both destination phases' {
+            $fixture.App.passwordCredentials=@(@{keyId='preserved'})
+            foreach ($phase in 'PreDeploy','PostDeploy') {
+                $run.Phase=$phase
+                $result = & $entry @run
+                $result.ClientSecretCreated | Should -BeFalse
+                $result.SecretInputVariable | Should -BeNullOrEmpty
+                $result.HasUnexpiredClientSecret | Should -BeNullOrEmpty
+            }
+            $fixture.App.passwordCredentials.keyId | Should -Contain 'preserved'
+            Should -Invoke Invoke-MgGraphRequest -ParameterFilter {
+                $Method -eq 'DELETE' -or $Uri -match 'passwordCredentials|addPassword|removePassword'
+            } -Times 0 -Exactly
+        }
     }
 }
