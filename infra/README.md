@@ -2,11 +2,27 @@
 
 Use PowerShell 7 from the repository root. Directory work requires Microsoft.Graph.Authentication in the intended tenant. Resource deployment and publication reuse the destination Azure CLI session. Use an approved change window with the current installation backed up. Wait for active copies and prior Worker versions to drain before changing incompatible consumers or restarting the host.
 
-The Function, storage and private endpoints use the existing resource group's region. The Standard Static Web App uses West Europe because Static Web Apps is unavailable in Belgium Central. The static site, storage and four private endpoints incur charges. The installation VNet uses `10.46.0.0/24`.
+The Function, Worker identity, storage, vault and private endpoints default to the existing resource group's region. The generated `main.bicepparam` sets `staticSiteLocation` to `westeurope` for the Standard Static Web App and its separate sign-in identity. This allows deployments in regions such as North Europe and Belgium Central where the subscription may lack `Microsoft.Web/staticSites`. Azure [distributes static files globally](https://learn.microsoft.com/en-us/azure/static-web-apps/faq). The [separately linked Function](https://learn.microsoft.com/en-us/azure/static-web-apps/functions-bring-your-own) handles the copy in the Worker's region.
+
+Check [available locations for the resource type](https://learn.microsoft.com/en-us/azure/azure-resource-manager/management/resource-providers-and-types) in the destination subscription with `az provider show --namespace Microsoft.Web --subscription $subscription --query "resourceTypes[?resourceType=='staticSites'].locations[]" --output table --only-show-errors`. The static site, storage and four private endpoints incur charges. The installation VNet uses `10.46.0.0/24`.
 
 ## Install a new instance or resume an interrupted trial
 
 Follow the [first installation guide](first-installation.md). Run Source PreDeploy with `-Initialize` first, then Destination PreDeploy with the same reviewed instance files. The source Graph site ID is sufficient to recover a reader created by the old trial, even after a 403 on site permissions. Entra setup makes no SharePoint requests. Site URLs belong to the separate [installation defaults](#prepare-installation-defaults) step.
+
+### Verify or repair backend authentication
+
+Use `./infra/scripts/deploy.ps1` for the complete deployment. The first Bicep step provisions the hosts and links the SWA to the Function. The link can report success before Azure exposes the registration in `authsettingsV2`. The script reads both resources up to 25 times with five seconds between attempts while data is missing. It uses the linked provider's own client ID to apply `modules/linked-backend-auth.bicep` if Azure returned the default login redirect or enabled empty provider defaults. It verifies the link, the same provider ID, HTTPS, required authentication, `Return401`, no excluded paths and no other active provider before saving the handoff. A successful `main.bicep` deployment alone is insufficient for publication.
+
+If a verified `deployment.json` exists and the link has reverted to the default redirect, use the following scoped command with the reviewed installation values from [step 3](first-installation.md#3-azure-owner-deploys-to-the-destination).
+
+```powershell
+./infra/scripts/deploy.ps1 -Instance $instance -ResourceGroup $group -SubscriptionId $subscription -NoGhContext -BackendOnly
+```
+
+Expect `Linked backend authentication verified (Return401).` This mode checks the recorded identities against both live hosts. It makes no write when the policy is already correct. Only the Function's authentication configuration can change. The link, job settings, capacity, permissions, secrets and handoff files remain intact. Use this mode on its own.
+
+If the first install stopped before creating `deployment.json`, review the completed Azure operations. Once any pending link has settled, rerun the regular installation step with the approved settings. Omit `-DeploySecrets` and `-DeployRbac` for work that already succeeded. Investigate an unexpected host, provider, access denial or unresolved registration before publishing. Never supply the browser registration ID as the backend ID.
 
 ## Upgrade an existing browser installation
 
@@ -180,7 +196,7 @@ The [SWA Functions hosting table](https://learn.microsoft.com/en-us/azure/static
 ./infra/scripts/deploy.ps1 -Instance devtestspmove -ResourceGroup 2026-12-testspmove-rg -SubscriptionId b36d7c89-0bae-4170-8907-ff075eae1dea -NoGhContext -ApplicationOnly -EnableJobActions
 ```
 
-Each resource deployment sets `SPMOVE_JOB_ACTIONS` to `false` unless explicitly enabled. The Worker accepts only lowercase `true`. Both templates emit literal strings. The application-only deployment checks the exact value without displaying application settings. Recheck backend authentication after deployment. Exercise pause and resume on a separate authorized job, then a confirmed stop through settlement, archive and restoration with concurrent viewers. For rollback, omit `-EnableJobActions`, retain all accepted decisions and finish reconciliation with compatible consumers. Never reinstall a consumer that can ignore an accepted stop. See the [operator process](../process.md) for permitted actions.
+Full and application-only deployments set `SPMOVE_JOB_ACTIONS` to `false` unless explicitly enabled. The Worker accepts only lowercase `true`. Both templates emit literal strings. The application-only deployment checks the exact value without displaying application settings. Recheck backend authentication after deployment. Exercise pause and resume on a separate authorized job, then a confirmed stop through settlement, archive and restoration with concurrent viewers. For rollback, omit `-EnableJobActions`, retain all accepted decisions and finish reconciliation with compatible consumers. Never reinstall a consumer that can ignore an accepted stop. See the [operator process](../process.md) for permitted actions.
 
 Microsoft guidance consulted on 14 December 2026 included [custom SWA authentication and managed identity](https://learn.microsoft.com/en-us/azure/static-web-apps/authentication-custom), [SWA API principals](https://learn.microsoft.com/en-us/azure/static-web-apps/user-information), [route ordering](https://learn.microsoft.com/en-us/azure/static-web-apps/configuration), [linked Functions](https://learn.microsoft.com/en-us/azure/static-web-apps/functions-bring-your-own), [provider settings](https://learn.microsoft.com/en-us/azure/templates/microsoft.web/2024-04-01/sites/config), [MSAL confidential clients](https://learn.microsoft.com/en-us/python/api/msal/msal.application.confidentialclientapplication?view=msal-py-latest) and [managed identity federation](https://learn.microsoft.com/en-us/entra/workload-id/workload-identity-federation-config-app-trust-managed-identity). Azure MCP Best Practices was unavailable. Offline tests use the locked MSAL version and a simulated transport. Real login, linked-backend rejection and federation still require deployed verification.
 

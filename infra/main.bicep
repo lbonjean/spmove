@@ -261,20 +261,9 @@ resource backend 'Microsoft.Web/staticSites/linkedBackends@2024-04-01' = {
   name: 'worker'
   properties: { backendResourceId: worker.id, region: location }
 }
-// Linking creates the platform provider. Read its own registration after the link
-// instead of substituting the Entra app ID used for browser sign-in.
-resource linkedAuth 'Microsoft.Web/sites/config@2025-03-01' existing = {
-  parent: worker
-  name: 'authsettingsV2'
-}
-module backendProtection 'modules/linked-backend-auth.bicep' = {
-  name: 'linked-auth-${resourceStem}'
-  params: {
-    workerName: worker.name
-    linkedClientId: linkedAuth.properties.identityProviders.azureStaticWebApps.registration.clientId
-  }
-  dependsOn: [backend]
-}
+// ARM can complete the link before the Function exposes its SWA provider.
+// deploy.ps1 waits for that registration, applies modules/linked-backend-auth.bicep
+// and verifies the policy before accepting these outputs or allowing publication.
 output deployedInstance string = instance
 output subscriptionId string = subscription().subscriptionId
 output destinationTenantId string = tenant().tenantId

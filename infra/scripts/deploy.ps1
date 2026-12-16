@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][string]$ResourceGroup,
     [guid]$SubscriptionId,
     [switch]$ApplicationOnly,
+    [switch]$BackendOnly,
     [switch]$DeployRbac,
     [switch]$DeploySecrets,
     [switch]$KeepLegacyDestinationReference,
@@ -15,6 +16,36 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'deployment-handoff.ps1')
+
+function Invoke-LinkedBackendProtection {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Deployment, [switch]$AfterLink)
+
+    # Only a fresh linkedBackends write can precede provider registration.
+    # An existing installation must already have the exact expected link.
+    $policy = Get-LinkedBackendPolicy -Deployment $Deployment -WaitForRegistration:$AfterLink -AllowLinkDefaults
+    if ($AfterLink -and !$policy.NeedsProtection) {
+        # A relink can briefly return the old policy before Azure restores its defaults.
+        Start-Sleep -Seconds 5
+        $current = Get-LinkedBackendPolicy -Deployment $Deployment -AllowLinkDefaults
+        if ($current.ClientId -cne $policy.ClientId) { throw 'The linked SWA provider registration changed during deployment.' }
+        $policy = $current
+    }
+    if ($policy.NeedsProtection) {
+        $authPath = Join-Path $PSScriptRoot '../modules/linked-backend-auth.bicep'
+        $authName = "spmove-auth-$([datetime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
+        az deployment group create --name $authName --subscription $Deployment.subscriptionId --resource-group $Deployment.resourceGroup `
+            --mode Incremental --template-file $authPath --parameters "workerName=$($Deployment.functionName)" `
+            "linkedClientId=$($policy.ClientId)" --only-show-errors --output none
+        if ($LASTEXITCODE) { throw 'Linked backend authentication deployment failed. Do not publish until verification succeeds.' }
+    }
+    Assert-LinkedBackendAuthentication -Deployment $Deployment -ExpectedClientId $policy.ClientId
+}
+
+if ($BackendOnly -and ($ApplicationOnly -or $DeploySecrets -or $DeployRbac -or $WarmTransfer -or
+    $KeepLegacyDestinationReference -or $EnableJobActions)) {
+    throw 'Backend-only deployment cannot be combined with other deployment options.'
+}
 if ($ApplicationOnly -and ($DeploySecrets -or $DeployRbac -or $WarmTransfer)) {
     throw 'Application-only deployment cannot change credentials, role assignments or warm capacity.'
 }
@@ -22,23 +53,11 @@ if (!$NoGhContext -and $env:GITHUB_ACTIONS -ne 'true') { throw 'For an operator 
 if ($KeepLegacyDestinationReference -and $EnableJobActions) {
     throw 'Keep job actions disabled until the legacy Worker has drained and the federated deployment is verified.'
 }
-$accountJson = az account show --only-show-errors --output json
-if ($LASTEXITCODE) { throw 'An active destination Azure CLI session is required.' }
-$account = $accountJson | ConvertFrom-Json
 $instancePath = Join-Path $PSScriptRoot "../instances/$Instance"
 $source = Get-Content -Raw -LiteralPath (Join-Path $instancePath 'predeploy.json') | ConvertFrom-Json
-if (!$account.id -or !$account.tenantId -or [guid]$account.id -eq [guid]::Empty -or [guid]$account.tenantId -eq [guid]::Empty -or
-    $source.destinationTenantId -ne $account.tenantId -or $source.instance -cne $Instance -or
-    ($SubscriptionId -and "$SubscriptionId" -ne $account.id)) { throw 'Azure subscription, destination tenant or instance mismatch.' }
 $deploymentPath = Join-Path $instancePath 'deployment.json'
 $previous = if (Test-Path -LiteralPath $deploymentPath) {
     Get-Content -Raw -LiteralPath $deploymentPath | ConvertFrom-Json
-}
-if ($previous -and ($previous.subscriptionId -ne $account.id -or $previous.resourceGroup -ne $ResourceGroup -or
-    $previous.destinationTenantId -ne $account.tenantId -or $previous.sourceTenantId -ne $source.sourceTenantId -or
-    $previous.instance -cne $Instance -or
-    ($previous.destinationDelegatedClientId -and $previous.destinationDelegatedClientId -ne $source.destinationDelegatedClientId))) {
-    throw 'Existing deployment belongs to a different subscription, resource group, instance, registration or tenant pair.'
 }
 if ($KeepLegacyDestinationReference -and !$previous) {
     throw 'Only an existing deployment can retain a legacy Worker reference.'
@@ -54,11 +73,9 @@ if (!$source.destinationDelegatedClientId -or !$source.destinationDelegatedAppli
     [guid]$source.destinationDelegatedClientId -eq [guid]::Empty -or
     [guid]$source.destinationDelegatedApplicationObjectId -eq [guid]::Empty) { throw 'Run destination Entra PreDeploy before deploying the delegated app settings.' }
 $parameterPath = Join-Path $instancePath 'main.bicepparam'
-if (!$ApplicationOnly -and !(Test-Path -LiteralPath $parameterPath -PathType Leaf)) {
+if (!$ApplicationOnly -and !$BackendOnly -and !(Test-Path -LiteralPath $parameterPath -PathType Leaf)) {
     throw 'Missing main.bicepparam. Restore the instance parameters or run PreDeploy -Initialize.'
 }
-Write-Information -InformationAction Continue "Deploying $Instance in tenant $($account.tenantId), subscription $($account.id), group $ResourceGroup."
-$name = "spmove-$([datetime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
 $inputs = @{
     SPMOVE_SOURCE_TENANT_ID=$source.sourceTenantId
     SPMOVE_SOURCE_CLIENT_ID=$source.sourceClientId
@@ -75,6 +92,29 @@ $expected = @{}
 $original = @{}
 foreach ($key in $inputs.Keys) { $original[$key] = [Environment]::GetEnvironmentVariable($key) }
 try {
+    # Clear inherited credentials before the first CLI process, including account lookup.
+    foreach ($key in $inputs.Keys) { [Environment]::SetEnvironmentVariable($key, $inputs[$key]) }
+    $accountJson = az account show --only-show-errors --output json
+    if ($LASTEXITCODE) { throw 'An active destination Azure CLI session is required.' }
+    $account = $accountJson | ConvertFrom-Json
+    if (!$account.id -or !$account.tenantId -or [guid]$account.id -eq [guid]::Empty -or [guid]$account.tenantId -eq [guid]::Empty -or
+        $source.destinationTenantId -ne $account.tenantId -or $source.instance -cne $Instance -or
+        ($SubscriptionId -and "$SubscriptionId" -ne $account.id)) { throw 'Azure subscription, destination tenant or instance mismatch.' }
+    if ($previous -and ($previous.subscriptionId -ne $account.id -or $previous.resourceGroup -ne $ResourceGroup -or
+        $previous.destinationTenantId -ne $account.tenantId -or $previous.sourceTenantId -ne $source.sourceTenantId -or
+        $previous.instance -cne $Instance -or
+        ($previous.destinationDelegatedClientId -and $previous.destinationDelegatedClientId -ne $source.destinationDelegatedClientId))) {
+        throw 'Existing deployment belongs to a different subscription, resource group, instance, registration or tenant pair.'
+    }
+    Write-Information -InformationAction Continue "Deploying $Instance in tenant $($account.tenantId), subscription $($account.id), group $ResourceGroup."
+    if ($BackendOnly) {
+        if (!$previous) { throw 'Backend-only deployment requires an existing deployment handoff.' }
+        Assert-DestinationDeployment -Instance $Instance -Registration $source -Deployment $previous
+        Assert-HostIdentity -Deployment $previous
+        Invoke-LinkedBackendProtection -Deployment $previous
+        Write-Information -InformationAction Continue 'Linked backend authentication verified (Return401).'
+        return
+    }
     if ($DeploySecrets) {
         foreach ($variable in $secretInputs.Keys) {
             $inputs[$variable] = $original[$variable]
@@ -84,9 +124,10 @@ try {
             }
             $expected[$variable] = [Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes([string]$inputs[$variable]))
             if (!$inputs[$variable]) { throw "$variable must have a value." }
+            [Environment]::SetEnvironmentVariable($variable, $inputs[$variable])
         }
     }
-    foreach ($key in $inputs.Keys) { [Environment]::SetEnvironmentVariable($key, $inputs[$key]) }
+    $name = "spmove-$([datetime]::UtcNow.ToString('yyyyMMdd-HHmmss'))"
     $rbac = $DeployRbac.IsPresent.ToString().ToLowerInvariant()
     $secrets = $DeploySecrets.IsPresent.ToString().ToLowerInvariant()
     $warm = $WarmTransfer.IsPresent.ToString().ToLowerInvariant()
@@ -101,9 +142,9 @@ try {
             throw 'Complete the federated deployment and acceptance checks before enabling job actions.'
         }
         Assert-DestinationDeployment -Instance $Instance -Registration $source -Deployment $previous
-        Assert-HostIdentities -Deployment $previous
+        Assert-HostIdentity -Deployment $previous
         Assert-LinkedBackendAuthentication -Deployment $previous -PreparingLegacyWorker:$KeepLegacyDestinationReference
-        Assert-ApplicationSettings -Deployment $previous -KeepLegacy:$KeepLegacyDestinationReference
+        Assert-ApplicationConfiguration -Deployment $previous -KeepLegacy:$KeepLegacyDestinationReference
         $applicationPath = Join-Path $PSScriptRoot '../application.bicep'
         $suffix = $previous.staticSite.Substring('swa-spmove-'.Length)
         $bindings = @("instance=$Instance", "suffix=$suffix", "sourceTenantId=$($source.sourceTenantId)",
@@ -115,6 +156,8 @@ try {
         $result = az deployment group create --name $name --subscription $account.id --resource-group $ResourceGroup --parameters $parameterPath --parameters "instance=$Instance" "deployRbac=$rbac" "deploySecrets=$secrets" "warmTransfer=$warm" "enableJobActions=$actions" "keepLegacyDestinationReference=$legacy" --query properties.outputs --only-show-errors --output json
     }
     if ($LASTEXITCODE) { throw 'Azure deployment failed.' }
+    # Only the main Bicep deployment consumes the source credential.
+    [Environment]::SetEnvironmentVariable('SPMOVE_SOURCE_CLIENT_SECRET', $null)
     $outputs = $result | ConvertFrom-Json
     if ($outputs.destinationTenantId.value -ne $account.tenantId -or $outputs.subscriptionId.value -ne $account.id) {
         throw 'Deployment returned an unexpected subscription or destination tenant.'
@@ -137,11 +180,13 @@ try {
         }
     }
 
-    Assert-HostIdentities -Deployment $handoff
+    Assert-HostIdentity -Deployment $handoff
     if ($ApplicationOnly) {
-        Assert-ApplicationSettings -Deployment $handoff -Verify -EnableJobActions:$EnableJobActions -KeepLegacy:$KeepLegacyDestinationReference
+        Assert-ApplicationConfiguration -Deployment $handoff -Verify -EnableJobActions:$EnableJobActions -KeepLegacy:$KeepLegacyDestinationReference
+        Assert-LinkedBackendAuthentication -Deployment $handoff
+    } else {
+        Invoke-LinkedBackendProtection -Deployment $handoff -AfterLink
     }
-    Assert-LinkedBackendAuthentication -Deployment $handoff
     $tempPath = Join-Path $instancePath ([IO.Path]::GetRandomFileName())
     try {
         [IO.File]::WriteAllText($tempPath, ($handoff | ConvertTo-Json))

@@ -116,12 +116,30 @@ Describe 'Compiled SWA and Function identity boundaries' {
         $template.parameters.sourceClientSecret.type | Should -BeExactly 'securestring'
     }
 
-    It 'retains only the registration created by linking and rejects every anonymous backend route' {
-        $auth = $template.resources | Where-Object { $_.properties.parameters.linkedClientId }
-        $auth.dependsOn -join ' ' | Should -Match 'Microsoft.Web/staticSites/linkedBackends'
-        $auth.properties.parameters.linkedClientId.value | Should -Match 'authsettingsV2.*azureStaticWebApps.registration.clientId'
-        $config = $auth.properties.template.resources[0].properties
+    It 'uses the Function region in the SWA link even when the static site is in another region' {
+        $template.parameters.location.defaultValue | Should -BeExactly '[resourceGroup().location]'
+        $swa.location | Should -BeExactly "[parameters('staticSiteLocation')]"
+        $worker.location | Should -BeExactly "[parameters('location')]"
+        $link = $template.resources | Where-Object type -eq 'Microsoft.Web/staticSites/linkedBackends'
+        $link.properties.region | Should -BeExactly $worker.location
+        $identities = $template.resources | Where-Object type -eq 'Microsoft.ManagedIdentity/userAssignedIdentities'
+        ($identities | Where-Object name -Match 'id-swa-').location | Should -BeExactly $swa.location
+        ($identities | Where-Object name -NotMatch 'id-swa-').location | Should -BeExactly $worker.location
+    }
+
+    It 'links the Function without evaluating a premature authsettings reference, then scopes protection to its policy' {
+        $link = $template.resources | Where-Object type -eq 'Microsoft.Web/staticSites/linkedBackends'
+        $link.properties.backendResourceId | Should -Match 'Microsoft.Web/sites'
+        ($template | ConvertTo-Json -Depth 100 -Compress) | Should -Not -Match 'authsettingsV2'
+        $auth = bicep build "$PSScriptRoot/../modules/linked-backend-auth.bicep" --no-restore --stdout | ConvertFrom-Json -Depth 100 -AsHashtable
+        if ($LASTEXITCODE) { throw 'Backend protection build failed.' }
+        $auth.resources.Count | Should -Be 1
+        $auth.resources[0].type | Should -BeExactly 'Microsoft.Web/sites/config'
+        $auth.resources[0].name | Should -Match 'workerName.*authsettingsV2'
+        $auth.parameters.linkedClientId.minLength | Should -Be 1
+        $config = $auth.resources[0].properties
         $config.platform.enabled | Should -BeTrue
+        $config.httpSettings.requireHttps | Should -BeTrue
         $config.globalValidation.requireAuthentication | Should -BeTrue
         $config.globalValidation.unauthenticatedClientAction | Should -BeExactly 'Return401'
         $config.globalValidation.excludedPaths.Count | Should -Be 0

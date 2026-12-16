@@ -62,7 +62,9 @@ $group = Read-Host 'Approved destination resource group'
 ./infra/scripts/deploy.ps1 -Instance $instance -ResourceGroup $group -SubscriptionId $subscription -NoGhContext
 ```
 
-Check the completion message and any verification warnings. Review [the deployment record](README.md#identity-handoff-and-permissions) and provide `deployment.json` to both administrators. Send the generated `worker-permissions.md` only to the destination administrator for separate review. Deployment keeps job actions disabled by default.
+Wait for the script's completion message. Azure can finish linking the site before the Function exposes its provider. The script waits for registration and verifies the Function's authentication policy before writing `deployment.json`. If this step fails, follow [backend verification and recovery](README.md#verify-or-repair-backend-authentication) before publishing. Check which work succeeded before repeating any secret or role deployment.
+
+Review any verification warnings and [the deployment record](README.md#identity-handoff-and-permissions). Provide `deployment.json` to both administrators. Send the generated `worker-permissions.md` only to the destination administrator for separate review. Deployment keeps job actions disabled by default.
 
 ## 4. Each administrator verifies the deployed callbacks
 

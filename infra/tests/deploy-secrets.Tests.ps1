@@ -30,6 +30,9 @@ Describe 'Bicep secret deployment inputs' {
             deployment=New-TestDeployment -SourceTenantId $sourceTenant -DestinationTenantId $tenant -DestinationClientId $destinationClient -SubscriptionId $subscription
         }
         $fixture.keyReads = 0
+        $fixture.authReads = 0
+        $fixture.linkReads = 0
+        $fixture.pendingReads = 0
         $fixture.actual = $fixture.deployment.Clone()
         $record = Join-Path $instancePath 'deployment.json'
         if (Test-Path -LiteralPath $record) { Remove-Item -LiteralPath $record }
@@ -43,11 +46,23 @@ Describe 'Bicep secret deployment inputs' {
         } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $instancePath 'predeploy.json')
         $parameters=@{Instance='test';ResourceGroup='test-rg';SubscriptionId=[guid]$subscription;NoGhContext=$true}
         Mock Read-Host { throw 'Unexpected prompt.' }
+        Mock Start-Sleep { }
         Mock Write-Host { }
         Mock az {
             $global:LASTEXITCODE=0
+            if ($Arguments[0] -ne 'deployment' -and ($env:SPMOVE_SOURCE_CLIENT_SECRET -or $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET)) {
+                throw 'Deployment input exposed to an unrelated CLI call.'
+            }
             if ($Arguments[0] -eq 'account') { return (@{id=$subscription;tenantId=$tenant} | ConvertTo-Json) }
             if ($Arguments[0] -eq 'deployment') {
+                if ($Arguments -match 'linked-backend-auth\.bicep$') {
+                    if ($env:SPMOVE_SOURCE_CLIENT_SECRET -or $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET) { throw 'Secret exposed to protection step.' }
+                    $fixture.protection = $Arguments
+                    if ($fixture.denyProtection) { $global:LASTEXITCODE=1;return }
+                    if (!$fixture.staleProtection) { $fixture.backend=New-TestLinkedBackend }
+                    if ($fixture.replacedProvider) { $fixture.backend.identityProviders.azureStaticWebApps.registration.clientId='changed' }
+                    return
+                }
                 $fixture.captured=@{
                     source=[Environment]::GetEnvironmentVariable('SPMOVE_SOURCE_CLIENT_SECRET')
                     destination=[Environment]::GetEnvironmentVariable('SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET')
@@ -108,10 +123,19 @@ Describe 'Bicep secret deployment inputs' {
             if ($Arguments[0] -eq 'rest' -and $Arguments[2] -eq 'get') {
                 $webId = "/subscriptions/$subscription/resourceGroups/test-rg/providers/Microsoft.Web"
                 if ($Arguments -contains "https://management.azure.com$webId/staticSites/swa-spmove-fixture/linkedBackends?api-version=2025-03-01") {
+                    $fixture.linkReads++
+                    if ($fixture.emptyFirstLink -and $fixture.linkReads -eq 1) { return '{"value":[]}' }
+                    if ($fixture.wrongLink) { return '{"value":[{"properties":{"backendResourceId":"/unrelated"}}]}' }
                     return (@{value=@(@{properties=@{backendResourceId="$webId/sites/func-spmove-fixture"}})} | ConvertTo-Json -Depth 6)
                 }
                 $expected = "https://management.azure.com/subscriptions/$subscription/resourceGroups/test-rg/providers/Microsoft.Web/sites/func-spmove-fixture/config/authsettingsV2?api-version=2025-03-01"
                 if ($Arguments -notcontains $expected) { throw 'Unexpected authentication readback.' }
+                $fixture.authReads++
+                if ($fixture.denyAuthRead) { $global:LASTEXITCODE=1; return }
+                if ($fixture.authReads -le $fixture.pendingReads) { return '{"platform":{"enabled":false}}' }
+                if ($fixture.restoreDefaults -and $fixture.authReads -eq 2) {
+                    $fixture.backend.globalValidation.unauthenticatedClientAction='RedirectToLoginPage'
+                }
                 return ($fixture.backend | ConvertTo-Json -Depth 6)
             }
             if ($Arguments[0] -eq 'keyvault') {
@@ -305,6 +329,119 @@ Describe 'Bicep secret deployment inputs' {
         $saved.Count | Should -Be $fixture.actual.Count
         foreach ($key in $fixture.actual.Keys) { $saved[$key] | Should -BeExactly $fixture.actual[$key] }
         Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'resource' } -Times 2 -Exactly
+    }
+
+    It 'waits for the initial link and platform-only response, then deploys only the linked policy once' {
+        $fixture.emptyFirstLink = $true
+        $fixture.pendingReads = 1
+        $fixture.backend.globalValidation.unauthenticatedClientAction='RedirectToLoginPage'
+        $fixture.backend.identityProviders.legacyMicrosoftAccount=@{enabled=$true;registration=@{}}
+        & $entry @parameters -DeployRbac -DeploySecrets
+        $fixture.captured.arguments | Should -Contain 'deploySecrets=true'
+        $fixture.captured.arguments | Should -Contain 'deployRbac=true'
+        $fixture.protection | Should -Contain 'workerName=func-spmove-fixture'
+        $fixture.protection | Should -Contain 'linkedClientId=platform-link'
+        $fixture.protection | Should -Contain 'Incremental'
+        $fixture.protection | Should -Contain $subscription
+        $fixture.protection | Should -Contain 'test-rg'
+        ($fixture.protection -join ' ') | Should -Match 'spmove-auth-\d{8}-\d{6}'
+        ($fixture.protection -join ' ') | Should -Not -Match 'deploySecrets|deployRbac|Synthetic|main\.bicepparam'
+        Should -Invoke Start-Sleep -Times 2 -Exactly
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'deployment' } -Times 2 -Exactly
+        $fixture.authReads | Should -Be 3
+        $fixture.linkReads | Should -Be 4
+        $env:SPMOVE_SOURCE_CLIENT_SECRET | Should -BeExactly $fixture.source
+        Test-Path -LiteralPath $record | Should -BeTrue
+    }
+
+    It 'checks for delayed provider defaults after a relink that initially returned the previous policy' {
+        $fixture.restoreDefaults = $true
+        & $entry @parameters
+        $fixture.protection | Should -Contain 'linkedClientId=platform-link'
+        $fixture.authReads | Should -Be 3
+        Test-Path -LiteralPath $record | Should -BeTrue
+    }
+
+    It 'repairs only the verified backend, without re-linking, redeploying hosts or changing handoffs' {
+        $fixture.actual | ConvertTo-Json | Set-Content -LiteralPath $record
+        $before = (Get-FileHash $record).Hash
+        Remove-Item -LiteralPath $parameterPath
+        $fixture.backend.globalValidation.unauthenticatedClientAction='RedirectToLoginPage'
+        & $entry @parameters -BackendOnly
+        $fixture.protection | Should -Contain 'linkedClientId=platform-link'
+        $fixture.protection | Should -Contain 'workerName=func-spmove-fixture'
+        $fixture.protection | Should -Contain 'Incremental'
+        $fixture.authReads | Should -Be 2
+        & $entry @parameters -BackendOnly
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'deployment' } -Times 1 -Exactly
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'resource' } -Times 4 -Exactly
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'keyvault' } -Times 0 -Exactly
+        $fixture.captured | Should -BeNullOrEmpty
+        $fixture.keyReads | Should -Be 0
+        (Get-FileHash $record).Hash | Should -BeExactly $before
+        $env:SPMOVE_SOURCE_CLIENT_SECRET | Should -BeExactly $fixture.source
+        $env:SPMOVE_DESTINATION_DELEGATED_CLIENT_SECRET | Should -BeExactly $fixture.destination
+    }
+
+    It 'rejects other deployment options in backend-only mode before any Azure call' {
+        foreach ($switchName in 'DeployRbac','DeploySecrets','ApplicationOnly','WarmTransfer','KeepLegacyDestinationReference','EnableJobActions') {
+            $extra = @{$switchName=$true}
+            { & $entry @parameters -BackendOnly @extra } | Should -Throw '*cannot be combined*'
+        }
+        Should -Invoke az -Times 0 -Exactly
+    }
+
+    It 'requires an existing matching handoff, host identities and backend before a repair' {
+        { & $entry @parameters -BackendOnly } | Should -Throw '*requires an existing deployment handoff*'
+        $fixture.deployment | ConvertTo-Json | Set-Content -LiteralPath $record
+        $fixture.actual.workerPrincipalId = [guid]::NewGuid().ToString()
+        { & $entry @parameters -BackendOnly } | Should -Throw '*identity readback mismatch*'
+        $fixture.actual = $fixture.deployment.Clone()
+        $fixture.wrongLink = $true
+        { & $entry @parameters -BackendOnly } | Should -Throw '*Unexpected linked backend*'
+        $fixture.wrongLink = $false
+        $fixture.pendingReads = 1
+        { & $entry @parameters -BackendOnly } | Should -Throw '*platform registration*'
+        Should -Invoke Start-Sleep -Times 0 -Exactly
+        Should -Invoke az -ParameterFilter { $Arguments[0] -eq 'deployment' } -Times 0 -Exactly
+    }
+
+    It 'bounds the wait for missing provider data without applying an invented identity' {
+        $fixture.pendingReads = 100
+        { & $entry @parameters } | Should -Throw '*platform registration*'
+        $fixture.authReads | Should -Be 25
+        Should -Invoke Start-Sleep -Times 24 -Exactly
+        $fixture.protection | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $record | Should -BeFalse
+    }
+
+    It 'stops on a different link, a denied read or an extra provider without waiting or rewriting the policy' {
+        $fixture.wrongLink = $true
+        { & $entry @parameters } | Should -Throw '*Unexpected linked backend*'
+        $fixture.wrongLink = $false
+        $fixture.denyAuthRead = $true
+        { & $entry @parameters } | Should -Throw '*Could not read*'
+        $fixture.denyAuthRead = $false
+        $fixture.backend.identityProviders.google = @{enabled=$true;registration=@{clientId='other'}}
+        { & $entry @parameters } | Should -Throw '*Unexpected authentication provider*'
+        Should -Invoke Start-Sleep -Times 0 -Exactly
+        $fixture.protection | Should -BeNullOrEmpty
+        Test-Path -LiteralPath $record | Should -BeFalse
+    }
+
+    It 'preserves the prior handoff if protection fails, the redirect persists or the linked client changes' {
+        $fixture.actual | ConvertTo-Json | Set-Content -LiteralPath $record
+        $before = (Get-FileHash $record).Hash
+        $fixture.backend.globalValidation.unauthenticatedClientAction='RedirectToLoginPage'
+        $fixture.denyProtection=$true
+        { & $entry @parameters } | Should -Throw '*authentication deployment failed*'
+        $fixture.denyProtection=$false
+        $fixture.staleProtection=$true
+        { & $entry @parameters } | Should -Throw '*authentication is missing*'
+        $fixture.staleProtection=$false
+        $fixture.replacedProvider=$true
+        { & $entry @parameters } | Should -Throw '*provider registration changed*'
+        (Get-FileHash $record).Hash | Should -BeExactly $before
     }
 
     It 'requires private linked backend readback before replacing the handoff' {

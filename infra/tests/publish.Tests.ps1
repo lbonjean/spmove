@@ -140,13 +140,14 @@ Describe 'Instance-bound publishing' {
         $fixture.published | Should -Match 'azure functionapp publish'
     }
 
-    It 'blocks both components before publication when linked backend authentication permits a bypass' {
+    It 'blocks both components before publication when the linked backend policy is incomplete or unsafe' {
         $mutations = @(
             { $fixture.backend.platform.enabled = $false }
             { $fixture.backend.httpSettings.requireHttps = $false }
             { $fixture.backend.globalValidation.requireAuthentication = $false }
             { $fixture.backend.globalValidation.requireAuthentication = 'false' }
             { $fixture.backend.globalValidation.unauthenticatedClientAction = 'AllowAnonymous' }
+            { $fixture.backend.globalValidation.unauthenticatedClientAction = 'RedirectToLoginPage' }
             { $fixture.backend.globalValidation.excludedPaths = @('/api/roles') }
             { $fixture.backend.identityProviders.azureStaticWebApps.enabled = $false }
             { $fixture.backend.identityProviders.azureStaticWebApps.registration.clientId = '' }

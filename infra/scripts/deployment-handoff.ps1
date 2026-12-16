@@ -32,7 +32,7 @@ Review the script below. From the directory containing the accompanying file run
 ./Grant-WorkerPermissions.ps1
 ```
 
-Expect one **Assigned** or **Already assigned** row per API. If only one assignment succeeded, verify both in Entra under **Enterprise applications → Managed identities → Permissions** before retrying. No sign-in, PIM activation, Azure role change or site grant is performed by this script.
+Expect one **Assigned** or **Already assigned** row per API. If only one assignment succeeded, verify both in Entra under **Enterprise applications > Managed identities > Permissions** before retrying. No sign-in, PIM activation, Azure role change or site grant is performed by this script.
 
 The operator separately approves [site access](https://learn.microsoft.com/en-us/graph/permissions-selected-overview) in SPMove. Each approved destination site requires `fullcontrol` for the Worker client ID. This is separate from application permissions and the website identity.
 
@@ -105,7 +105,7 @@ function Assert-DestinationDeployment {
     }
 }
 
-function Assert-HostIdentities {
+function Assert-HostIdentity {
     [CmdletBinding()]
     param([Parameter(Mandatory)]$Deployment)
     # Check the real identity attachment on each host before handing IDs to the Graph administrator.
@@ -118,14 +118,17 @@ function Assert-HostIdentities {
         }
         $resourceId = @($attached.userAssignedIdentities.Keys)[0]
         $actual = $attached.userAssignedIdentities[$resourceId]
-        if ($resourceId -ne $Deployment.($workload + 'IdentityResourceId') -or
-            $actual.clientId -ne $Deployment.($workload + 'ClientId') -or $actual.principalId -ne $Deployment.($workload + 'PrincipalId')) {
+        $identityField = $workload + 'IdentityResourceId'
+        $clientField = $workload + 'ClientId'
+        $principalField = $workload + 'PrincipalId'
+        if ($resourceId -ne $Deployment.$identityField -or $actual.clientId -ne $Deployment.$clientField -or
+            $actual.principalId -ne $Deployment.$principalField) {
             throw "Managed identity readback mismatch for $workload."
         }
     }
 }
 
-function Assert-ApplicationSettings {
+function Assert-ApplicationConfiguration {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)]$Deployment,
@@ -180,32 +183,49 @@ function Assert-ApplicationSettings {
     }
 }
 
-function Assert-LinkedBackendAuthentication {
+function Get-LinkedBackendPolicy {
     [CmdletBinding()]
-    param([Parameter(Mandatory)]$Deployment, [switch]$PreparingLegacyWorker)
+    param([Parameter(Mandatory)]$Deployment, [switch]$WaitForRegistration, [switch]$AllowLinkDefaults)
 
     # A linked provider can outlive an unlinked site. Check the actual SWA
     # production backend as well as the Function's non-secret settings.
     $scope = "/subscriptions/$($Deployment.subscriptionId)/resourceGroups/$($Deployment.resourceGroup)/providers/Microsoft.Web"
     $workerId = "$scope/sites/$($Deployment.functionName)"
-    $url = "https://management.azure.com$scope/staticSites/$($Deployment.staticSite)/linkedBackends?api-version=2025-03-01"
-    $links = az rest --method get --url $url --subscription $Deployment.subscriptionId --only-show-errors --output json |
-        ConvertFrom-Json
-    if ($LASTEXITCODE -or $links.nextLink -or $links.value -isnot [array] -or $links.value.Count -ne 1 -or
-        $links.value[0].properties.backendResourceId -isnot [string] -or
-        $links.value[0].properties.backendResourceId.TrimEnd('/') -ne $workerId) {
-        throw 'Unexpected linked backend. Verify the production SWA link to the instance Function.'
+    $linkUrl = "https://management.azure.com$scope/staticSites/$($Deployment.staticSite)/linkedBackends?api-version=2025-03-01"
+    $authUrl = "https://management.azure.com$workerId/config/authsettingsV2?api-version=2025-03-01"
+    # A successful link can precede the provider registration. Retry only absent data
+    # on a fresh read of both hosts. Never replay a deployment, a role or a vault write.
+    $attempts = if ($WaitForRegistration) { 25 } else { 1 }
+    for ($attempt=1; $attempt -le $attempts; $attempt++) {
+        $links = az rest --method get --url $linkUrl --subscription $Deployment.subscriptionId --only-show-errors --output json |
+            ConvertFrom-Json
+        if ($LASTEXITCODE -or $links.nextLink -or $links.value -isnot [array] -or $links.value.Count -gt 1 -or
+            ($links.value.Count -eq 1 -and ($links.value[0].properties.backendResourceId -isnot [string] -or
+            $links.value[0].properties.backendResourceId.TrimEnd('/') -ne $workerId))) {
+            throw 'Unexpected linked backend. Verify the production SWA link to the instance Function.'
+        }
+        if ($links.value.Count -eq 1) {
+            $settings = az rest --method get --url $authUrl --subscription $Deployment.subscriptionId --query properties --only-show-errors --output json |
+                ConvertFrom-Json -AsHashtable
+            if ($LASTEXITCODE -or $settings -isnot [System.Collections.IDictionary]) {
+                throw 'Could not read the Function authentication settings.'
+            }
+            $clientId = $settings.identityProviders.azureStaticWebApps.registration.clientId
+            if ($clientId -is [string] -and ![string]::IsNullOrWhiteSpace($clientId)) { break }
+        }
+        if ($attempt -eq $attempts) {
+            throw 'Linked backend authentication is missing or incomplete. Verify the SWA link and its platform registration before retrying.'
+        }
+        if ($attempt -eq 1) { Write-Information -InformationAction Continue 'Waiting for the linked SWA provider on the Function.' }
+        Start-Sleep -Seconds 5
     }
-
-    $url = "https://management.azure.com$workerId/config/authsettingsV2?api-version=2025-03-01"
-    $settings = az rest --method get --url $url --subscription $Deployment.subscriptionId --query properties --only-show-errors --output json |
-        ConvertFrom-Json -AsHashtable
     $validation = $settings.globalValidation
     $providers = $settings.identityProviders
     $linked = $providers.azureStaticWebApps
-    if ($LASTEXITCODE -or !$true.Equals($settings.platform.enabled) -or !$true.Equals($settings.httpSettings.requireHttps) -or
-        !$true.Equals($validation.requireAuthentication) -or ($validation.unauthenticatedClientAction -cne 'Return401' -and
-            (!$PreparingLegacyWorker -or $validation.unauthenticatedClientAction -cne 'RedirectToLoginPage')) -or
+    $needsProtection = $validation.unauthenticatedClientAction -cne 'Return401'
+    if (!$true.Equals($settings.platform.enabled) -or !$true.Equals($settings.httpSettings.requireHttps) -or
+        !$true.Equals($validation.requireAuthentication) -or ($needsProtection -and
+            (!$AllowLinkDefaults -or $validation.unauthenticatedClientAction -cne 'RedirectToLoginPage')) -or
         $validation.excludedPaths.Count -or !$true.Equals($linked.enabled) -or [string]::IsNullOrWhiteSpace($linked.registration.clientId) -or
         $providers.customOpenIdConnectProviders.Count) {
         throw 'Linked backend authentication is missing or incomplete. Verify the SWA link and Function authentication settings.'
@@ -214,11 +234,23 @@ function Assert-LinkedBackendAuthentication {
         if ($name -in 'azureStaticWebApps','customOpenIdConnectProviders') { continue }
         $provider = $providers[$name]
         # The platform may report enabled defaults with empty registrations on
-        # first link. Only the pre-upgrade check can accept those exact defaults.
-        $emptyDefault = $PreparingLegacyWorker -and !$provider.registration.Count -and
+        # first link. Only a pre-protection check can accept those exact defaults.
+        $emptyDefault = $AllowLinkDefaults -and !$provider.registration.Count -and
             $name -in 'azureActiveDirectory','apple','facebook','gitHub','google','legacyMicrosoftAccount','twitter'
         if (($provider.enabled -and !$emptyDefault) -or $provider.registration.Count) {
             throw 'Unexpected authentication provider on the linked backend.'
         }
+        if ($provider.enabled) { $needsProtection = $true }
+    }
+    return [pscustomobject]@{ ClientId=$clientId; NeedsProtection=$needsProtection }
+}
+
+function Assert-LinkedBackendAuthentication {
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Deployment, [switch]$PreparingLegacyWorker, [string]$ExpectedClientId)
+
+    $policy = Get-LinkedBackendPolicy -Deployment $Deployment -AllowLinkDefaults:$PreparingLegacyWorker
+    if ($ExpectedClientId -and $policy.ClientId -cne $ExpectedClientId) {
+        throw 'The linked SWA provider registration changed during deployment. Verify both hosts.'
     }
 }
