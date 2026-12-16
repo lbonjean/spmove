@@ -38,6 +38,12 @@ async function request(action:'profiles'|'profile'|'save-profile', fields:{id?:s
       return
     }
     const saved = readProfile(data,sourcedrive,fields.id)
+    if(saved.rules.some(r=>!r.include || r.kind!=='folder' || !r.path.length)){
+      picked.value = name.value = ''
+      selection.value={rules:[]}
+      error.value='Dit profiel bevat bestanden, uitzonderingen of de hoofdmap. Kies de bronmappen opnieuw.'
+      return
+    }
     const {id,revision} = saved
     profiles.value = [...profiles.value.filter(row=>row.id!==id),{id,revision,name:saved.name}]
     selection.value = {profile:saved,rules:[...saved.rules]}
@@ -105,8 +111,6 @@ onBeforeUnmount(()=>{
       <Button type="button" label="Lijst vernieuwen" text size="small" @click="request('profiles')" :disabled="blocked"/>
     </div>
     <small v-if="active" aria-live="polite">{{notice}} Actief profiel · {{active.name}} · revisie {{active.revision}}.
-      <span v-if="active.eligible.length">Wijzigingen beschikbaar voor {{active.eligible.map(m=>m==='history'?'alle versies':'huidige versies').join(' en ')}}.</span>
-      <span v-else>Er is nog geen geslaagde directe kopie van deze revisie.</span>
     </small>
     <small v-if="changed" role="status">Je keuzes zijn gewijzigd. Werk het profiel bij voor een nieuwe revisie of maak het los voor een eenmalige kopie.</small>
   </div>

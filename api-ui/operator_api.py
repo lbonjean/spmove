@@ -356,6 +356,8 @@ def operator_route(req: func.HttpRequest):
                 keys |= {"sourcedrive", "destdrive", "file"}
             if action == "sync":
                 keys |= {"sourcedrive","destdrive","sync"}
+                if "copyflow" in data:
+                    keys.add("copyflow")
             if action == "preview":
                 keys |= {"sourcedrive", "destdrive", "mode", "limit"}
             if "target" in data and action in ("submit", "sync", "preview"):
@@ -369,10 +371,20 @@ def operator_route(req: func.HttpRequest):
                 if data["sync"] not in MODES or data["sourcedrive"] == data["destdrive"]:
                     raise ValueError("Ongeldige synchronisatie.")
             if action == "preview":
+                # Legacy preview remains available to earlier clients.
                 options(data["mode"], data["limit"])
                 if data["sourcedrive"] == data["destdrive"]:
                     raise ValueError("Bron- en doelbibliotheek moeten verschillen.")
             rules = selection_scope.parse(scope,data["sourcedrive"],profiles=capability=="profiles") if scope is not None else None
+            if "copyflow" in data:
+                if (data["sync"] not in ("current", "history")
+                        or data["copyflow"] not in ("whole", "folders")
+                        or (data["copyflow"] == "whole" and (scope is not None or "target" in data))
+                        or (data["copyflow"] == "folders" and (not rules or any(
+                            r["kind"] != "folder" or not r["path"] or not r["include"] for r in scope["rules"])))
+                        or (limits or {}).get("sampling")):
+                    raise ValueError("Kies een volledige bibliotheek of één of meer bronmappen.")
+                limits = dict(limits or transfer_limits.DEFAULT, trustImport=True)
             if rules and data.get("sync")=="changes" and "profile" not in scope:
                 raise ImportFailure("SelectionBaselineRequired")
             delegated_source, delegated_destination, sites = verified_sites(blobs, account, policy, data)
@@ -435,9 +447,14 @@ def operator_route(req: func.HttpRequest):
                 if action == "sync":
                     from library_sync import start
                     state.update(ratestart=str(int(time())),sync=data["sync"],phase="requested",stage="sync")
-                    state["versionmode"] = state["sync"] if rules else start(LibraryJob(state,blobs,credential))["mode"]
+                    if "copyflow" in data:
+                        state["copyflow"] = data["copyflow"]
+                    state["versionmode"] = state["sync"] if rules or state.get("copyflow") else start(LibraryJob(state,blobs,credential))["mode"]
                 if rules and "profile" in scope:
                     profile,state["versionmode"] = selection_profiles.authorize(blobs,state,rules,scope["profile"])
+                    if state.get("copyflow"):
+                        # Freeze the authorized folders only. A reusable profile must not select a delta feed.
+                        profile = None
                 if action=="sync":
                     from library_inventory import compatible
                     settings = LibraryJob(state,blobs,credential).settings()

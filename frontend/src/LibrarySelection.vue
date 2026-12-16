@@ -26,7 +26,7 @@ const root = computed(()=>browser.folders.get('root'))
 const rules = computed(()=>selectionIndex(selection.value.rules))
 const limit = ref(false)
 function change(entry:Entry,include:boolean) {
-  if (props.disabled) return false
+  if (props.disabled || !entry.path.length || rules.value.inherited(entry)) return false
   const next = choose(selection.value.rules,entry,include)
   limit.value = next.length>256
   if (!limit.value) selection.value = {...selection.value,rules:next}
@@ -55,7 +55,7 @@ function wait(folder:Folder) {
 function node(entry:Entry):TreeNode {
   const folder = browser.folders.get(key(entry))
   const label = entry.path.at(-1) || props.name
-  const children = folder?.rows.map(node)
+  const children = folder?.rows.filter(child=>child.kind==='folder').map(node)
   if (children && folder && (folder.request || folder.error || !children.length || folder.page || folder.cropped)) {
     children.push({key:'more-'+key(entry),type:'page',label:'Inhoud van '+label,leaf:true,data:folder})
   }
@@ -70,8 +70,7 @@ onBeforeUnmount(()=>{clearInterval(timer);browser.clear()})
 </script>
 <template>
   <div class="picker">
-    <small>Een vinkje bij een map geldt ook voor alle onderliggende bestanden en mappen die nog niet zijn geladen.
-      Een streepje geeft een uitzondering aan. Vink de map opnieuw aan om alles erin op te nemen.</small>
+    <small>Kies één of meer mappen. Alle onderliggende mappen en bestanden gaan mee. De paden blijven behouden.</small>
     <p v-if="!browser.root.id && root?.request" role="status">Bronbibliotheek laden…</p>
     <div v-else-if="!browser.root.id && root?.error">
       <span role="alert">{{root.error}}</span>
@@ -79,7 +78,7 @@ onBeforeUnmount(()=>{clearInterval(timer);browser.clear()})
         Opnieuw proberen {{wait(root) ? '('+wait(root)+' s)' : ''}}
       </button>
     </div>
-    <Tree v-else-if="browser.root.id" aria-label="Bestanden en mappen in de bronbibliotheek" scroll-height="26rem"
+    <Tree v-else-if="browser.root.id" aria-label="Bronmappen" scroll-height="26rem"
           :value="tree" :expanded-keys="expanded" @node-expand="browser.load($event.data)"
           @node-collapse="browser.close($event.data)"
           :pt="{nodeToggleButton:({context})=>({'aria-label':(context.expanded?'Sluiten · ':'Openen · ')+context.node.label}),
@@ -87,15 +86,15 @@ onBeforeUnmount(()=>{clearInterval(timer);browser.clear()})
               context.node.checked==='mixed'?'mixed':context.node.checked==='checked',
               onKeydown:(event:KeyboardEvent)=>keys(event,context.node)})}">
       <template #default="{node}">
-        <label class="choice" @click.stop>
+        <span v-if="!node.data.path.length">{{node.label}}</span>
+        <label v-else class="choice" @click.stop>
           <input type="checkbox" :checked="node.checked==='checked'" :indeterminate="node.checked==='mixed'"
             :aria-checked="node.checked==='mixed'?'mixed':node.checked==='checked'"
             :aria-label="(node.leaf?'Bestand ':'Map ')+name(node.data)"
-            :disabled="disabled" @change="toggle($event,node)"/>
+            :disabled="disabled || rules.inherited(node.data)" @change="toggle($event,node)"/>
           <span>{{node.label}}</span>
         </label>
-        <button type="button" v-if="node.checked==='mixed'" :disabled="disabled" @click.stop="change(node.data,false)"
-          :aria-label="'Alles uitsluiten in '+name(node.data)">Alles uitsluiten</button>
+
       </template>
       <template #page="{node}">
         <span v-if="node.data.request" role="status">Map laden…</span>
@@ -106,7 +105,7 @@ onBeforeUnmount(()=>{clearInterval(timer);browser.clear()})
           </button>
         </span>
         <span v-else>
-          <span v-if="!node.data.rows.length && !node.data.page" role="status">Lege map</span>
+          <span v-if="!node.data.rows.length && !node.data.page" role="status">Geen submappen</span>
           <button v-if="node.data.page" type="button" @click.stop="browser.load(node.data.entry)">Meer laden</button>
           <button v-if="node.data.cropped" type="button" @click.stop="browser.load(node.data.entry,true)">
             Eerdere items opnieuw laden
@@ -114,14 +113,14 @@ onBeforeUnmount(()=>{clearInterval(timer);browser.clear()})
         </span>
       </template>
     </Tree>
-    <small v-if="!selection.rules.length" role="status">Kies minstens één bestand of map.</small>
+    <small v-if="!selection.rules.length" role="status">Kies minstens één bronmap.</small>
     <details v-else>
       <summary>Keuzes controleren ({{selection.rules.length}})</summary>
       <ul><li v-for="rule in selection.rules" :key="rule.id">
         {{rule.include?'Opnemen':'Uitsluiten'}} · <span>{{name(rule)}}</span>
       </li></ul>
     </details>
-    <p v-if="limit" role="alert">Je kunt maximaal 256 keuzes vastleggen. Kies een bovenliggende map en maak uitzonderingen.</p>
+    <p v-if="limit" role="alert">Je kunt maximaal 256 keuzes vastleggen. Kies een bovenliggende map.</p>
   </div>
 </template>
 <style scoped>

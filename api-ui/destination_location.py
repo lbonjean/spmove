@@ -62,7 +62,7 @@ def binding(state: dict) -> dict:
 def check_import(parent: dict, member: dict) -> None:
     """Check both the package's saved request and every member against the parent."""
     from document_import import ImportFailure
-    if not isinstance(member, dict):
+    if not isinstance(member, dict) or parent.get("copyflow") != member.get("copyflow"):
         raise ImportFailure("DestinationFolderChanged")
     if not ("destfolder" in parent or "destpath" in parent or "destfolder" in member or "destpath" in member):
         return

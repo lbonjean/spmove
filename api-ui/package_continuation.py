@@ -13,6 +13,8 @@ from document_import import ImportFailure
 
 
 def eligible(state):
+    if state.get("copyflow"):
+        return False  # Never close unconfirmed files as failures.
     return after_review(state) or (state.get("kind")=="library" and state.get("sync")=="current"
             and state.get("phase")=="failed" and state.get("error")=="IncompletePackage"
             and state.get("stage")=="sync" and state.get("versionmode")=="current" and state.get("ended")
@@ -58,7 +60,7 @@ def pollable(data,*,withhold=False):
 def withhold_failed_status(job,progress,states):
     """Keep acknowledged but unverifiable imports private and charged to the ceiling."""
     cursor=progress["sync"]
-    if job.state.get("sync")!="current" or cursor.get("mode")!="current":
+    if job.state.get("copyflow") or job.state.get("sync")!="current" or cursor.get("mode")!="current":
         return
     failed=[d for d in states if d["step"]=="uncertain" and d.get("pollFault")=="HTTP500"]
     if not failed:

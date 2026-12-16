@@ -594,12 +594,25 @@ class DocumentImport:
                  eventreplay=self.state.get("eventreplay") or ("yes" if not cursor else ""),
                  lastevent=names[-1] if names else self.state.get("lastevent","pending"))
             return
+        if self.state.get("copyflow"):
+            # A package total does not identify which members failed.
+            members = len(vars(self).get("members", [self]))
+            errors = str(end.get("TotalErrors"))
+            if (len(ends) != 1 or not errors.isascii() or not errors.isdecimal() or len(errors) > 10
+                    or (members > 1 and (failed or errors != "0") and str(end.get("FilesCreated")) != "0")):
+                save("indeterminate", error="ImportConfirmationRequired")
+                return
         if failed or any(int(e.get("TotalErrors", 0)) for e in ends):
             save("failed", operation="migration-service", error="ImportErrors",
                  errors=str(end.get("TotalErrors", "")), files=str(end.get("FilesCreated", "")))
             return
+        # A retry changes timing statistics, not the result of a matched JobEnd.
+        clock = {} if self.state.get("copyflow") else vars(self).get("service_clock", {})
         confirmed = (len(ends) == 1 and import_receipt.confirmed(
-            self.state, end, vars(self).get("service_clock", {}), len(vars(self).get("members", [self]))))
+            self.state, end, clock, len(vars(self).get("members", [self]))))
+        if self.state.get("copyflow") and not confirmed:
+            save("indeterminate", error="ImportConfirmationRequired")
+            return
         if getattr(self,"status_only",False):
             save("imported", **({"serviceConfirmed": True} if confirmed else {}))
             return
@@ -610,6 +623,12 @@ class DocumentImport:
     def read_back(self, save, recovering=False):
         if recovering and self.state.get("trustImport") is True:
             raise ImportFailure("ImportConfirmationRequired")
+        if self.state.get("copyflow"):
+            if not vars(self).get("service_confirmed") or not import_receipt.enabled(self.state):
+                raise ImportFailure("ImportConfirmationRequired")
+            # Resolve the staged item once, immediately before conditional placement.
+            save("verified", assurance="service", serviceConfirmed=True)
+            return
         intent = self.saved("intent.json")
         if recovering:
             settings = self.request("destination-version-settings", self.site + "/_api/web/lists(guid'" +

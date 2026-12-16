@@ -695,6 +695,8 @@ def advance(job,data,save):
                 data["lastPollAt"]=time()
         if state["phase"]=="submitted":
             return "status",60
+        if state["phase"]=="indeterminate":
+            return "uncertain",0
         if state["phase"]=="failed":
             # SharePoint reports package totals. Only JobEnd with a positive
             # partial count permits independent checks of new current files.
@@ -760,7 +762,7 @@ def advance(job,data,save):
         return "staged",0
     with timed(package.timing,"verifypublish"):
         from staging_index import publication_index
-        job.publication_index=publication_index(package,progress)
+        job.publication_index={} if state.get("copyflow") else publication_index(package,progress)
         if (job.state.get("sync")=="current" and state.get("versionmode")=="current"
                 and state.get("importid") and state.get("trustImport") is True and not state.get("partial")
                 and state.get("cleaned")=="yes" and len(work["ids"])>=64):
@@ -786,6 +788,7 @@ def advance(job,data,save):
             return "verify",delay
     # Inspect the actual record sent to storage, including filtered packages.
     # Never replay a move or announce completion without all terminal results.
-    if any(not data["local"]["outcomes"][key].get("outcome") for key in work["ids"]):
+    unresolved = (None, "indeterminate") if state.get("copyflow") else (None,)
+    if any(data["local"]["outcomes"][key].get("outcome") in unresolved for key in work["ids"]):
         return "uncertain",0
     return "done",0

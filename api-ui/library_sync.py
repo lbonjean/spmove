@@ -64,6 +64,9 @@ def start(job):
         return dict(link=selection_pages.start(job),mode=state["versionmode"],scopedigest=state["scopedigest"],
                     page=0,deleted=0,folders=0,warnings=0,closedIds={},writtenbytes=0,**dict.fromkeys(COUNTS,0))
     drive = state["sourcedrive"]
+    if state.get("copyflow"):
+        return dict(link=GRAPH + "/drives/" + segment(drive) + "/root/delta", mode=state["sync"],
+                    page=0, deleted=0, folders=0, warnings=0, closedIds={}, writtenbytes=0, **dict.fromkeys(COUNTS, 0))
     try:
         snapshot = cursor_blob(job).download_blob()
         checkpoint = json.loads(snapshot.readall())
@@ -448,7 +451,7 @@ def run(job, save):
         if not root or "folder" not in root:
             raise ImportFailure("DestinationRootUnavailable")
         progress.update(sync=start(job), inline=True, outcomes={}, folders={"":{"id":root["id"],"created":False}})
-        if job.state["sync"]=="history":
+        if job.state["sync"]=="history" and not job.state.get("copyflow"):
             index=history_exclusions.latest(job)
             if index:
                 progress["sync"]["exclusions"]=index
@@ -547,7 +550,7 @@ def run(job, save):
             elif identity not in outcomes:
                 with copy_timing.timed(stats,"targetlookup"):
                     remaining = batch["documents"][position:]
-                    if history_packages.plan(job,progress,remaining,settings):
+                    if not job.state.get("copyflow") and history_packages.plan(job,progress,remaining,settings):
                         pipeline_parent.reconcile(job,progress,save)
                         return
                     if outcomes.get(identity,{}).get("outcome")=="skipped":
@@ -612,6 +615,9 @@ def finish(job, progress, save):
             report(save, progress, "review", checkpoint="retained", error="ImportConfirmationRequired",
                    remaining="unknown")
             return
+    if job.state.get("copyflow"):
+        report(save, progress, "completed", checkpoint="")
+        return
     if selection_scope.selected(job.state):
         selection_scope.load(job)
         if not job.scope_profile:

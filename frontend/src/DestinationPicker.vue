@@ -7,11 +7,11 @@ import {apiError, type SelectionApi} from './selection-tree'
 import {createdFolder, createdLibrary, descend, readFolders, targetFields, DestinationReplyError,
   type DestinationFolder, type DestinationLibrary, type FolderPage} from './destination'
 
-const props=defineProps<{api:SelectionApi,source:string,destination:string,disabled:boolean}>()
+const props=defineProps<{folders:boolean,api:SelectionApi,source:string,destination:string,disabled:boolean}>()
 const drive=defineModel<string>('drive',{required:true})
 const libraries=defineModel<DestinationLibrary[]>('libraries',{required:true})
 const trail=defineModel<DestinationFolder[]>('trail',{required:true})
-const emit=defineEmits<{denied:[message:string, signInSide?:string, operation?:string], pending:[busy:boolean], writing:[busy:boolean]}>()
+const emit=defineEmits<{chosen:[],denied:[message:string, signInSide?:string, operation?:string], pending:[busy:boolean], writing:[busy:boolean]}>()
 const editing=ref<''|'library'|'folder'>('')
 const browsing=ref(false)
 const draft=ref<DestinationFolder[]>([])
@@ -60,6 +60,7 @@ function cancel() {
 }
 function choose(next:DestinationFolder[]) {
   trail.value=next
+  if(props.folders)emit("chosen")
   close()
 }
 
@@ -127,7 +128,7 @@ function create() {
       </label>
       <Button v-if="!active" label="Nieuwe bibliotheek" type="button" outlined size="small" :disabled="blocked" @click="edit('library')"/>
     </div>
-    <div v-if="drive && !active" class="location row">
+    <div v-if="folders && drive && !active" class="location row">
       <div class="path">Doelmap <strong>{{chosen}}</strong></div>
       <Button label="Map kiezen" type="button" outlined size="small" :disabled="blocked" @click="browse(trail)"/>
       <Button label="Nieuwe map" type="button" outlined size="small" :disabled="blocked" @click="edit('folder')"/>

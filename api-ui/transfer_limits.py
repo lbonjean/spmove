@@ -58,6 +58,10 @@ def update(blobs, account, data):
         raise ValueError("Deze opdracht is niet meer actief.")
     if validate(data["limits"]).get("sampling") and state["sync"]!="current":
         raise ValueError("Steekproeven zijn alleen beschikbaar bij de eerste kopie van huidige versies.")
+    if state.get("copyflow"):
+        if data["limits"].get("sampling"):
+            raise ValueError("Steekproeven zijn niet beschikbaar bij deze kopie.")
+        data["limits"]["trustImport"] = True
     previous, etag = load(blobs, key)
     if previous["revision"] != data["revision"]:
         raise ResourceModifiedError("Stale settings")

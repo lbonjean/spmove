@@ -106,6 +106,7 @@ test('selected jobs ignore whole-library hints until a selected total is availab
   assert.equal(inventory.detail,'10 documenten gevonden')
   assert.equal(libraryProgress({...selected,scopeformat:undefined}).percent,2)
   const direct={...selected,phase:'preparing',stage:'sync',created:'8',updated:'2',deleted:'35'}
+  assert.equal(libraryProgress({...direct,copyflow:'folders'}).heading,'Kopie in uitvoering')
   assert.deepEqual(libraryProgress(direct),{heading:'Selectie synchroniseren',detail:'10 documenten verwerkt',percent:null,active:true})
   assert.equal(libraryProgress({...direct,verification:{checked:2,total:5,finished:0}}).percent,null)
   assert.equal(libraryProgress({...direct,phase:'completed'}).percent,100)

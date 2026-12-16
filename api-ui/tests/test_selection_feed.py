@@ -468,6 +468,27 @@ class FeedTests(OperatorFixture):
             sync.promote(job,cursor)
         self.assertEqual(self.checkpoint(baseline),other)
 
+    def test_new_copy_reuses_folders_without_consuming_or_replacing_profile_checkpoint(self):
+        self.profile = self.create([choice("projects"), choice("empty")], "Folders")
+        baseline = self.baseline()
+        previous = self.checkpoint(baseline)
+        self.graph.reads.clear()
+        ref = dict(id=self.profile["id"], revision=self.profile["revision"])
+        rules = [*self.profile["rules"], choice("archive")]
+        data = dict(self.binding, sync="current", copyflow="folders",
+                    scope=dict(format=1, rules=rules, profile=ref))
+        with patch.object(LibraryJob, "settings", return_value=settings()):
+            key = self.call(data, 202, "sync")["job"]
+        state = job_control.control_state(self.blobs.get_container_client("spmove-job-"+key).metadata)
+        with patch("selection_feed.start", side_effect=AssertionError), patch("library_sync.promote", side_effect=AssertionError):
+            fields = self.execute(self.worker(state))
+        self.assertCountEqual([row[0] for row in self.copies], ["doc", "keep", "omit"])
+        self.assertIn("empty", self.graph.listed)
+        self.assertEqual(fields["checkpoint"], "")
+        self.assertEqual(fields["writtenbytes"], "9")
+        self.assertEqual(self.checkpoint(baseline), previous)
+        self.assertNotIn(self.latest, self.graph.reads)
+
     def test_preview_and_one_off_copy_never_promote_the_profile(self):
         baseline = self.baseline()
         saved = self.checkpoint(baseline)

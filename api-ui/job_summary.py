@@ -172,6 +172,8 @@ def snapshot(blobs, state, last_changed, control):
     if phase not in PHASES:
         raise job_control.Unavailable
     item = _personal(blobs, state)
+    if state.get("copyflow"):
+        item["copyflow"] = state["copyflow"]
     if control["stop"] or control["archived"] or phase in ("stopping", *job_control.STOPPED, *job_control.PAUSES):
         for key in ("continueRemaining", "continueStatus", "limits"):
             item.pop(key, None)
@@ -201,6 +203,8 @@ def overview(item):
         "submitter", "submitterLabel", "sourcename", "destname", "sourceTenant", "destinationTenant",
     )}
     result["kind"] = "library" if item.get("kind") == "library" else "document"
+    if item.get("copyflow") in ("whole", "folders"):
+        result["copyflow"] = item["copyflow"]
     if item.get("destpath"):
         result["destpath"] = item["destpath"]
     if item.get("scopeformat") == "1":

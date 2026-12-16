@@ -129,7 +129,8 @@ async function run(){
  await log.press('Home')
  async function browse(){
    await get(owner,'Bibliotheken ophalen').click()
-   await owner.getByRole('radio',{name:'Bestanden en mappen selecteren'}).check()
+   await owner.locator('form').nth(1).getByRole('combobox').first().click()
+   await owner.getByRole('option',{name:'Deelkopie'}).click()
    const folder=owner.getByRole('checkbox',{name:'Map Projects',exact:true})
    await folder.waitFor()
    await owner.getByText('Profielen verwerken…').waitFor({state:'hidden'})

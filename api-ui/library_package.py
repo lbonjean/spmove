@@ -6,6 +6,7 @@ from urllib.parse import quote
 from uuid import UUID, uuid5
 
 from document_import import DocumentImport, ImportFailure
+import destination_location
 import library_document
 import selection_scope
 from copy_timing import timed
@@ -114,9 +115,11 @@ class Package(DocumentImport):
         self.lanes = width(job.state)
         self.timing = progress.get("sync",{}).get("timing")
         self.job_owner = job
+        destination_location.check_import(job.state, state)
         self.members = []
         for identity in progress["package"]["ids"]:
             child = DocumentImport(progress["outcomes"][identity]["import"], job.blobs, job.credential)
+            destination_location.check_import(job.state, child.state)
             child.guard = self.guard
             if (state["phase"] == "preparing" and state.get("versionmode") == "current"
                     and getattr(job,"next_files",None)):
@@ -137,7 +140,8 @@ class Package(DocumentImport):
                 child.read_back(record,recovering=True)
         elif pending:
             from staging_index import attach
-            attach(self,pending)
+            if not self.state.get("copyflow"):
+                attach(self,pending)
             if (self.state.get("serviceConfirmed") is True or vars(self).get("service_confirmed") is True):
                 for _, member in pending:
                     result = self.progress["outcomes"][member.state["sourceitem"]]
@@ -300,7 +304,7 @@ def initialize(job,progress,members):
         selection_scope.bind_child(job,row,state)
         state.pop("cleaned",None)
         state.pop("ratewindow",None)
-        if vars(job).get("transfer_limits",{}).get("trustImport") is True:
+        if state.get("copyflow") or vars(job).get("transfer_limits",{}).get("trustImport") is True:
             state["trustImport"]=True
         progress["outcomes"][identity] = {"child":child, "import":state}
     progress["package"] = {"ids":ids, "child":key}
@@ -427,7 +431,7 @@ def publish_ready(job,progress,rows,*,source_window=None):
     metrics = {row["id"]:{} for row in chosen}
     from dispatch_check import publication_window
     with timed(progress["sync"].get("timing"),"pubsourcegroup"):
-        observations=publication_window(source,job.state["sourcedrive"],progress,candidates,chosen,
+        observations={} if job.state.get("copyflow") else publication_window(source,job.state["sourcedrive"],progress,candidates,chosen,
                                         source_window if source_window is not None else {})
     used={}
 
@@ -442,6 +446,7 @@ def publish_ready(job,progress,rows,*,source_window=None):
             worker.verified_parents = vars(job).get("verified_parents", {})
         if selection_scope.selected(job.state):
             worker.scope = job.scope
+        worker.first_placement = bool(job.state.get("copyflow"))
         worker.publication_times = metrics[identity]
         worker.publication_index = vars(job).get("publication_index")
         worker.version_checks = vars(job).get("version_checks")

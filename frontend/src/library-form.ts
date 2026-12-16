@@ -20,6 +20,7 @@ type PhaseTotals = {packages:number, files:number, bytes:number}
 type Transfer = {stages:Record<typeof phases[number][0],PhaseTotals>,folderhold:boolean}
 
 export type ProgressJob = {
+  copyflow?: 'whole'|'folders'
   phase: string
   scopeformat?: string
   transfer?: Transfer
@@ -138,13 +139,14 @@ export function libraryProgress(job: ProgressJob) {
     if (phase === 'preparing' && verification && verification.total > 0) {
       const {checked,total,finished} = verification
       const publishing = checked === total
-      const step = publishing ? 'Afhandeling' : 'Controle'
+      const step = job.copyflow ? 'Plaatsing' : publishing ? 'Afhandeling' : 'Controle'
       const processed = publishing ? finished : checked
       return {heading: step + ' van actieve pakketten',
         detail: number.format(processed) + ' van ' + number.format(total) + ' documenten · hele opdracht ' + number.format(done) + ' verwerkt',
         percent: job.scopeformat ? null : Math.floor(100 * processed / total), active}
     }
-    const heading = job.scopeformat ? terminal ? 'Selectie verwerkt' : 'Selectie synchroniseren' :
+    const heading = job.copyflow ? terminal ? 'Kopie verwerkt' : 'Kopie in uitvoering' :
+      job.scopeformat ? terminal ? 'Selectie verwerkt' : 'Selectie synchroniseren' :
       terminal ? 'Synchronisatie verwerkt' : 'Synchronisatie in uitvoering'
     return {heading,
       detail: number.format(done) + ' documenten verwerkt', percent: terminal ? 100 : null, active}

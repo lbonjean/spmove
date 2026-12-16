@@ -524,6 +524,18 @@ class LibraryJob(DocumentImport):
                 outcome.update(outcome="indeterminate", reason="ChildImportUncertain")
                 return
         already_verified = progress.get("inline") and outcome.get("import",{}).get("phase") == "verified"
+        if already_verified and self.state.get("copyflow"):
+            # The package already checked the source at submission. Reuse its
+            # receipt. A resumed move may have reached the destination.
+            child = DocumentImport(outcome["import"], self.blobs, self.credential)
+            child.guard = getattr(self, "guard", None)
+            resumed = outcome.get("publishing") and not vars(self).get("first_placement")
+            existing = self.optional_item(row["path"]) if resumed else None
+            if not outcome.get("publishing"):
+                outcome["publishing"] = True
+                self.checkpoint(progress)
+            self.publish(row, progress, child, existing)
+            return
         fields = "eTag"
         if row.get("deltaparent"):
             fields += ",id,name,parentReference,file,remoteItem,size"
@@ -563,13 +575,13 @@ class LibraryJob(DocumentImport):
         for key in ("ended", "selected", "selectedbytes", "compatible", "scanned", "cleaned"):
             initial.pop(key, None)
         initial.pop("ratewindow",None)
-        if vars(self).get("transfer_limits",{}).get("trustImport") is True:
+        if self.state.get("copyflow") or vars(self).get("transfer_limits",{}).get("trustImport") is True:
             initial["trustImport"]=True
             if outcome.get("previous"):
                 initial["replacement"]=True
         if progress.get("inline"):
             child_state = library_document.advance(self, progress, outcome, initial)
-            if child_state["phase"] == "verified" and not already_verified:
+            if child_state["phase"] == "verified" and not already_verified and not self.state.get("copyflow"):
                 fresh = self.source().metadata(GRAPH + "/drives/" + segment(self.state["sourcedrive"]) +
                                                "/items/" + segment(row["id"]) + "?$select=eTag")
                 if fresh["eTag"] != row["etag"]:
@@ -678,6 +690,10 @@ class LibraryJob(DocumentImport):
         outcome = progress["outcomes"][row["id"]]
         intent = child.saved("intent.json")
         wanted = intent["target"]["fileId"]
+        if self.state.get("copyflow"):
+            from service_copy import place
+            place(self, child, row, progress, intent, existing)
+            return
         previous = outcome.get("previous")
         if previous and existing and existing["id"] == previous["id"]:
             if existing.get("eTag") != previous["etag"] or previous.get("parked"):

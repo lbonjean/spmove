@@ -45,6 +45,12 @@ def control_state(metadata: dict) -> dict:
     if not isinstance(metadata.get("phase", ""), str):
         raise Unavailable
     # Earlier consumers reject this outer phase instead of copying to root.
+    prefix = "control-copy-v1/"
+    if metadata.get("phase", "").startswith(prefix) != ("copyflow" in metadata):
+        raise Unavailable
+    if "copyflow" in metadata:
+        metadata = dict(metadata, phase=metadata["phase"].removeprefix(prefix))
+        _copy_policy(metadata)
     wrapped = metadata.get("phase", "").startswith(LOCATION_PREFIX)
     if wrapped != bool(_location(metadata)):
         raise Unavailable
@@ -80,7 +86,20 @@ def control_record(state: dict) -> dict:
     record = selection_scope.control_record(dict(state, phase=phase, controlformat="1"))
     if _location(state):
         record = dict(record, phase=LOCATION_PREFIX + record["phase"])
+    if "copyflow" in state:
+        _copy_policy(state)
+        record["phase"] = "control-copy-v1/" + record["phase"]
     return record
+
+
+def _copy_policy(state):
+    import selection_scope
+    if (state.get("kind") != "library" or state.get("sync") not in ("history", "current")
+            or state.get("sync") != state.get("versionmode")
+            or state["copyflow"] != ("folders" if selection_scope.selected(state) else "whole")
+            or (state["copyflow"] == "whole" and _location(state))):
+        raise Unavailable
+    return [state["copyflow"], state["sync"]]
 
 
 def _location(state: dict) -> dict:
@@ -112,6 +131,8 @@ def _binding(state: dict) -> dict:
     except (ValueError, KeyError, TypeError, AttributeError):
         raise Unavailable from None
     binding = dict(version=1, job=job, submitter=_id(state.get("submitter")), instance=instance, tenant=tenant)
+    if "copyflow" in state:
+        binding["copyflow"] = _copy_policy(state)
     if location := _location(state):
         binding["location"] = location
     if selection_scope.selected(state):
@@ -199,6 +220,7 @@ def _validate(binding: dict, value: dict) -> None:
         status = value["status"]
         stop, audit = value["stop"], value["audit"]
         if (type(value["version"]) is not int or any(value[k] != v for k, v in binding.items())
+                or ("copyflow" in value) != ("copyflow" in binding)
                 or ("scope" in value) != ("scope" in binding)
                 or ("location" in value) != ("location" in binding)
                 or status not in STATUSES or type(value["revision"]) is not int or value["revision"] < 0

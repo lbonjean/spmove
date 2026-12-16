@@ -76,6 +76,9 @@ def matching_proofs(job,row,existing,skip_probe):
 
 def classify(job, row, existing, outcome, *, skip_probe=None):
     """Only direct synchronization can replace a baseline. No matches by name alone."""
+    if job.state.get("copyflow"):
+        outcome.update(outcome="conflicted", reason="ExistingDestinationUnverified")
+        return
     mode = job.state["versionmode"]
     direct = bool(job.state.get("sync"))
     for scope,proof in matching_proofs(job,row,existing,skip_probe):
